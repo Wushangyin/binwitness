@@ -297,3 +297,114 @@ def test_manifests_of_other_ecosystems_are_noted_outside_their_installed_package
     assert list(walker.walk(project)) == []
     assert walker.not_covered == {"Python": ["mixed/requirements-dev.txt"], "Go": ["mixed/svc/go.mod"],
                                   "Rust": ["mixed/rs/Cargo.toml"], "Ruby": ["mixed/Gemfile"]}
+
+
+def tar_of(*members):
+    """(name, content) pairs stored in order, names repeated as given; a content naming a link target as
+    ``("hard" | "symbolic", target)`` makes a link."""
+    import tarfile
+    buffer = io.BytesIO()
+    with tarfile.open(fileobj=buffer, mode="w") as packed:
+        for name, content in members:
+            info = tarfile.TarInfo(name)
+            if isinstance(content, tuple):
+                info.type = tarfile.LNKTYPE if content[0] == "hard" else tarfile.SYMTYPE
+                info.linkname = content[1]
+                packed.addfile(info)
+            else:
+                info.size = len(content)
+                packed.addfile(info, io.BytesIO(content))
+    return buffer.getvalue()
+
+
+def test_a_name_a_tar_stores_twice_is_read_as_it_unpacks(tmp_path):
+    first, last = make_jar("org.example", "lib", "1.0"), make_jar("org.example", "lib", "2.0")
+    path = tmp_path / "delivery.tar"
+    path.write_bytes(tar_of(("lib/lib.jar", first), ("lib/other.jar", first), ("lib/lib.jar", last)))
+    found = [(item.location, item.source) for item in Walker().walk(path) if item.kind == "jar"]
+    assert found == [("delivery.tar!/lib/other.jar", first), ("delivery.tar!/lib/lib.jar", last)]
+
+
+def test_a_name_a_layer_stores_twice_is_read_as_it_unpacks(tmp_path):
+    first, last = make_jar("org.example", "lib", "1.0"), make_jar("org.example", "lib", "2.0")
+    layer = tar_of(("app/lib.jar", first), ("app/lib.jar", last))
+    manifest = json.dumps([{"Config": "c.json", "RepoTags": ["t:1"], "Layers": ["l/layer.tar"]}]).encode()
+    path = tmp_path / "image.tar"
+    path.write_bytes(tar_of(("l/layer.tar", layer), ("manifest.json", manifest)))
+    assert [item.source for item in Walker().walk(path) if item.kind == "jar"] == [last]
+
+
+def test_links_to_what_a_tar_does_not_hold_are_reported_and_the_rest_read(tmp_path):
+    library = make_jar("org.example", "lib", "1.0")
+    path = tmp_path / "delivery.tar"
+    path.write_bytes(tar_of(("lib/gone.jar", ("hard", "lib/missing.jar")), ("lib/lib.jar", library)))
+    walker = Walker()
+    assert [(i.kind, i.location) for i in walker.walk(path)] == [("jar", "delivery.tar!/lib/lib.jar")]
+    assert any("gone.jar" in w and "missing.jar" in w for w in walker.warnings)
+    manifest = json.dumps([{"Config": "c.json", "RepoTags": ["t:1"], "Layers": ["l/layer.tar"]}]).encode()
+    image = tmp_path / "image.tar"
+    image.write_bytes(tar_of(("l/layer.tar", ("symbolic", "nowhere.tar")), ("manifest.json", manifest)))
+    walker = Walker()
+    assert list(walker.walk(image)) == []
+    assert any("nowhere.tar" in w for w in walker.warnings)
+
+
+def test_a_layer_path_leading_out_of_an_unpacked_image_is_not_followed(tmp_path):
+    (tmp_path / "outside.tar").write_bytes(make_tar({"z/secret-9.9.jar": make_jar("org.example", "secret", "9.9")}))
+    image = tmp_path / "image"
+    image.mkdir()
+    (image / "manifest.json").write_text(json.dumps([{"Config": "c.json", "RepoTags": ["t:1"],
+                                                      "Layers": ["../outside.tar"]}]))
+    assert list(Walker().walk(image)) == []
+
+
+unreadable = pytest.mark.skipif(not hasattr(__import__("os"), "geteuid") or __import__("os").geteuid() == 0,
+                                reason="needs a file system that refuses its owner")
+
+
+@unreadable
+def test_a_directory_that_cannot_be_read_is_said_not_passed_over(tmp_path):
+    closed = tmp_path / "delivery" / "closed"
+    closed.mkdir(parents=True)
+    (closed / "lib-1.0.jar").write_bytes(make_jar("org.example", "lib", "1.0"))
+    (tmp_path / "delivery" / "open-1.0.jar").write_bytes(make_jar("org.example", "open", "1.0"))
+    closed.chmod(0)
+    try:
+        walker = Walker()
+        assert [i.location for i in walker.walk(tmp_path / "delivery")] == ["delivery/open-1.0.jar"]
+        assert any(w.startswith("delivery/closed: directory cannot be read") for w in walker.warnings)
+    finally:
+        closed.chmod(0o755)
+
+
+@unreadable
+def test_a_jar_that_cannot_be_read_is_reported_and_the_rest_scanned(tmp_path):
+    from binwitness.net import Net
+    from binwitness.scan import Options, scan
+    delivery = tmp_path / "delivery"
+    delivery.mkdir()
+    (delivery / "closed-1.0.jar").write_bytes(make_jar("org.example", "closed", "1.0"))
+    (delivery / "open-1.0.jar").write_bytes(make_jar("org.example", "open", "1.0"))
+    (delivery / "closed-1.0.jar").chmod(0)
+    result = scan([delivery], Net(cache_dir=tmp_path / "cache", offline=True),
+                  Options(vulnerabilities=False, upgrades=False, licenses=False), log=lambda m: None)
+    assert any("closed-1.0.jar: cannot open" in w for w in result["warnings"])
+    assert "open-1.0.jar" in json.dumps(result)
+
+
+def test_an_external_extractor_is_given_no_terminal_to_wait_on_and_a_limit(tmp_path, monkeypatch):
+    import subprocess
+    ran = []
+
+    def run(command, **options):
+        ran.append((command, options))
+        raise subprocess.TimeoutExpired(command, options["timeout"])
+    monkeypatch.setattr(archive.subprocess, "run", run)
+    monkeypatch.chdir(tmp_path)
+    Path("-o.rar").write_bytes(b"Rar!\x1a\x07\x01\x00" + b"\0" * 64)
+    walker = Walker(unpacker="unrar")
+    assert list(walker.walk(Path("-o.rar"))) == []
+    command, options = ran[0]
+    assert options["stdin"] == subprocess.DEVNULL and options["timeout"]
+    assert "-p-" in command and all(Path(a).is_absolute() for a in command if a.endswith(".rar"))
+    assert any("did not finish" in w for w in walker.warnings)

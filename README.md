@@ -192,7 +192,7 @@ coordinate they name.
 | `binwitness.json` | everything: components with evidence, locations, file hashes, published-artifact comparison, other coordinates of the same file, licenses, vulnerabilities, upgrade advice; first-party and unidentified files; warnings; data sources with fetch times |
 | `sbom.cdx.json` | CycloneDX 1.5 SBOM with vulnerabilities, identity evidence, occurrences and the [dependency graph](#dependency-graph). A component found in several different files has one entry per file, each with its hashes; first-party and unidentified jars are `file` components with their hashes. Licenses with an SPDX id are given as `license.id`. `metadata.component` describes what was scanned |
 | `sbom.spdx.json` | SPDX 2.3 SBOM with the same packages, one per input and per file, each with its checksums, purl and declared license. `CONTAINS` follows where each was found (a jar in a war, a library shaded into the jar it is in), `DEPENDS_ON` the dependency graph. Vulnerabilities are `SECURITY` references to OSV on the packages they affect. A license name without an SPDX id is declared as a `LicenseRef-` that carries the name |
-| `components.csv`, `vulnerabilities.csv` | the same in spreadsheet form, UTF-8 with a byte order mark so that Excel reads non-ASCII paths correctly. The last two columns of `components.csv` are the upgrade advice and the release family; for a family member the advice is the family's, with its own in parentheses |
+| `components.csv`, `vulnerabilities.csv` | the same in spreadsheet form, UTF-8 with a byte order mark so that Excel reads non-ASCII paths correctly. The last two columns of `components.csv` are the upgrade advice and the release family; for a family member the advice is the family's, with its own in parentheses. A cell that a spreadsheet would run as a formula (a file named `=cmd…jar`) is written with a leading apostrophe |
 | `candidates.csv` | the [NVD candidates](#nvd-candidates), one row per record and component. When candidates were not looked for, a single row says why |
 
 When a lookup fails (a service is down, or `--offline` finds nothing cached), the summary has an
@@ -652,7 +652,7 @@ index to identify jars, and deps.dev lists the other coordinates.
 
 The result records which local datasets were read and how current they were (`data_sources.local`),
 also in an `online` scan, whose candidates come from them; where the findings came from is `options.lookup`.
-A dataset last synced more than seven days ago produces a warning.
+Datasets last synced more than seven days ago produce a warning, one line for all of them.
 
 Each dataset is downloaded by your machine directly from its publisher, under the publisher's terms: OSV
 from Google's public bucket (each record carries the license of the database it comes from), the hash

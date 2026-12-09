@@ -19,13 +19,16 @@ class NpmPackage:
 def parse(filename: str, data: bytes) -> list[NpmPackage]:
     base = posixpath.basename(filename).lower()
     text = data.decode("utf-8", "replace")
-    if base == "yarn.lock":
-        return _yarn(text)
-    if base == "pnpm-lock.yaml":
-        return _pnpm(text)
-    if base == "package.json":
-        return _installed(text)
-    return _package_lock(text)
+    reader = {"yarn.lock": _yarn, "pnpm-lock.yaml": _pnpm, "package.json": _installed}.get(base, _package_lock)
+    try:
+        # A name or version with blanks, control characters or half a surrogate pair is no package's.
+        return [p for p in reader(text) if _WRITABLE.fullmatch(p.name) and _WRITABLE.fullmatch(p.version)]
+    except RecursionError:
+        # Nested deeper than any package manager writes: not a file to read packages from.
+        return []
+
+
+_WRITABLE = re.compile(r"[^\s\x00-\x1f\ud800-\udfff]+")
 
 
 def _license(value) -> str | None:
@@ -44,27 +47,44 @@ def _usable(version) -> bool:
     return isinstance(version, str) and re.match(r"^\d+\.\d+", version) is not None
 
 
+def _from_git(resolved) -> bool:
+    """Fetched from a repository, not the registry: the name and version are the repository's own saying, and
+    the registry's package of that name is another thing, with other advisories."""
+    return isinstance(resolved, str) and re.match(
+        r"^(git[+:]|github:|https?://(codeload\.)?github\.com/|https?://gitlab\.com/|https?://bitbucket\.org/)",
+        resolved) is not None
+
+
 def _package_lock(text: str) -> list[NpmPackage]:
     try:
         lock = json.loads(text)
     except ValueError:
         return []
+    if not isinstance(lock, dict):
+        return []
     out = []
     packages = lock.get("packages")
     if isinstance(packages, dict) and packages:
         for path, entry in packages.items():
-            if not path or entry.get("link") or "node_modules/" not in path:
+            if not path or not isinstance(entry, dict) or entry.get("link") or "node_modules/" not in path:
                 continue
             name = entry.get("name") or path.rsplit("node_modules/", 1)[1]
-            if _usable(entry.get("version")):
+            if isinstance(name, str) and _usable(entry.get("version")) and not _from_git(entry.get("resolved")):
                 out.append(NpmPackage(name, entry["version"], "dev" if entry.get("dev") else "runtime",
                                       _license(entry.get("license")), f"package-lock v{lock.get('lockfileVersion')}"))
         return out
 
     def walk(dependencies):
-        for name, entry in (dependencies or {}).items():
-            if _usable(entry.get("version")):
-                out.append(NpmPackage(name, entry["version"], "dev" if entry.get("dev") else "runtime", None,
+        for name, entry in (dependencies.items() if isinstance(dependencies, dict) else ()):
+            if not isinstance(entry, dict):
+                continue
+            version = entry.get("version")
+            # An alias ("npm:real@1.2.3") installs the package after "npm:"; the key is only a directory name.
+            alias = re.match(r"^npm:(@?[^@]+)@(.+)$", version) if isinstance(version, str) else None
+            if alias:
+                name, version = alias.groups()
+            if _usable(version) and not _from_git(entry.get("resolved")):
+                out.append(NpmPackage(name, version, "dev" if entry.get("dev") else "runtime", None,
                                       "package-lock v1"))
             walk(entry.get("dependencies"))
 
@@ -97,7 +117,7 @@ def _yarn(text: str) -> list[NpmPackage]:
         if key.strip().strip('"') == "__metadata" or re.search(r"@(workspace|link|portal|file|patch):", key):
             continue
         name = _yarn_name([s.strip().strip('"') for s in key.split(",")], fields.get("resolution"))
-        if name and _usable(fields.get("version")):
+        if name and _usable(fields.get("version")) and not _from_git(fields.get("resolved")):
             out.append(NpmPackage(name, fields["version"], "unknown", None, "yarn.lock"))
     return out
 
@@ -146,11 +166,13 @@ def _pnpm(text: str) -> list[NpmPackage]:
 def _pnpm_key(key: str) -> tuple[str, str] | None:
     key = key.strip().strip("'\"").lstrip("/")
     key = re.sub(r"\(.*$", "", key)          # v6/v9 peer suffix: name@1.0.0(react@18.0.0)
-    if "@" in key[1:]:
+    # v5: name/1.0.0_peer. Told first: its peer suffix (_react@18.2.0, _@babel+core@7.0.0) holds the "@"
+    # the later form is told by.
+    old = re.match(r"^((?:@[^/@]+/)?[^/@]+)/(\d[^_/]*)(?:_.*)?$", key)
+    if old:
+        name, version = old.groups()
+    elif "@" in key[1:]:
         name, version = key.rsplit("@", 1)  # v6/v9: name@1.0.0
-    elif "/" in key:
-        name, version = key.rsplit("/", 1)  # v5: name/1.0.0_peer
-        version = version.split("_", 1)[0]
     else:
         return None
     return (name, version) if _usable(version) else None
@@ -161,7 +183,8 @@ def _installed(text: str) -> list[NpmPackage]:
         manifest = json.loads(text)
     except ValueError:
         return []
-    if not isinstance(manifest, dict) or not manifest.get("name") or not _usable(manifest.get("version")):
+    if not isinstance(manifest, dict) or not isinstance(manifest.get("name"), str) or not manifest["name"] \
+            or not _usable(manifest.get("version")):
         return []
     found = _license(manifest.get("license")) or _license(manifest.get("licenses"))
     # An installed copy says nothing about whether the package ships; a lockfile beside it does.

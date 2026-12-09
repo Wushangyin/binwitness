@@ -71,8 +71,8 @@ def detect(text: str, first_only: bool = False) -> list[str]:
     low = re.sub(r"\s+", " ", text.lower())
     hits = []
     for name, pattern in PATTERNS:
-        match = re.search(pattern, low)
-        if match:
+        # Every mention of the GPL, each read with the version beside it: "GPL v2 or GPL v3" names two.
+        for match in (re.finditer(pattern, low) if name == "GPL" else filter(None, [re.search(pattern, low)])):
             hits.append((match.start(), -len(name), name, match.end()))
     if not hits:
         return []
@@ -93,15 +93,24 @@ def detect(text: str, first_only: bool = False) -> list[str]:
         elif name == "GPL":
             # Read the version only next to the GPL mention: full LICENSE files append third-party notices
             # whose "version 3" has nothing to do with this component.
-            near = low[max(0, at - 200):at + 300]
-            version = ("3.0" if re.search(r"version 3|v3\b|gpl-?3|gplv3", near)
-                       else "2.0" if re.search(r"version 2|v2\b|gpl-?2|gplv2", near) else "")
+            # Of the versions there, the first from the mention on is its own ("GPL v2 or GPL v3" names two
+            # licenses); one before it only when none follows ("version 2 of the GNU General Public License").
+            start = max(0, at - 200)
+            stated = [(m.start() + start, m.group(1) or m.group(2) or m.group(3))
+                      for m in re.finditer(r"version ([23])|v([23])\b|gpl-?v?([23])", low[start:at + 300])]
+            after, before = [v for p, v in stated if p >= at], [v for p, v in stated if p < at]
+            version = f"{(after or before[-1:])[0]}.0" if stated else ""
             name = f"GPL-{version}" if version else "GPL"
-            if re.search(r"classpath|\bcpe\b", low):
+            # An address is not the license's wording: /classpath-utils/ and /cpe/ name no exception.
+            worded = re.sub(r"https?://\S+", " ", low)
+            if re.search(r"classpath|\bcpe\b", worded):
                 name += "-with-classpath-exception"
-            elif "foss exception" in low or "foss-exception" in low:
+            elif "foss exception" in worded or "foss-exception" in worded:
                 name += "-with-FOSS-exception"
         out.append(name)
+    # A further mention of the GPL with no version near it is the one already read, not another license.
+    if sum(1 for hit in chosen if hit[2] == "GPL") > 1 and any(n.startswith("GPL-") for n in out):
+        out = [n for n in out if n != "GPL" and not n.startswith("GPL-with-")]
     # "Apache License" next to "Apache License, Version 2.0" in one declaration says nothing more.
     out = [n for n in out if not any(o != n and o.startswith(n + "-") and not o.startswith(("CC-BY-SA", "GPL-"))
                                      for o in out)]
@@ -255,6 +264,9 @@ def pom_licenses(pom: str) -> list[str]:
 
 
 def manifest_value(raw: bytes, key: str) -> str:
-    text = raw.decode("utf-8", "replace").replace("\r\n", "\n").replace("\n ", "")
-    match = re.search(rf"^{re.escape(key)}:\s*(.+)$", text, re.M)
+    text = raw.decode("utf-8-sig", "replace").replace("\r\n", "\n").replace("\r", "\n").replace("\n ", "")
+    # The main section only: what follows the first blank line tells of single entries (a package's own
+    # Implementation-Version), not of the jar. Attribute names are case-insensitive by the jar specification.
+    main = text.lstrip("\n").split("\n\n", 1)[0]
+    match = re.search(rf"^{re.escape(key)}:[ \t]*(.+)$", main, re.M | re.I)
     return match.group(1).strip() if match else ""

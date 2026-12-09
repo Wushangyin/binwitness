@@ -191,7 +191,8 @@ def matches(cve: dict) -> list[Match]:
     """The vulnerable application CPEs of a record. Platforms in an AND configuration (an operating system the
     application runs on) are not vulnerable themselves and are left out; the application is marked as
     conditional."""
-    out = []
+    # Keyed, not listed: a record for a whole product family has thousands of matches.
+    out: dict[Match, None] = {}
     for configuration in cve.get("configurations") or []:
         joined = (configuration.get("operator") or "OR").upper() == "AND"
         for node in configuration.get("nodes") or []:
@@ -206,9 +207,8 @@ def matches(cve: dict) -> list[Match]:
                 match = Match(fields[3].lower(), fields[4].lower(), fields[5], fields[6], fields[10],
                               entry.get("versionStartIncluding"), entry.get("versionStartExcluding"),
                               entry.get("versionEndIncluding"), entry.get("versionEndExcluding"), joined)
-                if match not in out:
-                    out.append(match)
-    return out
+                out[match] = None
+    return list(out)
 
 
 # ---- records --------------------------------------------------------------------------------------------

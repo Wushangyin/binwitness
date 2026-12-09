@@ -153,4 +153,8 @@ def held(classes: list[str], entries: set[str] | None) -> list[str] | None:
     if entries is None:
         return None
     paths = {name: name.replace(".", "/") + ".class" for name in classes}
-    return [name for name, path in paths.items() if any(e == path or e.endswith("/" + path) for e in entries)]
+    # A jar has tens of thousands of entries and an advisory's commits a few classes: only entries with one
+    # of their file names are looked at.
+    wanted = {path.rsplit("/", 1)[-1] for path in paths.values()}
+    named = [e for e in entries if e.rsplit("/", 1)[-1] in wanted]
+    return [name for name, path in paths.items() if any(e == path or e.endswith("/" + path) for e in named)]

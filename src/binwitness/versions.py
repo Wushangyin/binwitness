@@ -6,6 +6,9 @@ import re
 
 _MAVEN_QUALIFIERS = {"alpha": 1, "a": 1, "beta": 2, "b": 2, "milestone": 3, "m": 3, "rc": 4, "cr": 4,
                      "snapshot": 5, "": 6, "ga": 6, "final": 6, "release": 6, "sp": 7}
+# Stages Maven has no rank for and orders after the release, which projects nonetheless publish ahead of it:
+# 2.0.0-preview, 21-ea, 4.0.0-dev-123. They change what counts as a release to move to, not the order.
+_EARLY = {"pre", "preview", "dev", "ea", "eap", "next", "nightly", "canary", "experimental"}
 
 
 # Upgrade advice compares every published version of a package with every bound of its advisories.
@@ -13,12 +16,17 @@ _MAVEN_QUALIFIERS = {"alpha": 1, "a": 1, "beta": 2, "b": 2, "milestone": 3, "m":
 def maven_key(version: str) -> tuple:
     """Approximation of Maven's ComparableVersion: numbers compare numerically, known qualifiers by rank,
     unknown qualifiers after releases (as Maven does) and lexically among themselves."""
-    tokens = re.findall(r"\d+|[a-zA-Z]+", version.lower())
+    # A tag's "v" is no qualifier: v1.2.3 is 1.2.3.
+    tokens = re.findall(r"\d+|[a-zA-Z]+", re.sub(r"^v(?=\d)", "", version.lower()))
     key = []
     for token in tokens:
         if token.isdigit():
             key.append((2, int(token), ""))
-        elif token in _MAVEN_QUALIFIERS:
+            continue
+        # Zeros before a qualifier are padding as much as trailing ones: 1.0.0-rc1 == 1-rc1.
+        while key and key[-1] == (2, 0, ""):
+            key.pop()
+        if token in _MAVEN_QUALIFIERS:
             key.append((1, _MAVEN_QUALIFIERS[token], ""))
         else:
             key.append((1, 8, token))
@@ -84,12 +92,13 @@ def in_range(ecosystem: str, version: str, expression: str) -> bool | None:
 
 
 def prerelease(ecosystem: str, version: str) -> bool:
-    """alpha, beta, milestone, release candidate or snapshot; npm: any prerelease tag."""
+    """alpha, beta, milestone, release candidate, snapshot, or a preview by another name; npm: any
+    prerelease tag."""
     if ecosystem.lower() == "npm":
         key = npm_key(version)
         if key is not None:
             return key[3][0] == 0
-    return any(kind == 1 and 1 <= rank <= 5 for kind, rank, _ in maven_key(version))
+    return any(kind == 1 and (1 <= rank <= 5 or word in _EARLY) for kind, rank, word in maven_key(version))
 
 
 def variant(ecosystem: str, version: str) -> str | None:
@@ -100,7 +109,7 @@ def variant(ecosystem: str, version: str) -> str | None:
     if ecosystem.lower() == "npm" or not match:
         return None
     suffix = match.group(1).lower()
-    return None if suffix in _MAVEN_QUALIFIERS else suffix
+    return None if suffix in _MAVEN_QUALIFIERS or suffix in _EARLY else suffix
 
 
 def without_variant(version: str) -> str:

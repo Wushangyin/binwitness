@@ -27,18 +27,26 @@ def query(net: Net, packages: list[tuple[str, str, str]], workers: int = 16) -> 
         chunk = packages[start:start + 500]
         bodies = [{"package": {"name": n, "ecosystem": OSV_ECOSYSTEM[e]}, "version": v} for e, n, v in chunk]
         try:
-            results = (net.post_json(f"{OSV}/querybatch", {"queries": bodies}) or {}).get("results", [])
+            answer = net.post_json(f"{OSV}/querybatch", {"queries": bodies})
+            results = answer.get("results") if isinstance(answer, dict) else None
+            # An answer that does not cover every package asked is no answer for the ones it leaves out:
+            # taking it as "none found" would report them clean.
+            if not isinstance(results, list) or len(results) != len(chunk):
+                raise NetError("the answer does not cover the packages asked")
         except NetError as error:
             failures.append(f"OSV: vulnerabilities of {len(chunk)} package{'' if len(chunk) == 1 else 's'} "
                             f"not checked: {error}")
             incomplete.update(chunk)
             continue
         for package, body, result in zip(chunk, bodies, results):
+            result = result if isinstance(result, dict) else {}
             hits = [(x["id"], x.get("modified", "")) for x in result.get("vulns", [])]
             token = result.get("next_page_token")
             try:
                 while token:
-                    page = net.post_json(f"{OSV}/query", body | {"page_token": token}) or {}
+                    page = net.post_json(f"{OSV}/query", body | {"page_token": token})
+                    if not isinstance(page, dict):
+                        raise NetError("the page is not there")
                     hits += [(x["id"], x.get("modified", "")) for x in page.get("vulns", [])]
                     token = page.get("next_page_token")
             except NetError as error:
@@ -60,7 +68,11 @@ def query(net: Net, packages: list[tuple[str, str, str]], workers: int = 16) -> 
         if isinstance(record, Exception):
             failures.append(f"OSV record {hit[0]}: {record}")
             missing.add(hit[0])
-        elif record is not None:
+        elif record is None:
+            # Listed for a package yet not served: the package has a finding that cannot be shown.
+            failures.append(f"OSV record {hit[0]}: listed for a package but not found")
+            missing.add(hit[0])
+        else:
             records[hit[0]] = record
     incomplete.update(package for package, hits in wanted.items() if any(i in missing for i, _ in hits))
     results = {package: [records[i] for i, _ in hits if i in records and not records[i].get("withdrawn")]
@@ -161,6 +173,9 @@ def fixed_versions(record: dict, ecosystem: str, name: str) -> list[str]:
         package = affected.get("package", {})
         if package.get("ecosystem") == OSV_ECOSYSTEM[ecosystem] and package.get("name") == name:
             for range_ in affected.get("ranges", []):
+                # A GIT range's events are commits, not versions a user could move to.
+                if range_.get("type") == "GIT":
+                    continue
                 out += [e["fixed"] for e in range_.get("events", []) if "fixed" in e]
     return list(dict.fromkeys(out))
 

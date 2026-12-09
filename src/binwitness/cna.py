@@ -38,6 +38,7 @@ GENERIC_WORDS = {"java", "for", "of", "the", "and", "build", "server", "client",
 OTHER_REGISTRY = re.compile(r"npmjs|pypi|rubygems|nuget|crates\.io|packagist|pkg\.go\.dev|proxy\.golang|hex\.pm|"
                             r"pub\.dev|cocoapods", re.I)
 MAVEN_REPOSITORY = re.compile(r"maven|repo1\.|central\.sonatype", re.I)
+WHOLE_LINE = re.compile(r"^(\d+(?:\.\d+)*)\.[xX*]$")
 LINE_IN_TEXT = re.compile(r"(?<![\w.])\d+(?:\.\d+)*(?=\.[xX*]\b|\b)")
 COORDINATE = re.compile(r"^[a-z][\w-]*(\.[\w-]+)+:[A-Za-z][\w.-]*$")
 REPOSITORY_PATH = re.compile(r"/maven2/(.+?)/([^/]+)/?$")
@@ -70,9 +71,24 @@ def _score(containers: list[dict]) -> dict | None:
     return None
 
 
+def _stretches(given: dict) -> list[dict]:
+    """A range whose status changes on the way ("affected from 1.0, unaffected at 1.2.3") as one range per
+    status, which is the form the rest reads; any other entry as it is."""
+    changes, end = given.get("changes"), "lessThan" if given.get("lessThan") else "lessThanOrEqual"
+    if not (isinstance(changes, list) and changes and given.get(end)
+            and all(isinstance(c, dict) and isinstance(c.get("at"), str) and c.get("status") for c in changes)):
+        return [given]
+    plain = {k: v for k, v in given.items() if k not in ("changes", "lessThan", "lessThanOrEqual")}
+    out, start, status = [], given.get("version"), given.get("status")
+    for change in changes:
+        out.append({**plain, "version": start, "status": status, "lessThan": change["at"]})
+        start, status = change["at"], change["status"]
+    return [*out, {**plain, "version": start, "status": status, end: given[end]}]
+
+
 def _entry(affected: dict, source: str) -> dict | None:
     versions = [{k: v[k] for k in ("status", "version", "lessThan", "lessThanOrEqual", "versionType") if v.get(k)}
-                for v in affected.get("versions") or [] if isinstance(v, dict)]
+                for given in affected.get("versions") or [] if isinstance(given, dict) for v in _stretches(given)]
     entry = {"vendor": affected.get("vendor") or "", "product": affected.get("product") or "",
              "package": (affected.get("packageName") or "").strip(), "repository": affected.get("collectionURL") or "",
              "cpes": [c for c in affected.get("cpes") or [] if isinstance(c, str)], "versions": versions,
@@ -271,8 +287,20 @@ def _ranges(entry: dict) -> list[tuple[str, Range | str]]:
         if status not in ("affected", "unaffected", "unknown") or (v.get("versionType") or "").lower() == "git":
             continue
         start, below, upto = _plain(v.get("version")), v.get("lessThan"), v.get("lessThanOrEqual")
+        line = WHOLE_LINE.match(start)
+        if line and not (below or upto):
+            # "1.9.x" alone is every release of the 1.9 line, not a release by that name.
+            out.append((status, Range(line.group(1), _line_after(line.group(1)), False)))
+            continue
+        start = line.group(1) if line else start
         if below or upto:
             end = _plain(below or upto)
+            line = WHOLE_LINE.match(end)
+            if line and below:
+                # "below 1.9.x" may or may not count the 1.9 line in.
+                continue
+            if line:
+                end, upto = _line_after(line.group(1)), None
             if not (end == "*" or VERSIONISH.match(end)):
                 continue
             if start.lower() in PLACEHOLDERS or start == "0":
@@ -281,10 +309,15 @@ def _ranges(entry: dict) -> list[tuple[str, Range | str]]:
                 # "Apache Ant 1.9.x" up to 1.9.15 is the 1.9 line; "Apache Ant" below 1.9.0 is from the first.
                 line = LINE_IN_TEXT.search(start)
                 start = line.group(0) if line and (end == "*" or compare("maven", line.group(0), end) <= 0) else ""
-            out.append((status, Range(start, None if end == "*" else end, bool(upto and not below))))
+            out.append((status, Range(start, None if end == "*" else end, bool(upto and not below and not line))))
         elif VERSIONISH.match(start) or OPERATOR.match(start):
             out.append((status, start))
     return out
+
+
+def _line_after(line: str) -> str:
+    fields = line.split(".")
+    return ".".join([*fields[:-1], str(int(fields[-1]) + 1)])
 
 
 def _covers(item: Range | str, ecosystem: str, version: str) -> bool | None:

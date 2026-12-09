@@ -30,6 +30,7 @@ import shutil
 import sqlite3
 import statistics
 import struct
+import sys
 import tarfile
 import threading
 import time
@@ -226,6 +227,9 @@ def _header(headers: dict, name: str) -> str | None:
     return next((v for k, v in headers.items() if k.lower() == name.lower()), None)
 
 
+CVE_INDEX_MADE = "SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'cves_id'"
+
+
 @dataclass
 class Fetcher:
     opener: Opener = urllib_opener
@@ -251,7 +255,22 @@ class Fetcher:
                                                                               connections):
             self._check_digest(url, target, sha256)
             return
+        # What the server called the file when its beginning was fetched, kept beside it: a later sync finds
+        # the beginning without it otherwise, and a file republished in between (NVD's feeds, daily) would get
+        # its new end joined to the old beginning. A beginning nothing vouches for is fetched again; one with
+        # a digest to meet is checked by that.
+        note = target.with_name(target.name + ".validator")
         validator = {}
+        if target.exists():
+            try:
+                validator["etag"] = note.read_text("utf-8").strip() or None
+            except OSError:
+                validator["etag"] = None
+            if not validator["etag"] and not sha256:
+                target.unlink()
+        if not target.exists():
+            note.unlink(missing_ok=True)
+            validator.clear()
 
         def size():
             return target.stat().st_size if target.exists() else 0
@@ -270,7 +289,12 @@ class Fetcher:
                     return 200, None
                 if status not in (200, 206):
                     return status, None
-                validator.setdefault("etag", _header(answer, "ETag"))
+                if status == 200 or "etag" not in validator:
+                    validator["etag"] = _header(answer, "ETag") or _header(answer, "Last-Modified")
+                    if validator["etag"]:
+                        note.write_text(validator["etag"], "utf-8")
+                    else:
+                        note.unlink(missing_ok=True)
                 done = have if status == 206 else 0
                 total = _total_size(answer, status, done)
                 with target.open("ab" if status == 206 else "wb") as out:
@@ -652,7 +676,7 @@ class LocalDb:
         """Why candidates cannot be looked for with this OSV dataset, if they cannot."""
         if not name or not self.has(name):
             return f"the local {name or 'OSV'} dataset is not installed (binwitness db sync {name or 'vulns'})"
-        if not self._rows(name, "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'cves'", ()):
+        if not self._rows(name, CVE_INDEX_MADE, ()):
             return f"the local {name} dataset predates the CVE index candidates need (binwitness db sync {name})"
         return None
 
@@ -872,13 +896,20 @@ class LocalDb:
 
     def stale(self, now: float | None = None) -> list[str]:
         now = time.time() if now is None else now
-        out = []
+        old = {}
         for name in sorted(self.used):
-            synced = datetime.fromisoformat(self.state[name]["synced"]).timestamp()
-            days = (now - synced) / 86400
+            days = (now - datetime.fromisoformat(self.state[name]["synced"]).timestamp()) / 86400
             if days > STALE_DAYS:
-                out.append(f"local dataset {name} was last synced {days:.0f} days ago; run `binwitness db sync`")
-        return out
+                old[name] = f"{days:.0f}"
+        if not old:
+            return []
+        # One line whatever the number of datasets: a scan uses seven of them, synced together.
+        if len(set(old.values())) == 1:
+            which = ("datasets " if len(old) > 1 else "dataset ") + ", ".join(old)
+            return [f"local {which} {'were' if len(old) > 1 else 'was'} last synced {next(iter(old.values()))} "
+                    f"days ago; run `binwitness db sync`"]
+        return ["local datasets were last synced " + ", ".join(f"{name} {days}" for name, days in old.items())
+                + " days ago; run `binwitness db sync`"]
 
     def close(self):
         with self._lock:
@@ -984,9 +1015,19 @@ class LocalDb:
             yield
 
     def _read_state(self) -> dict:
+        path = self.directory / "state.json"
         try:
-            return json.loads((self.directory / "state.json").read_text("utf-8"))
-        except (OSError, ValueError):
+            state = json.loads(path.read_text("utf-8"))
+            if not isinstance(state, dict):
+                raise ValueError("not an object")
+            return state
+        except FileNotFoundError:
+            return {}
+        except (OSError, ValueError) as error:
+            # Said, not passed over: a scan would quietly go online for everything, and the next sync
+            # download every dataset again, with nothing telling why.
+            print(f"binwitness: {path} cannot be read ({error}); the local datasets are taken as not "
+                  "installed. Syncing them again writes it anew", file=sys.stderr)
             return {}
 
     def _write_state(self):
@@ -1063,9 +1104,12 @@ class LocalDb:
         """Copies made before 0.4.0 lack the table of CVE ids; it is built from the records they hold."""
         self.close()
         with closing(sqlite3.connect(self.path(name))) as connection, connection:
-            if connection.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'cves'").fetchone():
+            # The index made last marks a table that was filled: sqlite commits CREATE TABLE at once, so an
+            # indexing that was interrupted leaves the table, empty.
+            if connection.execute(CVE_INDEX_MADE).fetchone():
                 return
             log(f"{name}: indexing the CVE ids of the records held")
+            connection.execute("DROP TABLE IF EXISTS cves")
             connection.execute("CREATE TABLE cves(cve TEXT, id TEXT)")
             for record_id, body in connection.execute("SELECT id, body FROM records").fetchall():
                 connection.executemany("INSERT INTO cves VALUES (?, ?)",
@@ -1181,7 +1225,9 @@ class LocalDb:
         tag, day = self._cvelist_latest(fetcher)
         entry = self.state.get("cvelist", {}) if self.has("cvelist") else {}
         osv_as_of = self.data_as_of("osv-maven")
-        if not full and entry.get("tag") == tag and entry.get("osv_as_of") == osv_as_of:
+        # Texts an earlier sync left unfetched are still owed when nothing else has moved.
+        if not full and entry.get("tag") == tag and entry.get("osv_as_of") == osv_as_of \
+                and not entry.get("bodies_not_fetched"):
             return {}, "up to date"
         behind = (date.fromisoformat(day) - date.fromisoformat(entry["day"])).days if entry.get("day") else None
         self.close()
@@ -1599,8 +1645,18 @@ class LocalDb:
         names = [f"nvdcve-2.0-{year}" for year in range(nvd.FIRST_YEAR, datetime.now(timezone.utc).year + 1)]
         scratch = self._scratch()
         # Newest first: the recent years are the largest, and started last one of them would finish alone.
-        map_parallel(lambda name: fetcher.download(f"{nvd.NVD_FEEDS}/{name}.json.gz", scratch / f"{name}.json.gz",
-                                                   progress=self._progress(log, name)), names[::-1], NVD_WORKERS)
+        def fetch(name):
+            try:
+                fetcher.download(f"{nvd.NVD_FEEDS}/{name}.json.gz", scratch / f"{name}.json.gz",
+                                 progress=self._progress(log, name))
+            except HttpStatusError as error:
+                # In the first days of a year its feed may not be published yet; its records are then in
+                # the feed of modifications.
+                if error.status != 404 or name != names[-1]:
+                    raise
+                return name
+        absent = set(map_parallel(fetch, names[::-1], NVD_WORKERS)) - {None}
+        names = [name for name in names if name not in absent]
         with closing(sqlite3.connect(building)) as connection:
             connection.executescript(nvd.SCHEMA)
             for name in names:
@@ -1654,8 +1710,14 @@ class LocalDb:
             if not (fetched and attempt == 1):
                 fetcher.download(f"{nvd.NVD_FEEDS}/{name}.json.gz", target, progress=self._progress(log, name),
                                  connections=DOWNLOAD_CONNECTIONS)
-            loaded, digest = _nvd_load(connection, target, replace)
-            if not meta.get("sha256") or digest.upper() == meta["sha256"].upper():
+            try:
+                loaded, digest = _nvd_load(connection, target, replace)
+            except (OSError, EOFError, zlib.error, ValueError):
+                # Not a feed at all (a download left damaged): as good as one that does not match.
+                if attempt == 2:
+                    raise
+                loaded, digest = None, ""
+            if loaded is not None and (not meta.get("sha256") or digest.upper() == meta["sha256"].upper()):
                 connection.commit()
                 return loaded, meta
             connection.rollback()
@@ -1763,8 +1825,10 @@ class LocalDb:
                     break
                 pending.insert(0, number)
             else:
-                raise SyncError("the base is older than the weekly additions Maven Central still lists; "
-                                "run `binwitness db sync maven-hashes --full`")
+                # With no addition listed (the index restarted and has published none yet), none is missing.
+                if listed:
+                    raise SyncError("the base is older than the weekly additions Maven Central still lists; "
+                                    "run `binwitness db sync maven-hashes --full`")
         entry = {"base_as_of": base_as_of, "base_records": base_records, "chain": chain,
                  "chunk": applied if applied is not None else last, "data_as_of": installed.get("data_as_of") or base_as_of,
                  "records": base_records + (installed.get("recent_records") or 0),

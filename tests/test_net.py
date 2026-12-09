@@ -1,4 +1,5 @@
 """The real transport: name lookups bounded by the request timeout."""
+import http.client
 import http.server
 import socket
 import threading
@@ -117,3 +118,67 @@ def test_an_answer_whose_cache_file_is_never_replaced_is_returned_and_leaves_no_
     fetcher = net.Net(cache_dir=tmp_path, transport=answering, sleep=lambda s: None)
     assert fetcher.get("https://repo.example/a.sha1", stable=True) == b"answer"
     assert not [path for path in tmp_path.rglob("*") if path.is_file()]
+
+
+def test_a_body_cut_short_is_asked_for_again(tmp_path):
+    calls = []
+
+    def cut_once(method, url, body, headers):
+        calls.append(url)
+        if len(calls) == 1:
+            raise http.client.IncompleteRead(b"12345", 95)
+        return 200, b'{"ok": true}', {}
+
+    client = net.Net(cache_dir=tmp_path, transport=cut_once, sleep=lambda seconds: None)
+    assert client.get_json("https://example.test/a") == {"ok": True}
+    assert len(calls) == 2
+
+
+def test_a_body_that_is_always_cut_short_is_a_failed_lookup(tmp_path):
+    def cut(method, url, body, headers):
+        raise http.client.IncompleteRead(b"12345", 95)
+
+    client = net.Net(cache_dir=tmp_path, transport=cut, sleep=lambda seconds: None)
+    with pytest.raises(net.NetError):
+        client.get("https://example.test/a")
+
+
+def test_a_url_no_server_can_be_asked_for_is_a_failed_lookup_not_retried(tmp_path):
+    calls = []
+
+    def refusing(method, url, body, headers):
+        calls.append(url)
+        raise http.client.InvalidURL("URL can't contain control characters")
+
+    client = net.Net(cache_dir=tmp_path, transport=refusing, sleep=lambda seconds: None)
+    with pytest.raises(net.NetError):
+        client.get("https://example.test/g/a/1.0 x/a-1.0 x.jar.sha1")
+    assert len(calls) == 1
+
+
+def test_not_found_is_remembered_no_longer_than_other_answers_even_when_stable(tmp_path, monkeypatch):
+    answers = [(404, b"", {}), (200, b'{"v": 1}', {})]
+    client = net.Net(cache_dir=tmp_path, transport=lambda *request: answers.pop(0), sleep=lambda seconds: None)
+    assert client.get_json("https://example.test/a", stable=True) is None
+    assert client.get_json("https://example.test/a", stable=True) is None and len(answers) == 1
+    later = time.time() + client.max_age_hours * 3600 + 60
+    monkeypatch.setattr(net.time, "time", lambda: later)
+    assert client.get_json("https://example.test/a", stable=True) == {"v": 1}
+    # What was found stays for the stable period.
+    monkeypatch.setattr(net.time, "time", lambda: later + 20 * 24 * 3600)
+    assert client.get_json("https://example.test/a", stable=True) == {"v": 1}
+
+
+def test_a_success_that_is_not_json_is_a_failed_lookup_and_is_not_kept(tmp_path):
+    answers = [(200, b"<html>sign in</html>", {}), (200, b'{"v": 1}', {})]
+    client = net.Net(cache_dir=tmp_path, transport=lambda *request: answers.pop(0), sleep=lambda seconds: None)
+    with pytest.raises(net.NetError):
+        client.get_json("https://example.test/a", stable=True)
+    assert client.get_json("https://example.test/a", stable=True) == {"v": 1}
+
+
+def test_an_answer_is_returned_when_the_cache_cannot_be_written(tmp_path):
+    blocked = tmp_path / "cache"
+    blocked.write_text("a file where the cache directory should be")
+    client = net.Net(cache_dir=blocked, transport=answering, sleep=lambda seconds: None)
+    assert client.get("https://example.test/a") is not None

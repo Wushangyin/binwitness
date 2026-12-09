@@ -21,6 +21,7 @@ import urllib.request
 from collections import Counter
 from collections.abc import Callable, Iterable
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -184,11 +185,21 @@ class Net:
 
     def get_json(self, url: str, *, stable: bool = False, headers: dict | None = None, refresh: bool = False):
         body = self.get(url, stable=stable, headers=headers, refresh=refresh)
-        return None if body is None else json.loads(body)
+        return None if body is None else self._json("GET", url, None, headers, body)
 
     def post_json(self, url: str, payload, *, stable: bool = False):
         status, body = self.request("POST", url, payload, stable=stable)
-        return None if status == 404 else json.loads(body)
+        return None if status == 404 else self._json("POST", url, payload, None, body)
+
+    def _json(self, method, url, payload, headers, body: bytes):
+        """A 200 that is not JSON (a proxy's sign-in page, an error page served as a success) is a failed
+        lookup, and is not kept: cached, it would fail the same way until the entry expired."""
+        try:
+            return json.loads(body)
+        except (ValueError, RecursionError):
+            if not self.offline:
+                self._path(method, self.route(url), self._body(payload), headers).unlink(missing_ok=True)
+            raise NetError(f"{method} {self.route(url)}: the answer is not JSON") from None
 
     def provenance(self) -> dict:
         def iso(epoch):
@@ -208,14 +219,13 @@ class Net:
                 headers: dict | None = None, refresh: bool = False) -> tuple[int, bytes]:
         # Routed before the cache key is made, so a mirror's answers are cached and reported as the mirror's.
         url = self.route(url)
-        body = None if payload is None else json.dumps(payload, sort_keys=True).encode()
-        # A byte range is a different answer from the same URL; other headers do not change the answer.
-        span = (headers or {}).get("Range")
-        material = f"{method} {url}\n" + (f"Range: {span}\n" if span else "")
-        key = hashlib.sha256(material.encode() + (body or b"")).hexdigest()
-        path = self.cache_dir / key[:2] / f"{key}.json"
+        body = self._body(payload)
+        path = self._path(method, url, body, headers)
         cached = self._load(path)
-        max_age = STABLE_MAX_AGE if stable else self.max_age_hours * 3600
+        # "Not there" is stable only until it is published: a release the registry had not indexed yet would
+        # otherwise stay unidentified for a month.
+        lasting = stable and not (cached and cached["status"] == 404)
+        max_age = STABLE_MAX_AGE if lasting else self.max_age_hours * 3600
         if cached and (self.offline or (not refresh and time.time() - cached["fetched"] <= max_age)):
             self._note(url, cached["fetched"])
             return cached["status"], base64.b64decode(cached["body"])
@@ -237,6 +247,17 @@ class Net:
             return status, content
         raise NetError(f"{method} {url}: HTTP {status}")
 
+    @staticmethod
+    def _body(payload) -> bytes | None:
+        return None if payload is None else json.dumps(payload, sort_keys=True).encode()
+
+    def _path(self, method: str, url: str, body: bytes | None, headers: dict | None) -> Path:
+        # A byte range is a different answer from the same URL; other headers do not change the answer.
+        span = (headers or {}).get("Range")
+        material = f"{method} {url}\n" + (f"Range: {span}\n" if span else "")
+        key = hashlib.sha256(material.encode() + (body or b"")).hexdigest()
+        return self.cache_dir / key[:2] / f"{key}.json"
+
     def _send(self, method, url, body, headers):
         host = urllib.parse.urlsplit(url).hostname or ""
         with self._lock:
@@ -250,7 +271,14 @@ class Net:
                     return status, content
                 last = f"HTTP {status}"
                 wait = _retry_after(response_headers)
-            except (urllib.error.URLError, TimeoutError, ConnectionError, OSError) as error:
+            except (http.client.InvalidURL, ValueError) as error:
+                # Coordinates come from the files scanned: one with a space or a control character makes a URL
+                # no server can be asked for, and asking again does not change that.
+                raise NetError(f"{method} {url}: {error}") from None
+            except (urllib.error.URLError, TimeoutError, ConnectionError, OSError,
+                    http.client.HTTPException) as error:
+                # HTTPException: a body cut short of its Content-Length (IncompleteRead) is a dropped
+                # connection like any other.
                 last, wait = repr(error), None
             if attempt + 1 < self.retries:
                 # Exponential backoff spanning about a minute: long enough to ride out a brief network drop
@@ -265,9 +293,16 @@ class Net:
             return None
 
     def _store(self, path: Path, record: dict):
-        path.parent.mkdir(parents=True, exist_ok=True)
         temporary = path.with_suffix(f".{os.getpid()}.{threading.get_ident()}.tmp")
-        temporary.write_text(json.dumps(record), "utf-8")
+        # A cache that cannot be written (read-only directory, full disk) costs the next scan a request, not
+        # this one its answer.
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            temporary.write_text(json.dumps(record), "utf-8")
+        except OSError:
+            with suppress(OSError):
+                temporary.unlink(missing_ok=True)
+            return
         # Windows refuses to replace a file that is open, as when two jars ask the same URL at once and one reads
         # the answer the other is storing. The answer is in hand either way: try a few times, then leave the
         # cache as it is.

@@ -114,7 +114,7 @@ binwitness scan INPUT... -o OUTDIR [options]
 | `binwitness.json` | 全部信息：组件及其证据、位置、文件哈希、与发布件的比对、同一文件的其他坐标、许可证、漏洞、升级建议；自有文件和未识别文件；警告；各数据源及获取时间 |
 | `sbom.cdx.json` | CycloneDX 1.5 SBOM，含漏洞、识别证据、出现位置和[依赖关系图](#依赖关系图)。同一组件出现在几个不同文件里的，每个文件一条，各带哈希；自有 jar 和未识别 jar 作为 `file` 组件列出，带哈希。有 SPDX 编号的许可证写在 `license.id` 中。`metadata.component` 描述被扫描的对象 |
 | `sbom.spdx.json` | SPDX 2.3 SBOM，包与 CycloneDX 相同：每个输入、每个文件一个，各带校验和、purl 和声明的许可证。`CONTAINS` 按各自的发现位置给出（war 里的 jar、shade 进某个 jar 的库），`DEPENDS_ON` 即依赖关系图。漏洞写成受影响包上指向 OSV 的 `SECURITY` 引用。没有 SPDX 编号的许可证名称声明为带有该名称的 `LicenseRef-` |
-| `components.csv`、`vulnerabilities.csv` | 同样的内容，表格形式，UTF-8 带字节顺序标记，Excel 打开非 ASCII 路径不会乱码。`components.csv` 的最后两列是升级建议和发布族；发布族成员的升级建议写族的目标，自己单独升级的目标放在括号里 |
+| `components.csv`、`vulnerabilities.csv` | 同样的内容，表格形式，UTF-8 带字节顺序标记，Excel 打开非 ASCII 路径不会乱码。`components.csv` 的最后两列是升级建议和发布族；发布族成员的升级建议写族的目标，自己单独升级的目标放在括号里。会被表格软件当成公式执行的单元格（如文件名以 `=` 开头）前面加一个撇号 |
 | `candidates.csv` | [NVD 候选](#nvd-候选)，每条记录、每个组件一行。没有查候选时，只有一行写明原因 |
 
 查询失败时（服务宕机，或 `--offline` 时缓存里没有），摘要中会有一行 `INCOMPLETE` 说明哪些没查，`binwitness.json` 的 `summary.incomplete` 给出计数，没查漏洞的组件标有 `vulnerabilities_checked: false`。这些组件漏洞为零的意思是「没查」，不是「没有」。
@@ -276,7 +276,7 @@ Maven Central 限制单个地址能下载的索引量。所以同步最多每周
 
 装了哈希索引时，索引中有的 jar 只由 jar 本身和索引定名，不查 deps.dev，也不看缓存，所以 `local` 扫描不论缓存里有什么，同一个 jar 的组件名都相同，`auto` 与 `local` 定名一致。索引中没有的 jar 依次查 deps.dev（列出同一文件的全部坐标，但不收分类器 jar，如 `json-lib-2.4-jdk15.jar`）和 Maven Central 搜索。索引里只有重新发布的副本、jar 本身又没有能被索引印证的指向原件的线索时，`local` 与 `online` 两种扫描得出的组件名仍可能不同：`online` 扫描识别 jar 时不读索引，而 deps.dev 会列出其他坐标。
 
-结果中记录了读过哪些本地数据集以及它们的时效（`data_sources.local`）；`online` 扫描的候选也取自本地数据集，同样记录。结论查自哪里看 `options.lookup`。数据集超过七天未同步会产生警告。
+结果中记录了读过哪些本地数据集以及它们的时效（`data_sources.local`）；`online` 扫描的候选也取自本地数据集，同样记录。结论查自哪里看 `options.lookup`。数据集超过七天未同步会产生警告，多个数据集合并成一行。
 
 每个数据集都由你的机器直接从发布方下载，并遵守发布方的条款：OSV 来自 Google 的公共存储桶（每条记录带有其来源数据库的许可证），哈希索引来自 Aqua Security 在 ghcr.io 上的 `trivy-java-db` 镜像和 Maven Central 的索引，KEV 目录来自 CISA，CVE 记录来自 NVD 的数据源和 CVE 项目在 GitHub 上的 cvelistV5 仓库，Spring 公告来自 spring.io，修复提交来自 github.com，Tomcat 安全页来自 tomcat.apache.org。binwitness 使用 NVD 的数据，但未经 NVD 认可或认证。
 

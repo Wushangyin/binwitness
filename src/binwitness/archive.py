@@ -105,6 +105,9 @@ class _Entry:
             return handle.read()
 
 
+EXTERNAL_TIMEOUT = 3600  # seconds an external extractor may take over one archive
+
+
 class _Unsupported(Exception):
     pass
 
@@ -120,9 +123,9 @@ class Walker:
     skipped_caches: list[str] = field(default_factory=list)
     not_covered: dict[str, list[str]] = field(default_factory=dict)
 
-    def walk(self, path: Path) -> Iterator[Item]:
+    def walk(self, path: Path, label: str | None = None) -> Iterator[Item]:
         path = Path(path)
-        label = path.name or str(path)
+        label = label or path.name or str(path)
         if path.is_dir():
             yield from self._directory(path, label + "/", 0, follow_links=True)
         elif path.is_file():
@@ -137,7 +140,13 @@ class Walker:
         could point anywhere on the scanning machine."""
         visited = set()
         homes: list[str] = []
-        for current, dirs, files in os.walk(root, followlinks=follow_links):
+        def unread(error: OSError):
+            # os.walk passes over a directory it cannot list; what it holds would go unscanned and unsaid.
+            inner = os.path.relpath(error.filename, root).replace(os.sep, "/") if error.filename else "."
+            self.warnings.append(f"{prefix}{'' if inner == '.' else inner}: directory cannot be read "
+                                 f"({error.strerror or error.__class__.__name__}), not scanned")
+
+        for current, dirs, files in os.walk(root, followlinks=follow_links, onerror=unread):
             here = Path(current)
             relative = here.relative_to(root).as_posix()
             relative = "" if relative == "." else relative + "/"
@@ -345,8 +354,9 @@ class Walker:
                 return
             homes = _java_homes(files)
             for member in members:
-                if member.isfile() or member.islnk():
-                    name = _clean(member.name)
+                name = _clean(member.name)
+                # A name stored twice unpacks to its last member.
+                if named[name] is member and (member.isfile() or member.islnk()):
                     yield from self._file(f"{location}!/{name}", name, _tar_entry(archive, member), depth, homes)
 
     # ---- container images -----------------------------------------------------------------------------
@@ -452,9 +462,10 @@ class Walker:
             if not wanted:
                 continue
             with open_layer(layer) as layer_tar:
-                for member in layer_tar:
-                    path = _clean(member.name)
-                    if path in wanted:
+                # A name stored twice in a layer unpacks to its last member.
+                last = {path: member for member in layer_tar for path in [_clean(member.name)] if path in wanted}
+                for path, member in last.items():
+                    if member.isfile() or member.islnk():
                         yield from self._file(f"{location}/{path}", path, _tar_entry(layer_tar, member), depth,
                                               homes)
 
@@ -470,13 +481,22 @@ class Walker:
             out = Path(work) / "out"
             out.mkdir()
             name = Path(tool).name
+            # Absolute, so that no file name can be read as an option.
+            packed = os.path.abspath(archive_path)
             if name.startswith("unrar"):
-                command = [tool, "x", "-idq", "-o+", str(archive_path), str(out) + "/"]
+                command = [tool, "x", "-idq", "-o+", "-p-", packed, str(out) + "/"]
             elif name.startswith("7z"):
-                command = [tool, "x", "-y", "-bd", f"-o{out}", str(archive_path)]
+                command = [tool, "x", "-y", "-bd", f"-o{out}", packed]
             else:
-                command = [tool, "-xf", str(archive_path), "-C", str(out)]
-            done = subprocess.run(command, capture_output=True)
+                command = [tool, "-xf", packed, "-C", str(out)]
+            try:
+                # No terminal to ask a password on: an encrypted archive fails instead of waiting for one.
+                done = subprocess.run(command, capture_output=True, stdin=subprocess.DEVNULL,
+                                      timeout=EXTERNAL_TIMEOUT)
+            except subprocess.TimeoutExpired:
+                self.warnings.append(f"{location}: {name} did not finish in {EXTERNAL_TIMEOUT // 60} minutes, "
+                                     f"skipped")
+                return
             if done.returncode != 0:
                 self.warnings.append(f"{location}: {name} failed ({done.stderr.decode(errors='replace')[:200]})")
             yield from self._directory(out, location + "!/", depth, follow_links=False)
@@ -506,13 +526,23 @@ def _tar_entry(archive: tarfile.TarFile, member: tarfile.TarInfo) -> _Entry:
             size = archive.getmember(member.linkname).size
         except KeyError:
             size = None
-    return _Entry(size, lambda: archive.extractfile(member) or io.BytesIO())
+    return _Entry(size, lambda: _extracted(archive, member) or io.BytesIO())
+
+
+def _extracted(archive: tarfile.TarFile, member: tarfile.TarInfo):
+    try:
+        return archive.extractfile(member)
+    except KeyError:
+        raise _Unsupported(f"a link to {member.linkname}, which the archive does not hold") from None
 
 
 @contextlib.contextmanager
 def _materialized(entry: _Entry):
     """The entry as bytes, or as a path when it is on disk already or too large to keep in memory."""
     if entry.path is not None:
+        # Whoever takes the path opens it later, outside what reports a file that cannot be opened.
+        with open(entry.path, "rb"):
+            pass
         yield entry.path
         return
     if entry.size is not None and entry.size <= SPOOL_SIZE:
@@ -586,7 +616,7 @@ def _may_be_image(files: list[str]) -> bool:
 
 
 def _open_layer(archive: tarfile.TarFile, member: tarfile.TarInfo) -> tarfile.TarFile:
-    handle = archive.extractfile(member)
+    handle = _extracted(archive, member)
     if handle is None:
         raise _Unsupported(f"{member.name} is not a file")
     if handle.read(4) == ZSTD_MAGIC:
@@ -631,7 +661,9 @@ def _docker_images(manifest: bytes | None, has: Callable[[str], bool]) -> list[t
     images = []
     for entry in entries:
         layers = entry.get("Layers") if isinstance(entry, dict) else None
-        if not layers or not all(isinstance(layer, str) and has(_clean(layer)) for layer in layers):
+        # A layer path leading out of the image would read a file of the scanning machine as part of it.
+        if not layers or not all(isinstance(layer, str) and ".." not in layer.replace("\\", "/").split("/")
+                                 and has(_clean(layer)) for layer in layers):
             return []
         tags = entry.get("RepoTags") or []
         tag = tags[0] if tags else (entry.get("Config") or "image").rsplit("/", 1)[-1][:19]

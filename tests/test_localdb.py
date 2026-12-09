@@ -362,7 +362,8 @@ def test_pieces_of_a_file_that_changed_are_not_joined(tmp_path, monkeypatch):
     Fetcher(opener=changing, sleep=lambda s: None).download("https://x/f", target, connections=2)
     assert target.read_bytes() == data
     assert (server.asked[0], server.asked[-1]) == ("bytes=0-0", None) and set(server.asked[1:-1]) <= set(PARTS)
-    assert [p.name for p in tmp_path.iterdir()] == ["file"]
+    # Beside the file, what the server called it: a later download tells by it whether the file is still that.
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["file", "file.validator"]
 
 
 class Held:
@@ -1112,6 +1113,11 @@ def test_stale_datasets_are_reported(tmp_path):
     db.kev()
     assert db.stale() == []
     assert "kev was last synced 10 days ago" in db.stale(now=time.time() + 10 * 86400)[0]
+    # Datasets synced together are one line, not one each.
+    db.used.add("epss")
+    db.state["epss"] = dict(db.state["kev"])
+    assert db.stale(now=time.time() + 10 * 86400) == [
+        "local datasets epss, kev were last synced 10 days ago; run `binwitness db sync`"]
 
 
 def test_cli_db_commands(tmp_path, capsys):
@@ -1409,6 +1415,9 @@ def test_the_groupid_a_file_name_is_given_is_the_package_s_then_the_indexed_one_
     el, bundled = "f6" * 20, ("tomcat", "commons-el", "5.5.23")
     index = OneCoordinateIndex({el: bundled}, {bundled[:2]: ["5.5.23"], ("commons-el", "commons-el"): []})
     assert maven.lookup_hash(net, el, "commons-el-1.0.jar", index)["coordinate"] == ("commons-el", "commons-el", "1.0")
+    # Releases that all come before the version say nothing for it: the line may have ended there.
+    index = OneCoordinateIndex({el: bundled}, {bundled[:2]: ["5.5.23"], ("commons-el", "commons-el"): ["0.8", "0.9"]})
+    assert maven.lookup_hash(net, el, "commons-el-1.0.jar", index)["coordinate"] == bundled
 
 
 class SeveralCoordinateIndex(OneCoordinateIndex):
@@ -1456,3 +1465,165 @@ def test_without_the_index_the_groupid_the_packages_are_in_then_the_alphabet_dec
             net = Net(cache_dir=tmp_path / str(number) / order[0][0], sleep=lambda s: None,
                       transport=ScriptedTransport({"api.deps.dev": deps_dev_answer(*order)}))
             assert maven.lookup_hash(net, REPUBLISHED, filename, package=lambda: package)["coordinate"] == expected
+
+
+def republished(old: bytes, new: bytes, validators: bool = True):
+    """A file the server replaced since ``old`` was fetched; ``If-Range`` honoured, ranges served."""
+    asked = []
+
+    def open_(url, headers):
+        asked.append(dict(headers))
+        answer = {"ETag": '"new"'} if validators else {}
+        span = headers.get("Range")
+        if span and headers.get("If-Range", '"new"') == '"new"':
+            start, _, end = span[len("bytes="):].partition("-")
+            start, end = int(start), int(end) if end else len(new) - 1
+            if start >= len(new):
+                return 416, answer, io.BytesIO(b"")
+            return 206, {**answer, "Content-Range": f"bytes {start}-{end}/{len(new)}"}, io.BytesIO(new[start:end + 1])
+        return 200, {**answer, "Content-Length": str(len(new))}, io.BytesIO(new)
+    return open_, asked
+
+
+def test_a_beginning_left_by_an_earlier_sync_is_not_joined_to_a_file_republished_since(tmp_path):
+    old, new = b"old " * 100, b"new!" * 300
+    target = tmp_path / "feed.gz"
+    target.write_bytes(old[:120])
+    target.with_name("feed.gz.validator").write_text('"old"', "utf-8")
+    open_, asked = republished(old, new)
+    Fetcher(opener=open_, sleep=lambda s: None).download("https://x/f", target)
+    assert asked[0] == {"Range": "bytes=120-", "If-Range": '"old"'}
+    assert target.read_bytes() == new
+
+
+def test_a_beginning_nothing_vouches_for_is_fetched_again(tmp_path):
+    old, new = b"old " * 100, b"new!" * 300
+    target = tmp_path / "feed.gz"
+    target.write_bytes(old)
+    open_, asked = republished(old, new)
+    Fetcher(opener=open_, sleep=lambda s: None).download("https://x/f", target)
+    assert "Range" not in asked[0]
+    assert target.read_bytes() == new
+
+
+def test_a_download_notes_what_the_server_called_the_file_for_the_next_sync(tmp_path):
+    data = bytes(range(256)) * 8
+    target = tmp_path / "file"
+
+    def dropping(url, headers):
+        return 200, {"Content-Length": str(len(data)), "ETag": '"v1"'}, Dropping(data[:1000])
+    with pytest.raises(SyncError):
+        Fetcher(opener=dropping, retries=1, sleep=lambda s: None).download("https://x/f", target)
+    assert target.with_name("file.validator").read_text("utf-8") == '"v1"'
+    sent = []
+
+    def resuming(url, headers):
+        sent.append(dict(headers))
+        start = int(headers["Range"][len("bytes="):-1])
+        return 206, {"Content-Range": f"bytes {start}-{len(data) - 1}/{len(data)}"}, io.BytesIO(data[start:])
+    Fetcher(opener=resuming, sleep=lambda s: None).download("https://x/f", target)
+    assert sent[0]["If-Range"] == '"v1"' and target.read_bytes() == data
+
+
+def nvd_feed(count):
+    return gzip.compress(json.dumps({"vulnerabilities": [
+        {"cve": {"id": f"CVE-2026-{i:04d}", "lastModified": "2026-12-01T00:00:00.000", "vulnStatus": "Analyzed"}}
+        for i in range(count)]}).encode())
+
+
+def test_an_nvd_feed_left_damaged_by_an_earlier_sync_is_downloaded_again(tmp_path):
+    from binwitness import nvd
+    old, new = nvd_feed(5), nvd_feed(60)
+    feed, asked = republished(old, new, validators=False)
+
+    def open_(url, headers):
+        if url.endswith(".meta"):
+            return 200, {}, io.BytesIO(f"sha256:{hashlib.sha256(gzip.decompress(new)).hexdigest()}\n".encode())
+        return feed(url, headers)
+    db = LocalDb(tmp_path)
+    scratch = db._scratch()
+    # As 1.2.0 left it: the new feed's end joined to the old feed.
+    (scratch / "nvdcve-2.0-modified.json.gz").write_bytes(old + new[len(old):])
+    with closing(sqlite3.connect(tmp_path / "x.sqlite")) as connection:
+        connection.executescript(nvd.SCHEMA)
+        db._nvd_feed(connection, "nvdcve-2.0-modified", Fetcher(opener=open_, sleep=lambda s: None),
+                     lambda message: None, replace=True)
+    assert (scratch / "nvdcve-2.0-modified.json.gz").read_bytes() == new
+
+
+def test_an_interrupted_indexing_of_cve_ids_is_done_again(tmp_path, monkeypatch):
+    import zlib
+    from binwitness import nvd
+    db = LocalDb(tmp_path)
+    with closing(sqlite3.connect(db.path("osv-maven"))) as connection, connection:
+        connection.executescript("CREATE TABLE records(id TEXT PRIMARY KEY, modified TEXT, withdrawn INTEGER, body BLOB)")
+        connection.execute("INSERT INTO records VALUES ('GHSA-1', '2026-01-01T00:00:00Z', 0, ?)",
+                           (zlib.compress(json.dumps({"id": "GHSA-1", "aliases": ["CVE-2020-1"]}).encode()),))
+    db.state["osv-maven"] = {"data_as_of": "2026-01-01T00:00:00Z"}
+    reading = nvd.cve_ids
+
+    def interrupted(record):
+        raise KeyboardInterrupt
+    monkeypatch.setattr(nvd, "cve_ids", interrupted)
+    with pytest.raises(KeyboardInterrupt):
+        db._osv_cve_index("osv-maven", lambda message: None)
+    assert db.cve_index_missing("osv-maven")
+    monkeypatch.setattr(nvd, "cve_ids", reading)
+    db._osv_cve_index("osv-maven", lambda message: None)
+    assert db.cve_index_missing("osv-maven") is None
+    with closing(sqlite3.connect(db.path("osv-maven"))) as connection:
+        assert connection.execute("SELECT cve, id FROM cves").fetchall() == [("CVE-2020-1", "GHSA-1")]
+
+
+def test_a_state_file_that_cannot_be_read_is_said(tmp_path, capsys):
+    (tmp_path / "state.json").write_text('{"osv-maven": {"data_as', "utf-8")
+    assert LocalDb.open(tmp_path) is None
+    assert "state.json cannot be read" in capsys.readouterr().err
+    assert LocalDb.open(tmp_path / "absent") is None
+    assert capsys.readouterr().err == ""
+
+
+def test_a_file_name_alone_does_not_make_coordinates_no_repository_has(tmp_path):
+    net = quiet_net(tmp_path)
+    # ecj-4.18.jar is org.eclipse.jdt:ecj 3.24.0; the other groupId stopped at 4.6.1 and never had a 4.18.
+    ecj = ("org.eclipse.jdt", "ecj", "3.24.0")
+    index = OneCoordinateIndex({REPUBLISHED: ecj}, {
+        ecj[:2]: ["3.23.0", "3.24.0", "3.25.0"], ("org.eclipse.jdt.core.compiler", "ecj"): ["4.2.1", "4.4.2", "4.6.1"]})
+    hit = maven.lookup_hash(net, REPUBLISHED, "ecj-4.18.jar", index)
+    assert (hit["coordinate"], "named_by" in hit) == (ecj, False)
+    # A module another groupId republishes, whose own groupId began publishing it only later.
+    module = ("org.codelibs.elasticsearch.lib", "dissect", "7.10.2")
+    index = OneCoordinateIndex({REPUBLISHED: module}, {
+        module[:2]: ["7.10.2"], ("org.elasticsearch", "elasticsearch-dissect"): ["7.11.0", "7.12.0"]})
+    hit = maven.lookup_hash(net, REPUBLISHED, "elasticsearch-dissect-7.10.2.jar", index)
+    assert (hit["coordinate"], "named_by" in hit) == (module, False)
+    # Releases before and after it say the release exists and the index only lacks its file.
+    index = OneCoordinateIndex({REPUBLISHED: module}, {
+        module[:2]: ["7.10.2"], ("org.elasticsearch", "elasticsearch-dissect"): ["7.9.0", "7.11.0"]})
+    hit = maven.lookup_hash(net, REPUBLISHED, "elasticsearch-dissect-7.10.2.jar", index)
+    assert (hit["coordinate"], hit["named_by"]) == (("org.elasticsearch", "elasticsearch-dissect", "7.10.2"),
+                                                    "file name")
+    # So does a republisher that named its artifact after the very file.
+    mirror = ("org.netbeans.external", "asm-7.2", "RELEASE113")
+    index = OneCoordinateIndex({REPUBLISHED: mirror}, {mirror[:2]: ["RELEASE113"], ("org.ow2.asm", "asm"): ["9.0"]})
+    hit = maven.lookup_hash(net, REPUBLISHED, "asm-7.2.jar", index)
+    assert (hit["coordinate"], hit["named_by"]) == (("org.ow2.asm", "asm", "7.2"), "file name")
+
+
+@pytest.mark.parametrize("coordinate", [
+    ("g", "a", "1.0 x"), ("g", "a", "1.0\n"), ("g", "a b", "1.0"), ("g", "a", "1.0?x=1#y"), ("g/../..", "..", ".."),
+    ("g", "a", "1.0\x7f中"),
+])
+def test_coordinates_a_jar_makes_up_are_asked_for_as_they_are_or_not_at_all(tmp_path, coordinate):
+    asked = []
+
+    def transport(method, url, body, headers):
+        asked.append(url)
+        return 404, b"", {}
+    net = Net(cache_dir=tmp_path / "cache", transport=transport, sleep=lambda s: None)
+    status, _ = maven.published_status(net, coordinate, "a-1.0.jar", "ab" * 20)
+    assert status == "not-on-central"
+    for url in asked:
+        path = url[len(maven.CENTRAL):]
+        assert url.startswith(maven.CENTRAL + "/") and "/../" not in path and "/./" not in path
+        assert not set(path) & set(" \n?#\x7f") and path.isascii()

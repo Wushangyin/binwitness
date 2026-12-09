@@ -38,7 +38,8 @@ class JarFacts:
     dependencies: list[str] | None = None
     readable: bool = True
     damaged: list[str] = field(default_factory=list)  # entries that could not be read
-    # zlib-compressed "crc size name" lines of the file entries, for comparison with a published artifact.
+    # zlib-compressed "crc size name" of the file entries, NUL between them (the one character zipfile leaves
+    # in no name; an entry may be named with a line break), for comparison with a published artifact.
     # Compressed, a thousand jars' listings take a few MB.
     listing: bytes | None = None
     # False when the coordinate is the only pom.properties in a jar whose name does not mention it: either the
@@ -51,7 +52,7 @@ def entries(facts: JarFacts) -> dict[str, tuple[int, int]] | None:
     if facts.listing is None:
         return None
     out = {}
-    for line in zlib.decompress(facts.listing).decode("utf-8").splitlines():
+    for line in filter(None, zlib.decompress(facts.listing).decode("utf-8").split("\0")):
         crc, size, name = line.split(" ", 2)
         out[name] = (int(crc, 16), int(size))
     return out
@@ -214,7 +215,7 @@ def _record_listing(facts: JarFacts, archive: zipfile.ZipFile):
             facts.damaged.append(f"{info.filename}: {error}")
             return
         lines.append(f"{info.CRC:08x} {info.file_size} {info.filename}")
-    facts.listing = zlib.compress("\n".join(lines).encode("utf-8"))
+    facts.listing = zlib.compress("\0".join(lines).encode("utf-8"))
 
 
 def _properties(raw: bytes) -> dict[str, str]:

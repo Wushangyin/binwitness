@@ -85,3 +85,10 @@ def test_the_result_records_the_lookup_asked_for_even_with_no_datasets_installed
                      "--db-dir", str(tmp_path / "db"), *extra]) == 0
     options = json.loads((out / "binwitness.json").read_text("utf-8"))["options"]
     assert (options["lookup"], options["offline"]) == (recorded, True)
+
+
+@pytest.mark.parametrize("workers", ["0", "-3"])
+def test_a_scan_with_no_workers_is_refused_at_the_command_line(tmp_path, capsys, workers):
+    with pytest.raises(SystemExit) as stop:
+        cli.main(["scan", str(tmp_path), "-o", str(tmp_path / "out"), "--workers", workers])
+    assert stop.value.code == 2 and "must be 1 or more" in capsys.readouterr().err

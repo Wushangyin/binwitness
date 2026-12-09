@@ -112,7 +112,7 @@ def _displaced(db, indexed: list, stem: str, declared, package) -> tuple[tuple[s
     artifactId is related to the indexed one; for a file name, the groupId is the one the jar's packages are
     in, the one whose releases come before and after the version, the indexed one, or the one with the most
     releases, among those that lack the version and number their versions alike (1.38 is not of the 124-140
-    line)."""
+    line), and only where the release is known to exist by more than the file's name."""
     def missing(group, artifact, version) -> bool:
         versions = db.maven_versions(group, artifact)
         return version not in versions and (not versions or _fields(version) in {_fields(v) for v in versions})
@@ -135,13 +135,24 @@ def _displaced(db, indexed: list, stem: str, declared, package) -> tuple[tuple[s
         artifact, version = stem[:split.start()], stem[split.end():]
         if not any(_related(artifact, c[1]) for c in indexed):
             continue
-        groups = [g for g in db.maven_groups(artifact) if missing(g, artifact, version)]
+        def surrounds(group) -> bool:
+            order = {compare("maven", v, version) for v in db.maven_versions(group, artifact)}
+            return -1 in order and 1 in order
+
+        # A file name alone invents coordinates: ecj-4.18.jar is org.eclipse.jdt:ecj 3.24.0, and no groupId
+        # ever published an ecj 4.18. The name is believed where something else says the release exists:
+        # releases of that groupId before and after it, the indexed groupId itself, a republisher that
+        # named its artifact after the very file (asm-7.2 under NetBeans') or kept the version's digits
+        # (bcprov-jdk14 138 for 1.38), or a groupId the index knows of with no file at all, where no release
+        # of it speaks against this one (commons-el 1.0, whose one file sits under Tomcat's). Otherwise the
+        # indexed coordinate stands, which does publish this file.
+        digits = re.sub(r"\D", "", version)
+        told = any(c[1] == stem or (c[1] == artifact and re.sub(r"\D", "", c[2]) == digits) for c in indexed)
+        groups = [g for g in db.maven_groups(artifact) if missing(g, artifact, version)
+                  and (told or surrounds(g) or (g, artifact) in {c[:2] for c in indexed}
+                       or not db.maven_versions(g, artifact))]
         if groups:
             own, namespace = {c[:2] for c in indexed}, package()
-
-            def surrounds(group) -> bool:
-                order = {compare("maven", v, version) for v in db.maven_versions(group, artifact)}
-                return -1 in order and 1 in order
 
             group = min(groups, key=lambda g: (-_shared(g, namespace), not surrounds(g), (g, artifact) not in own,
                                                -len(db.maven_versions(g, artifact)), g))
@@ -191,7 +202,14 @@ def _published_url(coordinate: tuple[str, str, str], filename: str, repository: 
     stem, extension = split_name(filename)
     classifier = stem[len(f"{artifact}-{version}-"):] if stem.startswith(f"{artifact}-{version}-") else ""
     name = f"{artifact}-{version}-{classifier}{extension}" if classifier else f"{artifact}-{version}{extension}"
-    return f"{repository}/{group.replace('.', '/')}/{artifact}/{version}/{name}"
+    # Coordinates are whatever a jar's pom.properties says: each part goes into the address as one path
+    # segment, whatever it holds (a blank, "?", "#", "/"), and none of them as a step up the tree.
+    return "/".join([repository, *(_segment(part) for part in [*group.split("."), artifact, version, name])])
+
+
+def _segment(part: str) -> str:
+    quoted = urllib.parse.quote(part, safe="")
+    return quoted.replace(".", "%2E") if quoted in (".", "..") else quoted
 
 
 def published_status(net: Net, coordinate: tuple[str, str, str], filename: str, sha1: str,

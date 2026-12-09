@@ -202,6 +202,15 @@ def test_program_files_name_classes_of_main_code_only():
     ([v("< 2.0")], "", "1.5", "affected"),
     ([v("0", lessThan="*")], "", "9.9", "affected"),
     ([v("1.0", lessThan="see the advisory")], "", "1.5", None),
+    # "1.9.x" is the 1.9 line, as a version and as the last line affected; "below 1.9.x" does not tell.
+    ([v("1.9.x")], "unaffected", "1.9.5", "affected"),
+    ([v("1.9.x")], "unaffected", "1.10.0", "unaffected"),
+    ([v("1.9.x")], "unaffected", "1.8.9", "unaffected"),
+    ([v("2.x", lessThanOrEqual="2.4.x")], "unaffected", "2.4.9", "affected"),
+    ([v("2.x", lessThanOrEqual="2.4.x")], "unaffected", "2.5.0", "unaffected"),
+    ([v("2.x", lessThanOrEqual="2.4.x")], "unaffected", "1.9", "unaffected"),
+    ([v("1.0", lessThan="1.9.x")], "", "1.9.5", None),
+    ([v("1.0", lessThan="1.9.x")], "", "1.5", None),
 ])
 def test_status_of_a_version(versions, default, version, status):
     assert cna.status_of(entry(*versions, default=default), version) == status
@@ -683,3 +692,14 @@ def test_cvelist_counts_the_records_that_changed_not_those_a_release_repeats(cna
         web("CVE-2026-2004", UP_TO_2, updated="2026-10-31T00:10:00Z"))
     assert sync("cvelist")["cvelist"].startswith("updated: 1 record changed;")
 
+
+
+def test_a_range_whose_status_changes_on_the_way_is_read_up_to_the_change():
+    affected = {"vendor": "Acme", "product": "Acme Web", "defaultStatus": "unaffected", "versions": [
+        {"version": "1.0", "lessThan": "*", "status": "affected", "versionType": "semver",
+         "changes": [{"at": "1.2.3", "status": "unaffected"}]},
+        {"version": "0.5", "lessThanOrEqual": "0.9", "status": "affected", "changes": "see the advisory"}]}
+    kept = cna._entry(affected, "cna")
+    assert [cna.status_of(kept, version) for version in ("0.7", "1.0", "1.2.2", "1.2.3", "4.0")] == [
+        "affected", "affected", "affected", "unaffected", "unaffected"]
+    assert all("changes" not in version for version in kept["versions"])

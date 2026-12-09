@@ -25,13 +25,35 @@ def write_all(result: dict, out_dir: Path) -> list[Path]:
     out_dir.mkdir(parents=True, exist_ok=True)
     paths = [out_dir / "binwitness.json", out_dir / "sbom.cdx.json", out_dir / "components.csv",
              out_dir / "vulnerabilities.csv", out_dir / "candidates.csv", out_dir / "sbom.spdx.json"]
-    paths[0].write_text(json.dumps(result, ensure_ascii=False, indent=1), "utf-8")
-    paths[1].write_text(json.dumps(cyclonedx(result), ensure_ascii=False, indent=1), "utf-8")
+    # All three made before any is written: one that cannot be made leaves no file that looks like a result.
+    documents = {0: result, 1: cyclonedx(result), 5: spdx(result)}
+    for index, document in documents.items():
+        paths[index].write_text(json.dumps(document, ensure_ascii=False, indent=1), "utf-8")
     components_csv(result, paths[2])
     vulnerabilities_csv(result, paths[3])
     candidates_csv(result, paths[4])
-    paths[5].write_text(json.dumps(spdx(result), ensure_ascii=False, indent=1), "utf-8")
     return paths
+
+
+# What a spreadsheet takes for the start of a formula. A scoped npm name (@babel/core) is left as it is: it
+# calls nothing, and a table read by a program should give the name as it is.
+_FORMULA = re.compile(r"^[=+\-\t\r]|^@(?![\w.~-]+/[\w.~-]+$)")
+
+
+class _Sheet:
+    """A CSV writer whose cells a spreadsheet shows and does not run: file names, summaries and package names
+    come from the delivery and from advisories, and a cell that starts as a formula is one to Excel."""
+
+    def __init__(self, handle):
+        self._writer = csv.writer(handle)
+
+    def writerow(self, row):
+        self._writer.writerow(["'" + cell if isinstance(cell, str) and _FORMULA.match(cell) else cell
+                               for cell in row])
+
+    def writerows(self, rows):
+        for row in rows:
+            self.writerow(row)
 
 
 def cyclonedx(result: dict) -> dict:
@@ -49,7 +71,10 @@ def cyclonedx(result: dict) -> dict:
             entry["scope"] = _SCOPE[c["scope"]]
         license_ = c.get("license") or {}
         if license_.get("expressions"):
-            entry["licenses"] = [{"expression": e} for e in license_["expressions"]][:1]
+            # CycloneDX takes one expression; several are alternatives, as in the SPDX document.
+            stated = list(dict.fromkeys(license_["expressions"]))
+            entry["licenses"] = [{"expression": stated[0] if len(stated) == 1 else " OR ".join(
+                f"({e})" if re.search(r" (AND|OR) ", e) else e for e in stated)}]
         elif license_.get("names"):
             entry["licenses"] = _license_entries(license_["names"])
         entry["evidence"] = {
@@ -344,7 +369,7 @@ def components_csv(result: dict, path: Path):
     table = result["vulnerabilities"]
     with path.open("w", newline="", encoding="utf-8-sig") as handle:
         # The byte order mark tells Excel the encoding; without it, non-ASCII paths come out garbled.
-        writer = csv.writer(handle)
+        writer = _Sheet(handle)
         writer.writerow(["ecosystem", "name", "version", "purl", "scope", "confidence", "identified by",
                          "published artifact", "also published as", "contained in", "license family", "licenses",
                          *[s.lower() for s in SEVERITIES], "vulnerabilities", "occurrences", "first location",
@@ -382,7 +407,7 @@ def _upgrade_cell(component: dict, family: dict | None) -> str:
 
 def vulnerabilities_csv(result: dict, path: Path):
     with path.open("w", newline="", encoding="utf-8-sig") as handle:
-        writer = csv.writer(handle)
+        writer = _Sheet(handle)
         writer.writerow(["id", "aliases", "severity", "severity source", "cvss score", "cvss vector",
                          "known exploited (CISA KEV)", "malicious package", "published", "affects", "summary"])
         for v in result["vulnerabilities"].values():
@@ -436,7 +461,7 @@ def candidates_csv(result: dict, path: Path):
     links = result.get("candidate_links") or {}
     dates = "; ".join(f"{name} {stamp[:10]}" for name, stamp in (summary.get("data_as_of") or {}).items() if stamp)
     with path.open("w", newline="", encoding="utf-8-sig") as handle:
-        writer = csv.writer(handle)
+        writer = _Sheet(handle)
         writer.writerow(CANDIDATE_COLUMNS)
         if not summary.get("checked"):
             pad = CANDIDATE_COLUMNS.index("description") - 1

@@ -10,7 +10,7 @@ import pytest
 from binwitness.jar import entries, jar_facts, name_hints
 from binwitness.licenses import detect, expression_family, family, spdx_id
 from binwitness.npm import parse
-from binwitness.versions import compare, in_range
+from binwitness.versions import compare, in_range, prerelease, variant
 from binwitness.vulns import cvss3_score
 
 from helpers import make_jar
@@ -273,3 +273,104 @@ def test_github_ranges():
 ])
 def test_cvss3_base_score(vector, score):
     assert cvss3_score(vector) == score
+
+
+def test_pnpm_5_keys_naming_peers_are_read_by_the_package_before_them():
+    lock = (b"lockfileVersion: 5.4\npackages:\n  /styled-jsx/5.0.0_react@18.2.0:\n    dev: false\n"
+            b"  /@babel/core/7.0.0_@babel+core@7.0.0:\n    dev: true\n  /ws/8.5.0_bufferutil@4.0.1+utf-8-validate@5.0.2:\n"
+            b"    dev: false\n")
+    assert [(p.name, p.version) for p in parse("pnpm-lock.yaml", lock)] == [
+        ("styled-jsx", "5.0.0"), ("@babel/core", "7.0.0"), ("ws", "8.5.0")]
+
+
+def test_package_lock_v1_aliases_are_named_by_the_package_they_install():
+    lock = {"lockfileVersion": 1, "dependencies": {
+        "foo": {"version": "npm:bar@1.2.3"}, "scoped": {"version": "npm:@types/node@18.0.0", "dev": True}}}
+    assert [(p.name, p.version, p.scope) for p in parse("package-lock.json", json.dumps(lock).encode())] == [
+        ("bar", "1.2.3", "runtime"), ("@types/node", "18.0.0", "dev")]
+
+
+def test_packages_fetched_from_a_repository_are_not_taken_for_the_registrys():
+    lock = {"lockfileVersion": 3, "packages": {
+        "node_modules/kept": {"version": "1.0.0", "resolved": "https://registry.npmjs.org/kept/-/kept-1.0.0.tgz"},
+        "node_modules/forked": {"version": "2.0.0", "resolved": "git+ssh://git@github.com/someone/forked.git#abc"}}}
+    assert [p.name for p in parse("package-lock.json", json.dumps(lock).encode())] == ["kept"]
+    yarn = (b'kept@^1.0.0:\n  version "1.0.0"\n  resolved "https://registry.yarnpkg.com/kept/-/kept-1.0.0.tgz#abc"\n\n'
+            b'"forked@github:someone/forked":\n  version "2.0.0"\n'
+            b'  resolved "https://codeload.github.com/someone/forked/tar.gz/abc"\n')
+    assert [p.name for p in parse("yarn.lock", yarn)] == ["kept"]
+
+
+@pytest.mark.parametrize("filename, text", [
+    ("package-lock.json", "[]"),
+    ("package-lock.json", '"text"'),
+    ("package-lock.json", '{"packages": {"node_modules/a": "1.0.0", "node_modules/b": {"name": 5, "version": "1.0.0"}}}'),
+    ("package-lock.json", '{"dependencies": {"a": "1.0.0", "b": {"version": "1.0.0", "dependencies": []}}}'),
+    ("package-lock.json", '{"dependencies": ["a"]}'),
+    ("package-lock.json", "[" * 100000),
+    ("package-lock.json", '{"dependencies": ' * 100000),
+    ("package.json", '{"name": ["a"], "version": "1.0.0"}'),
+    ("package.json", '{"name": {"a": 1}, "version": "1.0.0"}'),
+])
+def test_files_not_laid_out_as_a_package_manager_writes_them_are_read_without_failing(filename, text):
+    assert [p.name for p in parse(filename, text.encode())] in ([], ["b"])
+
+
+@pytest.mark.parametrize("odd", ["a\nb.txt", "a\u2028b.txt", "a\x1cb.txt", "a\rb.txt", "a b.txt"])
+def test_entries_named_with_characters_that_break_lines_are_listed_whole(odd):
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w") as archive:
+        archive.writestr("x/A.class", b"\xca\xfe")
+        archive.writestr(odd, b"text")
+    listed = entries(jar_facts("odd.jar", buffer.getvalue()))
+    assert set(listed) == {"x/A.class", odd}
+    assert entries(jar_facts("empty.jar", make_jar_without_entries())) == {}
+
+
+def make_jar_without_entries() -> bytes:
+    buffer = io.BytesIO()
+    zipfile.ZipFile(buffer, "w").close()
+    return buffer.getvalue()
+
+
+@pytest.mark.parametrize("text, names", [
+    ("GNU General Public License v3 ; https://github.com/someone/classpath-utils/blob/master/LICENSE", ["GPL-3.0"]),
+    ("GPL-3.0 ; https://example.com/cpe/license", ["GPL-3.0"]),
+    ("GPLv2 with Classpath exception ; https://openjdk.org/legal/gplv2+ce.html", ["GPL-2.0-with-classpath-exception"]),
+    ("GPL2 w/ CPE", ["GPL-2.0-with-classpath-exception"]),
+    ("GPL v2 or GPL v3", ["GPL-2.0", "GPL-3.0"]),
+    ("version 2 of the GNU General Public License", ["GPL-2.0"]),
+    ("GNU General Public License (GPL), version 2. " + "The terms of the license follow. " * 12
+     + "See the GPL for details.", ["GPL-2.0"]),
+])
+def test_a_gpl_mention_takes_its_own_version_and_no_exception_from_an_address(text, names):
+    assert detect(text) == names
+
+
+def test_manifest_attributes_are_read_from_the_main_section_whatever_their_case():
+    from binwitness.licenses import manifest_value
+    raw = (b"\xef\xbb\xbfManifest-Version: 1.0\r\nimplementation-title: Widget\r\n\r\n"
+           b"Name: org/example/part/\r\nImplementation-Version: 9.9.9\r\nImplementation-Title: Part\r\n")
+    assert manifest_value(raw, "Implementation-Title") == "Widget"
+    assert manifest_value(raw, "Implementation-Version") == ""
+    assert manifest_value(raw, "Manifest-Version") == "1.0"
+
+
+@pytest.mark.parametrize("left, right, expected", [
+    ("v1.2.3", "1.2.3", 0), ("v2.0", "1.5", 1), ("1.0.0-rc1", "1-rc1", 0), ("1.0.0-rc1", "1.0.0", -1),
+    ("1.0-rc1", "1.0.1", -1), ("31.0-jre", "31.0.1-jre", -1), ("1.0-sp1", "1.0.1", -1), ("1.0-sp1", "1.0", 1),
+    ("2.0.0.Final", "2", 0), ("1.10", "1.9", 1),
+])
+def test_maven_order_with_a_tag_s_v_and_padding_before_a_qualifier(left, right, expected):
+    assert compare("maven", left, right) == expected and compare("maven", right, left) == -expected
+
+
+@pytest.mark.parametrize("version", ["2.0.0-preview", "2.0.0-pre1", "3.0.0-dev", "21-ea", "2.0-EA2", "1.0-next",
+                                     "1.0-nightly", "4.0.0-canary", "2.0.0-preview.1", "1.0-M1", "1.0-SNAPSHOT"])
+def test_a_preview_by_any_name_is_no_release_to_move_to(version):
+    assert prerelease("maven", version) and variant("maven", version) is None
+
+
+@pytest.mark.parametrize("version", ["31.1-jre", "1.2.83_noneautotype", "1.0-incubating", "5.2.8.RELEASE", "1.0-sp1"])
+def test_a_build_or_a_release_by_another_name_is_a_release(version):
+    assert not prerelease("maven", version)

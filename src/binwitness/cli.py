@@ -25,6 +25,13 @@ DESCRIPTION = ("Evidence-backed software composition analysis for delivered bina
 UNCHECKED = ("jars_not_looked_up", "scripts_not_looked_up", "vulnerabilities_not_checked")
 
 
+def _at_least_one(text: str) -> int:
+    number = int(text)
+    if number < 1:
+        raise argparse.ArgumentTypeError("must be 1 or more")
+    return number
+
+
 def _network_arguments(parser: argparse.ArgumentParser):
     group = parser.add_argument_group("network")
     group.add_argument("--offline", action="store_true",
@@ -34,7 +41,7 @@ def _network_arguments(parser: argparse.ArgumentParser):
                        help="refetch vulnerability data older than this (default 12)")
     group.add_argument("--cache-dir", type=Path, default=None,
                        help=f"response cache (default {default_cache_dir()}, or $BINWITNESS_CACHE)")
-    group.add_argument("--workers", type=int, default=16, help="parallel lookups (default 16)")
+    group.add_argument("--workers", type=_at_least_one, default=16, help="parallel lookups (default 16)")
     group.add_argument("--maven-mirror", metavar="URL",
                        help="fetch Maven Central files (checksums, POMs, jar directories) from this mirror of it; "
                             "hash search and deps.dev are unaffected")

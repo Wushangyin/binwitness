@@ -130,8 +130,11 @@ def scan(inputs: list[Path], net: Net, options: Options, log=None, db=None, cand
     npm_sightings = []
     scripts: dict[str, dict] = {}
     damaged = []
+    # Two inputs of one name (a/app.war b/app.war) would give every location in them the same beginning.
+    names = Counter(Path(path).name for path in inputs)
     for path in inputs:
-        with closing(walker.walk(path)) as items:
+        label = Path(path).as_posix() if names[Path(path).name] > 1 else None
+        with closing(walker.walk(path, label)) as items:
             for item in items:
                 if item.kind == "jar":
                     digests = file_digests(item.source)
@@ -404,8 +407,12 @@ def scan(inputs: list[Path], net: Net, options: Options, log=None, db=None, cand
         + (f" ({copies} as copies of others in the delivery)" if copies else ""))
 
     def is_third_party(sha1):
+        """A library some repository publishes, whose unrecognised contents are its own business. A jar
+        known only by the coordinates it declares, which no repository has (or none could be asked), may
+        as well be the supplier's own application: what it holds is reported."""
         verdict = verdicts[sha1]
-        return bool(verdict.get("coordinate")) and not is_first_party_jar(jars[sha1].facts, verdict["coordinate"])
+        return (bool(verdict.get("coordinate")) and verdict.get("published") not in ("not-on-central", "unchecked")
+                and not is_first_party_jar(jars[sha1].facts, verdict["coordinate"]))
 
     third_party_jar_locations = [loc for sha1, jar in jars.items() if is_third_party(sha1) for loc in jar.locations]
 
@@ -683,7 +690,23 @@ def scan(inputs: list[Path], net: Net, options: Options, log=None, db=None, cand
     }
     result["summary"]["incomplete"] = {k: v for k, v in incomplete.items() if v}
     result["summary"]["candidates"] = candidate_summary
-    return result
+    return _printable(result)
+
+
+_UNPAIRED = re.compile(r"[\ud800-\udfff]")
+
+
+def _printable(value):
+    """The result with every half of a surrogate pair replaced. A file name that is not UTF-8 reaches Python
+    as such halves, and a string holding one can be neither written to a file nor printed: the scan would end
+    with no result at all over the name of one file."""
+    if isinstance(value, str):
+        return value if value.isascii() else _UNPAIRED.sub("\ufffd", value)
+    if isinstance(value, list):
+        return [_printable(v) for v in value]
+    if isinstance(value, dict):
+        return {_printable(k): _printable(v) for k, v in value.items()}
+    return value
 
 
 def _candidates_unavailable(options: Options, store) -> str | None:
@@ -923,8 +946,10 @@ def _attach_vulnerabilities(net, db, items, also_published, workers, warnings, l
                 "malicious": record["id"].startswith("MAL-"), "kev_date_added": None, "affects": {}})
             if record["id"] not in entry["osv_ids"]:
                 entry["osv_ids"].append(record["id"])
-            entry["aliases"] = sorted(set(entry["aliases"]) | set(record.get("aliases", [])) | {record["id"]}
-                                      - {key})
+            # What the records list, the entry's own key included when they list it: readers of the table
+            # pick the CVE out of this list whichever name the entry is keyed by.
+            entry["aliases"] = sorted(set(entry["aliases"]) | set(record.get("aliases", []))
+                                      | ({record["id"]} - {key}))
             if vulns.SEVERITIES.index(label) < vulns.SEVERITIES.index(entry["severity"]):
                 entry.update(severity=label, severity_source=source, cvss_vector=vector, cvss_score=score)
             elif entry["cvss_vector"] is None and vector:
