@@ -926,11 +926,11 @@ def test_commits_are_not_given_as_versions_that_fix():
 
 
 def test_a_file_name_that_is_not_utf8_does_not_cost_the_result(tmp_path):
-    import os
     from binwitness.output import write_all
     delivery = tmp_path / "delivery"
     delivery.mkdir()
-    name = os.fsdecode(b"lib-\xff-1.0.jar")
+    # What a name with the byte FF reads as on Linux, and a name with half a surrogate pair on Windows.
+    name = "lib-\udcff-1.0.jar"
     try:
         (delivery / name).write_bytes(PUBLISHED)
     except (OSError, ValueError):
