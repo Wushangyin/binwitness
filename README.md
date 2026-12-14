@@ -544,6 +544,10 @@ the `--maven-repo` repositories, and from the npm registry. With the local hash 
 uses the index when it contains every fixed version the advisories name; the advice then says the list
 is as of the index's date. In `local` mode the index is the only list, so a fix it does not contain makes
 the verdict `unverified`, not `no-published-fix`; npm advice needs the registry or a cached answer.
+Whether a Maven artifact left at `partial`, `no-published-fix` or `upgrade-across-major` moved to new
+coordinates is read from the POM of its latest version, from the cache in an offline scan; when that list
+or POM could not be read, a caveat says so (`relocation-unchecked`), since the verdict alone would read as
+if the new coordinates had been looked at.
 
 ## Local datasets
 

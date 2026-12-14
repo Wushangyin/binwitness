@@ -57,6 +57,8 @@ CAVEATS = {
                         "they are counted as remaining in every candidate",
     "local-version-list": "versions as of the local hash index ({as_of}); later releases are not in it",
     "relocated": "{moved_by} relocates the artifact to {package}: later releases are published there",
+    "relocation-unchecked": "whether the artifact moved to new coordinates, where later releases may fix more, "
+                            "was not checked: {reason}",
     "license-changes": "the target is licensed differently: {changes}; read the new terms before upgrading",
     "family-ends": "some members are not published at later versions ({members}; the latest of the others is "
                    "{latest}), so a version they all share is no later than their last release",
@@ -432,13 +434,16 @@ RELOCATION = re.compile(rb"<relocation>(.*?)</relocation>", re.S)
 
 def relocation(net: Net, name: str, version: str, repositories: tuple[str, ...] = ()) -> tuple[str, str] | None:
     """Where the POM of ``version`` relocates a Maven artifact (``<distributionManagement><relocation>``):
-    the new name and which POM says so."""
+    the new name and which POM says so. Raises NetError when no repository has the POM and one could not be
+    read: an unread POM is not one that keeps the artifact where it is."""
     group, artifact = name.split(":", 1)
+    failure = None
     for repository in (CENTRAL, *repositories):
         try:
             body = net.get(f"{repository}/{group.replace('.', '/')}/{artifact}/{version}/{artifact}-{version}.pom",
                            stable=True)
-        except NetError:
+        except NetError as error:
+            failure = failure or error
             continue
         if body is None:
             continue
@@ -452,6 +457,8 @@ def relocation(net: Net, name: str, version: str, repositories: tuple[str, ...] 
 
         moved = f"{value(b'groupId') or group}:{value(b'artifactId') or artifact}"
         return (moved, f"the POM of {name} {version}") if moved != name else None
+    if failure:
+        raise failure
     return None
 
 
@@ -606,17 +613,22 @@ def attach(net: Net, db, items: list[dict], table: dict, repositories: tuple[str
         item["upgrade"] = block
 
     # A coordinate that stopped being published may live on under another name: its last POM says where.
-    stuck = [item for item in wanted if item["ecosystem"] == "maven" and not net.offline
+    # Offline it is asked of the cache like every other lookup; one that cannot be answered is said on the item,
+    # or "no published fix" would read as checked when the new coordinates were never looked at.
+    stuck = [item for item in wanted if item["ecosystem"] == "maven"
              and item["upgrade"]["verdict"] in ("partial", "no-published-fix", "upgrade-across-major")]
 
     def moved(item):
         try:
             found = relocated_to(net, item["name"], repositories)
-        except NetError:
-            return None
+        except NetError as error:
+            return "not in the cache (offline)" if isinstance(error, OfflineMiss) else str(error)
         return (found, gather(("maven", found[0]), item["version"])) if found else None
 
     for item, found in zip(stuck, map_parallel(moved, stuck, max(workers, 4))):
+        if isinstance(found, str):
+            item["upgrade"]["caveats"].append(caveat("relocation-unchecked", reason=found))
+            continue
         if not found:
             continue
         (new_name, moved_by), (records, listing) = found

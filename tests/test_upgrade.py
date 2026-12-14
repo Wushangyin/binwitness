@@ -379,7 +379,7 @@ def pom(relocated_to=None):
     return f"<project><distributionManagement>{inner}</distributionManagement></project>".encode()
 
 
-def relocation_scan(tmp_path, relocated_to):
+def relocation_scan(tmp_path, relocated_to, offline=False, pom_answer=None):
     records = [record("CVE-2026-0010", "org.example:connector", [{"introduced": "0"}, {"fixed": "1.1"}]),
                # Never fixed under the old name: the fix came out after the move.
                record("CVE-2026-0011", "org.example:connector", [{"introduced": "0"}]),
@@ -388,9 +388,10 @@ def relocation_scan(tmp_path, relocated_to):
     # The hash index has jars only: not 1.2, a POM that relocates the artifact. The repository lists it.
     versions = {"org.example:connector": ["1.0", "1.1"], "org.moved:connector": ["1.2", "1.3", "2.0"]}
     transport = ScriptedTransport({"org/example/connector/maven-metadata.xml": metadata("1.0", "1.1", "1.2"),
-                                   "org/example/connector/1.2/connector-1.2.pom": pom(relocated_to)})
+                                   "org/example/connector/1.2/connector-1.2.pom": pom_answer or pom(relocated_to)})
     items = [item("org.example:connector", "1.0", ["CVE-2026-0010", "CVE-2026-0011"])]
-    upgrades.attach(Net(cache_dir=tmp_path, transport=transport), Store(records, versions), items, table_for(items))
+    net = Net(cache_dir=tmp_path, offline=offline, transport=transport, sleep=lambda seconds: None)
+    upgrades.attach(net, Store(records, versions), items, table_for(items))
     return items[0]["upgrade"]
 
 
@@ -433,6 +434,22 @@ def test_the_packaging_a_pom_declares(tmp_path):
 def test_without_a_relocation_the_advice_stays_on_the_coordinates(tmp_path):
     block = relocation_scan(tmp_path, None)
     assert (block["verdict"], block["target"], block["remaining"]) == ("partial", "1.1", ["CVE-2026-0011"])
+    assert "relocation-unchecked" not in codes(block)
+
+
+def test_offline_the_move_is_read_from_the_cache_like_any_other_answer(tmp_path):
+    online = relocation_scan(tmp_path, "org.moved")
+    assert relocation_scan(tmp_path, "org.moved", offline=True) == online
+
+
+def test_a_move_that_could_not_be_checked_is_said_not_passed_over(tmp_path):
+    # Offline with nothing cached, and online with a POM no repository would serve: "partial" alone would
+    # read as if the new coordinates had been looked at.
+    for block, reason in ((relocation_scan(tmp_path / "empty", "org.moved", offline=True), "not in the cache"),
+                          (relocation_scan(tmp_path / "down", "org.moved", pom_answer=(503, b"")), "HTTP 503")):
+        assert (block["verdict"], block["target"]) == ("partial", "1.1")
+        unchecked = next(c for c in block["caveats"] if c["code"] == "relocation-unchecked")
+        assert reason in unchecked["text"]
 
 
 def declared(family, *names):
