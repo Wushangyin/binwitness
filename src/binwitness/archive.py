@@ -129,6 +129,8 @@ class Walker:
     # Also yield the class files outside any jar (a war's WEB-INF/classes) and, beside them, the files that may name
     # classes (web.xml, a Spring XML): the application's own code, for reachability.
     code: bool = False
+    # Also yield .json files inside CODE_FOLDERS when building the code store (never set during the scan pass).
+    json_resources: bool = False
     warnings: list[str] = field(default_factory=list)
     skipped_runtime_jars: int = 0
     skipped_caches: list[str] = field(default_factory=list)
@@ -338,8 +340,9 @@ class Walker:
             if lower.endswith(".class"):
                 return None if lower == "module-info.class" else "class"
             # A service file is named for the interface it lists implementations of, without an extension of its own.
-            if CODE_FOLDERS & set(parts[:-1]) and (lower.endswith(CODE_RESOURCES) or parts[-3:-1] == ["META-INF",
-                                                                                                    "services"]):
+            if CODE_FOLDERS & set(parts[:-1]) and (lower.endswith(CODE_RESOURCES)
+                                                   or (self.json_resources and lower.endswith(".json"))
+                                                   or parts[-3:-1] == ["META-INF", "services"]):
                 return "resource" if extension in NOT_ARCHIVES else "sniff-resource"
         # Shared libraries (libc.so.6) and manual pages carry numbered extensions.
         if extension in NOT_ARCHIVES or extension.isdigit():

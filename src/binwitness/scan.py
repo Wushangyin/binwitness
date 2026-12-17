@@ -13,7 +13,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 
-from binwitness import __version__, dependencies, maven, nvd, reachability, staticjs, upgrades, vulns
+from binwitness import __version__, codestore, dependencies, maven, nvd, reachability, staticjs, upgrades, vulns
 from binwitness.archive import Walker
 from binwitness.dependencies import containers, declared as declared_dependencies
 from binwitness.jar import (JarFacts, entries, file_digests, filename_match, jar_facts, name_hints,
@@ -63,6 +63,8 @@ class Options:
     # Whether the application's code can call the classes each finding is about (see reachability): reads every
     # class, and online, the GitHub commits the findings' advisories cite.
     reachability: bool = True
+    # Keep analysed application classes, resources and finding-referenced library classes beside binwitness.json.
+    keep_code: bool = False
 
 
 @dataclass
@@ -148,14 +150,19 @@ def _input_labels(inputs: list[Path]) -> list[str]:
     return labels
 
 
-def scan(inputs: list[Path], net: Net, options: Options, log=None, db=None, candidates_db=None) -> dict:
+def scan(inputs: list[Path], net: Net, options: Options, log=None, db=None, candidates_db=None,
+         code_dir: Path | None = None) -> dict:
     """``db``: a :class:`binwitness.localdb.LocalDb`; installed datasets answer before the network.
     ``candidates_db``: the store NVD candidates come from when it is not ``db`` (an online scan, whose
-    findings come from the online services, can still have its candidates from local datasets)."""
+    findings come from the online services, can still have its candidates from local datasets).
+    ``code_dir``: when set with ``options.keep_code``, writes the code store atomically there after scanning."""
+    if options.keep_code and not options.reachability:
+        raise ValueError("--keep-code needs reachability analysis")
     log = log or (lambda message: print(message, file=sys.stderr, flush=True))
     started = datetime.now(timezone.utc)
     reach = options.reachability and options.vulnerabilities
-    walker = Walker(scan_js=options.scan_js, exclude=options.exclude, unpacker=options.unpacker, code=reach)
+    read_code = reach or options.keep_code
+    walker = Walker(scan_js=options.scan_js, exclude=options.exclude, unpacker=options.unpacker, code=read_code)
     jars: dict[str, _Jar] = {}
     # The class files outside any jar, and the files beside them that may name classes, by the application
     # (war, Spring Boot folder) they are part of: see reachability.scope_of.
@@ -178,7 +185,7 @@ def scan(inputs: list[Path], net: Net, options: Options, log=None, db=None, cand
                     sha1 = digests[0]
                     filename = posixpath.basename(item.location)
                     if sha1 not in jars:
-                        code = reachability.Unit(filename) if reach else None
+                        code = reachability.Unit(filename) if read_code else None
                         facts = jar_facts(filename, item.source, digests, code)
                         jars[sha1] = _Jar(facts, code=code)
                         if facts.damaged:
@@ -741,6 +748,8 @@ def scan(inputs: list[Path], net: Net, options: Options, log=None, db=None, cand
                                  + ")"] if net.offline_misses else []) + (db.stale() if db else [])
                     + (store.stale() if store is not None and store is not db else []),
     }
+    if options.keep_code:
+        result["options"]["keep_code"] = True
     dependency_summary = dependencies.attach(result)
     result["summary"] = summarize(result, len(jars), walker.skipped_runtime_jars, kev_dates,
                                   resources_of_third_party)
@@ -771,7 +780,16 @@ def scan(inputs: list[Path], net: Net, options: Options, log=None, db=None, cand
     result["summary"]["candidates"] = candidate_summary
     if reach_summary is not None:
         result["summary"]["reachability"] = reach_summary
-    return _printable(result)
+    final = _printable(result)
+    if options.keep_code and code_dir is not None:
+        store_delivery = delivery
+        if store_delivery is None:
+            store_copy = _Listings(jars, components.hosts, items, every_shaded=True)
+            store_delivery = _delivery(jars, loose, verdicts, store_copy, is_first_party_jar, inside_third_party)
+        codestore.write_store(
+            code_dir, list(inputs), labels, options, store_delivery, jars, loose, items, final, log=log
+        )
+    return final
 
 
 _UNPAIRED = re.compile(r"[\ud800-\udfff]")

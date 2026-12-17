@@ -9,7 +9,7 @@ import threading
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from binwitness import __version__
+from binwitness import __version__, codestore
 from binwitness.crosscheck import CLASSES, crosscheck, load_other
 from binwitness.localdb import (DATASETS, GROUPS, HASHES_REFRESH_DAYS, STALE_DAYS, LocalDb, SyncError,
                                 default_db_dir, expand)
@@ -162,6 +162,7 @@ def _serve(parser: argparse.ArgumentParser, args) -> int:
     config = mcp_server.Config(
         lookup="local" if args.offline else args.lookup, roots=tuple(args.root),
         results=args.results or mcp_server.default_results_dir(), allow_class_search=args.allow_class_search,
+        code_access=args.code_access,
         cache_dir=args.cache_dir, db_dir=args.db_dir, maven_mirror=args.maven_mirror,
         maven_repos=_repositories(parser, args.maven_repo), workers=args.workers, max_age=args.max_age)
     try:
@@ -235,6 +236,9 @@ def _main(argv: list[str] | None) -> int:
                      help="skip reachability (whether the application's classes can call the classes each finding's "
                           "fix changed; parses every class file, and fetches the fix commits the advisories cite from "
                           "GitHub)")
+    run.add_argument("--keep-code", action="store_true",
+                     help="write analysed application classes, resources and finding-referenced library classes to "
+                          "code/ beside binwitness.json, for MCP code tools (requires reachability)")
     run.add_argument("--unpacker", help="rar/7z extractor to use (unrar, 7z or bsdtar; default: first on PATH)")
     run.add_argument("--fail-on", choices=[s.lower() for s in SEVERITIES[:4]],
                      help="exit with status 3 if any vulnerability at or above this severity is found, or 4 if "
@@ -282,6 +286,11 @@ def _main(argv: list[str] | None) -> int:
                        help="where scans are written (default: binwitness/scans in the user data directory)")
     serve.add_argument("--allow-class-search", action="store_true",
                        help="let scans use --class-search, which sends class names to Maven Central")
+    serve.add_argument("--code-access", choices=("none", "library", "masked", "full"), default="none",
+                       help="how much bytecode and configuration the assistant may inspect from a scan's code store: "
+                            "none (default, code tools refused), library (kept library classes and local facts), "
+                            "masked (+ finding chain application classes and resources, masked; all tool outputs "
+                            "scrubbed), full (+ all application classes and resources, raw)")
     serve.add_argument("--maven-repo", action="append", default=[], metavar="URL",
                        help="another Maven repository for every scan (repeatable)")
     _network_arguments(serve)
@@ -298,6 +307,8 @@ def _main(argv: list[str] | None) -> int:
             parser.error(f"not found: {', '.join(missing)}")
         if args.fail_on and args.no_vulns:
             parser.error("--fail-on needs the vulnerability lookup that --no-vulns turns off")
+        if args.keep_code and args.no_reachability:
+            parser.error("--keep-code needs the reachability analysis that --no-reachability turns off")
         repositories = _repositories(parser, args.maven_repo)
         _output_directory(parser, args.out)
         options = Options(first_party_groups=tuple(args.first_party_group),
@@ -306,13 +317,14 @@ def _main(argv: list[str] | None) -> int:
                           scan_js=not args.no_js, licenses=not args.no_licenses,
                           vulnerabilities=not args.no_vulns, workers=args.workers, unpacker=args.unpacker,
                           class_search=args.class_search, maven_repos=repositories, upgrades=not args.no_upgrades,
-                          reachability=not args.no_reachability,
+                          reachability=not args.no_reachability, keep_code=args.keep_code,
                           lookup="local" if args.offline and args.lookup == "auto" else args.lookup)
         local = args.offline or args.lookup == "local"
         db = None if args.lookup == "online" else LocalDb.open(args.db_dir)
         # Candidates exist only locally; an online scan takes them from the datasets that are installed.
         result = scan(args.inputs, _net(args, offline=local), options, db=db,
-                      candidates_db=LocalDb.open(args.db_dir) if args.lookup == "online" else None)
+                      candidates_db=LocalDb.open(args.db_dir) if args.lookup == "online" else None,
+                      code_dir=args.out / codestore.CODE_DIR_NAME if args.keep_code else None)
         for path in write_all(result, args.out):
             print(f"wrote {path}", file=sys.stderr)
         print(render_summary(result))

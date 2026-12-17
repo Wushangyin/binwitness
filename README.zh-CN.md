@@ -84,6 +84,7 @@ binwitness scan INPUT... -o OUTDIR [options]
 | `--no-js` / `--no-licenses` / `--no-vulns` | 不查询随项目拷入的 JavaScript 文件 / 许可证 / 漏洞 |
 | `--no-upgrades` | 不计算[升级建议](#升级建议)（省掉每个有漏洞的包的公告查询和版本列表查询） |
 | `--no-reachability` | 不搜索发现的[可达性](#可达性)：每一对 Java 的都标 `not_analysed`（`turned_off`），不解析类文件，不取修复提交 |
+| `--keep-code` | 在扫描结果旁写出本地代码库（`<out>/code/`），保存类文件、应用配置资源、索引和确定性脱敏映射（`names.json`），供 MCP 后续查代码（不能与 `--no-reachability` 同用） |
 | `--fail-on high` | 发现该等级及以上的问题时以状态码 3 退出；没有发现、但扫描未能查全（查询失败或离线查不到）或什么都没找到时以状态码 4 退出（用于 CI） |
 | `--unpacker PROGRAM` | 指定 rar/7z 解压程序（`unrar`、`7z` 或 `bsdtar`），默认用 `PATH` 中找到的第一个 |
 | `--lookup auto\|local\|online` | 由谁回答查询，见[本地数据集](#本地数据集)。默认 `auto` |
@@ -385,6 +386,7 @@ binwitness mcp --root ~/deliveries --lookup local
 | `--root DIR` | 允许助手扫描或核对其中文件的目录，可重复。路径（含符号链接）先解析，必须落在某个 root 之内。不给 root 时，只能读取按路径打开的已有结果 |
 | `--lookup auto\|local\|online` | 扫描最多能用到的查询方式；单次工具调用只能要求更少，不能更多。`local` 时不发送任何内容，也不提供 `crosscheck`。默认 `auto` |
 | `--allow-class-search` | 允许扫描使用会发送类名的 `--class-search`（默认关闭） |
+| `--code-access none\|library\|masked\|full` | 允许 MCP 服务向客户端返回多少字节码、配置和本地事实；单次工具调用只能要求更少，不能更多。默认 `none`（不返回任何字节码或配置）。非 `none` 时，`start_scan` 会自动带上 `--keep-code` |
 | `--results DIR` | 扫描结果存放位置（默认 `~/.local/share/binwitness/scans`，Windows 上为 `%LOCALAPPDATA%\binwitness\scans`） |
 | `--cache-dir`、`--db-dir`、`--maven-mirror`、`--maven-repo`、`--workers`、`--max-age` | 同 `scan` |
 
@@ -417,11 +419,36 @@ Claude Desktop、Cursor 等用 `mcpServers` JSON 文件配置的客户端填同�
 | `list_components` | 每个组件一行，可按文本、严重度、生态、许可证分类或升级结论筛选；每页 20 条，最多 100 条 | 无 |
 | `list_unidentified` | 未能识别的 jar、原因、清单提示 `hint`（同时写入 `declared`）、`embedded_coordinates` 及已有的 `same_content_as` 匹配 | 无 |
 | `get_component` | 按 purl 或完整名称查一个组件：证据、文件、带修复版本和建议的发现、升级建议；出现位置按需给出。只给名称的一部分时，列出包含它的名称，不会把其中某个当作答案 | 无 |
-| `get_vulnerability` | 一条发现及其 OSV 记录：详情、受影响范围、参考链接 | 本地数据集没有该记录且允许联网时，向 OSV 发送公告编号 |
+| `get_vulnerability` | 一条发现及其 OSV 记录：详情、受影响范围、参考链接；已有审阅记录时一并附带 `reviews` | 本地数据集没有该记录且允许联网时，向 OSV 发送公告编号 |
 | `upgrade_plan` | 按严重程度排列的步骤：移除、升级、替换，或为内嵌组件更换宿主；每一步写明能消除什么、还剩什么及注意事项。一个发布族是一步，`per_member` 只列有自己的目标或还剩发现的成员 | 无 |
 | `list_candidates` | 本次扫描的 [NVD 候选](#nvd-候选)，有未标记组件的排在前面，再按严重程度排列，可按文本（组件、CPE 或 CNA 记录写的产品名）、严重度筛选，或去掉有争议的 | 无 |
 | `get_candidate` | 一条候选：截至上次同步的 NVD 记录，NVD 还没配 CPE 时则是 CNA 的记录（状态、描述、CVSS、CWE、参考链接、CNA 及其日期）、它落到的组件及版本范围和由谁判定、每个组件的标记、每个 CPE 是怎么学到的，以及把它当作发现之前要核对什么 | 无 |
 | `crosscheck` | 拿另一个扫描工具的导出结果与某次扫描核对归类，完整报告存盘 | 与 `crosscheck` 相同；`--lookup local` 时不提供 |
+| `get_chain` | 一条发现及对应组件的可达性调用链，含类信息和每步边的原因（`masked` 时同步脱敏） | 无 |
+| `get_class` | 反汇编出的类大纲（字段、注解与方法签名，不含方法体）；受 `--code-access` 限制 | 无 |
+| `get_method` | 单个方法的反汇编字节码（按指令偏移分页、限制长度）；受 `--code-access` 限制 | 无 |
+| `list_resources` | 列出代码库中收集的应用配置文件（仅 `masked` 与 `full` 可用；`masked` 时非常见路径按代号替换） | 无 |
+| `read_resource` | 读取代码库中的单个配置文件（`masked` 下保留结构与白名单值，`full` 下给原文） | 无 |
+| `get_facts` | 在本地对代码库运行固定规则检查，返回布尔判断与稳定编号（`F1`、`F2`…），绝不返回原始密钥或配置前缀 | 无 |
+| `record_review` | 追加一条由助手给出的审阅记录（`call`、`input`、`config`、`other`；`yes`、`no`、`unsure`）到 `<scan dir>/reviews.json`，并核验所引证据 | 无 |
+| `list_reviews` | 列出本次扫描已记录的审阅，可按发现编号、组件、维度或结论筛选 | 无 |
+
+### 代码访问、本地事实、审阅记录与披露日志
+
+默认情况（`--code-access none`）下，MCP 服务绝不向客户端返回任何字节码、配置文件或本地事实。调高 `--code-access` 后，助手可以顺着可达性调用链查看反汇编字节码和配置，进一步核实缺陷方法是否真的被调用或受配置影响：
+
+| 级别 | 客户端能读到什么 |
+|---|---|
+| `none` | 默认——只有元数据、发现、候选和可达性摘要，不含任何代码、配置或本地事实 |
+| `library` | 已识别且发布在 Maven Central 的第三方库类的反汇编（纯公开代码），以及库级本地事实（`get_facts` 不带应用方法名） |
+| `masked` | 在 `library` 基础上，开放**落在可达性调用链上的应用类**、应用配置文件和 `get_facts`；应用类名、方法/字段名、包名、自有坐标、未识别 jar 名、字符串、大数字和字节数组初始化会被替换为确定性代号（`C<n>`、`m<n>`、`f<n>`、`P<n>`、`J<n>.ext`、`R<n>.ext`、`K<n>`、`<string:KIND>`、`<number>`、`<bytes:N>`），所有既有工具的输出也用同一张映射表清洗 |
+| `full` | 代码库中所有类和全部配置文件的原始反汇编与原文，以及未脱敏的事实位置 |
+
+代码检查读取的是 `binwitness scan --keep-code` 写出的 `<scan dir>/code/`（服务以非 `none` 级别运行时，`start_scan` 会自动开启 `--keep-code`）。代码访问仅在 jar 的字节与已发布产物匹配（`identical`、`repackaged` 或 `same-artifact`）时，才将其视为公开库代码；未能核对的扫描（`--offline`、未同步数据集时的 `--lookup=local` 或查询失败）会在 `masked` 级别对这类 jar 脱敏并在 `library` 级别拒绝读取，而不是将其当作公开库暴露。在 `--code-access masked` 下打开没有代码库的旧扫描结果时，服务会隐去调用链和入口类名，避免未脱敏的名称外泄。
+
+- **本地事实（`get_facts`）**：在本地直接对代码库运行固定谓词，不向客户端暴露敏感原文：`shiro_cipher_key` 检查配置或代码中设置的 Shiro remember-me 密钥是否命中 22 个常见公开默认密钥（只报 `found` 与 `matches_public_key`，绝不输出密钥字节）；`log4j_lookups` 检查配置里的 `log4j2.formatMsgNoLookups` / `%m{nolookups}`（同时注明 JVM 启动参数与环境变量不在交付包内）；`jackson_default_typing` 检查 `ObjectMapper.enableDefaultTyping` / `activateDefaultTyping`；`fastjson_autotype` 检查 `ParserConfig.setAutoTypeSupport` 并只报 `addAccept` 调用次数，不暴露允许列表前缀。
+- **审阅记录（`record_review` / `list_reviews`）**：以原子追加的方式存放在 `<scan dir>/reviews.json`（`format: 1`）。结论为 `yes` 或 `no` 时，必须至少提供一条在本次扫描中存在、且当前访问级别允许查看的证据（`{class, method[, descriptor, at]}`、`{fact}` 或 `{resource, line}`）。磁盘上保存还原后的真实名称，在 `masked` 服务返回时重新脱敏并隐藏还原后的说明文字。审阅从不改动 binwitness 的可达性标签或发现计数，`list_reviews` 和 `get_vulnerability` 都会将审阅单独列出。
+- **披露日志（`<scan dir>/disclosures.jsonl`）**：每当 `get_chain`、`get_class`、`get_method`、`list_resources`、`read_resource` 或 `get_facts` 返回了代码、资源或事实时，在本地追加一行 JSONL，记录 UTC 时间（`time`）、工具名（`tool`）、本次生效级别（`access`）与服务级别（`server_access`）、按真实名称记下的披露条目（`items`：类、方法、资源路径或事实编号），以及返回字符数（`characters`）。该文件只留本地，从不对外发送。
 
 每个关于结果的回答都以 `coverage` 开头：是否每次查询都成功、哪些没识别或没查、哪些查询被关闭、各数据源及其日期、做扫描的和提供服务的 binwitness 版本。它还写明结果说明不了什么：没有发现的组件，只表示截至数据日期所用数据中没有针对它的公告，不能证明它没有缺陷；发现的可达性标注只回答应用的类能否调用到受影响的类，并写明依据和不覆盖的内容（`coverage.reachability`，其中 `completeness` 统计未分析的对数、修复提交没读全的对数、有目标或应用没被搜索的对数，以及读不了的类文件和其他文件数）：未发现路径不能证明缺陷不可利用。影响几个组件的最严重发现，写明可达性答案是对哪个组件说的（`reachability_component`）。升级计划另外写明：不检查与应用的兼容性；Maven 依赖的版本常由 BOM 或父 POM 决定；npm 包可能是依赖的依赖。候选作为待复核的线索给出，不计入发现，并附上助手对其做初步判断时要核对的要点。列表分页，文件位置只给计数，要求时才列出，以免撑满助手的上下文。
 
@@ -436,7 +463,7 @@ binwitness 会向公共服务发送以下内容：
 - 计算[可达性](#可达性)时，发现的公告所引用的 GitHub 提交和拉取请求，用来读出每个修复改动了哪些类，本地 `fixes` 数据集里有本版本读法的除外。这些是取自公告的公开地址，不发送交付物的任何代码。`--no-reachability` 可关闭
 - 仅在开启 `--class-search` 时：为其他方式都认不出的每个 jar 发送一个完整类名，并查询其文件名和 manifest 提示的坐标。`--first-party-group` 前缀下的类从不发送。未识别的 jar 可能是私有代码，其类名可能暴露包名，介意的话不要开启这个选项。
 
-不会上传任何文件内容。自有 jar 不做查询。使用 `--maven-mirror` 时，对中央仓文件的请求改发给镜像，镜像的运营方能看到你查了哪些坐标。`--maven-repo` 仓库的运营方同样能看到向它查询的坐标。使用 `--lookup local` 时不发送任何内容。MCP 服务发送的只是它所运行的扫描和工具发送的内容。`binwitness db sync` 只下载公开数据集，不发送任何与你的文件有关的信息。要在不联网的机器上扫描，从联网的机器上拷贝数据集目录，需要的话再拷贝响应缓存（`--cache-dir`，默认 `~/.cache/binwitness`）。
+不会上传任何文件内容。自有 jar 不做查询。使用 `--maven-mirror` 时，对中央仓文件的请求改发给镜像，镜像的运营方能看到你查了哪些坐标。`--maven-repo` 仓库的运营方同样能看到向它查询的坐标。使用 `--lookup local` 时不发送任何内容。MCP 服务对外发往公共服务的，只是它所运行的扫描和工具发送的内容；代码、资源、本地事实与审阅工具全部只在本地读取 `<scan dir>/code/`，不发任何网络请求。但 MCP 服务返回**给所连接 MCP 客户端**（进而可能进入该客户端调用的模型服务）的内容取决于 `--code-access` 选项（默认 `none`，不返回任何字节码或配置），每次代码、资源或事实的返回都会记在本地 `<scan dir>/disclosures.jsonl` 里。`binwitness db sync` 只下载公开数据集，不发送任何与你的文件有关的信息。要在不联网的机器上扫描，从联网的机器上拷贝数据集目录，需要的话再拷贝响应缓存（`--cache-dir`，默认 `~/.cache/binwitness`）。
 
 | 服务 | 用途 |
 |---|---|
@@ -474,6 +501,11 @@ binwitness 会向公共服务发送以下内容：
 - **非常规许可证需要人工判断**。单独列出的多个许可证按任选其一理解。单条声明有未解析的文本或括号不配对时，按全文能识别出的许可证中最严格的一类归类，无法识别时归为 `unknown`。
 - **扫描速度取决于网络**。冷缓存扫描几乎全部时间都在等待查询：含 190 个 jar 的 war 约需三分钟，上千个 jar 的交付物约需一刻钟。10 秒内建不起来的连接、卡住 30 秒的请求（包括域名解析）都会放弃并重试。`--class-search` 依赖的 Maven Central 搜索服务会把部分请求压上最长一分钟才回答，binwitness 对它最多同时发两个请求，8 秒没有回答就重发。用缓存重跑只需几秒，为一个交付物查过的常见库，扫下一个交付物时已在缓存中。
 - **在线服务可能宕机或限流**。查询失败会退避重试约一分钟，之后记为警告，扫描不会因此整体失败。此时结果标为 `INCOMPLETE`，`--fail-on` 以状态码 4 而不是 0 退出。
+- **脱敏只是重命名，不是匿名化**。`--code-access masked` 会替换应用标识符、字符串、大数字、字节数组初始化和非框架配置键，但类之间的调用结构、控制流以及对公开库 API 的调用方式本身仍会透露应用在做什么。
+- **基于规则的脱敏可能漏掉拆分或运行时拼装的秘密**。由多个小整数、字符编码、白名单里的短常量或在运行时拼接出来的凭据或内部值，可能绕过字节码和配置规则直接出现在输出里。
+- **`masked` 模式会比看原始代码损失精度**。拿掉业务命名、字符串字面量和配置值之后，助手能用来判断外部输入能否到达缺陷点、防护条件是否成立的上下文变少，更容易判断偏差，或者只能记下 `unsure`。
+- **公开 Shiro 密钥清单很短，“未在列表中”不等于安全**。`get_facts` 的 `shiro_cipher_key` 只比对 22 个广为流传的公开密钥；自定义但已泄露、硬编码在共享仓库里或熵很低的密钥会报告 `matches_public_key: false`，这不能说明密钥安全。
+- **审阅记录只是模型的判断，不是 binwitness 的结论**。即便附带了经过核验的字节码、配置行号或事实编号，`record_review` 记下的依然是助手的意见，可能出错；审阅从不改变 binwitness 的发现数量或可达性标签。
 
 ## 版本约定
 

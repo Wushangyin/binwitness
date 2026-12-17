@@ -1,0 +1,185 @@
+"""Tests for binwitness code store writing, reading, and --keep-code CLI integration."""
+from __future__ import annotations
+
+import hashlib
+import json
+import zipfile
+
+import pytest
+
+from binwitness import cli, codestore, disassembly
+from binwitness.net import Net
+from binwitness.scan import Options, scan
+from tests.helpers import ScriptedTransport, make_class, make_jar, make_zip
+
+
+def _sample_war_and_net(tmp_path):
+    """Build a synthetic WAR whose application class reaches a vulnerable library target class."""
+    target_cls = make_class("org/vulnlib/Parser", declares=("parse",))
+    target_inner = make_class("org/vulnlib/Parser$Helper", declares=("assist",))
+    unrelated_lib = make_class("org/vulnlib/Unrelated", declares=("noop",))
+    lib_jar = make_jar(
+        "org.vulnlib", "vulnlib", "1.0.0",
+        extra={
+            "org/vulnlib/Parser.class": target_cls,
+            "org/vulnlib/Parser$Helper.class": target_inner,
+            "org/vulnlib/Unrelated.class": unrelated_lib,
+            "META-INF/lib-note.properties": "lib.key=lib-val\n",
+        },
+    )
+    lib_sha1 = hashlib.sha1(lib_jar).hexdigest()
+
+    app_entry = make_class(
+        "com/acme/web/EntryController",
+        calls=(("org/vulnlib/Parser", "parse"),),
+        strings=("https://internal.invalid/secret",),
+    )
+    app_other = make_class("com/acme/web/UnusedHelper", declares=("work",))
+    war_bytes = make_zip({
+        "WEB-INF/classes/com/acme/web/EntryController.class": app_entry,
+        "WEB-INF/classes/com/acme/web/UnusedHelper.class": app_other,
+        "WEB-INF/classes/application.properties": "spring.profiles.active=prod\ncustom.token=xyz123\n",
+        "WEB-INF/classes/config/extra.json": '{"customKey": "secretValue"}',
+        "WEB-INF/web.xml": "<web-app><servlet-class>com.acme.web.EntryController</servlet-class></web-app>",
+        "WEB-INF/lib/vulnlib-1.0.0.jar": lib_jar,
+    })
+    war_path = tmp_path / "demo-app.war"
+    war_path.write_bytes(war_bytes)
+
+    osv_response = {
+        "results": [{
+            "vulns": [{"id": "GHSA-test-0001"}],
+        }]
+    }
+    osv_record = {
+        "id": "GHSA-test-0001",
+        "aliases": ["CVE-2099-0001"],
+        "summary": "Remote flaw in org.vulnlib.Parser",
+        "details": "A flaw in org.vulnlib.Parser allows abuse.",
+        "affected": [{
+            "package": {"ecosystem": "Maven", "name": "org.vulnlib:vulnlib"},
+            "ranges": [{"type": "ECOSYSTEM", "events": [{"introduced": "0"}, {"fixed": "1.0.1"}]}],
+        }],
+        "references": [],
+        "database_specific": {"severity": "HIGH"},
+    }
+    transport = ScriptedTransport({
+        "/org/vulnlib/vulnlib/1.0.0/vulnlib-1.0.0.jar.sha1": f"{lib_sha1}  vulnlib-1.0.0.jar".encode(),
+        "solrsearch": {"response": {"docs": []}},
+        "api.osv.dev/v1/querybatch": osv_response,
+        "api.osv.dev/v1/vulns/GHSA-test-0001": osv_record,
+        "known_exploited_vulnerabilities.json": {"vulnerabilities": []},
+    })
+    net = Net(cache_dir=tmp_path / "cache", transport=transport)
+    return war_path, net, lib_sha1
+
+
+def test_keep_code_preserves_binwitness_json_and_writes_expected_store(tmp_path):
+    war_path, net, lib_sha1 = _sample_war_and_net(tmp_path)
+
+    opts_plain = Options(scan_js=False, licenses=False, upgrades=False, keep_code=False)
+    res_plain = scan([war_path], net, opts_plain, log=lambda _: None)
+
+    out_dir = tmp_path / "scan_out"
+    opts_keep = Options(scan_js=False, licenses=False, upgrades=False, keep_code=True)
+    res_keep = scan([war_path], net, opts_keep, log=lambda _: None, code_dir=out_dir / "code")
+
+    # binwitness.json must be identical except timestamps and options.keep_code.
+    assert "keep_code" not in res_plain["options"]
+    assert res_keep["options"]["keep_code"] is True
+    plain_cmp = {k: v for k, v in res_plain.items() if k not in ("started", "finished")}
+    keep_cmp = {k: v for k, v in res_keep.items() if k not in ("started", "finished")}
+    keep_cmp["options"] = {k: v for k, v in keep_cmp["options"].items() if k != "keep_code"}
+    assert plain_cmp == keep_cmp
+
+    # No leftover temporary directories beside code/.
+    assert [p.name for p in out_dir.iterdir()] == ["code"]
+
+    store = codestore.CodeStore.open(out_dir)
+    # Application classes kept (both chain step and unused app class).
+    assert "com/acme/web/EntryController" in store.classes_by_name
+    assert "com/acme/web/UnusedHelper" in store.classes_by_name
+    # Library target and its nested class kept; unrelated library class omitted.
+    assert "org/vulnlib/Parser" in store.classes_by_name
+    assert "org/vulnlib/Parser$Helper" in store.classes_by_name
+    assert "org/vulnlib/Unrelated" not in store.classes_by_name
+
+    # Library packages include org/vulnlib.
+    assert "org/vulnlib" in store.library_packages
+    assert "com/acme/web" not in store.library_packages
+
+    # Required access levels.
+    entry_uid = store.classes_by_name["com/acme/web/EntryController"][0]
+    unused_uid = store.classes_by_name["com/acme/web/UnusedHelper"][0]
+    assert store.required_access(lib_sha1, "org/vulnlib/Parser") == "library"
+    assert store.required_access(lib_sha1, "org/vulnlib/Parser$Helper") == "library"
+    assert store.required_access(entry_uid, "com/acme/web/EntryController") == "masked"
+    assert store.required_access(unused_uid, "com/acme/web/UnusedHelper") == "full"
+
+    # Disassembly from the store works.
+    parsed = store.disassemble(entry_uid, "com/acme/web/EntryController")
+    assert isinstance(parsed, disassembly.DisassembledClass)
+    assert parsed.name == "com/acme/web/EntryController"
+
+    # Application text resources kept (including .json); library resources excluded.
+    res_paths = {meta["path"] for meta in store.resources.values()}
+    assert "application.properties" in res_paths
+    assert "config/extra.json" in res_paths
+    assert "WEB-INF/web.xml" in res_paths
+    assert "META-INF/lib-note.properties" not in res_paths
+
+    # Deterministic names.json on a second run.
+    out_dir_2 = tmp_path / "scan_out_2"
+    scan([war_path], net, opts_keep, log=lambda _: None, code_dir=out_dir_2 / "code")
+    assert (out_dir / "code" / "names.json").read_text("utf-8") == (
+        out_dir_2 / "code" / "names.json"
+    ).read_text("utf-8")
+
+
+def test_store_open_refuses_missing_and_unknown_format(tmp_path):
+    with pytest.raises(codestore.StoreMissing):
+        codestore.CodeStore.open(tmp_path)
+
+    code_dir = tmp_path / "code"
+    code_dir.mkdir()
+    (code_dir / "index.json").write_text(json.dumps({"format": 999}), "utf-8")
+    (code_dir / "names.json").write_text("{}", "utf-8")
+    with pytest.raises(codestore.StoreError, match="unsupported code store format"):
+        codestore.CodeStore.open(tmp_path)
+
+
+def test_store_enforces_size_caps(tmp_path, monkeypatch):
+    war_path, net, _ = _sample_war_and_net(tmp_path)
+    out_dir = tmp_path / "scan_out"
+    scan([war_path], net, Options(scan_js=False, licenses=False, upgrades=False, keep_code=True),
+         log=lambda _: None, code_dir=out_dir / "code")
+    store = codestore.CodeStore.open(out_dir)
+
+    uid = store.classes_by_name["com/acme/web/EntryController"][0]
+    monkeypatch.setattr(codestore, "CLASS_MAX", 10)
+    with pytest.raises(codestore.StoreError, match="exceeds"):
+        store.read_class_bytes(uid, "com/acme/web/EntryController")
+
+    res_key = next(iter(store.resources))
+    monkeypatch.setattr(codestore, "RESOURCE_MAX", 5)
+    with pytest.raises(codestore.StoreError, match="exceeds"):
+        store.read_resource_bytes(res_key)
+
+
+def test_cli_keep_code_with_no_reachability_is_error(tmp_path):
+    dummy = tmp_path / "empty.jar"
+    dummy.write_bytes(make_jar())
+    with pytest.raises(SystemExit) as exc:
+        cli.main(["scan", str(dummy), "-o", str(tmp_path / "out"), "--keep-code", "--no-reachability"])
+    assert exc.value.code == 2
+
+
+def test_classes_zip_holds_exact_entry_bytes(tmp_path):
+    war_path, net, lib_sha1 = _sample_war_and_net(tmp_path)
+    out_dir = tmp_path / "scan_out"
+    scan([war_path], net, Options(scan_js=False, licenses=False, upgrades=False, keep_code=True),
+         log=lambda _: None, code_dir=out_dir / "code")
+    with zipfile.ZipFile(out_dir / "code" / "classes.zip", "r") as zf:
+        names = set(zf.namelist())
+    assert f"{lib_sha1}/org/vulnlib/Parser.class" in names
+    assert f"{lib_sha1}/org/vulnlib/Parser$Helper.class" in names

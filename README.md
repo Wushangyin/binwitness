@@ -137,6 +137,7 @@ Input names and locations use the shortest distinguishing path suffix, such as `
 | `--no-js` / `--no-licenses` / `--no-vulns` | do not look up vendored JavaScript files / licenses / vulnerabilities |
 | `--no-upgrades` | do not work out [upgrade advice](#upgrade-advice) (saves the advisory and version-list lookups of each vulnerable package) |
 | `--no-reachability` | do not search the findings' [reachability](#reachability): every Java pair is annotated `not_analysed` (`turned_off`), class files are not parsed and no fix commit is fetched |
+| `--keep-code` | keep a local code store (`<out>/code/`) alongside the scan result for MCP code inspection (classes, application configuration resources, index and deterministic masking map; cannot be combined with `--no-reachability`) |
 | `--fail-on high` | exit with status 3 if anything at or above that severity is found, and with 4 if nothing is but the scan could not check everything (failed or offline lookups) or found nothing to check (for CI) |
 | `--unpacker PROGRAM` | the rar/7z extractor to use (`unrar`, `7z` or `bsdtar`); by default the first one on `PATH` |
 | `--lookup auto\|local\|online` | where lookups are answered; see [Local datasets](#local-datasets). Default `auto` |
@@ -925,6 +926,7 @@ binwitness mcp --root ~/deliveries --lookup local
 | `--root DIR` | a directory whose files the assistant may scan or cross-check (repeatable). Paths are resolved, symbolic links included, and must lie inside one. Without a root, only results opened by path can be read |
 | `--lookup auto\|local\|online` | the most a scan may use; a tool call can ask for less, never more. With `local`, nothing leaves the machine and `crosscheck` is not offered. Default `auto` |
 | `--allow-class-search` | let scans use `--class-search`, which sends class names (off by default) |
+| `--code-access none\|library\|masked\|full` | how much bytecode, configuration and local-fact detail the MCP server may return to the client; a tool call may ask for less, never more. Default `none` (no bytecode or configuration leaves the server). Non-`none` servers pass `--keep-code` automatically on `start_scan` |
 | `--results DIR` | where scans are written (default `~/.local/share/binwitness/scans`, on Windows `%LOCALAPPDATA%\binwitness\scans`) |
 | `--cache-dir`, `--db-dir`, `--maven-mirror`, `--maven-repo`, `--workers`, `--max-age` | as for `scan` |
 
@@ -957,11 +959,36 @@ Claude Desktop, Cursor and other clients configured with an `mcpServers` JSON fi
 | `list_components` | one line per component, filtered by text, severity, ecosystem, license family or verdict; 20 per page, at most 100 | nothing |
 | `list_unidentified` | unidentified jars with the reason, manifest `hint` (also in `declared`), `embedded_coordinates` and any `same_content_as` matches | nothing |
 | `get_component` | one component by purl or by its full name: evidence, files, findings with fixed versions and advice, upgrade advice; locations on request. A part of a name gets the names that contain it, never one of them as the answer | nothing |
-| `get_vulnerability` | one finding with its OSV record: details, ranges, references | the advisory id to OSV, when the local datasets lack the record and lookups are allowed |
+| `get_vulnerability` | one finding with its OSV record: details, ranges, references, plus any recorded `reviews` | the advisory id to OSV, when the local datasets lack the record and lookups are allowed |
 | `upgrade_plan` | steps, worst first: remove, upgrade, replace, or change the host of bundled components; each says what it clears, what remains and its caveats. A release family is one step; its `per_member` lists the members with a target of their own or findings left | nothing |
 | `list_candidates` | the scan's [NVD candidates](#nvd-candidates), those with an unflagged component first, then worst first, filtered by text (component, CPE or the product a CNA's record names), severity, or without the disputed ones | nothing |
 | `get_candidate` | one candidate: the NVD record as of the last sync, or the CNA's where NVD has given no CPE (status, description, CVSS, CWE, references, the CNA and its dates), the components it reaches with the version range and whose it is, each one's flags, how each CPE was learned, and what to check before taking it as a finding | nothing |
 | `crosscheck` | classifies another scanner's export against a scan and saves the full report | what `crosscheck` sends; not offered with `--lookup local` |
+| `get_chain` | the reachability chain for one finding and component, with class metadata and edge reasons (scrubbed at `masked`) | nothing |
+| `get_class` | disassembled class outline (fields, annotations and method signatures, no method bodies); obeys `--code-access` | nothing |
+| `get_method` | disassembled bytecode of one method (bounded, paginated by instruction offset); obeys `--code-access` | nothing |
+| `list_resources` | application configuration files captured in the code store (`masked` and `full` only; non-well-known paths are masked at `masked`) | nothing |
+| `read_resource` | read one configuration file from the code store (structure and allowlisted values at `masked`, raw at `full`) | nothing |
+| `get_facts` | run fixed local predicates over the code store and return boolean verdicts with stable ids (`F1`, `F2`, …) — never raw keys or accepted prefixes | nothing |
+| `record_review` | append a model-authored review (`call`, `input`, `config` or `other`; `yes`, `no` or `unsure`) with verified evidence to `<scan dir>/reviews.json` | nothing |
+| `list_reviews` | list recorded reviews for a scan, filtered by finding, component, aspect or verdict | nothing |
+
+### Code access, local facts, reviews and disclosure log
+
+By default (`--code-access none`) the MCP server never returns bytecode, configuration files or local facts. Raising `--code-access` lets an assistant follow a reachability chain into the disassembled bytecode and check whether a finding's flawed method is actually called or configured:
+
+| Level | What the client can read |
+|---|---|
+| `none` | default — metadata, findings, candidates and reachability summaries only; no code, resources or local facts |
+| `library` | disassembled classes of identified third-party libraries on Maven Central (public code only) plus library-level facts (`get_facts` omits application method names) |
+| `masked` | `library` plus application classes **on a reachability chain**, application configuration files and `get_facts`, with application names, first-party coordinates, unidentified jar names, strings, large numbers and byte-array initialisers replaced by deterministic tokens (`C<n>`, `m<n>`, `f<n>`, `P<n>`, `J<n>.ext`, `R<n>.ext`, `K<n>`, `<string:KIND>`, `<number>`, `<bytes:N>`). Every existing tool's output is scrubbed with the same map |
+| `full` | raw disassembly of every class and every configuration resource in the code store, plus raw fact locations |
+
+Code inspection reads `<scan dir>/code/` created by `binwitness scan --keep-code` (enabled automatically by `start_scan` when the server runs with `--code-access` other than `none`). Code access treats a jar as public library code only when its bytes match a published artifact (`identical`, `repackaged`, or `same-artifact`); a scan that could not check (`--offline`, `--lookup=local` without synced datasets, or failed lookups) masks such jars at `masked` and refuses them at `library` rather than exposing them. At `--code-access masked`, opening an older scan without a code store withholds chain and entry-class names rather than risking an unmasked leak.
+
+- **Local facts (`get_facts`)** run fixed predicates locally over the code store without sending secrets to the client: `shiro_cipher_key` checks whether a configured Shiro remember-me key matches any of 22 well-known public keys (reporting only `found` and `matches_public_key`, never the key bytes), `log4j_lookups` checks `log4j2.formatMsgNoLookups` / `%m{nolookups}` in configuration (noting that JVM flags and environment variables are outside the archive), `jackson_default_typing` finds `ObjectMapper.enableDefaultTyping` / `activateDefaultTyping`, and `fastjson_autotype` finds `ParserConfig.setAutoTypeSupport` and counts `addAccept` calls without exposing accepted prefixes.
+- **Reviews (`record_review` / `list_reviews`)** are appended atomically to `<scan dir>/reviews.json` (`format: 1`). Every `yes` or `no` verdict must cite at least one evidence item (`{class, method[, descriptor, at]}`, `{fact}` or `{resource, line}`) that exists in the scan and is permitted at the call's effective access level. Reviews are stored locally with resolved real names (and scrubbed again when served by a `masked` server). They never modify binwitness's reachability labels or finding counts; `list_reviews` and `get_vulnerability` show them alongside the finding.
+- **Disclosure log (`<scan dir>/disclosures.jsonl`)** records one local JSONL line every time `get_chain`, `get_class`, `get_method`, `list_resources`, `read_resource` or `get_facts` returns code, resources or facts: UTC `time`, `tool`, effective `access` and `server_access`, the disclosed `items` in their real names (class, method, resource path or fact ids), and `characters` returned. It is never sent anywhere.
 
 Every answer about a result starts with `coverage`: whether every lookup succeeded, what was not
 identified or not checked, which lookups were off, the data sources and their dates, the binwitness
@@ -999,7 +1026,7 @@ binwitness sends the following to public services:
 It never uploads file contents. First-party jars are not looked up. With `--maven-mirror`, requests for
 Maven Central files go to the mirror instead, so its operator sees which coordinates you checked. The
 operators of `--maven-repo` repositories see the coordinates asked of them in the same way. With
-`--lookup local` nothing is sent at all. The MCP server sends only what the scans and tools it runs send. `binwitness db sync` only downloads public datasets and sends nothing about your files. To
+`--lookup local` nothing is sent at all. The MCP server sends only what the scans and tools it runs send to public services: the code, resource, fact and review tools make no network requests and read only the local `<scan dir>/code/` store. What the MCP server returns **to the connected MCP client** (and therefore to whatever model provider that client calls) depends on `--code-access` (default `none`, which returns no bytecode or configuration); every disclosure of code, resources or facts is logged locally in `<scan dir>/disclosures.jsonl`. `binwitness db sync` only downloads public datasets and sends nothing about your files. To
 scan a machine with no internet access, copy the dataset directory and, optionally, the response cache
 (`--cache-dir`, default `~/.cache/binwitness`) from a connected one.
 
@@ -1109,6 +1136,23 @@ These limits are deliberate, so read them before relying on a result:
 - **Online services can be down or rate-limited.** Failed lookups are retried with backoff for about a
   minute and then recorded as warnings, so a scan does not fail outright. The result is then marked
   `INCOMPLETE`, and `--fail-on` exits with status 4 rather than 0.
+- **Masking is renaming, not anonymisation.** `--code-access masked` replaces application identifiers,
+  strings, large numbers, byte-array initialisers and non-framework configuration keys, but class
+  relationships, control flow and calls into public library APIs still convey structural information about
+  what the application does.
+- **Rule-based masking can miss a secret split across constants or built at run time.** A credential or
+  internal value constructed from small integers, character codes, allowlisted short tokens or runtime
+  concatenation may pass through the bytecode or configuration rules intact.
+- **`masked` loses accuracy compared to raw code.** With business names, strings and configuration values
+  removed, an assistant reading masked code has less context for judging whether user input reaches a sink
+  or whether a safeguard applies, and may misread a path or need to record `unsure`.
+- **The public Shiro key list is short, and "not listed" does not mean safe.** `get_facts` checks
+  `shiro_cipher_key` against 22 widely circulated public keys only. A custom key that is weak, hardcoded
+  in a shared repository or otherwise leaked is reported as `matches_public_key: false`, which is not
+  evidence that the key is protected.
+- **Reviews are the model's opinion, not binwitness's.** Even when backed by verified bytecode, resource
+  or fact references, a review recorded via `record_review` reflects the assistant's judgment and can be
+  wrong. Reviews never alter binwitness's finding counts or reachability labels.
 
 ## Versioning
 
