@@ -1957,3 +1957,202 @@ def test_reading_the_manifest_does_not_launch_the_classes_it_names():
     graph.search()
     assert set(graph.entries) == {"app/Reader", "app/Main", "app/Start"}
     assert set(graph.best) == set(graph.entries)
+
+
+def test_nested_sources_in_an_offline_diff_keep_the_old_cache_key(tmp_path):
+    old = {"main": [["modified", "java", "core.src.main.java.org.lib.FlawedParser"],
+                    ["modified", "java", "core.src.test.java.org.lib.UnusedCodec"]], "reader": 4}
+    Net(tmp_path, transport=ScriptedTransport({COMMIT: DIFF})).get_digest(
+        COMMIT + ".diff", lambda body: old, "fix classes, reader 4, checked")
+    reader = FixReader(Net(tmp_path, offline=True, transport=None))
+    found, _ = annotated(library_graph(), {"references": [COMMIT]}, reader=reader)
+    assert found["targets"] == ["org.lib.FlawedParser"]
+    assert next(iter(reader.diffs.values()))["java_elsewhere"] == 1
+
+
+LOAD = ("java/lang/Class", "forName")
+APPEND = ("java/lang/StringBuilder", "append")
+PREFIX = "org.apache.activemq.openwire.v"
+SUFFIX = ".MarshallerFactory"
+
+
+def test_reflective_name_parts_find_only_one_runtime_segment_among_thousands():
+    factories = [f"org/apache/activemq/openwire/v{version}/MarshallerFactory" for version in (1, 9, 10, 11, 12)]
+    others = ["org/apache/activemq/openwire/v/MarshallerFactory", "org/apache/activemq/openwire/v1/x/MarshallerFactory",
+              "org/apache/activemq/openwire/v-/MarshallerFactory", "org/apache/activemq/openwire/v1/Other"]
+    library = unit("lib", [make_class(name) for name in factories + others + [f"com/example/T{i}" for i in range(1200)]])
+    constants = (PREFIX, SUFFIX, *(f"org.example.unknown{i}." for i in range(500)))
+    graph = program(unit("app", [make_class("app/Wire", calls=(LOAD,), virtual=(APPEND,), strings=constants)]), library)
+    graph.search()
+    assert set(graph.best) == {"app/Wire", *factories}
+    for target in factories:
+        cost, _, grade, how, _ = graph.best[target]
+        assert (cost, grade) == ((0, 1, 1), 1)
+        assert f'"{PREFIX}"' in how and f'"{SUFFIX}"' in how and "run time" in how and "by name" in how
+
+
+def test_reflective_name_requires_a_loader_call_and_a_prefix_that_is_not_a_class():
+    target = "org/example/plugins/Parser$Handler"
+    strings = ("org.example.plugins.", "$Handler")
+
+    def reached(constants=strings, name="app/Main", extra=(), **calls):
+        calls["virtual"] = (APPEND, *calls.get("virtual", ()))
+        graph = program(unit("app", [make_class(name, strings=constants, **calls)]),
+                        unit("lib", [make_class(other) for other in (target, *extra)]))
+        return {other for other, _, _, _ in graph.edges(name)}
+
+    loader = (("java/lang/ClassLoader", "loadClass"),)
+    assert reached(virtual=loader) == {target}
+    assert reached() == reached(unused=(LOAD,)) == reached(handles=(LOAD,)) == set()
+    assert reached(calls=(("java/util/ServiceLoader", "load"), ("java/lang/reflect/Method", "invoke"))) == set()
+    assert reached(virtual=loader, name=target) == set()
+    assert reached(("org.example.", "$Handler"), virtual=loader, extra=("org/example/Parser$Handler",)) == set()
+    assert reached(("org.example.plugins.P", "$Handler"), virtual=loader) == {target}
+    assert reached(("org.example.plugins.P", "$Handler"), extra=("org/example/plugins/P",),
+                   virtual=loader) == {"org/example/plugins/P"}
+    assert reached(("org.example.plugins.P",), virtual=loader) == set()
+    assert reached(("org.example.plugins.", ".Other"), virtual=loader, extra=("org/example/plugins/X",)) == set()
+
+
+def test_reflective_package_prefix_limits_and_reserved_packages():
+    def edges(prefix, count):
+        simple = [prefix.replace(".", "/") + f"Plugin{i}" for i in range(count)]
+        app = unit("app", [make_class("app/Main", calls=(LOAD,), virtual=(APPEND,), strings=(prefix,))])
+        library = unit("lib", [make_class(name) for name in simple + [simple[0] + "$Inner", simple[0] + "/Nested"]])
+        return list(program(app, library).edges("app/Main"))
+
+    matched = edges("org.example.plugins.", 32)
+    assert len(matched) == 32 and all(grade == 1 and '"org.example.plugins."' in how and "run time" in how
+                                      for _, grade, how, _ in matched)
+    assert not edges("org.example.plugins.", 33)
+    for prefix in ("java.lang.reflect.", "javax.foo.bar.", "jdk.foo.bar.", "sun.foo.bar.", "com.sun.foo.",
+                   "org.example.", "org.example.plugins"):
+        assert not edges(prefix, 1)
+
+
+def test_reflective_name_parts_stay_with_the_copy_that_loads_classes():
+    app = unit("app", [make_class("app/Main")])
+    app.take("META-INF/versions/11/app/Main.class", make_class("app/Main", strings=(PREFIX, SUFFIX), calls=(LOAD,),
+                                                               virtual=(APPEND,)))
+    target = "org/apache/activemq/openwire/v1/MarshallerFactory"
+    library = unit("lib", [make_class(target)])
+    assert target in {name for name, *_ in program(app, library).edges("app/Main")}
+    merged = app.classes["app/Main"]
+    assert PREFIX in merged.prefixes and SUFFIX in merged.suffixes
+    split = unit("app", [make_class("app/Main", calls=(LOAD,), virtual=(APPEND,), strings=(PREFIX,))])
+    split.take("META-INF/versions/11/app/Main.class", make_class("app/Main", strings=(SUFFIX,), virtual=(APPEND,),
+                                                                 calls=(LOAD,)))
+    assert not list(program(split, library).edges("app/Main"))
+
+
+def test_reflective_name_prefix_preserves_identifier_characters():
+    prefix = "org.example.扩展."
+    target = "org/example/扩展/Plugin"
+    app = unit("app", [make_class("app/Main", strings=(prefix,), calls=(LOAD,), virtual=(APPEND,))])
+    graph = program(app, unit("lib", [make_class(target)]))
+    assert [name for name, *_ in graph.edges("app/Main")] == [target]
+    assert prefix in next(graph.edges("app/Main"))[2]
+    plain = unit("app", [make_class("app/Main", strings=(prefix,), virtual=(APPEND,))])
+    assert not list(program(plain, graph.units["lib0"]).edges("app/Main"))
+
+
+def _index(number):
+    return number.to_bytes(2, "big")
+
+
+def _load_string(pool, text):
+    return b"\x12" + bytes([pool.string(text)])
+
+
+def _for_name(pool):
+    return b"\xb8" + _index(pool.member(10, *LOAD, "(Ljava/lang/String;)Ljava/lang/Class;")) + b"\x57\xb1"
+
+
+def _builder(prefix, suffix="", owner="java/lang/StringBuilder"):
+    def build(pool, bootstraps):
+        append = b"\xb6" + _index(pool.member(10, owner, "append", f"(Ljava/lang/String;)L{owner};"))
+        code = b"\xbb" + _index(pool.cls(owner)) + b"\x59\xb7" + _index(pool.member(10, owner, "<init>", "()V"))
+        code += _load_string(pool, prefix) + append + b"\x2b" + append
+        if suffix:
+            code += b"\x13" + _index(pool.string(suffix)) + append
+        return code + b"\xb6" + _index(pool.member(10, owner, "toString", "()Ljava/lang/String;")) + _for_name(pool)
+    return build
+
+
+def _loaded_targets(methods, targets):
+    app = unit("app", [make_class("app/Loader", extra_methods=methods)])
+    graph = program(app, unit("library", [make_class(target) for target in targets]))
+    return {name: how for name, grade, how, _ in graph.edges("app/Loader") if grade == 1}
+
+
+def test_folded_tomcat_class_name_keeps_the_literal_without_loading_the_package():
+    prefix = "org.apache.catalina.realm."
+    outer = "org/apache/catalina/realm/LockOutRealm"
+    nested = outer + "$LockRecord"
+    targets = [outer, nested, "org/apache/catalina/realm/FileRealm"]
+
+    def folded(pool, bootstraps):
+        load = pool.member(10, "java/lang/ClassLoader", "loadClass", "(Ljava/lang/String;)Ljava/lang/Class;")
+        return (_load_string(pool, prefix) + b"\x4c\x2a" + _load_string(pool, nested.replace("/", "."))
+                + b"\xb6" + _index(load) + b"\x57\xb1")
+
+    assert outer in _loaded_targets([_builder(prefix)], targets)
+    assert _loaded_targets([folded], targets) == {
+        nested: 'is named by its string constant "org.apache.catalina.realm.LockOutRealm$LockRecord"'}
+
+
+@pytest.mark.parametrize("owner", ["java/lang/StringBuilder", "java/lang/StringBuffer"])
+def test_builder_can_assemble_a_simple_class_name_and_a_versioned_factory(owner):
+    target = "a/b/c/factory/Plugin"
+    assert target in _loaded_targets([_builder("a.b.c.factory.", owner=owner)], [target])
+    factories = [f"org/apache/activemq/openwire/v{version}/MarshallerFactory" for version in (1, 2, 12)]
+    found = _loaded_targets([_builder(PREFIX, SUFFIX, owner)], factories)
+    assert set(found) == set(factories)
+    assert all(PREFIX in how and SUFFIX in how for how in found.values())
+
+
+def test_concat_and_ldc_must_share_a_method_even_for_repeated_operands():
+    prefix = "a.b.c.factory."
+    target = "a/b/c/factory/Plugin"
+
+    def only_load(pool, bootstraps):
+        return _load_string(pool, prefix) + _for_name(pool)
+
+    def concat(pool, bootstraps):
+        call = pool.member(10, "java/lang/String", "concat", "(Ljava/lang/String;)Ljava/lang/String;")
+        return b"\xb6" + _index(call) + b"\x57\xb1"
+
+    def both(pool, bootstraps):
+        return _load_string(pool, prefix) + b"\x2b" + concat(pool, bootstraps)
+
+    assert target in _loaded_targets([only_load, concat, both], [target])
+    assert not _loaded_targets([only_load, concat], [target])
+
+
+def test_dynamic_concatenation_requires_the_right_bootstrap_and_an_ldc_in_its_method():
+    prefix = "a.b.c.factory."
+    target = "a/b/c/factory/Plugin"
+
+    def dynamic(owner, literal):
+        def build(pool, bootstraps):
+            factory = pool.handle(6, owner, "makeConcatWithConstants", "()Ljava/lang/invoke/CallSite;")
+            bootstraps.append((factory, (pool.string(prefix),)))
+            call = pool.dynamic_call(len(bootstraps) - 1, "makeConcatWithConstants", "()Ljava/lang/String;")
+            code = _load_string(pool, prefix) if literal else b""
+            return code + b"\xba" + _index(call) + b"\x00\x00" + _for_name(pool)
+        return build
+
+    owner = "java/lang/invoke/StringConcatFactory"
+    assert target in _loaded_targets([dynamic(owner, True)], [target])
+    assert not _loaded_targets([dynamic(owner, False)], [target])
+    assert not _loaded_targets([dynamic("example/OtherFactory", True), dynamic(owner, False)], [target])
+
+
+def test_suffix_outside_the_concatenating_method_is_ignored():
+    factory = "org/apache/activemq/openwire/v1/MarshallerFactory"
+
+    def only_suffix(pool, bootstraps):
+        return b"\x13" + _index(pool.string(SUFFIX)) + b"\x57\xb1"
+
+    assert factory in _loaded_targets([only_suffix, _builder(PREFIX, SUFFIX)], [factory])
+    assert not _loaded_targets([only_suffix, _builder(PREFIX)], [factory])

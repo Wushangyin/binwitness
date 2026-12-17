@@ -4,7 +4,7 @@ from its application code to the classes the fix of the vulnerability changed.
 Of the four things that make a vulnerable component exploitable (the component is there; its flawed code is
 called; an attacker's input reaches that code; privileges, configuration and environment allow the flaw), this
 answers the second only, and at the granularity of classes. A finding is annotated, never removed or downgraded:
-"no path found" holds only for what was analysed, and the analysis does not follow reflection by names made at
+"no path found" holds only for what was analysed, and the analysis does not follow reflection by names obtained wholly at
 run time, dynamic proxies, dependency injection, deserialization or the JDK's callbacks. Each application (a war,
 a Spring Boot jar, what is in neither) is searched on its own: one cannot call another's classes.
 """
@@ -13,6 +13,7 @@ from __future__ import annotations
 import heapq
 import re
 import threading
+from bisect import bisect_left
 from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, field, replace
 
@@ -27,7 +28,8 @@ EVIDENCE_TEXT = {
                 "or extends or implements it; or makes a lambda or a method reference of a method of it, which runs "
                 "when the function object made is called",
     "name_rule": "inferred from a name or a framework's rule: a string constant or a class literal of the class, a "
-                 "META-INF/services file or a resource the class reads by name gives the next class's name; the "
+                 "META-INF/services file or a resource the class reads by name gives the next class's name; "
+                 "a class loading by name has a matching constant prefix and optional suffix; the "
                  "class loads a method handle of the next one but no call of it is seen; or the step is made by only "
                  "some of the copies of the class the delivery holds, and which is loaded is not known. Or the path "
                  "starts at a class only a file or a rule makes an entry point (declared in web.xml or a library's "
@@ -43,8 +45,7 @@ EVIDENCE_TEXT = {
                       "on what condition a finding with no path found would have one",
 }
 # Edges not drawn for want of evidence are counted instead (see Program.dynamic).
-INSUFFICIENT = ("classes that load or call classes by reflection with a name this analysis cannot resolve: "
-                "what they reach is not known")
+INSUFFICIENT = "classes using reflection may reach more classes than the name rules can infer"
 FINDINGS = {
     "potential_path": "a chain of classes leads from application code to a class the fix changed (or the "
                       "advisory names), each step confirmed by bytecode or inferred from a name",
@@ -62,7 +63,7 @@ STATEMENT = (
     "Boot jar is searched on its own. \"No path found\" holds only within the analysis and does not mean the flaw "
     "cannot be exploited. No finding is removed, downgraded or left out of a count for it.")
 NOT_COVERED = (
-    "reflection with a class name made at run time (only string constants that name a class are followed)",
+    "reflection with a name obtained wholly at run time or outside the supported constant prefix and suffix rules",
     "dynamic proxies and bytecode generated at run time",
     "dependency injection by type, and annotations other than the entry points listed (an application's own "
     "classes are all entry points)",
@@ -73,6 +74,11 @@ NOT_COVERED = (
     "scripts, templates and expression languages that call Java code",
     "native code",
 )
+# A package alone can plausibly select a small family of plugins. Beyond 32 choices it points too widely.
+PACKAGE_MATCH_MAX = 32
+_SIMPLE_NAME = re.compile(r"[^\W\d]\w*")
+_RUNTIME_PART = re.compile(r"[\w$]+")
+_PLATFORM_PACKAGES = ("java.", "javax.", "jdk.", "sun.", "com.sun.")
 RESOURCE_MAX = 1 << 20
 # A class file is read whatever its size up to this: the largest a compiler makes are a few megabytes.
 CLASS_MAX = 16 << 20
@@ -304,6 +310,8 @@ def _merged(a: classfile.ClassInfo, b: classfile.ClassInfo) -> classfile.ClassIn
                    virtual=tuple(sorted(set(a.virtual) | set(b.virtual))),
                    declared=tuple(sorted(set(a.declared) | set(b.declared))),
                    functions=_merged_members(a.functions, b.functions), handles=_merged_members(a.handles, b.handles),
+                   prefixes=tuple(sorted(set(a.prefixes) | set(b.prefixes))),
+                   suffixes=tuple(sorted(set(a.suffixes) | set(b.suffixes))),
                    constants_only=a.constants_only and b.constants_only)
 
 
@@ -354,6 +362,7 @@ class Program:
     # the units visible to the application but not in it (an EAR's lib/): a parent class loader's, which may load
     # its classes before the application's own
     shared: set[str] = field(default_factory=set)
+    _sorted_names: list[str] | None = None
     _instantiable: set[str] | None = None
     _below: dict[str, list[str]] = field(default_factory=dict)
 
@@ -491,6 +500,42 @@ class Program:
                         if target and target != name:
                             yield target, 1, (f"is named in {self.units[holder].label}!/{resource}, which it "
                                               f'reads by the name "{text}"')
+
+        if info.prefixes:
+            yield from self._assembled_names(name, info)
+
+    def _assembled_names(self, name: str, info: classfile.ClassInfo) -> Iterator[tuple[str, int, str]]:
+        for prefix in info.prefixes:
+            if self.class_named(prefix):
+                continue
+            if not info.suffixes and (not prefix.endswith(".") or prefix.startswith(_PLATFORM_PACKAGES)):
+                continue
+            if self._sorted_names is None:
+                self._sorted_names = sorted(self.copies)
+            start = prefix.replace(".", "/")
+            matches = []
+            for index in range(bisect_left(self._sorted_names, start), len(self._sorted_names)):
+                target = self._sorted_names[index]
+                if not target.startswith(start):
+                    break
+                if target == name:
+                    continue
+                rest = dotted(target[len(start):])
+                if info.suffixes:
+                    for suffix in info.suffixes:
+                        if rest.endswith(suffix) and _RUNTIME_PART.fullmatch(rest[:-len(suffix)]):
+                            yield target, 1, (f'its name is inferred from its string constants "{prefix}" and '
+                                              f'"{suffix}" with a part made at run time between them, and it '
+                                              'loads classes by name')
+                            break
+                elif _SIMPLE_NAME.fullmatch(rest):
+                    matches.append(target)
+                    if len(matches) > PACKAGE_MATCH_MAX:
+                        break
+            if len(matches) <= PACKAGE_MATCH_MAX:
+                for target in matches:
+                    yield target, 1, (f'its name is inferred from its string constant "{prefix}" and a simple '
+                                      'class name made at run time, and it loads classes by name')
 
     def _dispatched(self, name: str, held) -> Iterator[tuple[str, int, str, str]]:
         """The classes whose method a call through dispatch may run, though no code searched creates them: the
@@ -722,7 +767,7 @@ class Program:
         return unit.paths[name] if key.startswith(LOOSE) else unit.label
 
     def dynamic(self) -> list[str]:
-        """The reached classes that load or call classes by reflection: the edges they make are not drawn."""
+        """Reached classes using reflection may load more classes than the name rules can infer."""
         return sorted(name for name in self.best if any(info.dynamic for _, info in self.copies[name]))
 
     def serializable(self, name: str) -> bool:
@@ -963,7 +1008,7 @@ class FixReader:
             return None
         found = self.db.fix_commit(key)
         # One an older reader read (db sync fixes reads it again) is fetched, or, offline, not read.
-        return found if fixes.readable_digest(found) and not fixes.stale(found) else None
+        return fixes.corrected(found) if fixes.readable_digest(found) and not fixes.stale(found) else None
 
     def _read(self, key: str) -> dict | Exception:
         with self._lock:
@@ -981,7 +1026,9 @@ class FixReader:
             return error
         if found is None:
             return {"unread": "not found"}
-        return found if fixes.readable_digest(found) else NetError("the cached digest of the diff is not of its form")
+        if not fixes.readable_digest(found):
+            return NetError("the cached digest of the diff is not of its form")
+        return fixes.corrected(found)
 
 
 DATASET_MARKED = "marked as the patch in the local fixes dataset"
@@ -1306,8 +1353,8 @@ def brief(found: dict | None) -> str:
         return (f"no path found from {found['searched']['entry_classes']} entry classes to {aimed} "
                 f"({' and '.join(found['targets_from'])}){condition}{incomplete}{apart}; not proof it cannot be "
                 f"exploited: "
-                f"reflection, proxies, injection by type and configuration that names a class other than by its "
-                f"full name are not followed; {NOT_JUDGED_BRIEF}")
+                f"unresolved reflection, proxies, injection by type and configuration that names a class other than "
+                f"by its full name are not followed; {NOT_JUDGED_BRIEF}")
     names = [step["class"].rsplit(".", 1)[-1] for step in found["chain"]]
     shown = names if len(names) <= CHAIN_SHOWN else names[:2] + ["…"] + names[-(CHAIN_SHOWN - 3):]
     return (f"potential path ({found['evidence'].replace('_', ' ')}): {' → '.join(shown)}"

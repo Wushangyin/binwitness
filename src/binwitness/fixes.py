@@ -20,7 +20,7 @@ NOT_OWNERS = {"advisories", "orgs", "users", "topics", "marketplace", "sponsors"
 # Maven and Gradle keep main code in src/main/<directory>: java, or a build variant's own (jdk1.4 at Bouncy Castle).
 # Ant builds keep it where the build file says: Tomcat's is java/ at the top of the repository.
 SOURCE_DIRECTORY = re.compile(r"java\d*|jdk\d+(?:\.\d+)*|kotlin|groovy|scala")
-MAIN_SOURCE = re.compile(rf"(?:^|/)src/main/({SOURCE_DIRECTORY.pattern})/(.+)\.java$|^(java)/(.+)\.java$")
+MAIN_SOURCE = re.compile(rf"(?:^|/)src/main/({SOURCE_DIRECTORY.pattern})/(.+)\.java$|^(java)/(?!(?:.*/)?src/)(.+)\.java$")
 # Reader 3 kept each class's directory, so narrowing the list in reader 4 need not invalidate every digest.
 READER = 4
 # Vendors that publish the commit of each fix on a security page of their own, where CVE records cite none.
@@ -169,7 +169,41 @@ def read_diff(lines: Iterable[bytes], limit: int = MAX_DIFF_BYTES) -> dict:
             java_elsewhere += 1
         else:
             other += 1
-    return {"main": sorted(main), "java_elsewhere": java_elsewhere, "other": other, "reader": READER}
+    return _digest(main, java_elsewhere, {"other": other, "reader": READER})
+
+
+def _digest(main: list, elsewhere: int, fields: dict) -> dict:
+    result = {**fields, "main": sorted(main), "java_elsewhere": elsewhere}
+    # A genuine package named src below a known source root must survive the next cache read.
+    if any(directory == "java" and "src" in name.split(".")[:-1] for _, directory, name in main):
+        result["source_roots_checked"] = True
+    return result
+
+
+def corrected(read):
+    """Recover nested source roots from old Ant matches without expiring offline digests."""
+    if not readable_digest(read) or read.get("unread") or read.get("source_roots_checked"):
+        return read
+    elsewhere = read.get("java_elsewhere", 0)
+    if type(elsewhere) is not int:
+        return read
+    main = []
+    changed = False
+    for entry in read["main"]:
+        change, directory, name = entry
+        if directory != "java" or "src" not in name.split(".")[:-1]:
+            main.append(entry)
+            continue
+        changed = True
+        # The old dotted name flattened both path separators and the dots in jdk1.4.
+        path = "java/" + name.replace(".", "/") + ".java"
+        path = re.sub(r"(?<=/src/main/)jdk\d+(?:/\d+)+(?=/)", lambda match: match[0].replace("/", "."), path)
+        source = main_source(path)
+        if source:
+            main.append([change, *source])
+        else:
+            elsewhere += 1
+    return _digest(main, elsewhere, read) if changed else read
 
 
 def _old_path(header: bytes) -> str | None:
@@ -249,7 +283,7 @@ def fix_of(entry: dict | None, commits: dict) -> dict | None:
     used = [k for k in own if k in tagged] if tagged else own
     cited, changed, added, variants = [], set(), set(), set()
     for key in own:
-        read = commits.get(key)
+        read = corrected(commits.get(key))
         # A digest not of its form, from a dataset written by another version or damaged, is one not read.
         read = read if readable_digest(read) else None
         state = "not read" if read is None else read.get("unread") or (

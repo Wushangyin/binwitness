@@ -910,7 +910,7 @@ class LocalDb:
             if self._fixes is None:
                 self._fixes = json.loads(self.path("fixes").read_text("utf-8"))
             self.used.add("fixes")
-        return self._fixes["commits"].get(key)
+        return fixes.corrected(self._fixes["commits"].get(key))
 
     def provenance(self) -> dict:
         return {n: {"data_as_of": self.state[n].get("data_as_of"), "synced": self.state[n].get("synced")}
@@ -1438,7 +1438,7 @@ class LocalDb:
         # A commit does not change once made: what was read stays, also from a sync that was interrupted, and only
         # commits not read before are fetched; and those an older reader may have read short.
         held = stored.get("commits") or {}
-        commits = {key: value for key, value in held.items() if key in cited and not fixes.stale(value)}
+        commits = {key: fixes.corrected(value) for key, value in held.items() if key in cited and not fixes.stale(value)}
         wanted = sorted(cited - commits.keys())
         failures, lock = [0], threading.Lock()
 

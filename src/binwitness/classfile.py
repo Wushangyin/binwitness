@@ -32,6 +32,9 @@ ACC_INTERFACE, ACC_ABSTRACT, ACC_STATIC, ACC_FINAL, ACC_PUBLIC, ACC_PRIVATE = 0x
 _NAME_LIKE = re.compile(r"/?[A-Za-z0-9_$][A-Za-z0-9_$.\-/:*]{2,255}")
 _NAME_DELIMITERS = re.compile(r"[,;\s]+")
 _NAME_LIST_MAX = 1024
+_IDENTIFIER = r"(?:[^\W\d]|\$)[\w$]*"
+_NAME_PREFIX = re.compile(rf"(?:{_IDENTIFIER}\.){{2,}}{_IDENTIFIER}\.?")
+_NAME_SUFFIX = re.compile(rf"[.$]{_IDENTIFIER}")
 
 
 def _is_name_like(text: str) -> bool:
@@ -73,7 +76,11 @@ ENTRY_ANNOTATIONS = {
 }
 _MAIN = ("main", "([Ljava/lang/String;)V")
 # The JDK's ways of loading or calling a class by a name or handle made at run time: what they reach is not known.
-REFLECTION = {("java/lang/Class", "forName"), ("java/lang/Class", "newInstance"), ("java/lang/ClassLoader", "loadClass"),
+_LOAD_BY_NAME = {("java/lang/Class", "forName"), ("java/lang/ClassLoader", "loadClass")}
+_CONCAT_METHODS = {("java/lang/StringBuilder", "append()"), ("java/lang/StringBuffer", "append()"),
+                   ("java/lang/String", "concat()")}
+_CONCAT_FACTORY = "java/lang/invoke/StringConcatFactory"
+REFLECTION = {*_LOAD_BY_NAME, ("java/lang/Class", "newInstance"),
               ("java/lang/reflect/Method", "invoke"), ("java/lang/reflect/Constructor", "newInstance"),
               ("java/lang/reflect/Proxy", "newProxyInstance"), ("java/util/ServiceLoader", "load"),
               ("java/lang/invoke/MethodHandles$Lookup", "findVirtual"),
@@ -117,6 +124,8 @@ class ClassInfo:
     # holds only compile-time constant fields (static final with ConstantValue) and no methods beyond a trivial
     # initializer: javac copies such constants into callers, so no class refers to it at runtime
     constants_only: bool = False
+    prefixes: tuple[str, ...] = ()
+    suffixes: tuple[str, ...] = ()
 
     @property
     def is_interface(self) -> bool:
@@ -234,10 +243,10 @@ def _read(data: bytes) -> ClassInfo:
     virtual: set[tuple[str, str]] = set()
     made: set[str] = set()
     literals: set[str] = set()
-    names: list[str] = []
+    strings: dict[str, None] = {}
     marks: set[str] = set()
     declared: set[str] = set()
-    dynamic = False
+    dynamic = loads_by_name = False
     # The bootstrap methods invokedynamic and dynamic constants use, by index, each queued once: the lowest first.
     bootstraps_queued: list[int] = []
     bootstraps_seen: set[int] = set()
@@ -245,6 +254,8 @@ def _read(data: bytes) -> ClassInfo:
     members: dict[int, tuple[str, str, str] | None] = {}
     interface_slots: dict[int, int] = {}
     handled: set[int] = set()
+    code_ranges: list[tuple[int, int]] = []
+    concat_bootstraps: set[int] = set()
 
     def bootstrap(index: int):
         if index not in bootstraps_seen:
@@ -283,10 +294,15 @@ def _read(data: bytes) -> ClassInfo:
 
     def use(i: int, *wanted: int, dispatched: bool = False) -> str | None:
         """Records the member constant ``i`` that code runs; the class it belongs to when that is recorded."""
+        nonlocal loads_by_name
         found = member(i, *wanted)
-        if found is None or jdk(*found[:2]):
+        if found is None:
             return None
         owner, text, descriptor = found
+        if jdk(owner, text):
+            if text.endswith("()") and (owner, text[:-2]) in _LOAD_BY_NAME:
+                loads_by_name = True
+            return None
         refs.setdefault(owner, set()).add(text)
         if dispatched:
             virtual.add((owner, text[:-2] + descriptor))
@@ -323,18 +339,19 @@ def _read(data: bytes) -> ClassInfo:
             if literal[0] != "[" and literal != name and not literal.startswith("java/"):
                 literals.add(literal)
         elif tag == _STRING:
-            text = utf8(unpack_short(data, start)[0])
-            if _is_name_like(text):
-                names.append(text)
+            strings[utf8(unpack_short(data, start)[0])] = None
         elif tag == _METHOD_HANDLE:
             handle(i, "handle")
         elif tag == _DYNAMIC:
             bootstrap(unpack_short(data, start)[0])
 
-    def instructions(start: int, length: int):
+    def instructions(start: int, length: int, parts: dict[str, None] | None = None):
         code = data[start:start + length]
         if len(code) < length:
             raise Malformed("class file cut short in a method's code")
+        if parts is not None:
+            method_strings = []
+            concatenates = False
         lengths = _LENGTHS
         pc = 0
         while pc < length:
@@ -364,6 +381,18 @@ def _read(data: bytes) -> ClassInfo:
                 raise Malformed("an instruction runs past the end of its code")
             if op in _POOLED:
                 operand = code[pc + 1] if op == _LDC else code[pc + 1] << 8 | code[pc + 2]
+                # Class-wide deduplication loses which methods share a literal or a concatenation call.
+                if parts is not None:
+                    if op < _LDC2_W and tags[operand] == _STRING:
+                        method_strings.append(utf8(unpack_short(data, offsets[operand])[0]))
+                    elif 0xB6 <= op <= 0xB9:
+                        found = members[operand]
+                        if found and found[:2] in _CONCAT_METHODS:
+                            concatenates = True
+                    elif op == 0xBA and unpack_short(data, offsets[operand])[0] in concat_bootstraps:
+                        concatenates = True
+                    pc += step
+                    continue
                 # invokeinterface's count is the slots its arguments take and its last byte is zero; invokedynamic's
                 # last two are zero.
                 if op == 0xB9 and (not code[pc + 3] or code[pc + 4] or code[pc + 3] != slots_taken(operand)) \
@@ -394,6 +423,9 @@ def _read(data: bytes) -> ClassInfo:
                 else:     # anewarray, checkcast, instanceof, multianewarray: a type named, none of its code run
                     class_name(operand)
             pc += step
+        if parts is not None and concatenates:
+            for text in method_strings:
+                parts[text] = None
 
     def annotations(start: int, end: int):
         """The framework marks among the annotations of a RuntimeVisibleAnnotations attribute."""
@@ -422,6 +454,7 @@ def _read(data: bytes) -> ClassInfo:
                 code_length = struct.unpack_from(">I", data, start + 4)[0]
                 if start + 8 + code_length > at:
                     raise Malformed("code longer than its attribute")
+                code_ranges.append((start + 8, code_length))
                 instructions(start + 8, code_length)
             # A field's annotations do not make a framework call the class (@Autowired is injection, not a call).
             elif attribute == "RuntimeVisibleAnnotations" and owner != "field":
@@ -466,6 +499,8 @@ def _read(data: bytes) -> ClassInfo:
         method_handle, arguments = bootstraps[used]
         start = entry(method_handle, _METHOD_HANDLE)
         factory = member(unpack_short(data, start + 1)[0], _METHOD, _INTERFACE_METHOD) if data[start] > 4 else None
+        if factory and factory[0] == _CONCAT_FACTORY:
+            concat_bootstraps.add(used)
         handle(method_handle, "call")
         for position, argument in enumerate(arguments):
             if not 0 < argument < count:
@@ -483,9 +518,19 @@ def _read(data: bytes) -> ClassInfo:
                       and super_name in ("java/lang/Object", None) and not interfaces and not marks
                       and not (refs or made or functions or handles or dynamic))
 
+    # javac can leave an unused package literal beside a folded class name. Only loaders need a second
+    # pass, once the bootstrap table identifies which invokedynamic instructions concatenate strings.
+    prefixes = suffixes = ()
+    if loads_by_name and strings:
+        parts: dict[str, None] = {}
+        for start, length in code_ranges:
+            instructions(start, length, parts)
+        prefixes = tuple(text for text in parts if _NAME_PREFIX.fullmatch(text))
+        suffixes = tuple(text for text in parts if _NAME_SUFFIX.fullmatch(text))
     return ClassInfo(name=name, super_name=super_name, interfaces=interfaces, flags=flags,
                      refs={owner: tuple(sorted(used)) for owner, used in refs.items()},
-                     names=tuple(dict.fromkeys(names)), marks=tuple(sorted(marks)), dynamic=dynamic,
+                     names=tuple(text for text in strings if _is_name_like(text)), marks=tuple(sorted(marks)),
+                     dynamic=dynamic, prefixes=prefixes, suffixes=suffixes,
                      made=tuple(sorted(made)), literals=tuple(sorted(literals)), virtual=tuple(sorted(virtual)),
                      declared=tuple(sorted(declared)),
                      functions={owner: tuple(sorted(used)) for owner, used in functions.items()},

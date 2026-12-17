@@ -1814,3 +1814,36 @@ def test_zero_precedes_numbered_osv_events():
     from binwitness import vulns
     assert vulns._within("maven", "0", [{"introduced": "0"}, {"fixed": "0.0"}])
     assert not vulns._within("maven", "0", [{"introduced": "0.0"}])
+
+
+def test_ant_paths_yield_to_nested_source_roots():
+    assert fixes.main_source("java/org/apache/catalina/X.java") == ("java", "org.apache.catalina.X")
+    assert fixes.main_source("java/core/src/main/java/com/google/protobuf/MessageReflection.java") == (
+        "java", "com.google.protobuf.MessageReflection")
+    assert fixes.main_source("java/src/main/jdk1.4/org/example/X.java") == ("jdk1.4", "org.example.X")
+    assert fixes.main_source("java/core/src/test/java/FooTest.java") is None
+    assert fixes.main_source("java/core/src/main/resources/Foo.java") is None
+    assert fixes.main_source("java/core/mysrc/Foo.java") == ("java", "core.mysrc.Foo")
+
+
+def test_nested_sources_in_the_fixes_dataset_are_repaired_without_refetching(fix_world):
+    fix_world.sync(["fixes"], fetcher=fetcher(ScriptedTransport(DIFF_ROUTES)), log=lambda message: None)
+    path = fix_world.path("fixes")
+    stored = json.loads(path.read_text("utf-8"))
+    key = f"acme/web@{A}"
+    digest = {"main": [["modified", "java", "core.src.main.java.org.acme.Parser"],
+                       ["deleted", "java", "core.src.test.java.org.acme.ParserTest"],
+                       ["added", "java", "src.main.jdk1.4.org.acme.New"]],
+              "reader": 4, "java_elsewhere": 2, "other": 1}
+    stored["commits"][key] = digest
+    path.write_text(json.dumps(stored), encoding="utf-8")
+    assert not fixes.stale(digest)
+    database = LocalDb.open(fix_world.directory)
+    assert database.fix_of("CVE-2025-1305")["classes"] == ["org.acme.Parser"]
+    corrected = database.fix_commit(key)
+    assert corrected["main"] == [["added", "jdk1.4", "org.acme.New"], ["modified", "java", "org.acme.Parser"]]
+    assert (corrected["java_elsewhere"], corrected["other"]) == (3, 1)
+    transport = ScriptedTransport(DIFF_ROUTES)
+    database.sync(["fixes"], fetcher=fetcher(transport), log=lambda message: None)
+    assert commits_asked(transport) == []
+    assert json.loads(path.read_text("utf-8"))["commits"][key] == corrected

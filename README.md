@@ -671,8 +671,20 @@ or run.
 | Evidence | The step is taken when |
 |---|---|
 | `bytecode` | the class calls a method of the next one, uses a field of it, creates it, extends or implements it, or makes a lambda or method reference of a method of it (which runs when the function object made is called) |
-| `name_rule` | a string constant or a class literal (`Foo.class`) of the class names the next one, a `META-INF/services` file registers the next one as its implementation, a resource the class reads by name lists it (when a single constant lists several names separated by commas, semicolons or whitespace, each is tried), or the class loads a method handle of a method of it as a constant, with no call of the handle seen. Reading `META-INF/MANIFEST.MF` by name adds no step to the classes it lists. Reflection can create and call a class so named. A step only some of the differing copies of a class make, and a chain that starts at an entry point inferred from a file or a framework's rule, are of this grade too |
+| `name_rule` | a name matches the reflection rule below, a string constant or a class literal (`Foo.class`) of the class names the next one, a `META-INF/services` file registers the next one as its implementation, a resource the class reads by name lists it (when a single constant lists several names separated by commas, semicolons or whitespace, each is tried), or the class loads a method handle of a method of it as a constant, with no call of the handle seen. Reading `META-INF/MANIFEST.MF` by name adds no step to the classes it lists. Reflection can create and call a class so named. A step only some of the differing copies of a class make, and a chain that starts at an entry point inferred from a file or a framework's rule, are of this grade too |
 | `type_hierarchy` | the class calls an instance method through dispatch (`invokevirtual`, `invokeinterface`) on a type, and the next class is a subtype of that type that declares a non-abstract instance method of the name and descriptor called, of which, or of a subclass that inherits the method with no class between declaring it again, an instance can be made, but that no code the search reached creates (class hierarchy analysis). Such a step never makes a potential path; it is used only for `if_created`, whose `assumes` names the classes that would have to be created |
+
+When a class calls `Class.forName` or `ClassLoader.loadClass`, the search also tries names assembled
+from string constants in that copy of the class. A prefix or suffix counts only if the same method
+loads it with `ldc` or `ldc_w` and concatenates strings using `StringBuilder.append`, `StringBuffer.append`,
+`String.concat` or an `invokedynamic` backed by `StringConcatFactory`.
+A dotted prefix of at least three parts can end inside an identifier.
+A suffix starts with `.` or `$` and an identifier follows. One nonempty run of identifier
+characters fits between them, as in `org.apache.activemq.openwire.v` + `12` + `.MarshallerFactory`.
+With no suffix, only a prefix ending in a dot and a simple class name without `$` count. This broader
+rule skips `java.`, `javax.`, `jdk.`, `sun.` and `com.sun.` and skips a pattern matching more than 32 classes.
+A complete class name stays an exact match. The inference excludes self references and does not prove
+which strings the call receives.
 
 Only what a class's code does counts: an instruction that calls, reads, creates or loads, and the
 bootstrap methods of the `invokedynamic`s it runs; a reference that sits in the constant pool unused draws
@@ -690,9 +702,8 @@ an XML comment runs to its `-->`.
 Of the targets reached, the chain shown leads to the one with the strongest evidence; among those, to a
 class the advisory names before one the fix merely changed; then by the fewest steps inferred from names,
 then the fewest steps. A call through an interface needs no inference at the level of classes: the class
-that creates the implementation refers to it, and the search reaches it there. Classes that load or call
-classes by a name made at run time are counted in `insufficient_evidence`, since what they reach is not
-known.
+that creates the implementation refers to it, and the search reaches it there. Classes using reflection are counted in
+`insufficient_evidence` because they may reach more classes than the name rules can infer.
 
 Log4Shell in a Spring web application shows why names are followed. log4j-api finds log4j-core at run
 time, through a `META-INF/services` file and a class literal, and log4j-core's `Interpolator` loads
@@ -708,7 +719,7 @@ report no path.
 
 A "no path found" holds only within what the analysis sees. It does not follow:
 
-- reflection with a class name made at run time (only string constants that name a class are followed)
+- reflection with a name obtained wholly at run time or outside the constant prefix and suffix rules above
 - dynamic proxies and bytecode generated at run time
 - dependency injection by type, and annotations other than the entry points listed (an application's own
   classes are all entry points)
@@ -771,7 +782,9 @@ spring.io amends advisories without dating the change, so the Spring copy is rep
 content differs. A `fixes` sync fetches a commit again if what it kept of it is malformed, or if a version before 1.3.0
 read it (those read paths git quotes wrong). Of the commits 1.3.0 to 1.3.2 read, 1.3.3 fetches again only
 those where it counted a file as main code under a `src/main` directory it no longer counts, such as
-`resources` or `webapp`. A commit that could not be read (not found, too large) is not fetched again. The commits the CNAs' records cite are read only when
+`resources` or `webapp`. A nested `src/main/<source directory>/` takes precedence over a top-level
+`java/` tree. The Ant layout applies only to paths without a `src` directory. Old matches under `java/`
+are corrected when read from the dataset or diff cache, even offline, without a new download. A commit that could not be read (not found, too large) is not fetched again. The commits the CNAs' records cite are read only when
 `cvelist` is installed: sync it before `fixes` (`all` does). A sync that brings new records of `osv-maven`,
 `nvd` or `cvelist` without syncing `fixes` says how many commits they cite that `fixes` has not read. GitHub limits what one address may fetch: the commits are
 read a few at a time, and when GitHub stops answering, the sync keeps what it has and the next one goes

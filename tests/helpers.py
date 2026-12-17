@@ -150,7 +150,7 @@ def make_class(name: str, super_name: str = "java/lang/Object", interfaces: tupl
                virtual: tuple[tuple[str, str], ...] = (), interface_calls: tuple[tuple[str, str], ...] = (),
                declares: tuple[str, ...] = (), unused: tuple[tuple[str, str], ...] = (), abstract: bool = False,
                prefix: bytes = b"", lambdas: tuple[tuple[str, str], ...] = (),
-               handles: tuple[tuple[str, str], ...] = (), nesting: int = 0) -> bytes:
+               handles: tuple[tuple[str, str], ...] = (), nesting: int = 0, extra_methods=()) -> bytes:
     """A class file whose one method creates ``new``, takes the class literals of ``literals``, calls the static
     methods ``calls`` (owner, name), the methods ``virtual`` through invokevirtual and ``interface_calls`` through
     invokeinterface, reads the static fields ``fields`` and loads ``strings``; ``prefix`` is code before all that.
@@ -203,6 +203,9 @@ def make_class(name: str, super_name: str = "java/lang/Object", interfaces: tupl
                 + u2(pool.utf8("Code")) + u4(len(attribute)) + attribute)
 
     methods = [method(0x0009, "run", "()V", bytes(code))]
+    # Sharing the pool lets two methods use the very same constant or call site.
+    for index, build in enumerate(extra_methods):
+        methods.append(method(0x0009, f"extra{index}", "()V", build(pool, bootstraps)))
     if not interface:
         methods.append(method(0x0001, "<init>", "()V",
                               b"\x2a\xb7" + u2(pool.member(10, super_name, "<init>", "()V")) + b"\xb1"))
