@@ -23,12 +23,26 @@ MAGIC = b"\xca\xfe\xba\xbe"
 _FIXED = {3: 4, 4: 4, 5: 8, 6: 8, 7: 2, 8: 2, 9: 4, 10: 4, 11: 4, 12: 4, 15: 3, 16: 2, 17: 4, 18: 4, 19: 2, 20: 2}
 _UTF8, _CLASS, _STRING, _FIELD, _METHOD, _INTERFACE_METHOD, _NAME_AND_TYPE = 1, 7, 8, 9, 10, 11, 12
 _METHOD_HANDLE, _METHOD_TYPE, _DYNAMIC, _INVOKE_DYNAMIC = 15, 16, 17, 18
-ACC_INTERFACE, ACC_ABSTRACT, ACC_STATIC, ACC_PUBLIC, ACC_PRIVATE = 0x0200, 0x0400, 0x0008, 0x0001, 0x0002
+ACC_INTERFACE, ACC_ABSTRACT, ACC_STATIC, ACC_FINAL, ACC_PUBLIC, ACC_PRIVATE = 0x0200, 0x0400, 0x0008, 0x0010, 0x0001, 0x0002
 
 # A string that may be a class name (org.example.Foo, org/example/Foo) or a resource path
-# (META-INF/services/..., classpath:applicationContext.xml, /config/beans.xml): what Class.forName, a ClassLoader or
-# a resource lookup is given. Anything with a space or most punctuation is prose, a format or a message.
+# (META-INF/services/..., classpath:applicationContext.xml, /config/beans.xml), or several of them separated by
+# commas, semicolons or whitespace ("struts-default.xml,struts-plugin.xml,struts.xml"): what Class.forName, a
+# ClassLoader or a resource lookup is given. Prose, formats and messages are left out.
 _NAME_LIKE = re.compile(r"/?[A-Za-z0-9_$][A-Za-z0-9_$.\-/:*]{2,255}")
+_NAME_DELIMITERS = re.compile(r"[,;\s]+")
+_NAME_LIST_MAX = 1024
+
+
+def _is_name_like(text: str) -> bool:
+    if ("." not in text and "/" not in text) or len(text) > _NAME_LIST_MAX:
+        return False
+    if _NAME_LIKE.fullmatch(text):
+        return True
+    if not any(delimiter in text for delimiter in ",; \t\n\r"):
+        return False
+    parts = [part for part in _NAME_DELIMITERS.split(text) if part]
+    return len(parts) > 1 and all(("." in part or "/" in part) and _NAME_LIKE.fullmatch(part) for part in parts)
 # A class's name in internal form: identifiers separated by "/", none holding ".", ";", "[" or "/" (JVMS 4.2.1).
 _INTERNAL = re.compile(r"[^.;\[/]+(?:/[^.;\[/]+)*")
 # An array type as a class constant names it: its descriptor (JVMS 4.4.1), of at most 255 dimensions.
@@ -100,6 +114,9 @@ class ClassInfo:
     # class -> the methods and fields of the other method handles its code loads (ldc, a bootstrap method's
     # arguments): what calls them is not seen
     handles: dict[str, tuple[str, ...]] = field(default_factory=dict)
+    # holds only compile-time constant fields (static final with ConstantValue) and no methods beyond a trivial
+    # initializer: javac copies such constants into callers, so no class refers to it at runtime
+    constants_only: bool = False
 
     @property
     def is_interface(self) -> bool:
@@ -307,7 +324,7 @@ def _read(data: bytes) -> ClassInfo:
                 literals.add(literal)
         elif tag == _STRING:
             text = utf8(unpack_short(data, start)[0])
-            if ("." in text or "/" in text) and _NAME_LIKE.fullmatch(text):
+            if _is_name_like(text):
                 names.append(text)
         elif tag == _METHOD_HANDLE:
             handle(i, "handle")
@@ -389,10 +406,12 @@ def _read(data: bytes) -> ClassInfo:
         if at != end:
             raise Malformed("annotations that do not fill their attribute")
 
-    def attributes(at: int, owner: str) -> int:
-        """Reads the attributes that start at ``at`` of a "class", "field" or "method"; returns where they end."""
+    def attributes(at: int, owner: str) -> tuple[int, bool]:
+        """Reads the attributes that start at ``at`` of a "class", "field" or "method"; returns where they end
+        and whether a ConstantValue attribute was present."""
         total = unpack_short(data, at)[0]
         at += 2
+        has_constant_value = False
         for _ in range(total):
             attribute = utf8(unpack_short(data, at)[0])
             start = at + 6
@@ -409,21 +428,34 @@ def _read(data: bytes) -> ClassInfo:
                 annotations(start, at)
             elif attribute == "BootstrapMethods" and owner == "class":
                 bootstraps[:] = _bootstrap_methods(data, start, at)
-        return at
+            elif attribute == "ConstantValue" and owner == "field":
+                has_constant_value = True
+        return at, has_constant_value
 
+    field_count = 0
+    all_constant_fields = True
+    all_initializer_methods = True
     for owner in ("field", "method"):
         member_count = unpack_short(data, position)[0]
         position += 2
+        if owner == "field":
+            field_count = member_count
         for _ in range(member_count):
             access, name_index, descriptor_index = struct.unpack_from(">HHH", data, position)
-            if owner == "method":
+            position, has_constant_value = attributes(position + 6, owner)
+            if owner == "field":
+                if not (access & ACC_STATIC and access & ACC_FINAL and has_constant_value):
+                    all_constant_fields = False
+            else:
                 method = utf8(name_index)
-                if access & ACC_STATIC and access & ACC_PUBLIC and (method, utf8(descriptor_index)) == _MAIN:
+                descriptor = utf8(descriptor_index)
+                if method not in ("<init>", "<clinit>") or descriptor != "()V":
+                    all_initializer_methods = False
+                if access & ACC_STATIC and access & ACC_PUBLIC and (method, descriptor) == _MAIN:
                     marks.add("main")
                 if not method.startswith("<") and not access & (ACC_STATIC | ACC_PRIVATE):
-                    declared.add(method + utf8(descriptor_index))
-            position = attributes(position + 6, owner)
-    position = attributes(position, "class")
+                    declared.add(method + descriptor)
+    position, _ = attributes(position, "class")
     if position != len(data):
         raise Malformed("bytes after the end of the class file")
 
@@ -444,13 +476,21 @@ def _read(data: bytes) -> ClassInfo:
             else:
                 loaded(argument, tags[argument] in (5, 6))
 
+    # Subclasses (e.g. Serializable exceptions with only serialVersionUID and constructors), annotated framework
+    # classes (@Configuration with constant names), and initializers that call other classes carry behavior beyond
+    # compile-time constants and are not constants-only.
+    constants_only = (field_count > 0 and all_constant_fields and all_initializer_methods
+                      and super_name in ("java/lang/Object", None) and not interfaces and not marks
+                      and not (refs or made or functions or handles or dynamic))
+
     return ClassInfo(name=name, super_name=super_name, interfaces=interfaces, flags=flags,
                      refs={owner: tuple(sorted(used)) for owner, used in refs.items()},
                      names=tuple(dict.fromkeys(names)), marks=tuple(sorted(marks)), dynamic=dynamic,
                      made=tuple(sorted(made)), literals=tuple(sorted(literals)), virtual=tuple(sorted(virtual)),
                      declared=tuple(sorted(declared)),
                      functions={owner: tuple(sorted(used)) for owner, used in functions.items()},
-                     handles={owner: tuple(sorted(used)) for owner, used in handles.items()})
+                     handles={owner: tuple(sorted(used)) for owner, used in handles.items()},
+                     constants_only=constants_only)
 
 
 def _skip_annotation(data: bytes, at: int, depth: int) -> int:

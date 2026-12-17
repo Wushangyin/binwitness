@@ -1,5 +1,6 @@
 """Reachability: the class-file reader's bytecode walk, the graph and its search, the annotation of findings, and a
 scan that carries them, online and replayed offline."""
+import hashlib
 import re
 import time
 import types
@@ -10,7 +11,7 @@ from binwitness import classfile, fixes, reachability
 from binwitness.net import Net
 from binwitness.reachability import Delivery, Entry, FixReader, Program, Unit, annotate, match_classes
 
-from helpers import ScriptedTransport, make_class, make_jar, make_zip
+from helpers import ScriptedTransport, make_class, make_constants_class, make_jar, make_zip
 
 LOOSE = reachability.LOOSE
 
@@ -1615,3 +1616,229 @@ def test_a_local_record_whose_affected_versions_cannot_be_read_leaves_its_packag
 def test_a_local_record_read_whole_or_naming_another_package_leaves_the_package_checked(affected):
     table, item, warnings = locally_attached(affected)
     assert list(table) == ["CVE-2023-0001"] and item["vulnerabilities_checked"] is True and warnings == []
+
+
+def test_a_spring_boot_snapshot_jar_has_entry_points_and_finds_a_path(tmp_path):
+    boot_jar = make_jar("com.acme", "petclinic", "1.0-SNAPSHOT", {
+        "org/springframework/boot/loader/JarLauncher.class": make_class("org/springframework/boot/loader/JarLauncher"),
+        "BOOT-INF/classes/com/acme/web/Orders.class": CONTROLLER,
+        "BOOT-INF/lib/lib-1.0.jar": LIBRARY})
+    path = tmp_path / "petclinic-1.0-SNAPSHOT.jar"
+    path.write_bytes(boot_jar)
+    result = scanned(tmp_path, path, ScriptedTransport(application_routes()))
+    found = result["vulnerabilities"]["CVE-2023-0001"]["affects"]["pkg:maven/org.example/lib@1.0"]["reachability"]
+    assert found["finding"] == "potential_path" and found["evidence"] == "bytecode"
+    assert [step["class"] for step in found["chain"]] == [
+        "com.acme.web.Orders", "org.example.Parser", "org.example.FlawedReader"]
+    assert result["reachability"]["entry_classes"] == 1
+
+
+@pytest.mark.parametrize("case", ["identical", "differs", "snapshot", "unidentified"])
+def test_a_spring_boot_jar_treats_only_boot_inf_classes_as_entry_points(tmp_path, case):
+    loader = make_class("org/springframework/boot/loader/JarLauncher", calls=(("org/example/Other", "run"),))
+    entries = {
+        "org/springframework/boot/loader/JarLauncher.class": loader,
+        "BOOT-INF/classes/com/acme/web/Orders.class": CONTROLLER,
+        "BOOT-INF/lib/lib-1.0.jar": LIBRARY}
+    if case == "unidentified":
+        boot_jar = make_jar(extra=entries)
+        filename = "petclinic.jar"
+    elif case == "snapshot":
+        boot_jar = make_jar("com.acme", "petclinic", "1.0-SNAPSHOT", entries)
+        filename = "petclinic-1.0-SNAPSHOT.jar"
+    else:
+        boot_jar = make_jar("com.acme", "petclinic", "1.0", entries)
+        filename = "petclinic-1.0.jar"
+    path = tmp_path / filename
+    path.write_bytes(boot_jar)
+    routes = application_routes()
+    if case in ("identical", "differs"):
+        digest = hashlib.sha1(boot_jar).hexdigest().encode() if case == "identical" else b"a" * 40
+        routes = {"/com/acme/petclinic/1.0/petclinic-1.0.jar.sha1": digest, **routes}
+    result = scanned(tmp_path, path, ScriptedTransport(routes))
+    if case == "unidentified":
+        assert any(u["filename"] == filename for u in result["unidentified"])
+    else:
+        petclinic = next(c for c in result["components"] if c["name"] == "com.acme:petclinic")
+        assert petclinic["files"][0]["published"] == case
+    assert result["reachability"]["entry_classes"] == 1
+    found = result["vulnerabilities"]["CVE-2023-0001"]["affects"]["pkg:maven/org.example/lib@1.0"]["reachability"]
+    assert found["finding"] == "potential_path" and found["evidence"] == "bytecode"
+    assert [step["class"] for step in found["chain"]] == [
+        "com.acme.web.Orders", "org.example.Parser", "org.example.FlawedReader"]
+    # Root loader class is not an entry point: a finding whose target only the loader calls has no path.
+    other_diff = (b"diff --git a/src/main/java/org/example/Other.java b/src/main/java/org/example/Other.java\n"
+                  b"--- a/src/main/java/org/example/Other.java\n+++ b/src/main/java/org/example/Other.java\n")
+    other_routes = {**routes, f"/commit/{SHA}.diff": other_diff}
+    other_result = scanned(tmp_path / "other", path, ScriptedTransport(other_routes))
+    other_found = other_result["vulnerabilities"]["CVE-2023-0001"]["affects"]["pkg:maven/org.example/lib@1.0"][
+        "reachability"]
+    assert other_found["finding"] == "no_path_found"
+
+
+def test_a_snapshot_jar_in_lib_is_application_code_and_not_third_party(tmp_path):
+    inner = make_jar(extra={"com/acme/Inner.class": make_class("com/acme/Inner")})
+    helper = make_jar("com.acme", "helper", "1.0-SNAPSHOT", {
+        "com/acme/Helper.class": make_class("com/acme/Helper", calls=(("org/example/Parser", "parse"),)),
+        "nested/inner.jar": inner})
+    path = tmp_path / "delivery.zip"
+    path.write_bytes(make_zip({"lib/helper-1.0-SNAPSHOT.jar": helper, "lib/lib-1.0.jar": LIBRARY}))
+    result = scanned(tmp_path, path, ScriptedTransport(application_routes()))
+    found = result["vulnerabilities"]["CVE-2023-0001"]["affects"]["pkg:maven/org.example/lib@1.0"]["reachability"]
+    assert found["finding"] == "potential_path" and found["evidence"] == "bytecode"
+    assert [step["class"] for step in found["chain"]] == [
+        "com.acme.Helper", "org.example.Parser", "org.example.FlawedReader"]
+    # Because a SNAPSHOT jar is not a third-party library, an unidentified jar inside it is still reported.
+    assert any(u["filename"] == "inner.jar" for u in result["unidentified"])
+
+
+@pytest.mark.parametrize("constant", [
+    "a-default.xml,b-plugin.xml",
+    "classpath:a-default.xml;b-plugin.xml",
+    "a-default.xml b-plugin.xml",
+    "/a-default.xml\tb-plugin.xml\nc-extra.xml",
+    "classpath*:a-default.xml, b-plugin.xml",
+])
+def test_a_string_constant_listing_several_resources_follows_each_held_one(constant):
+    app = unit("app", [make_class("com/acme/App", calls=(("org/lib/Dispatcher", "init"),))])
+    lib = unit("lib.jar", [
+        make_class("org/lib/Dispatcher", strings=(constant, "Could not load a-default.xml")),
+        make_class("org/lib/FlawedParser")],
+        resources={"a-default.xml": "<bean class='org.lib.FlawedParser'/>"})
+    dispatcher = lib.classes["org/lib/Dispatcher"]
+    assert constant in dispatcher.names
+    assert "Could not load a-default.xml" not in dispatcher.names
+    graph = program(app, lib)
+    assert graph.resources_named(constant) == ["a-default.xml"]
+    graph.search()
+    assert "org/lib/FlawedParser" in graph.best
+    chain = graph.chain("org/lib/FlawedParser")
+    assert [step["class"] for step in chain] == ["com.acme.App", "org.lib.Dispatcher", "org.lib.FlawedParser"]
+    assert chain[2]["evidence"] == "name_rule"
+    assert chain[2]["how"] == f'is named in lib.jar!/a-default.xml, which it reads by the name "{constant}"'
+    # A delimited constant whose parts are not held resources produces no resource step.
+    assert graph.resources_named("missing-a.xml,missing-b.xml") == []
+
+
+def test_a_scan_follows_a_comma_separated_resource_list_to_the_fixed_class(tmp_path):
+    lib = make_jar("org.example", "lib", "1.0", {
+        "org/example/Dispatcher.class": make_class("org/example/Dispatcher",
+                                                   strings=("a-default.xml,b-plugin.xml",)),
+        "org/example/FlawedReader.class": make_class("org/example/FlawedReader"),
+        "a-default.xml": "<bean class='org.example.FlawedReader'/>"})
+    caller = make_class("com/acme/web/Orders", calls=(("org/example/Dispatcher", "init"),))
+    war = make_zip({"WEB-INF/classes/com/acme/web/Orders.class": caller, "WEB-INF/lib/lib-1.0.jar": lib,
+                    "WEB-INF/web.xml": "<web-app/>"})
+    path = tmp_path / "shop.zip"
+    path.write_bytes(make_zip({"shop.war": war}))
+    result = scanned(tmp_path, path, ScriptedTransport(application_routes(library=lib)))
+    found = result["vulnerabilities"]["CVE-2023-0001"]["affects"]["pkg:maven/org.example/lib@1.0"]["reachability"]
+    assert found["finding"] == "potential_path" and found["evidence"] == "name_rule"
+    assert [step["class"] for step in found["chain"]] == [
+        "com.acme.web.Orders", "org.example.Dispatcher", "org.example.FlawedReader"]
+    assert found["chain"][2]["how"] == (
+        'is named in lib-1.0.jar!/a-default.xml, which it reads by the name "a-default.xml,b-plugin.xml"')
+
+
+def test_classfile_recognises_constants_only_classes_and_interfaces():
+    assert classfile.read(make_constants_class("org/lib/Constants")).constants_only is True
+    assert classfile.read(make_constants_class("org/lib/Constants", clinit=True)).constants_only is True
+    assert classfile.read(make_constants_class("org/lib/ConstantApi", interface=True)).constants_only is True
+    # A class or interface with a regular method is not constants-only.
+    assert classfile.read(make_constants_class("org/lib/WithMethod",
+                                               methods=((0x0001, "work", "()V"),))).constants_only is False
+    assert classfile.read(make_constants_class("org/lib/ApiWithMethod", interface=True,
+                                               methods=((0x0401, "work", "()V"),))).constants_only is False
+    # A static field without ConstantValue, a non-final static field, or an instance field disqualifies it.
+    assert classfile.read(make_constants_class("org/lib/RuntimeInit",
+                                               extra_fields=((0x0019, "OBJ", "Ljava/lang/Object;", False),))
+                          ).constants_only is False
+    assert classfile.read(make_constants_class("org/lib/Mutable",
+                                               extra_fields=((0x0009, "FLAG", "Ljava/lang/String;", True),))
+                          ).constants_only is False
+    assert classfile.read(make_constants_class("org/lib/InstanceField",
+                                               extra_fields=((0x0001, "x", "I", False),))).constants_only is False
+    # Empty class, marker interface, exception subclass with serialVersionUID, and annotated Spring config are not.
+    assert classfile.read(make_constants_class("org/lib/Empty", constants=())).constants_only is False
+    assert classfile.read(make_constants_class("org/lib/Marker", constants=(), interface=True)).constants_only is False
+    assert classfile.read(make_constants_class("org/lib/MyException",
+                                               super_name="java/lang/RuntimeException")).constants_only is False
+    assert classfile.read(make_constants_class("org/lib/AutoConfig",
+                                               annotations=("Lorg/springframework/context/annotation/Configuration;",))
+                          ).constants_only is False
+
+
+def test_a_constants_class_whose_initializer_calls_another_class_is_not_constants_only():
+    # Its initializer runs when the class is first used, so a use of the class is not compiled away.
+    info = classfile.read(make_constants_class("org/lib/Settings", clinit_calls=("org/lib/Registry", "load")))
+    assert info.constants_only is False
+
+
+def test_a_class_is_constants_only_when_every_copy_of_it_is():
+    # A multi-release jar's copies of a class are merged: one with code of its own keeps the class a target.
+    plain = classfile.read(make_constants_class("org/lib/Constants"))
+    working = classfile.read(make_constants_class("org/lib/Constants", methods=((0x0001, "work", "()V"),)))
+    assert reachability._merged(plain, plain).constants_only is True
+    assert reachability._merged(plain, working).constants_only is False
+    assert reachability._merged(working, plain).constants_only is False
+
+
+def test_a_fix_touching_only_a_constants_only_class_is_not_analysed_at_every_exit(tmp_path):
+    from binwitness.output import cyclonedx, render_summary, write_all
+    from test_mcp import service
+    lib = make_jar("org.example", "lib", "1.0", {
+        "org/example/Parser.class": make_class("org/example/Parser"),
+        "org/example/Constants.class": make_constants_class("org/example/Constants")})
+    war = make_zip({"WEB-INF/classes/com/acme/web/Orders.class": CONTROLLER, "WEB-INF/lib/lib-1.0.jar": lib,
+                    "WEB-INF/web.xml": "<web-app/>"})
+    path = tmp_path / "shop.zip"
+    path.write_bytes(make_zip({"shop.war": war}))
+    diff = (b"diff --git a/src/main/java/org/example/Constants.java b/src/main/java/org/example/Constants.java\n"
+            b"--- a/src/main/java/org/example/Constants.java\n+++ b/src/main/java/org/example/Constants.java\n")
+    routes = {**application_routes(library=lib), f"/commit/{SHA}.diff": diff}
+    result = scanned(tmp_path, path, ScriptedTransport(routes))
+    found = result["vulnerabilities"]["CVE-2023-0001"]["affects"]["pkg:maven/org.example/lib@1.0"]["reachability"]
+    assert found["finding"] == "not_analysed"
+    assert found["reason_code"] == "constants_only"
+    assert found["constants_only_targets"] == ["org.example.Constants"]
+    assert "constant" in found["reason"] and "compiler" in found["reason"]
+    assert result["summary"]["reachability"]["not_analysed_by_reason"] == {"constants_only": 1}
+    assert result["reachability"]["not_analysed"] == "no finding was searched: 1 constants-only class"
+    # Console summary, CycloneDX SBOM, CSV, and MCP all carry the new reason.
+    assert "constants-only class 1" in render_summary(result)
+    properties = {p["name"]: p["value"] for v in cyclonedx(result)["vulnerabilities"] for p in v.get("properties", [])}
+    assert "compile-time constants" in properties["binwitness:reachability"]
+    write_all(result, tmp_path / "out")
+    assert "compile-time constants" in (tmp_path / "out" / "vulnerabilities.csv").read_text()
+    served = service(tmp_path / "mcp")
+    scan_id = served.open_result(str(tmp_path / "out"))["scan_id"]
+    overview = served.overview(scan_id)
+    assert overview["reachability"]["not_analysed_by_reason"] == {"constants_only": 1}
+    assert overview["coverage"]["reachability"]["not_analysed"] == result["reachability"]["not_analysed"]
+    brief = served.get_component(scan_id, "pkg:maven/org.example/lib@1.0")["component"]["findings"][0]["reachability"]
+    assert brief["reason_code"] == "constants_only"
+    assert brief["constants_only_targets"] == ["org.example.Constants"]
+    detail = served.get_vulnerability(scan_id, "CVE-2023-0001")["affects"][0]["reachability"]
+    assert detail["reason_code"] == "constants_only"
+    assert detail["constants_only_targets"] == ["org.example.Constants"]
+
+
+def test_a_fix_touching_a_constants_only_and_a_normal_class_searches_only_the_normal_class(tmp_path):
+    lib = make_jar("org.example", "lib", "1.0", {
+        **LIBRARY_CLASSES,
+        "org/example/Constants.class": make_constants_class("org/example/Constants")})
+    war = make_zip({"WEB-INF/classes/com/acme/web/Orders.class": CONTROLLER, "WEB-INF/lib/lib-1.0.jar": lib,
+                    "WEB-INF/web.xml": "<web-app/>"})
+    path = tmp_path / "shop.zip"
+    path.write_bytes(make_zip({"shop.war": war}))
+    diff = (b"diff --git a/src/main/java/org/example/Constants.java b/src/main/java/org/example/Constants.java\n"
+            b"--- a/src/main/java/org/example/Constants.java\n+++ b/src/main/java/org/example/Constants.java\n"
+            b"diff --git a/src/main/java/org/example/FlawedReader.java b/src/main/java/org/example/FlawedReader.java\n"
+            b"--- a/src/main/java/org/example/FlawedReader.java\n+++ b/src/main/java/org/example/FlawedReader.java\n")
+    routes = {**application_routes(library=lib), f"/commit/{SHA}.diff": diff}
+    result = scanned(tmp_path, path, ScriptedTransport(routes))
+    found = result["vulnerabilities"]["CVE-2023-0001"]["affects"]["pkg:maven/org.example/lib@1.0"]["reachability"]
+    assert found["finding"] == "potential_path" and found["evidence"] == "bytecode"
+    assert found["targets"] == ["org.example.FlawedReader"]
+    assert (found["targets_total"], found["targets_searched"]) == (1, 1)
+    assert found["constants_only_targets"] == ["org.example.Constants"]

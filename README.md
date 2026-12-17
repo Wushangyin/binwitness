@@ -581,7 +581,7 @@ Each pair of a finding and a component it affects gets one of three answers, in 
 |---|---|
 | `potential_path` | a chain of classes leads from the application's code to a class the fix changed or the advisory names. Each step is confirmed by bytecode or inferred from a name or a framework's rule, and says which; `evidence` is that of the weakest step, the entry point's included. The chain is in `chain`, the entry point in `entry` (with `inferred_from` when only a file or a rule makes it one), the application searched in `application`, the targets reached in `reached`. `same_name` says when the chain starts at the application's own class of the target's name, so that which copy runs is not known; such an answer is `name_rule` at best |
 | `no_path_found` | no chain was found within the analysis. **This does not mean the flaw cannot be exploited**: the analysis does not see what is listed below. `searched` gives how many applications and entry classes the search started from and how many classes it reached; `if_created`, when there is one, gives the chain there would be if something outside the analysis (a framework configured to, a deserializer) created a class no analysed code creates: its `target`, what would have to be created (`assumes`: for each step through dispatch, in order, a list of classes one of which would have to be created; one of each list, for every list), the `entry` it starts at (with `inferred_from`, as above), the `application` and the `chain`. `serializable_targets` lists the targets that are `Serializable` and of which, or of a subclass of which, an instance can be made: an attacker's serialized stream could make one without any call path. It is a hint from the class's type alone: whether the application deserializes a stream an attacker controls is not judged. `fix_incomplete` says when some of the fix commits could not be read, so that classes only they changed are not among the targets |
-| `not_analysed` | no search was made, and `reason_code` says why: the component is not Java (`not_java`); the application it is part of holds no application code (`no_application_code`), or holds some but none of its class files could be read (`application_unreadable`); the component's classes were not read (`classes_unknown`); neither the fix nor the advisory names a class it holds (`no_target`); the application's classes folder holds a class of the name of every target, which is loaded instead of the component's copy (`target_shadowed`); or the option was off (`turned_off`: with `--no-reachability` every Java pair still gets this answer, so that its absence is never read as "not reachable") |
+| `not_analysed` | no search was made, and `reason_code` says why: the component is not Java (`not_java`); the application it is part of holds no application code (`no_application_code`), or holds some but none of its class files could be read (`application_unreadable`); the component's classes were not read (`classes_unknown`); neither the fix nor the advisory names a class it holds (`no_target`); every class the fix or advisory names holds only compile-time constants, which the compiler copies into callers (`constants_only`); the application's classes folder holds a class of the name of every target, which is loaded instead of the component's copy (`target_shadowed`); or the option was off (`turned_off`: with `--no-reachability` every Java pair still gets this answer, so that its absence is never read as "not reachable") |
 
 Every answer carries `judged`, which says what it rests on: whether the application's classes can call the
 finding's classes, and not whether an attacker's input reaches them, nor privileges, configuration and the
@@ -608,9 +608,13 @@ or run.
   loaded depends on the Java the application runs on.
 - **Entry points** are the application's own classes, each with its kind (Spring request mapping, JAX-RS
   resource, servlet, web service, RPC service, `main` method, application class): the classes outside any
-  jar (`WEB-INF/classes`, `BOOT-INF/classes`), and those of the jars that are no published library's
-  (first-party, unidentified and not packed in a library, or declaring coordinates no repository has), less
-  the libraries shaded into them. Others are entry points by inference, as a step inferred from a name is:
+  jar (`WEB-INF/classes`, `BOOT-INF/classes`), a packed application's classes folder (`BOOT-INF/classes`,
+  `WEB-INF/classes`; the archive's root classes, such as a Spring Boot launcher, are not entry points of
+  their own, though the launcher its manifest names is one by inference, as any class an application file
+  names is),
+  and non-packed jars that are no published library's (first-party, unidentified and not packed in a
+  library, or declaring coordinates no release repository has, including `SNAPSHOT` versions), less the
+  libraries shaded into them. Others are entry points by inference, as a step inferred from a name is:
   the servlets, filters and listeners the application's `web.xml` declares; a class another application
   file names (a bean in a Spring XML, a context class in `web.xml`); and, in a war, the servlets, filters and
   listeners a library's `web-fragment.xml` declares or its servlet annotations mark, and its
@@ -638,12 +642,17 @@ or run.
   dataset)`; targets of the last tier say `cited, none marked as the fix`, so that the weaker ground shows.
   `targets_total` counts the targets, `targets_searched` those an application with an entry point holds
   unshadowed: fewer when some are shadowed (`shadowed_targets`) or held only where there is no entry point.
+  Classes holding only compile-time constants (at least one field, all `static final` with `ConstantValue`,
+  only `()V` `<init>`/`<clinit>` methods, superclass `java.lang.Object`, no interfaces, no class
+  annotations, and no reference to another non-JDK class) are excluded as targets and listed in
+  `constants_only_targets`, because `javac` copies their values into callers so no runtime reference to the
+  class remains; if none remain, the pair is `not_analysed` (`constants_only`).
 - **Steps** from one class to the next, by their evidence:
 
 | Evidence | The step is taken when |
 |---|---|
 | `bytecode` | the class calls a method of the next one, uses a field of it, creates it, extends or implements it, or makes a lambda or method reference of a method of it (which runs when the function object made is called) |
-| `name_rule` | a string constant or a class literal (`Foo.class`) of the class names the next one, a `META-INF/services` file registers the next one as its implementation, a resource the class reads by name lists it, or the class loads a method handle of a method of it as a constant, with no call of the handle seen. Reflection can create and call a class so named. A step only some of the differing copies of a class make, and a chain that starts at an entry point inferred from a file or a framework's rule, are of this grade too |
+| `name_rule` | a string constant or a class literal (`Foo.class`) of the class names the next one, a `META-INF/services` file registers the next one as its implementation, a resource the class reads by name lists it (when a single constant lists several names separated by commas, semicolons or whitespace, each is tried), or the class loads a method handle of a method of it as a constant, with no call of the handle seen. Reflection can create and call a class so named. A step only some of the differing copies of a class make, and a chain that starts at an entry point inferred from a file or a framework's rule, are of this grade too |
 | `type_hierarchy` | the class calls an instance method through dispatch (`invokevirtual`, `invokeinterface`) on a type, and the next class is a subtype of that type that declares an instance method of the name and descriptor called, of which, or of a subclass that inherits the method with no class between declaring it again, an instance can be made, but that no code the search reached creates (class hierarchy analysis). Such a step never makes a potential path; it is used only for `if_created`, whose `assumes` names the classes that would have to be created |
 
 Only what a class's code does counts: an instruction that calls, reads, creates or loads, and the

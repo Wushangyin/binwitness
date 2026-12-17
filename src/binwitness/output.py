@@ -707,7 +707,8 @@ def _reach_lines(result: dict) -> list[str]:
         return []
     paths = found["potential_path"]
     by_evidence = _listing((_EVIDENCE_TAG[k], n) for k, n in found["paths_by_evidence"].items())
-    reasons = _listing((reachability.NOT_ANALYSED_SHORT[k], n) for k, n in found["not_analysed_by_reason"].items())
+    reasons = _listing((reachability.NOT_ANALYSED_SHORT.get(k, k), n)
+                       for k, n in found["not_analysed_by_reason"].items())
     return [f"reachable    of {found['pairs']} finding-component pairs: potential path {paths}"
             + (f" ({by_evidence})" if paths else "") + f", no path found {found['no_path_found']}"
             + (f" ({found['no_path_found_if_created']} with one if a subtype were created outside the analysis)"

@@ -432,7 +432,8 @@ def scan(inputs: list[Path], net: Net, options: Options, log=None, db=None, cand
         known only by the coordinates it declares, which no repository has (or none could be asked), may
         as well be the supplier's own application: what it holds is reported."""
         verdict = verdicts[sha1]
-        return (bool(verdict.get("coordinate")) and verdict.get("published") not in ("not-on-central", "unchecked")
+        return (bool(verdict.get("coordinate"))
+                and verdict.get("published") not in ("not-on-central", "snapshot", "unchecked")
                 and not is_first_party_jar(jars[sha1].facts, verdict["coordinate"]))
 
     third_party_jar_locations = [loc for sha1, jar in jars.items() if is_third_party(sha1) for loc in jar.locations]
@@ -847,9 +848,10 @@ def _delivery(jars: dict[str, _Jar], loose: dict[str | None, reachability.Unit],
               hosts: dict[str, list[str]], listings: _Listings, is_first_party_jar,
               inside_third_party) -> reachability.Delivery:
     """The delivery's classes by application (see reachability.Delivery), with the application's own told apart:
-    the classes outside any jar, and the jars that are no published library's (first-party, unidentified, or
-    declaring coordinates no repository has). A jar identified as a library is one, whether or not its
-    publication could be checked."""
+    the classes outside any jar, a packed application's classes directory (BOOT-INF/classes, WEB-INF/classes;
+    never the archive's root classes), and the non-packed jars that are no published library's (first-party,
+    unidentified, or declaring coordinates no release repository has, including SNAPSHOT versions). A jar
+    identified as a library is one, whether or not its publication could be checked."""
     units: dict[str, reachability.Unit] = {}
     applications: dict[str, set[str] | None] = {}
     scopes: dict[str, set[str | None]] = {}
@@ -876,17 +878,22 @@ def _delivery(jars: dict[str, _Jar], loose: dict[str | None, reachability.Unit],
             scopes[sha1] = {scope for scope, _ in found}
             for scope, kind in found:
                 packed.setdefault(scope, kind)
-        verdict = verdicts[sha1]
-        coordinate = verdict.get("coordinate")
-        if not (verdict.get("first_party") or is_first_party_jar(jar.facts, coordinate)):
-            if coordinate and verdict.get("published") != "not-on-central":
-                continue
-            if not coordinate and inside_third_party(jar.locations):
-                continue
-        # Not the libraries shaded into it: they are found, and judged, as components of their own.
-        shaded = listings.shaded_into(host_of.get(sha1))
-        applications[sha1] = {name for path, name in jar.code.by_path.items() if path not in shaded} \
-            if shaded else None
+        if jar.code.packed:
+            # The root of a packed archive holds its launcher, a library, not the application.
+            own = {name for path, name in jar.code.by_path.items() if reachability.in_classes_dir(path)}
+            if own or any(reachability.in_classes_dir(path) for path in jar.code.unreadable):
+                applications[sha1] = own
+        else:
+            verdict = verdicts[sha1]
+            coordinate = verdict.get("coordinate")
+            whole = (verdict.get("first_party") or is_first_party_jar(jar.facts, coordinate)
+                     or (not coordinate and not inside_third_party(jar.locations))
+                     or (coordinate and verdict.get("published") in ("not-on-central", "snapshot")))
+            if whole:
+                # Not the libraries shaded into it: they are found, and judged, as components of their own.
+                shaded = listings.shaded_into(host_of.get(sha1))
+                applications[sha1] = {name for path, name in jar.code.by_path.items() if path not in shaded} \
+                    if shaded else None
     programs = []
     for scope in sorted({s for held in scopes.values() for s in held}, key=lambda s: (s is not None, s or "")):
         web = packed.get(scope) == "WEB-INF"
@@ -977,7 +984,8 @@ def _reach_account(delivery: reachability.Delivery | None, options: Options, fin
             # shadowed by the application's own classes.
             reasons = (pairs or {}).get("not_analysed_by_reason") or {}
             out["not_analysed"] = "no finding was searched" + (": " + ", ".join(
-                f"{n} {reachability.NOT_ANALYSED_SHORT[k]}" for k, n in sorted(reasons.items(), key=lambda kv: -kv[1]))
+                f"{n} {reachability.NOT_ANALYSED_SHORT.get(k, k)}"
+                for k, n in sorted(reasons.items(), key=lambda kv: -kv[1]))
                 if reasons else "")
         return out
     dynamic = sorted({name for p in searched for name in p.dynamic()})

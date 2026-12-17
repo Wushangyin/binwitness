@@ -234,3 +234,52 @@ def make_class(name: str, super_name: str = "java/lang/Object", interfaces: tupl
     return (b"\xca\xfe\xba\xbe" + u2(0) + u2(52) + pool.bytes() + u2(flags) + u2(this) + u2(parent)
             + u2(len(implemented)) + b"".join(u2(i) for i in implemented) + u2(0)
             + u2(len(methods)) + b"".join(methods) + attributes)
+
+
+def make_constants_class(name: str, constants: tuple[tuple[str, str], ...] = (("FLAG", "on"),),
+                         extra_fields: tuple[tuple[int, str, str, bool], ...] = (),
+                         super_name: str = "java/lang/Object", interfaces: tuple[str, ...] = (),
+                         interface: bool = False, clinit: bool = False, clinit_calls: tuple[str, str] | None = None,
+                         methods: tuple[tuple[int, str, str], ...] = (),
+                         annotations: tuple[str, ...] = ()) -> bytes:
+    """A class or interface file with static final ConstantValue fields, optional extra fields
+    ``(access, field_name, descriptor, with_constant_value)``, and optional extra methods."""
+    pool = _Pool()
+    u2 = lambda n: n.to_bytes(2, "big")  # noqa: E731
+    u4 = lambda n: n.to_bytes(4, "big")  # noqa: E731
+    field_bytes = []
+    for field_name, value in constants:
+        value_index = pool.string(value)
+        field_bytes.append(u2(0x0019) + u2(pool.utf8(field_name)) + u2(pool.utf8("Ljava/lang/String;"))
+                           + u2(1) + u2(pool.utf8("ConstantValue")) + u4(2) + u2(value_index))
+    for access, field_name, descriptor, with_cv in extra_fields:
+        attrs = u2(1) + u2(pool.utf8("ConstantValue")) + u4(2) + u2(pool.string("v")) if with_cv else u2(0)
+        field_bytes.append(u2(access) + u2(pool.utf8(field_name)) + u2(pool.utf8(descriptor)) + attrs)
+
+    def method(access: int, method_name: str, descriptor: str, body: bytes) -> bytes:
+        attribute = u2(2) + u2(2) + u4(len(body)) + body + u2(0) + u2(0)
+        return (u2(access) + u2(pool.utf8(method_name)) + u2(pool.utf8(descriptor)) + u2(1)
+                + u2(pool.utf8("Code")) + u4(len(attribute)) + attribute)
+
+    method_bytes = []
+    if not interface:
+        method_bytes.append(method(0x0001, "<init>", "()V",
+                                   b"\x2a\xb7" + u2(pool.member(10, super_name, "<init>", "()V")) + b"\xb1"))
+    if clinit or clinit_calls:
+        call = b"\xb8" + u2(pool.member(10, *clinit_calls, "()V")) if clinit_calls else b""
+        method_bytes.append(method(0x0008, "<clinit>", "()V", call + b"\xb1"))
+    for access, method_name, descriptor in methods:
+        method_bytes.append(method(access, method_name, descriptor, b"\xb1"))
+
+    attributes = []
+    if annotations:
+        body = u2(len(annotations)) + b"".join(u2(pool.utf8(a)) + u2(0) for a in annotations)
+        attributes.append(u2(pool.utf8("RuntimeVisibleAnnotations")) + u4(len(body)) + body)
+    this, parent = pool.cls(name), pool.cls(super_name)
+    implemented = [pool.cls(i) for i in interfaces]
+    flags = 0x0601 if interface else 0x0021
+    return (b"\xca\xfe\xba\xbe" + u2(0) + u2(52) + pool.bytes() + u2(flags) + u2(this) + u2(parent)
+            + u2(len(implemented)) + b"".join(u2(i) for i in implemented)
+            + u2(len(field_bytes)) + b"".join(field_bytes)
+            + u2(len(method_bytes)) + b"".join(method_bytes)
+            + u2(len(attributes)) + b"".join(attributes))

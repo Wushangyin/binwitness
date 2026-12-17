@@ -86,6 +86,9 @@ _NAME_MAX = 512
 # A nested class's name as text gives it: FlawedParser$Inner, org.lib.FlawedParser$Inner.
 _NESTED = re.compile(r"(?<![\w$.])(?:[A-Za-z_]\w*\.)*[A-Za-z_]\w*(?:\$\w+)+")
 _CLASSES_DIR = re.compile(r"(?:^|/)(?:WEB-INF|BOOT-INF)/classes/")
+# Delimiters between resource names in a single string constant (Struts's default list, Spring's
+# ConfigurableApplicationContext.CONFIG_LOCATION_DELIMITERS).
+_RESOURCE_DELIMITERS = re.compile(r"[,;\s]+")
 # Where an application packed as one archive keeps its classes and libraries; what is before it is that archive.
 _PACKED = re.compile(r"(?:^|/)(WEB-INF|BOOT-INF)/")
 # A war is one application, whatever folder of it a class is in: its servlet container gives no other war its classes.
@@ -212,6 +215,11 @@ def classpath_name(location: str) -> str:
     return inner[found.end():] if found else inner
 
 
+def in_classes_dir(path: str) -> bool:
+    """Whether a jar entry lies in a packed application's classes directory (WEB-INF/classes or BOOT-INF/classes)."""
+    return bool(_CLASSES_DIR.match(path))
+
+
 def _uncommented(lower: str, text: str) -> str:
     """A resource's text without its comments: a class named only in a comment is not configured."""
     if lower.endswith((".xml", ".tld")):
@@ -283,7 +291,8 @@ def _merged(a: classfile.ClassInfo, b: classfile.ClassInfo) -> classfile.ClassIn
                    literals=tuple(sorted(set(a.literals) | set(b.literals))),
                    virtual=tuple(sorted(set(a.virtual) | set(b.virtual))),
                    declared=tuple(sorted(set(a.declared) | set(b.declared))),
-                   functions=_merged_members(a.functions, b.functions), handles=_merged_members(a.handles, b.handles))
+                   functions=_merged_members(a.functions, b.functions), handles=_merged_members(a.handles, b.handles),
+                   constants_only=a.constants_only and b.constants_only)
 
 
 def _merged_members(a: dict[str, tuple[str, ...]], b: dict[str, tuple[str, ...]]) -> dict[str, tuple[str, ...]]:
@@ -385,6 +394,25 @@ class Program:
             text = text.removeprefix(prefix)
         return text if text in self.resources and not text.endswith(".class") else None
 
+    def resources_named(self, text: str) -> list[str]:
+        """The resources the delivery holds that a string constant names: one, or several separated by commas,
+        semicolons or whitespace."""
+        if not self.resources:
+            return []
+        found = self.resource_named(text)
+        if found:
+            return [found]
+        if not any(delimiter in text for delimiter in ",; \t\n\r"):
+            return []
+        seen: list[str] = []
+        for part in _RESOURCE_DELIMITERS.split(text):
+            if not part:
+                continue
+            found = self.resource_named(part)
+            if found and found not in seen:
+                seen.append(found)
+        return seen
+
     def edges(self, name: str, hierarchy: bool = False) -> Iterator[tuple[str, int, str, str]]:
         """(next class, grade of the evidence as an index of EVIDENCE, how, the unit whose copy of ``name`` the
         step is read from). The steps to subtypes only with ``hierarchy``: no other step depends on them, since
@@ -441,8 +469,7 @@ class Program:
             target = self.class_named(text)
             if target and target != name:
                 yield target, 1, f'is named by its string constant "{text}"'
-            resource = self.resource_named(text)
-            if resource:
+            for resource in self.resources_named(text):
                 for holder, names in self.resources[resource]:
                     for token in names:
                         target = self.class_named(token)
@@ -1021,6 +1048,8 @@ NOT_ANALYSED = {
                        "found by a declaration alone",
     "no_target": "neither a fix commit that could be read nor the advisory's text names a class this component "
                  "holds",
+    "constants_only": "the classes the fix or advisory names hold only compile-time constants, which the compiler "
+                      "copies into their callers, so class-level reachability cannot tell whether they are used",
     "turned_off": "reachability analysis was turned off for this scan",
     "target_shadowed": "the application's classes folder holds a class of the name of each target this component "
                        "holds, which the application's class loader loads instead of the component's copy",
@@ -1028,6 +1057,7 @@ NOT_ANALYSED = {
 NOT_ANALYSED_SHORT = {"not_java": "not Java", "no_application_code": "no application code",
                       "application_unreadable": "application code unreadable",
                       "classes_unknown": "classes not read", "no_target": "no fix or named class",
+                      "constants_only": "constants-only class",
                       "turned_off": "turned off", "target_shadowed": "shadowed by the application's class"}
 
 
@@ -1059,6 +1089,27 @@ def _judge(delivery: Delivery | None, item: dict, advisory: dict, classes_of, re
         fix_note["classes_not_in_jar"] = [dotted(c) for c in fix.classes[:LISTED]]
     if not targets:
         return not_analysed("no_target", **({"fix": fix_note} if fix_note else {}))
+    # A class holding only compile-time constants has its values copied into callers by javac, so no class refers
+    # to it at runtime; searching for it would always report no_path_found regardless of whether it is used.
+    constants_only: list[str] = []
+    remaining_targets: list[str] = []
+    for target in targets:
+        infos = [program.units[k].classes[target] for program in holding for k in held
+                 if k in program.units and target in program.units[k].classes]
+        if infos and all(info.constants_only for info in infos):
+            constants_only.append(target)
+        else:
+            remaining_targets.append(target)
+    targets = remaining_targets
+    if not targets:
+        extra: dict = {"constants_only_targets": [dotted(t) for t in constants_only[:LISTED]]}
+        if fix_note:
+            extra["fix"] = fix_note
+        return not_analysed("constants_only", **extra)
+    if constants_only:
+        remaining_set = set(targets)
+        sources = ([fix.source] if set(from_fix) & remaining_set else []) + (
+            ["the advisory's text"] if from_text & remaining_set else [])
     # Each application the component is part of is searched for the targets its copy there holds, unless the
     # application's classes folder holds a class of the same name, which is loaded instead.
     searched, idle, hidden, shadowed = [], [], [], set()
@@ -1076,7 +1127,9 @@ def _judge(delivery: Delivery | None, item: dict, advisory: dict, classes_of, re
                      key=lambda found: found[0].label)
     elsewhere = {"applications": {"not_searched": [{"application": p.label, "reason_code": why}
                                                    for p, why in skipped]}} if len(skipped) > 1 else {}
-    notes = {"shadowed_targets": sorted(dotted(t) for t in shadowed)[:LISTED]} if shadowed else {}
+    notes: dict = {"shadowed_targets": sorted(dotted(t) for t in shadowed)[:LISTED]} if shadowed else {}
+    if constants_only:
+        notes["constants_only_targets"] = [dotted(t) for t in constants_only[:LISTED]]
     if fix_note:
         notes["fix"] = fix_note
     if not searched:
