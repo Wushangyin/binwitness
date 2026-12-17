@@ -6,7 +6,8 @@ sit inside an advisory that the current one predates. Candidates come from the r
 versions, never from the advisories' "fixed" values alone, which name versions that were never published
 (jetty-security 9.4.63, the 9.4 line ended at 9.4.58) or that belong to another coordinate (log4j:log4j
 "2.0" lives at org.apache.logging.log4j). The advice states what the advisories say about a version; it
-does not judge API compatibility, and it does not judge whether the vulnerable code is reachable.
+does not judge API compatibility, and a finding's reachability (see reachability) weighs nothing in it: every
+finding the version carries counts, whatever its annotation says.
 """
 from __future__ import annotations
 
@@ -59,6 +60,7 @@ CAVEATS = {
     "relocated": "{moved_by} relocates the artifact to {package}: later releases are published there",
     "relocation-unchecked": "whether the artifact moved to new coordinates, where later releases may fix more, "
                             "was not checked: {reason}",
+    "advisories-unread": "{reason}; the advice rests on the scan's own findings",
     "license-changes": "the target is licensed differently: {changes}; read the new terms before upgrading",
     "family-ends": "some members are not published at later versions ({members}; the latest of the others is "
                    "{latest}), so a version they all share is no later than their last release",
@@ -364,17 +366,22 @@ def alias_findings(item: dict, table: dict) -> list[dict]:
     return out
 
 
-def package_records(net: Net, db, ecosystem: str, name: str) -> list[dict]:
-    """Every OSV record that names the package, whichever versions it covers."""
+def package_records(net: Net, db, ecosystem: str, name: str) -> list:
+    """Every OSV record that names the package, whichever versions it covers; for an answer that is not a record, or
+    lists them in no list, a None (see vulns.unread_records)."""
     if db is not None and db.has(OSV_DATASET[ecosystem]):
-        return db.osv_records(ecosystem, name)
-    body = {"package": {"name": name, "ecosystem": vulns.OSV_ECOSYSTEM[ecosystem]}}
-    page = net.post_json(f"{vulns.OSV}/query", body) or {}
-    records = list(page.get("vulns", []))
-    while page.get("next_page_token"):
-        page = net.post_json(f"{vulns.OSV}/query", body | {"page_token": page["next_page_token"]}) or {}
-        records += page.get("vulns", [])
-    return [r for r in records if not r.get("withdrawn")]
+        records = db.osv_records(ecosystem, name)
+    else:
+        body = {"package": {"name": name, "ecosystem": vulns.OSV_ECOSYSTEM[ecosystem]}}
+        records, token = [], None
+        while True:
+            page = net.post_json(f"{vulns.OSV}/query", body | ({"page_token": token} if token else {})) or {}
+            listed = page.get("vulns", []) if isinstance(page, dict) else None
+            records += listed if isinstance(listed, list) else [None]
+            token = page.get("next_page_token") if isinstance(page, dict) else None
+            if not token:
+                break
+    return [r for r in records if not (isinstance(r, dict) and r.get("withdrawn"))]
 
 
 def _maven_metadata(net: Net, group: str, artifact: str, repositories: tuple[str, ...]) -> tuple[list[str], list[str]]:
@@ -550,6 +557,10 @@ def _own(item: dict, table: dict) -> dict:
     return {k: table[k] for k in item["vulnerabilities"] if not table[k]["affects"].get(item["purl"], {}).get("via")}
 
 
+def _malicious(own: dict) -> bool:
+    return any(key.startswith("MAL-") or entry.get("malicious") for key, entry in own.items())
+
+
 def _families(items: list[dict], table: dict) -> dict[tuple[str, str], list[dict]]:
     """Maven artifacts of one group at one version, when one of them has findings. A library shaded into a
     host changes with the host, so it is left out."""
@@ -585,6 +596,11 @@ def attach(net: Net, db, items: list[dict], table: dict, repositories: tuple[str
         except NetError as error:
             reason = "not in the cache (offline)" if isinstance(error, OfflineMiss) else str(error)
             return None, Listing(None, error=f"OSV advisories of the package: {reason}")
+        # Advice that left one out could name a version the advisory affects as clear of it.
+        unread = vulns.unread_records(records, ecosystem, name)
+        if unread:
+            return None, Listing(None, error=f"OSV advisories of the package: {unread}")
+        records = [vulns.cleaned(r) for r in records]
         floor = floor or lowest[package]
         expected = tuple(dict.fromkeys(
             f for r in records for f in vulns.fixed_versions(r, ecosystem, name) if compare(ecosystem, f, floor) > 0))
@@ -596,7 +612,13 @@ def attach(net: Net, db, items: list[dict], table: dict, repositories: tuple[str
         records, listing = gathered[(item["ecosystem"], item["name"])]
         own = _own(item, table)
         aliases = alias_findings(item, table)
-        if records is None:
+        if records is None and _malicious(own):
+            # Advisories not read keep a version from being called clear of them, not a malicious package from
+            # removal.
+            block = {"verdict": "remove-malicious", "target": None, "clears": [], "remaining": list(own),
+                     "introduced": [], "caveats": [caveat("advisories-unread", reason=listing.error)]}
+            warnings.append(f"upgrade advice for {item['purl']}: {listing.error}")
+        elif records is None:
             block = {"verdict": "unverified", "target": None, "clears": [], "remaining": list(own), "introduced": [],
                      "caveats": [], "reason": listing.error}
         elif not own:
@@ -633,6 +655,8 @@ def attach(net: Net, db, items: list[dict], table: dict, repositories: tuple[str
             continue
         (new_name, moved_by), (records, listing) = found
         if records is None:
+            item["upgrade"]["caveats"].append(
+                caveat("relocation-unchecked", reason=f"{new_name}, where it moved: {listing.error}"))
             continue
         old = _Advisories("maven", item["name"], item["version"], gathered[("maven", item["name"])][0],
                           _own(item, table))

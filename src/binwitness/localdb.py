@@ -22,6 +22,7 @@ import gzip
 import hashlib
 import http.client
 import io
+import itertools
 import json
 import os
 import posixpath
@@ -890,6 +891,17 @@ class LocalDb:
             self.used.add("fixes")
         return fixes.fix_of(self._fixes["records"].get(cve), self._fixes["commits"])
 
+    def fix_commit(self, key: str) -> dict | None:
+        """The dataset's read of one commit (``owner/name@sha``): its main-code classes, or why it was not read;
+        None when the dataset has not read it."""
+        if not self.has("fixes"):
+            return None
+        with self._lock:
+            if self._fixes is None:
+                self._fixes = json.loads(self.path("fixes").read_text("utf-8"))
+            self.used.add("fixes")
+        return self._fixes["commits"].get(key)
+
     def provenance(self) -> dict:
         return {n: {"data_as_of": self.state[n].get("data_as_of"), "synced": self.state[n].get("synced")}
                 for n in sorted(self.used)}
@@ -1471,7 +1483,13 @@ class LocalDb:
             with closing(stream):
                 if status != 200:
                     return status, None
-                return 200, fixes.read_diff(iter(lambda: stream.readline(1 << 16), b""))
+                lines = iter(lambda: stream.readline(1 << 16), b"")
+                first = next(lines, b"")
+                # Not a diff (a page a proxy answers with): fetched again later, not kept as a commit that changes
+                # nothing. A commit that changes no file has an empty diff.
+                if first and not first.startswith(fixes.DIFF_HEADER):
+                    return 200, None
+                return 200, fixes.read_diff(itertools.chain([first], lines))
         # Not fetcher.read: a 429 there means a quota for the day, while GitHub's passes in a minute or two.
         try:
             status, answer = fetcher._retry(url, attempt)
@@ -1530,7 +1548,8 @@ class LocalDb:
                 continue
             known = set().union(*linked)
             entry = {"commits": [f"{r}@{s}" for r, s in cited if r in known],
-                     "elsewhere": [fixes.commit_url(f"{r}@{s}") for r, s in cited if r not in known], "patch": None}
+                     "elsewhere": [fixes.commit_url(f"{r}@{s}") for r, s in cited if r not in known], "patch": None,
+                     "elsewhere_reason": fixes.OTHER_REPOSITORY}
             if refs is not None:
                 tagged = {f"{r}@{s}" for r, s in fixes.commits_cited([url for url, patch in refs if patch])}
                 entry["patch"] = [key for key in entry["commits"] if key in tagged]
@@ -1587,7 +1606,8 @@ class LocalDb:
                        if f"{r}@{s}" in (patch or ()) or any(cited_by.get(home, Counter())[r] > 1 for home in homes)]
                 out[ident] = {"commits": own,
                               "elsewhere": [fixes.commit_url(f"{r}@{s}") for r, s in cited if f"{r}@{s}" not in own],
-                              "patch": None if patch is None else [key for key in own if key in patch]}
+                              "patch": None if patch is None else [key for key in own if key in patch],
+                              "elsewhere_reason": fixes.NOT_CORROBORATED}
 
     def _cna_fix_records(self, attributed: set[str], out: dict):
         """The commits the CNAs' records of CVEs NVD has given no CPE cite, in the repositories that the CVEs OSV
@@ -1619,7 +1639,7 @@ class LocalDb:
             cited = fixes.commits_cited(record["commits"])
             out[record["id"]] = {"commits": [f"{r}@{s}" for r, s in cited if r in known],
                                  "elsewhere": [fixes.commit_url(f"{r}@{s}") for r, s in cited if r not in known],
-                                 "patch": None}
+                                 "patch": None, "elsewhere_reason": fixes.OTHER_REPOSITORY}
 
     def _write_fixes(self, records: dict, commits: dict, pages: dict | None = None):
         temporary = self.path("fixes").with_name("fixes.json.tmp")

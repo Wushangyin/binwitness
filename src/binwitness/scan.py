@@ -12,7 +12,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 
-from binwitness import __version__, dependencies, maven, nvd, staticjs, upgrades, vulns
+from binwitness import __version__, dependencies, maven, nvd, reachability, staticjs, upgrades, vulns
 from binwitness.archive import Walker
 from binwitness.dependencies import containers, declared as declared_dependencies
 from binwitness.jar import (JarFacts, entries, file_digests, jar_facts, name_hints, representative_class,
@@ -59,12 +59,16 @@ class Options:
     # The lookup mode asked for, as recorded in the result. Not inferable from what was available: asking for
     # local datasets that are not installed leaves no datasets, which is not an online scan.
     lookup: str | None = None
+    # Whether the application's code can call the classes each finding is about (see reachability): reads every
+    # class, and online, the GitHub commits the findings' advisories cite.
+    reachability: bool = True
 
 
 @dataclass
 class _Jar:
     facts: JarFacts
     locations: list[str] = field(default_factory=list)
+    code: reachability.Unit | None = None
 
 
 def purl(ecosystem: str, name: str, version: str) -> str:
@@ -125,8 +129,18 @@ def scan(inputs: list[Path], net: Net, options: Options, log=None, db=None, cand
     findings come from the online services, can still have its candidates from local datasets)."""
     log = log or (lambda message: print(message, file=sys.stderr, flush=True))
     started = datetime.now(timezone.utc)
-    walker = Walker(scan_js=options.scan_js, exclude=options.exclude, unpacker=options.unpacker)
+    reach = options.reachability and options.vulnerabilities
+    walker = Walker(scan_js=options.scan_js, exclude=options.exclude, unpacker=options.unpacker, code=reach)
     jars: dict[str, _Jar] = {}
+    # The class files outside any jar, and the files beside them that may name classes, by the application
+    # (war, Spring Boot folder) they are part of: see reachability.scope_of.
+    loose: dict[str | None, reachability.Unit] = {}
+
+    def loose_unit(location: str) -> reachability.Unit:
+        scope = reachability.scope_of(location)[0]
+        if scope not in loose:
+            loose[scope] = reachability.Unit(scope or "files outside any jar")
+        return loose[scope]
     npm_sightings = []
     scripts: dict[str, dict] = {}
     damaged = []
@@ -140,8 +154,9 @@ def scan(inputs: list[Path], net: Net, options: Options, log=None, db=None, cand
                     digests = file_digests(item.source)
                     sha1 = digests[0]
                     if sha1 not in jars:
-                        facts = jar_facts(posixpath.basename(item.location), item.source, digests)
-                        jars[sha1] = _Jar(facts)
+                        code = reachability.Unit(posixpath.basename(item.location)) if reach else None
+                        facts = jar_facts(posixpath.basename(item.location), item.source, digests, code)
+                        jars[sha1] = _Jar(facts, code=code)
                         if facts.damaged:
                             damaged.append(f"{item.location}: unreadable entries: {'; '.join(facts.damaged[:3])}")
                     jars[sha1].locations.append(item.location)
@@ -158,6 +173,12 @@ def scan(inputs: list[Path], net: Net, options: Options, log=None, db=None, cand
                     entry = scripts.setdefault(digest.hex(), {"digest": digest, "head": data[:staticjs.HEAD_SIZE],
                                                               "locations": []})
                     entry["locations"].append(item.location)
+                elif item.kind in ("class", "resource"):
+                    loose_unit(item.location).take(item.location, item.read())
+    for location, why in walker.skipped_classes:
+        loose_unit(location).unreadable[location] = why
+    for location, why in walker.skipped_resources:
+        loose_unit(location).unreadable_resources[location] = why
     log(f"walked {len(inputs)} input(s): {len(jars)} distinct jars, {len(npm_sightings)} npm package entries, "
         f"{len(scripts)} distinct scripts")
 
@@ -588,13 +609,24 @@ def scan(inputs: list[Path], net: Net, options: Options, log=None, db=None, cand
     kev_dates = {}
     vulnerabilities = {}
     kev_available = True
+    advisories: dict[str, dict] = {}
     if options.vulnerabilities:
         vulnerabilities, kev_dates, kev_available = _attach_vulnerabilities(net, db, items, also_published,
-                                                                            options.workers, warnings, log)
+                                                                            options.workers, warnings, log,
+                                                                            advisories if reach else None)
+    listings = _Listings(jars, hosts, items)
+    delivery, every_copy = None, listings
+    if reach and vulnerabilities:
+        # A library may be both a jar of its own and shaded into another: both copies are its.
+        every_copy = _Listings(jars, hosts, items, every_shaded=True)
+        delivery = _delivery(jars, loose, verdicts, hosts, every_copy, is_first_party_jar, inside_third_party)
+    reach_summary = reachability.annotate(
+        delivery, vulnerabilities, items, lambda item: _classes_of(item, jars, hosts, every_copy), advisories,
+        reachability.FixReader(net, db, log) if reach else None, log) if options.vulnerabilities else None
     store = candidates_db or db
     candidates, candidate_links, candidate_summary = nvd.attach(
         store, items, vulnerabilities, kev_dates, OSV_DATASET, _candidates_unavailable(options, store),
-        _Listings(jars, hosts, items), lambda name: upgrades.relocated_to(net, name, options.maven_repos),
+        listings, lambda name: upgrades.relocated_to(net, name, options.maven_repos),
         lambda name, version: maven.published_entries(net, name, version, options.maven_repos),
         lambda name, version: upgrades.packaging(net, name, version, options.maven_repos))
     if candidate_summary["checked"]:
@@ -640,6 +672,7 @@ def scan(inputs: list[Path], net: Net, options: Options, log=None, db=None, cand
                     "vulnerabilities": options.vulnerabilities,
                     "upgrades": options.vulnerabilities and options.upgrades, "class_search": options.class_search,
                     "maven_repos": list(options.maven_repos), "offline": net.offline,
+                    "reachability": options.reachability,
                     "lookup": lookup,
                     "mirrors": dict(net.mirrors)},
         # The local copies an online scan's candidates were read from are recorded as well: their dates are what
@@ -658,6 +691,7 @@ def scan(inputs: list[Path], net: Net, options: Options, log=None, db=None, cand
         "not_covered": {ecosystem: sorted(found_at) for ecosystem, found_at in sorted(walker.not_covered.items())},
         "skipped_build_caches": walker.skipped_caches,
         "vulnerabilities": dict(sorted(vulnerabilities.items())),
+        "reachability": _reach_account(delivery, options, bool(vulnerabilities), reach_summary),
         "candidates": candidates,
         "candidate_links": candidate_links,
         "upgrade_families": families,
@@ -690,6 +724,8 @@ def scan(inputs: list[Path], net: Net, options: Options, log=None, db=None, cand
     }
     result["summary"]["incomplete"] = {k: v for k, v in incomplete.items() if v}
     result["summary"]["candidates"] = candidate_summary
+    if reach_summary is not None:
+        result["summary"]["reachability"] = reach_summary
     return _printable(result)
 
 
@@ -721,13 +757,16 @@ def _candidates_unavailable(options: Options, store) -> str | None:
 class _Listings:
     """The class entries of the jars at hand, for the classes an NVD record names."""
 
-    def __init__(self, jars: dict, hosts: dict[str, list[str]] | None = None, items: list[dict] | None = None):
+    def __init__(self, jars: dict, hosts: dict[str, list[str]] | None = None, items: list[dict] | None = None,
+                 every_shaded: bool = False):
+        """``every_shaded``: a library found in a host jar is given its share of the host's classes even when it
+        has a jar of its own as well."""
         self.jars = jars
         self.hosts = hosts or {}  # what a library shaded into a jar names it by (contained_in) -> its SHA-1s
         self._simple: set[str] | None = None
         self._shaded: dict[str, list[dict]] = {}
         for item in items or []:
-            if not item["files"]:
+            if every_shaded or not item["files"]:
                 for host in item["contained_in"]:
                     self._shaded.setdefault(host, []).append(item)
         self._shares: dict[str, dict | None] = {}
@@ -787,11 +826,165 @@ class _Listings:
             self._shares[host] = {"owned": owned, "unowned": unowned}
         return self._shares[host]
 
+    def share_of(self, item: dict, host: str) -> set[str]:
+        """The class entries of a host jar found to be a library's shaded into it."""
+        share = self._share(host) if host in self._shaded else None
+        return share["owned"].get(item["purl"], set()) if share else set()
+
+    def shaded_into(self, host: str | None) -> set[str]:
+        """The class entries of a host jar found to be those of a library shaded into it."""
+        share = self._share(host) if host in self._shaded else None
+        return set().union(*share["owned"].values()) if share else set()
+
     def has_class(self, name: str) -> bool:
         if self._simple is None:
             self._simple = {part for sha1 in self.jars for entry in self._classes(sha1) or []
                             for part in entry.rsplit("/", 1)[-1][:-len(".class")].split("$")}
         return name in self._simple
+
+
+def _delivery(jars: dict[str, _Jar], loose: dict[str | None, reachability.Unit], verdicts: dict,
+              hosts: dict[str, list[str]], listings: _Listings, is_first_party_jar,
+              inside_third_party) -> reachability.Delivery:
+    """The delivery's classes by application (see reachability.Delivery), with the application's own told apart:
+    the classes outside any jar, and the jars that are no published library's (first-party, unidentified, or
+    declaring coordinates no repository has). A jar identified as a library is one, whether or not its
+    publication could be checked."""
+    units: dict[str, reachability.Unit] = {}
+    applications: dict[str, set[str] | None] = {}
+    scopes: dict[str, set[str | None]] = {}
+    packed: dict[str | None, str | None] = {None: None}
+    for scope, unit in loose.items():
+        if unit.classes or unit.resources or unit.unreadable or unit.unreadable_resources:
+            key = f"{reachability.LOOSE}:{scope}"
+            units[key], applications[key], scopes[key] = unit, None, {scope}
+    for location in (loc for unit in loose.values()
+                     for loc in [*unit.by_path, *unit.unreadable, *unit.unreadable_resources]):
+        scope, kind = reachability.scope_of(location)
+        packed.setdefault(scope, kind)
+    host_of = {sha1: label for label, held in hosts.items() for sha1 in held}
+    for sha1, jar in jars.items():
+        if jar.code is None:
+            continue
+        units[sha1] = jar.code
+        # A Spring Boot jar is an application of its own; any other jar is part of the one it is in, if any.
+        if jar.code.packed:
+            scopes[sha1] = set(jar.locations)
+            packed.update({location: jar.code.packed for location in jar.locations})
+        else:
+            found = [reachability.scope_of(location) for location in jar.locations]
+            scopes[sha1] = {scope for scope, _ in found}
+            for scope, kind in found:
+                packed.setdefault(scope, kind)
+        verdict = verdicts[sha1]
+        coordinate = verdict.get("coordinate")
+        if not (verdict.get("first_party") or is_first_party_jar(jar.facts, coordinate)):
+            if coordinate and verdict.get("published") != "not-on-central":
+                continue
+            if not coordinate and inside_third_party(jar.locations):
+                continue
+        # Not the libraries shaded into it: they are found, and judged, as components of their own.
+        shaded = listings.shaded_into(host_of.get(sha1))
+        applications[sha1] = {name for path, name in jar.code.by_path.items() if path not in shaded} \
+            if shaded else None
+    programs = []
+    for scope in sorted({s for held in scopes.values() for s in held}, key=lambda s: (s is not None, s or "")):
+        web = packed.get(scope) == "WEB-INF"
+        # A war also sees the jars that are in no application (an EAR's lib/); a Spring Boot jar only its own. Not
+        # the class files in none: no class loader of a war loads them.
+        parent = {key for key in units
+                  if web and None in scopes[key] and not key.startswith(reachability.LOOSE)}
+        visible = {key: unit for key, unit in units.items() if scope in scopes[key] or key in parent}
+        # A jar the war holds in its own lib/ as well is still the parent's: one file (one SHA-1) in both places.
+        programs.append(reachability.Program(visible, {k: v for k, v in applications.items() if k in visible},
+                                             scope=scope, web=web,
+                                             shared={k for k in visible if scope not in scopes[k] or k in parent}))
+    return reachability.Delivery(programs, scopes)
+
+
+def _classes_of(item: dict, jars: dict[str, _Jar], hosts: dict[str, list[str]],
+                listings: _Listings) -> dict[str, set[str]]:
+    """The classes (internal names) of a component by the unit they are read in: those of its own jars, and the
+    share of a host jar found to be its own when it is shaded into one or bundled in an all-in-one artifact."""
+    found: dict[str, set[str]] = {}
+    for sha1 in dict.fromkeys(f["sha1"] for f in item["files"]):
+        code = jars[sha1].code if sha1 in jars else None
+        if code is not None and code.classes:
+            found[sha1] = set(code.classes)
+    for host in item["contained_in"]:
+        owned = listings.share_of(item, host)
+        for sha1 in hosts.get(host, []) if owned else ():
+            code = jars[sha1].code if sha1 in jars else None
+            names = {code.by_path[path] for path in owned if path in code.by_path} if code is not None else set()
+            if names:
+                found.setdefault(sha1, set()).update(names)
+    return found
+
+
+_IDLE = {"no_application_code": "no application code: every class in the delivery belongs to an identified library",
+         "application_unreadable": "the delivery holds application code, but none of its class files could be read"}
+
+
+def _reach_account(delivery: reachability.Delivery | None, options: Options, findings: bool,
+                   pairs: dict | None = None) -> dict:
+    """What the reachability annotations of the findings rest on, stated once for all of them. ``pairs``: the
+    summary of the findings' annotations (see reachability.annotate)."""
+    out = {"analysed": False, "statement": reachability.STATEMENT,
+           "findings": reachability.FINDINGS, "evidence": reachability.EVIDENCE_TEXT,
+           "not_covered": list(reachability.NOT_COVERED)}
+    if not options.reachability:
+        out["not_analysed"] = "turned off for this scan (--no-reachability)"
+        return out
+    if not options.vulnerabilities:
+        out["not_analysed"] = "vulnerabilities were not looked up"
+        return out
+    if delivery is None:
+        out["not_analysed"] = "no finding to analyse" if not findings else "turned off for this scan"
+        return out
+    kinds: dict[str, int] = {}
+    for program in delivery.programs:
+        for entry in program.entries.values():
+            kinds[entry.kind] = kinds.get(entry.kind, 0) + 1
+    unreadable = delivery.unreadable()
+    unread_resources = delivery.unreadable(resources=True)
+    reasons: dict[str, int] = {}
+    for _, why in unreadable:
+        # Malformed's messages name a constant or an offset: grouped by their first words.
+        reason = re.sub(r"\s*(?:\d+|'.*'|\".*\"|0x[0-9a-f]+).*$", "", why) or why
+        reasons[reason] = reasons.get(reason, 0) + 1
+    searched = [p for p in delivery.programs if p.searched]
+    out.update({
+        "analysed": bool(searched),
+        "applications": [{"application": p.label, "classes": p.classes_count(), "entry_classes": len(p.entries),
+                          **({"classes_reached": len(p.best)} if p.searched else {}),
+                          "application_units": sorted(p.units[k].label for k in p.applications)}
+                         for p in delivery.programs],
+        "classes": sum(p.classes_count() for p in delivery.programs),
+        "unreadable_classes": len(unreadable),
+        "unreadable_by_reason": dict(sorted(reasons.items(), key=lambda kv: (-kv[1], kv[0]))[:10]),
+        "unreadable_examples": sorted(where for where, _ in unreadable)[:10],
+        # A web.xml or a service file not read: the entry points and classes it names are not among those searched.
+        "unreadable_resources": len(unread_resources),
+        "unreadable_resource_examples": [{"file": where, "why": why} for where, why in sorted(unread_resources)[:10]],
+        "entry_classes": sum(len(p.entries) for p in delivery.programs), "entries_by_kind": dict(sorted(kinds.items())),
+    })
+    if not searched:
+        # The reason each finding gives when no application has an entry point to search from.
+        if not delivery.has_entries():
+            out["not_analysed"] = _IDLE[reachability.idle_reason(delivery.programs)]
+        else:
+            # Each finding says why: its classes in no application with an entry point, its targets unknown or
+            # shadowed by the application's own classes.
+            reasons = (pairs or {}).get("not_analysed_by_reason") or {}
+            out["not_analysed"] = "no finding was searched" + (": " + ", ".join(
+                f"{n} {reachability.NOT_ANALYSED_SHORT[k]}" for k, n in sorted(reasons.items(), key=lambda kv: -kv[1]))
+                if reasons else "")
+        return out
+    dynamic = sorted({name for p in searched for name in p.dynamic()})
+    out["classes_reached"] = sum(len(p.best) for p in searched)
+    out["insufficient_evidence"] = {"meaning": reachability.INSUFFICIENT, "reached_classes": len(dynamic),
+                                    "examples": [reachability.dotted(n) for n in dynamic[:10]]}
+    return out
 
 
 def _package(facts: JarFacts) -> str | None:
@@ -921,16 +1114,33 @@ def _classified(found: dict) -> dict:
     return found
 
 
-def _attach_vulnerabilities(net, db, items, also_published, workers, warnings, log):
+def _attach_vulnerabilities(net, db, items, also_published, workers, warnings, log, advisories=None):
     """``also_published``: purl -> other (ecosystem, name, version) the same file is published under. Their
-    advisories apply to the file just as well, and an advisory usually names only one of them."""
+    advisories apply to the file just as well, and an advisory usually names only one of them. ``advisories``,
+    when given, gets for each finding the CVEs, references and text of its records (for reachability)."""
     packages = sorted({(c["ecosystem"], c["name"], c["version"]) for c in items}
                       | {other for others in also_published.values() for other in others})
     local = [p for p in packages if db is not None and db.has(OSV_DATASET[p[0]])]
     found, failures, incomplete = vulns.query(net, [p for p in packages if p not in local],
                                               workers=max(workers, 8))
-    found.update(vulns.query_local(db, local) if local else {})
+    found_locally, unread = vulns.query_local(db, local) if local else ({}, set())
+    found.update(found_locally)
     warnings += failures
+    if unread:
+        # Its versions not read, a record cannot be read as not affecting the version in use.
+        warnings.append(f"OSV: records whose affected versions cannot be read for {len(unread)} package(s), whose "
+                        f"vulnerabilities are not all checked")
+        incomplete = incomplete | unread
+    unnamed = {package for package, records in found.items()
+               if any(not isinstance(r, dict) or not isinstance(r.get("id"), str) for r in records)}
+    if unnamed:
+        # Only the local copy of OSV can hold one (a fetched record is given the id it was fetched by): what it says
+        # cannot be put as a finding, so the package was not checked, rather than found clean.
+        warnings.append(f"OSV: records without an id for {len(unnamed)} package(s), whose vulnerabilities are not "
+                        f"all shown")
+        incomplete = incomplete | unnamed
+    found = {package: [vulns.cleaned(r) for r in records if isinstance(r, dict) and isinstance(r.get("id"), str)]
+             for package, records in found.items()}
     table = {}
     for item in items:
         own = (item["ecosystem"], item["name"], item["version"])
@@ -946,6 +1156,14 @@ def _attach_vulnerabilities(net, db, items, also_published, workers, warnings, l
                 "malicious": record["id"].startswith("MAL-"), "kev_date_added": None, "affects": {}})
             if record["id"] not in entry["osv_ids"]:
                 entry["osv_ids"].append(record["id"])
+                if advisories is not None:
+                    known = advisories.setdefault(key, {"cves": [], "references": [], "fix_references": [],
+                                                        "text": ""})
+                    known["cves"] = sorted({*known["cves"], *(i for i in [record["id"], *record["aliases"]]
+                                                             if i.startswith("CVE-"))})
+                    known["references"] += [r["url"] for r in record["references"]]
+                    known["fix_references"] += [r["url"] for r in record["references"] if r.get("type") == "FIX"]
+                    known["text"] += "\n" + "\n".join(t for t in (record.get("summary"), record.get("details")) if t)
             # What the records list, the entry's own key included when they list it: readers of the table
             # pick the CVE out of this list whichever name the entry is keyed by.
             entry["aliases"] = sorted(set(entry["aliases"]) | set(record.get("aliases", []))

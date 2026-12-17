@@ -80,8 +80,10 @@ def file_digests(source: bytes | Path) -> tuple[str, str, int]:
     return sha1.hexdigest(), sha256.hexdigest(), size
 
 
-def jar_facts(filename: str, source: bytes | Path, digests: tuple[str, str, int] | None = None) -> JarFacts:
-    """``source``: the jar's bytes or its path; ``digests`` as :func:`file_digests` returns them, if known."""
+def jar_facts(filename: str, source: bytes | Path, digests: tuple[str, str, int] | None = None,
+              collect=None) -> JarFacts:
+    """``source``: the jar's bytes or its path; ``digests`` as :func:`file_digests` returns them, if known.
+    ``collect``: given every entry it ``wants(name, size)``, read anyway to check it (see reachability.Unit)."""
     facts = JarFacts(filename, *(digests or file_digests(source)))
     try:
         archive = zipfile.ZipFile(source if isinstance(source, Path) else io.BytesIO(source))
@@ -89,11 +91,11 @@ def jar_facts(filename: str, source: bytes | Path, digests: tuple[str, str, int]
         facts.readable = False
         return facts
     with archive:
-        _read_facts(facts, archive)
+        _read_facts(facts, archive, collect)
     return facts
 
 
-def _read_facts(facts: JarFacts, archive: zipfile.ZipFile):
+def _read_facts(facts: JarFacts, archive: zipfile.ZipFile, collect=None):
     # A name listed twice over different data reads its last listing, as zipfile does.
     by_name = {info.filename: info for info in listed_once(archive)}
     names = list(by_name)
@@ -148,7 +150,7 @@ def _read_facts(facts: JarFacts, archive: zipfile.ZipFile):
                 if found:
                     facts.licenses, facts.license_source = found, f"jar: {name}"
                     break
-    _record_listing(facts, archive)
+    _record_listing(facts, archive, collect)
     if NETTY_VERSIONS in names:
         modules = {}
         for key, value in _properties(read(NETTY_VERSIONS)).items():
@@ -198,22 +200,31 @@ def representative_class(names) -> str | None:
     return pick.replace("/", ".")
 
 
-def _record_listing(facts: JarFacts, archive: zipfile.ZipFile):
+def _record_listing(facts: JarFacts, archive: zipfile.ZipFile, collect=None):
     if facts.damaged:
         return
     lines = []
     for info in listed_once(archive):
         if info.is_dir():
             continue
+        data = None
         try:
             # The CRC a zip states is only a claim. A class edited in place with its old CRC left standing
             # still loads (the JVM does not check), so every entry is read and checked before it is trusted.
             with archive.open(info) as stream:
+                if collect is not None and collect.wants(info.filename, info.file_size):
+                    data = stream.read()
                 while stream.read(1 << 20):
                     pass
         except (zipfile.BadZipFile, zlib.error, EOFError, NotImplementedError, RuntimeError) as error:
             facts.damaged.append(f"{info.filename}: {error}")
+            if collect is not None:
+                collect.not_read(info.filename, f"cannot be read ({error.__class__.__name__}: {error}); nor were "
+                                                f"the jar's entries after it")
             return
+        # Read apart from the check: what the reachability reader makes of an entry has no say in the jar's facts.
+        if data is not None:
+            collect.take(info.filename, data)
         lines.append(f"{info.CRC:08x} {info.file_size} {info.filename}")
     facts.listing = zlib.compress("\0".join(lines).encode("utf-8"))
 

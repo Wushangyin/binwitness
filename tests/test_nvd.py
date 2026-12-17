@@ -1182,6 +1182,22 @@ def test_fix_commits_sync_from_github_and_go_on_where_they_stopped(fix_world, tm
     assert fix_world.sync(["fixes"], fetcher=fetcher(again), log=lambda m: None) == {
         "fixes": f"up to date: 5 commits cited by 5 records{ALONE}"}
     assert commits_asked(again) == []
+    # What an older reader read is read again (before 1.3.0 a path git quotes was read wrong), but not what it
+    # could not read; a page that is not a diff is not kept as a commit that changes nothing.
+    stored = json.loads(fix_world.path("fixes").read_text("utf-8"))
+    for key, read in stored["commits"].items():
+        stored["commits"][key] = read | {"reader": fixes.READER - 1}
+    fix_world.path("fixes").write_text(json.dumps(stored), "utf-8")
+    fix_world._fixes = None
+    older = ScriptedTransport({**DIFF_ROUTES, f"/acme/web/commit/{A}.diff": b"<html>Too many requests</html>"})
+    assert fix_world.sync(["fixes"], fetcher=fetcher(older), log=lambda m: None) == {
+        "fixes": "fetched 3 commits; 4 of the 5 cited by 5 records held; 1 not fetched (downloads failed): "
+                 f"sync fixes again later{ALONE}"}
+    assert sorted(url.rsplit("/", 1)[1] for url in commits_asked(older)) == sorted(
+        f"{sha}.diff" for sha in (A, B, C, D, E) if DIFFS.get(sha) is not None)
+    held = json.loads(fix_world.path("fixes").read_text("utf-8"))["commits"]
+    assert sorted(held) == sorted(f"acme/web@{sha}" for sha in (B, C, D, E))
+    assert all(read["reader"] == (fixes.READER - 1 if read.get("unread") else fixes.READER) for read in held.values())
     # When GitHub keeps refusing, the sync stops asking, and is not a failure: the next one goes on.
     fix_world.remove(["fixes"])
     monkeypatch.setattr(localdb, "FIX_FAILURES_TO_STOP", 2)
@@ -1197,6 +1213,38 @@ def test_fix_commits_sync_from_github_and_go_on_where_they_stopped(fix_world, tm
 
 FIX_LISTINGS = Listings({**FAMILY_LISTINGS.entries, "org.acme.web.embed:web-embed": {
     "META-INF/versions/11/org/acme/web/socks/SocksHandshakeDecoder.class"}})
+
+
+def test_a_commit_outside_the_repositories_the_package_s_records_cite_is_taken_on_the_advisory_s_typing_not_nvd_s_tag(
+        tmp_path, monkeypatch):
+    # The fixes dataset is built while CVE-2023-0001 is not yet attributed; OSV attributes it later, typing the
+    # commit NVD tags as the fix, and citing another.
+    from binwitness.reachability import FixReader
+    monkeypatch.setattr(nvd, "FIRST_YEAR", YEAR)
+    lib = cpe("example", "lib", versionEndExcluding="2.0")
+    fix, other = (f"https://github.com/example/lib/commit/{n * 40}" for n in "15")
+    advisory = {"cves": ["CVE-2023-0001"], "references": [fix, other], "fix_references": [fix]}
+
+    def built(directory, *attributed_cites):
+        records = [cites(record("CVE-2023-0002", lib), *attributed_cites),
+                   cites(record("CVE-2023-0001", lib), (fix, ["Patch"]))]
+        transport = ScriptedTransport({"/Maven/all.zip": osv_zip(osv("GHSA-old", "CVE-2023-0002", "org.example:lib")),
+                                       **feed_routes(f"nvdcve-2.0-{YEAR}", *records)})
+        LocalDb(tmp_path / directory).sync(["osv-maven", "nvd", "fixes"], fetcher=fetcher(transport),
+                                           log=lambda m: None)
+        db = LocalDb.open(tmp_path / directory)
+        return db, db._fix_records()["CVE-2023-0001"]
+
+    # Whether the package's records cite no repository or another of the vendor's, the commit is taken to be another
+    # project's: NVD's tag does not take it, and the tag left out is named; the advisory's typing it as the fix does.
+    for directory, attributed_cites in (("alone", ()),
+                                        ("apart", (("https://github.com/example/lib-docs/releases/tag/v1", []),))):
+        db, entry = built(directory, *attributed_cites)
+        assert (entry["elsewhere"], entry["elsewhere_reason"]) == ([fix], fixes.OTHER_REPOSITORY)
+        assert FixReader(None, db)._chosen(advisory) == ([f"example/lib@{'1' * 40}"], "typed as the fix by the advisory")
+        assert FixReader(None, db)._chosen({**advisory, "fix_references": []}) == (
+            [f"example/lib@{'5' * 40}"], "cited, none marked as the fix; left out as another repository's though "
+                                         f"marked as the patch: example/lib@{'1' * 40}")
 
 
 def test_a_fix_that_changed_classes_the_jar_lacks_flags_the_pair(fix_world):

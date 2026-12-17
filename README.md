@@ -31,6 +31,8 @@ vulns        133 distinct: critical 12, high 73, medium 46, low 2, known exploit
   critical CVE-2020-9546        com.fasterxml.jackson.core:jackson-databind 2.9.10, upgrade to 2.18.11
   critical CVE-2020-9547        com.fasterxml.jackson.core:jackson-databind 2.9.10, upgrade to 2.18.11
   ... 75 more, and medium 46, low 2 not listed here (vulnerabilities.csv)
+reachable    of 135 finding-component pairs: potential path 0, no path found 0, not analysed 135 (100%): no application code 135
+             classes, not methods; a path is not proof of exploitability, and no path found is not proof of safety (README: Reachability)
 upgrades     upgrade on the same line 22; 2 advisories name a fixed version that is not published
 candidates   2 NVD records not attributed to a package in the local OSV data, not counted above; leads for manual review: high 1, medium 1, disputed 1 (candidates.csv)
              looked for in 22 components whose CPE could be learned; 12 without one were not checked; NVD has given no CPE yet to 74,887 records (local nvd of 2026-10-29, osv-maven of 2026-10-28, osv-npm of 2026-10-29)
@@ -45,7 +47,9 @@ advisories filed against `netty-all` itself affects 4.1.54; its modules carry 71
 findings first (malicious, known exploited, critical, high); `vulnerabilities.csv` has all of them. Each
 comes with the nearest published release outside every advisory of its package: jackson-databind 2.18.11, not
 the 2.9.10.1 that fixes the first of its findings, since dozens of later advisories cover 2.9.10.1 too (see
-[Upgrade advice](#upgrade-advice)). The two candidates are NVD records that no advisory attributes to a
+[Upgrade advice](#upgrade-advice)). The jars are libraries only: there is no application code to search
+from, so the [reachability](#reachability) of each finding is not analysed, and the summary says so. The
+two candidates are NVD records that no advisory attributes to a
 package; they need the local `nvd` dataset, and without it the summary says they were not checked (see [NVD
 candidates](#nvd-candidates)). (Counts are from October 2026 data; they grow as advisories are published.)
 
@@ -84,6 +88,11 @@ the reviewer who receives a delivery from someone else and has to sign off on th
   flaw. binwitness reads every advisory of the package and the versions actually published, and proposes
   the nearest release outside all of them. A fixed version that an advisory names but nobody published
   is reported as such, never proposed.
+- **Reachability is evidence, not a filter.** For Java, each finding says whether the application's own
+  classes can reach the classes its fix changed or its advisory names, with the chain and the evidence of
+  each step (bytecode, or a class name), or why it was not analysed. No finding is removed, downgraded or
+  left out of a count for it, and "no path found" is never presented as "not exploitable". See
+  [Reachability](#reachability).
 - **Results state their data age.** Every response is cached with its fetch time, and the result records
   the oldest and newest data used from each source. `--offline` replays a scan from the cache on a
   machine without internet access.
@@ -124,6 +133,7 @@ binwitness scan INPUT... -o OUTDIR [options]
 | `--maven-repo URL` | another Maven repository that publishes releases Maven Central does not have: milestones, a vendor's or your company's own. Checked after Central, in the order given, for checksums, jar directories and POM licenses. Repeatable |
 | `--no-js` / `--no-licenses` / `--no-vulns` | do not look up vendored JavaScript files / licenses / vulnerabilities |
 | `--no-upgrades` | do not work out [upgrade advice](#upgrade-advice) (saves the advisory and version-list lookups of each vulnerable package) |
+| `--no-reachability` | do not search the findings' [reachability](#reachability): every Java pair is annotated `not_analysed` (`turned_off`), class files are not parsed and no fix commit is fetched |
 | `--fail-on high` | exit with status 3 if anything at or above that severity is found, and with 4 if nothing is but the scan could not check everything (failed or offline lookups) or found nothing to check (for CI) |
 | `--unpacker PROGRAM` | the rar/7z extractor to use (`unrar`, `7z` or `bsdtar`); by default the first one on `PATH` |
 | `--lookup auto\|local\|online` | where lookups are answered; see [Local datasets](#local-datasets). Default `auto` |
@@ -189,16 +199,19 @@ coordinate they name.
 
 | File | Content |
 |---|---|
-| `binwitness.json` | everything: components with evidence, locations, file hashes, published-artifact comparison, other coordinates of the same file, licenses, vulnerabilities, upgrade advice; first-party and unidentified files; warnings; data sources with fetch times |
-| `sbom.cdx.json` | CycloneDX 1.5 SBOM with vulnerabilities, identity evidence, occurrences and the [dependency graph](#dependency-graph). A component found in several different files has one entry per file, each with its hashes; first-party and unidentified jars are `file` components with their hashes. Licenses with an SPDX id are given as `license.id`. `metadata.component` describes what was scanned |
+| `binwitness.json` | everything: components with evidence, locations, file hashes, published-artifact comparison, other coordinates of the same file, licenses, vulnerabilities with the [reachability](#reachability) of each affected component, upgrade advice; first-party and unidentified files; warnings; data sources with fetch times |
+| `sbom.cdx.json` | CycloneDX 1.5 SBOM with vulnerabilities, identity evidence, occurrences and the [dependency graph](#dependency-graph). A component found in several different files has one entry per file, each with its hashes; first-party and unidentified jars are `file` components with their hashes. Licenses with an SPDX id are given as `license.id`. `metadata.component` describes what was scanned. A vulnerability's reachability is a `binwitness:reachability` property, not a VEX `analysis`: "no path found" is not "not affected" |
 | `sbom.spdx.json` | SPDX 2.3 SBOM with the same packages, one per input and per file, each with its checksums, purl and declared license. `CONTAINS` follows where each was found (a jar in a war, a library shaded into the jar it is in), `DEPENDS_ON` the dependency graph. Vulnerabilities are `SECURITY` references to OSV on the packages they affect. A license name without an SPDX id is declared as a `LicenseRef-` that carries the name |
-| `components.csv`, `vulnerabilities.csv` | the same in spreadsheet form, UTF-8 with a byte order mark so that Excel reads non-ASCII paths correctly. The last two columns of `components.csv` are the upgrade advice and the release family; for a family member the advice is the family's, with its own in parentheses. A cell that a spreadsheet would run as a formula (a file named `=cmd…jar`) is written with a leading apostrophe |
+| `components.csv`, `vulnerabilities.csv` | the same in spreadsheet form, UTF-8 with a byte order mark so that Excel reads non-ASCII paths correctly. The last two columns of `components.csv` are the upgrade advice and the release family; for a family member the advice is the family's, with its own in parentheses. The last column of `vulnerabilities.csv` is the reachability of each affected component, in one line. A cell that a spreadsheet would run as a formula (a file named `=cmd…jar`) is written with a leading apostrophe |
 | `candidates.csv` | the [NVD candidates](#nvd-candidates), one row per record and component. When candidates were not looked for, a single row says why |
 
 When a lookup fails (a service is down, or `--offline` finds nothing cached), the summary has an
 `INCOMPLETE` line saying what was not checked, `summary.incomplete` in `binwitness.json` counts it, and
 each component whose vulnerabilities were not looked up has `vulnerabilities_checked: false`. No
-vulnerabilities there means "not checked", not "none".
+vulnerabilities there means "not checked", not "none". So does a record of the local OSV copy that is not read
+as affecting the version in use but lists the versions it affects in a form that cannot be read (a version
+that is not text, a range without its events): it cannot be read as leaving that version out, so the
+package is not checked.
 
 Severity comes from the advisory where it states one (GitHub's rating). Otherwise it is computed from the
 CVSS v3 vector. Records from the OpenSSF malicious-packages feed count as critical. Findings are merged by
@@ -505,8 +518,8 @@ block of the component in `binwitness.json`, the `upgrade` column of `components
 | `partial` | the best release on this line still falls inside some advisories, and no other line does better |
 | `relocated` | the artifact moved to new coordinates (its POM says so), and a release there leaves out more advisories than any release of the old ones: `target_package` names them, `same_coordinates` keeps the advice for the old ones |
 | `no-published-fix` | no published version of this coordinate leaves out more advisories (log4j 1.x): replace or remove it |
-| `remove-malicious` | a malicious package: remove it; no version of it is an upgrade |
-| `unverified` | the version list or the advisories could not be read; the advisories' own fixed versions are listed, unchecked |
+| `remove-malicious` | a malicious package: remove it; no version of it is an upgrade. Said even when some of its advisories cannot be read, with a caveat (`advisories-unread`) |
+| `unverified` | the version list or the advisories could not be read (one of them not a record, or listing the versions it affects in a form that cannot be read); the advisories' own fixed versions, where they were read, are listed, unchecked |
 
 How the target is chosen:
 
@@ -545,9 +558,149 @@ uses the index when it contains every fixed version the advisories name; the adv
 is as of the index's date. In `local` mode the index is the only list, so a fix it does not contain makes
 the verdict `unverified`, not `no-published-fix`; npm advice needs the registry or a cached answer.
 Whether a Maven artifact left at `partial`, `no-published-fix` or `upgrade-across-major` moved to new
-coordinates is read from the POM of its latest version, from the cache in an offline scan; when that list
-or POM could not be read, a caveat says so (`relocation-unchecked`), since the verdict alone would read as
+coordinates is read from the POM of its latest version, from the cache in an offline scan; when that list,
+that POM or the advisories at the new coordinates could not be read, a caveat says so (`relocation-unchecked`), since the verdict alone would read as
 if the new coordinates had been looked at.
+
+### Reachability
+
+A finding says that the version delivered is affected. Whether the flaw can be exploited depends on four
+things in turn: the component is there; its flawed code is called; an attacker's input reaches that code;
+privileges, configuration and the environment allow the flaw. For Java, binwitness answers the second, at
+the granularity of classes, and annotates each finding with the answer. The other three are not judged.
+No finding is removed, downgraded or left out of a count for its annotation: it is evidence for the
+reviewer, not a filter.
+
+Each pair of a finding and a component it affects gets one of three answers, in `reachability.finding`:
+
+| Answer | Means |
+|---|---|
+| `potential_path` | a chain of classes leads from the application's code to a class the fix changed or the advisory names. Each step is confirmed by bytecode or inferred from a name or a framework's rule, and says which; `evidence` is that of the weakest step, the entry point's included. The chain is in `chain`, the entry point in `entry` (with `inferred_from` when only a file or a rule makes it one), the application searched in `application`, the targets reached in `reached`. `same_name` says when the chain starts at the application's own class of the target's name, so that which copy runs is not known; such an answer is `name_rule` at best |
+| `no_path_found` | no chain was found within the analysis. **This does not mean the flaw cannot be exploited**: the analysis does not see what is listed below. `searched` gives how many applications and entry classes the search started from and how many classes it reached; `if_created`, when there is one, gives the chain there would be if something outside the analysis (a framework configured to, a deserializer) created a class no analysed code creates: its `target`, what would have to be created (`assumes`: for each step through dispatch, in order, a list of classes one of which would have to be created; one of each list, for every list), the `entry` it starts at (with `inferred_from`, as above), the `application` and the `chain`. `serializable_targets` lists the targets that are `Serializable` and of which, or of a subclass of which, an instance can be made: an attacker's serialized stream could make one without any call path. It is a hint from the class's type alone: whether the application deserializes a stream an attacker controls is not judged. `fix_incomplete` says when some of the fix commits could not be read, so that classes only they changed are not among the targets |
+| `not_analysed` | no search was made, and `reason_code` says why: the component is not Java (`not_java`); the application it is part of holds no application code (`no_application_code`), or holds some but none of its class files could be read (`application_unreadable`); the component's classes were not read (`classes_unknown`); neither the fix nor the advisory names a class it holds (`no_target`); the application's classes folder holds a class of the name of every target, which is loaded instead of the component's copy (`target_shadowed`); or the option was off (`turned_off`: with `--no-reachability` every Java pair still gets this answer, so that its absence is never read as "not reachable") |
+
+Every answer carries `judged`, which says what it rests on: whether the application's classes can call the
+finding's classes, and not whether an attacker's input reaches them, nor privileges, configuration and the
+environment. A `not_analysed` judged nothing at all. A component in several applications (two wars) gets
+the strongest answer among them, and `applications` lists those with a path, those without, and those not
+searched with the reason (`not_searched`; `target_shadowed` when the application's own classes shadow every
+target it holds). Targets the component holds whose copy an application's own class of the same name
+shadows are listed in `shadowed_targets`; the brief says how many of the targets were searched. A
+`no_path_found` whose component another application also holds, one not searched because its class files
+could not be read or its own classes shadow the targets, says so in its brief.
+
+The search reads every class file in the delivery with the standard library's parser; nothing is loaded
+or run.
+
+- **Applications** are searched each on its own: every war, every Spring Boot jar, and what is in
+  neither. A war's classes, in whatever folder of it, cannot call another war's. A war also sees the jars of
+  the delivery that are in no war or Spring Boot jar (an EAR's `lib/`, a server's libraries shipped beside
+  it), since its class loader's parent may hold them, but not class files outside any jar; a Spring Boot jar
+  sees only its own. An application's class loader loads its classes folder (`WEB-INF/classes`,
+  `BOOT-INF/classes`) before its jars, so a jar's copy of a class the folder holds is left out; a shared
+  jar's copy is kept, since the parent may load it first. When copies of a class remain that differ, which
+  is loaded is not known: a step only some of them make is of `name_rule` grade and says which copy makes
+  it. The versions of a class a jar holds under `META-INF/versions/` are copies too, since which one is
+  loaded depends on the Java the application runs on.
+- **Entry points** are the application's own classes, each with its kind (Spring request mapping, JAX-RS
+  resource, servlet, web service, RPC service, `main` method, application class): the classes outside any
+  jar (`WEB-INF/classes`, `BOOT-INF/classes`), and those of the jars that are no published library's
+  (first-party, unidentified and not packed in a library, or declaring coordinates no repository has), less
+  the libraries shaded into them. Others are entry points by inference, as a step inferred from a name is:
+  the servlets, filters and listeners the application's `web.xml` declares; a class another application
+  file names (a bean in a Spring XML, a context class in `web.xml`); and, in a war, the servlets, filters and
+  listeners a library's `web-fragment.xml` declares or its servlet annotations mark, and its
+  `ServletContainerInitializer`s. A class named only in a comment is not counted.
+- **Targets** are the classes the fix changed and the classes the advisory's text names (a nested class
+  too, as `Parser$Inner`). Both count: Log4Shell's fix changed `JndiManager`, its advisory names
+  `JndiLookup`. The fix is read from the diffs of the GitHub commits the finding's records cite, taken in
+  tiers: those marked as the patch, by the local `fixes` dataset or by NVD's record in the local `nvd`
+  dataset (a commit or a pull request; both are read), else those an OSV record types as the fix, else
+  every one cited; of the first tier that cites any, its commits, else its pull requests. Never taken: an
+  advisory database's own commits. The `fixes` dataset takes a cited commit to be another project's (of a
+  product bundling the component, say) when its repository is not one the package's attributed records
+  cite (any, when they cite none). That is a guess, as those records may cite only some of the project's
+  repositories: such a commit is not taken on NVD's patch tag (`targets_from` names the tag left out) or a
+  citation, but is when an OSV record types it as the fix. A commit the dataset set apart because nothing
+  corroborated it as the project's (NVD had not tagged it and no other record cited that repository) is
+  taken once NVD tags it or an OSV record types it as the fix, but not on a citation alone; a dataset synced before 1.3.0 does not say why it set a commit apart,
+  so each is taken so until `db sync fixes`. A commit the local `fixes` dataset has read is taken from it.
+  The others, and one an earlier version read, are read from the cache when this version fetched them
+  before, else fetched (offline, not read), until `db sync fixes` reads them again. A path git quotes (one
+  holding a non-ASCII byte, say) is read as git wrote it; a diff of more than 16 MB, or one whose file
+  header cannot be read (a quoted name with an escape git does not write, a second path missing), is not
+  read, and says so. `targets_from` names the source, the tier and who marked it, and where the diffs were
+  read, as `fix commits (marked as the patch in the local fixes dataset; read from the local fixes
+  dataset)`; targets of the last tier say `cited, none marked as the fix`, so that the weaker ground shows.
+  `targets_total` counts the targets, `targets_searched` those an application with an entry point holds
+  unshadowed: fewer when some are shadowed (`shadowed_targets`) or held only where there is no entry point.
+- **Steps** from one class to the next, by their evidence:
+
+| Evidence | The step is taken when |
+|---|---|
+| `bytecode` | the class calls a method of the next one, uses a field of it, creates it, extends or implements it, or makes a lambda or method reference of a method of it (which runs when the function object made is called) |
+| `name_rule` | a string constant or a class literal (`Foo.class`) of the class names the next one, a `META-INF/services` file registers the next one as its implementation, a resource the class reads by name lists it, or the class loads a method handle of a method of it as a constant, with no call of the handle seen. Reflection can create and call a class so named. A step only some of the differing copies of a class make, and a chain that starts at an entry point inferred from a file or a framework's rule, are of this grade too |
+| `type_hierarchy` | the class calls an instance method through dispatch (`invokevirtual`, `invokeinterface`) on a type, and the next class is a subtype of that type that declares an instance method of the name and descriptor called, of which, or of a subclass that inherits the method with no class between declaring it again, an instance can be made, but that no code the search reached creates (class hierarchy analysis). Such a step never makes a potential path; it is used only for `if_created`, whose `assumes` names the classes that would have to be created |
+
+Only what a class's code does counts: an instruction that calls, reads, creates or loads, and the
+bootstrap methods of the `invokedynamic`s it runs; a reference that sits in the constant pool unused draws
+no step. A class file that cannot be read is listed with the reason, never guessed at: one cut short, with
+an instruction, an operand or a constant it should not have, annotations nested more than 32 deep, or larger than
+16 MB. What is read is checked as it is read; this is not the JVM's verification, and what is not read is
+not checked. A class file that cannot be read changes nothing else in the scan: the same components,
+findings, counts and warnings as with `--no-reachability`. A `META-INF/services` file is decoded as
+`ServiceLoader` decodes it, in UTF-8 with a byte that is not UTF-8 replaced, so that a name holding one
+names no class; the other files are searched for class names in ASCII, whatever their encoding. In a
+service file, and in the other files whose comments are lines (`.properties`, `spring.factories`, YAML), a
+comment runs to the end of its line, which, as in Java, is a CR, an LF or both, not another line separator;
+an XML comment runs to its `-->`.
+
+Of the targets reached, the chain shown leads to the one with the strongest evidence; among those, to a
+class the advisory names before one the fix merely changed; then by the fewest steps inferred from names,
+then the fewest steps. A call through an interface needs no inference at the level of classes: the class
+that creates the implementation refers to it, and the search reaches it there. Classes that load or call
+classes by a name made at run time are counted in `insufficient_evidence`, since what they reach is not
+known.
+
+Log4Shell in a Spring web application shows why names are followed. log4j-api finds log4j-core at run
+time, through a `META-INF/services` file and a class literal, and log4j-core's `Interpolator` loads
+`JndiLookup` by its class name:
+
+```
+OrderController → LogManager → Provider → Log4jProvider → Log4jContextFactory → AbstractConfiguration
+  → Interpolator → JndiLookup
+```
+
+The finding gets a potential path inferred from a name, where a search of direct references alone would
+report no path.
+
+A "no path found" holds only within what the analysis sees. It does not follow:
+
+- reflection with a class name made at run time (only string constants that name a class are followed)
+- dynamic proxies and bytecode generated at run time
+- dependency injection by type, and annotations other than the entry points listed (an application's own
+  classes are all entry points)
+- classes loaded from outside the delivery (an application server's, plugins, the JDK's)
+- callbacks from the JDK, unless the class called back is reached otherwise
+- deserialization: a `Serializable` class can be instantiated from an attacker's stream without any call
+  path
+- configuration files that name classes other than by their full name (XML, YAML, properties)
+- scripts, templates and expression languages that call Java code
+- native code
+
+`binwitness.json` states all of this once, in its top-level `reachability`: the statement, each
+application with the classes read and reached, the entry classes by kind, the class files that could not
+be read with their reasons, the files that may name classes (a `web.xml`, a service file) that could not be
+read (`unreadable_resources`: a gap in the analysis, not a warning), and what is not covered. The summary's
+`reachable` line counts the answers, gives the share not analysed with its reasons, how many pairs rest on
+fix commits that could not be read (`fix_partly_unread` in the JSON summary), how many had targets not
+searched (`targets_partly_searched`) and how many had an application holding the component not searched
+(`applications_partly_searched`); a finding among the worst is tagged with the strongest
+answer over the components it affects and, when it affects several, the evidence of each path
+(`[path: bytecode in 1, by name in 1 of 2 components]`, `[no path found; some fix commits unread]`).
+Reading and searching a war of 24 jars and 10,224 classes adds about two and a half seconds to a scan; the
+fix diffs are fetched once each, four at a time, and cached as the class names read from them. After five
+failures GitHub is asked nothing more in that scan; what an earlier scan read is still used.
 
 ## Local datasets
 
@@ -583,7 +736,9 @@ changed, or the last full download is a month old, the archive is downloaded aga
 drops records deleted upstream. The KEV catalog and the Spring advisories are small and fetched whole;
 spring.io amends advisories without dating the change, so the Spring copy is replaced whenever its
 content differs. A commit does not change once made, so each one is fetched once; a later sync fetches
-only the commits cited by records new since. The commits the CNAs' records cite are read only when
+only the commits cited by records new since. 1.3.0 reads paths git quotes, which earlier versions read
+wrong, so its first sync of `fixes` fetches again every commit they read (until then `db status` shows the
+counts of the last sync, which take them as read). The commits the CNAs' records cite are read only when
 `cvelist` is installed: sync it before `fixes` (`all` does). A sync that brings new records of `osv-maven`,
 `nvd` or `cvelist` without syncing `fixes` says how many commits they cite that `fixes` has not read. GitHub limits what one address may fetch: the commits are
 read a few at a time, and when GitHub stops answering, the sync keeps what it has and the next one goes
@@ -759,7 +914,12 @@ Every answer about a result starts with `coverage`: whether every lookup succeed
 identified or not checked, which lookups were off, the data sources and their dates, the binwitness
 version that scanned and the one serving. It also states what the result cannot say: a component without
 findings has no advisory in the data used as of its date, which is not evidence that it has no flaws, and
-there is no reachability analysis. The upgrade plan adds that compatibility with the application is not
+that a finding's reachability annotation answers only whether application classes can call the affected
+classes, with what it rests on and leaves out (`coverage.reachability`, whose `completeness` counts the
+pairs not analysed, those whose fix commits were partly unread, those with targets or applications not
+searched, and the class files and other files that could not be read):
+no path found is not evidence that a flaw cannot be exploited. A worst finding that affects several
+components names the one its reachability answer is of (`reachability_component`). The upgrade plan adds that compatibility with the application is not
 checked, that a Maven dependency's version is often set by a BOM or parent POM, and that an npm package
 may be a dependency of a dependency. Candidates are presented as leads for review, kept out of finding
 counts, with the points to check when an assistant gives a first judgment of one. Lists are paged and file locations are counted, not listed, unless
@@ -775,6 +935,10 @@ binwitness sends the following to public services:
 - CVE identifiers
 - for upgrade advice, the names of vulnerable packages: to OSV for all of their advisories, and to Maven
   Central, the `--maven-repo` repositories or the npm registry for their published versions
+- for [reachability](#reachability), the GitHub commits and pull requests that the findings' advisories
+  cite, to read which classes each fix changed, unless the local `fixes` dataset holds them as this
+  version reads them. These are public
+  URLs taken from the advisories; nothing of the delivery's code is sent. `--no-reachability` turns it off
 - with `--class-search` only: one fully qualified class name for each jar that nothing else identified,
   and the coordinates its file name and manifest suggest. Classes under `--first-party-group` prefixes are never sent. An unidentified jar may be private code,
   so its class name can reveal a package name. Leave the option off when that matters.
@@ -801,7 +965,7 @@ scan a machine with no internet access, copy the dataset directory and, optional
 | [NVD data feeds](https://nvd.nist.gov/vuln/data-feeds) | `db sync` of the `nvd` dataset |
 | [Spring security advisories](https://spring.io/security) | `db sync` of the `spring` dataset |
 | [cvelistV5](https://github.com/CVEProject/cvelistV5) | `db sync` of the `cvelist` dataset: snapshots and changes from github.com, single records from raw.githubusercontent.com |
-| [GitHub commits](https://github.com) | `db sync` of the `fixes` dataset: the diff of each commit a candidate's record or Tomcat's security pages cite |
+| [GitHub commits](https://github.com) | `db sync` of the `fixes` dataset: the diff of each commit a candidate's record or Tomcat's security pages cite; in a scan, for reachability, the diff of each commit or pull request a finding's advisories cite |
 | [Apache Tomcat security pages](https://tomcat.apache.org/security.html) | `db sync` of the `fixes` dataset: the commits each lists for a CVE |
 | [GitHub advisories](https://github.com/advisories) | `crosscheck` only |
 
@@ -842,9 +1006,35 @@ These limits are deliberate, so read them before relying on a result:
   collision. Jars that hold only a manifest, a license and a notice (Spring Boot starters) look alike
   across artifacts; they are never matched by content and are reported as holding no code. Classifier jars (`-linux-x86_64`) are compared only with the main artifact.
 - **Upgrade advice is about advisories, not compatibility.** It says which published version is outside
-  the package's advisories in OSV. Whether the application builds and runs with it, whether the version
-  is set by a BOM, a parent POM or another package, and whether the affected code is reachable are not
-  assessed. A version published after the version list was read is not considered.
+  the package's advisories in OSV. Whether the application builds and runs with it, and whether the version
+  is set by a BOM, a parent POM or another package, are not assessed, and no finding is weighed by its
+  reachability. A version published after the version list was read is not considered.
+- **Reachability is a search of classes, not of methods.** A chain means that each class on it refers to
+  the next, not that the flawed method is called: an application that calls one method of a library class
+  reaches all of that class, and through it what the class refers to. Paths are therefore far more common
+  than calls of the flawed code: in a Spring web application of 24 jars, 7 entry classes reach 5,861 of its
+  10,224 classes. Whether an attacker's input reaches the code, and whether configuration and the
+  environment allow the flaw, are not judged at all, and what the search does not follow is listed under
+  [Reachability](#reachability). A finding whose fix changed no class the jar holds, and whose advisory
+  names none, is not analysed. Only Java is analysed. A search of methods, which would narrow the paths,
+  is a direction for later versions.
+- **Reachability has known gaps, to be closed in a later version.** A `META-INF/services` file or a
+  `spring.factories` that fails its check when the archive is first probed (a bad CRC-32) gives a warning,
+  but is not counted in `unreadable_resources`, so `completeness` does not show it. When two components
+  hold a class of the same name that is a target, a step to it is credited to the component of the
+  finding at hand, and which copy is loaded is not judged. A class a jar holds only under
+  `META-INF/versions/`, in a jar whose manifest does not declare `Multi-Release: true`, is not loaded by
+  Java, but is read as if it were. A line of a service file naming a class whose name holds a combining mark
+  or a currency sign other than `$` names no class here, where Java would load it. A record of an `nvd`
+  dataset synced before 1.3.0 may lack the pull requests NVD tags as the patch until a sync by 1.3.0 or later
+  writes it again (when NVD changes it); `binwitness db sync nvd --full` downloads the dataset again
+  (about 235 MB) to write them all. The [NVD candidates](#nvd-candidates) take the classes a fix changed
+  from the `fixes` dataset as it stands: until `db sync fixes` reads again the commits an earlier version
+  read, those of a diff that quotes a path may rest on that version's wrong reading. Only the first tier of
+  a fix is read: where NVD or the `fixes` dataset marks one commit as the patch and an OSV record types
+  another as the fix, the other is not read, nor is a pull request of a tier that also cites a commit; when
+  what is read changed classes other than the flawed one, a finding can have no path found where there is
+  one. `targets_from` names the tier the targets came from.
 - **Front-end bundles are opaque.** Code that webpack or rollup merged into chunks cannot be matched by
   hash. Ship the lockfile, or the `node_modules` the build used, alongside the bundle. Banner comments
   give only partial coverage. Recognised bundles are counted apart (`bundled_scripts`) so that they are not

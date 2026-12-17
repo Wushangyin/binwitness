@@ -39,18 +39,29 @@ def query(net: Net, packages: list[tuple[str, str, str]], workers: int = 16) -> 
             incomplete.update(chunk)
             continue
         for package, body, result in zip(chunk, bodies, results):
-            result = result if isinstance(result, dict) else {}
-            hits = [(x["id"], x.get("modified", "")) for x in result.get("vulns", [])]
+            if not isinstance(result, dict):
+                # OSV answers {} for a package with none: anything else is no answer, not "none found".
+                failures.append(f"OSV {package[1]}@{package[2]}: the answer for it is not a record")
+                incomplete.add(package)
+                wanted[package] = []
+                continue
+            hits, unnamed = _listed(result)
             token = result.get("next_page_token")
             try:
                 while token:
                     page = net.post_json(f"{OSV}/query", body | {"page_token": token})
                     if not isinstance(page, dict):
                         raise NetError("the page is not there")
-                    hits += [(x["id"], x.get("modified", "")) for x in page.get("vulns", [])]
+                    more, more_unnamed = _listed(page)
+                    hits, unnamed = hits + more, unnamed + more_unnamed
                     token = page.get("next_page_token")
             except NetError as error:
                 failures.append(f"OSV {package[1]}@{package[2]} (later pages): {error}")
+                incomplete.add(package)
+            if unnamed:
+                # Listed, so the package has a finding, yet with no id to fetch it by.
+                failures.append(f"OSV {package[1]}@{package[2]}: {unnamed} vulnerabilit"
+                                f"{'y' if unnamed == 1 else 'ies'} listed without an id that can be read")
                 incomplete.add(package)
             wanted[package] = hits
 
@@ -58,8 +69,13 @@ def query(net: Net, packages: list[tuple[str, str, str]], workers: int = 16) -> 
         vuln_id, modified = hit
         url = f"{OSV}/vulns/{vuln_id}"
         record = net.get_json(url, stable=True)
-        if record is not None and modified and _instant(record.get("modified", "")) < _instant(modified):
+        if isinstance(record, dict) and modified and _instant(record.get("modified")) < _instant(modified):
             record = net.get_json(url, stable=True, refresh=True)
+        if record is not None and not isinstance(record, dict):
+            raise NetError("the answer is not a record")
+        if record is not None and not isinstance(record.get("id"), str):
+            # Fetched by its id: a record that leaves it out or garbles it is still that one.
+            record = {**record, "id": vuln_id}
         return record
 
     unique = sorted({hit for hits in wanted.values() for hit in hits})
@@ -80,29 +96,80 @@ def query(net: Net, packages: list[tuple[str, str, str]], workers: int = 16) -> 
     return results, failures, incomplete
 
 
-def query_local(db, packages: list[tuple[str, str, str]]) -> dict:
-    """Same answer as :func:`query`, from a local copy of OSV."""
+def query_local(db, packages: list[tuple[str, str, str]]) -> tuple[dict, set]:
+    """Same answer as :func:`query`, from a local copy of OSV; and the packages a record of which lists the versions
+    it affects in a form that cannot be read (see :func:`unreadable_affected`), which were not all checked."""
     by_name: dict[tuple[str, str], list[dict]] = {}
-    results = {}
+    results, unread = {}, set()
     for ecosystem, name, version in packages:
         if (ecosystem, name) not in by_name:
             by_name[(ecosystem, name)] = db.osv_records(ecosystem, name)
-        results[(ecosystem, name, version)] = [r for r in by_name[(ecosystem, name)]
-                                               if affects(r, ecosystem, name, version)]
-    return results
+        kept = []
+        for record in by_name[(ecosystem, name)]:
+            # One that is not a record is kept, so that the scan says the package was not all checked.
+            if not isinstance(record, dict) or affects(record, ecosystem, name, version):
+                kept.append(record)
+            elif unreadable_affected(record, ecosystem, name):
+                unread.add((ecosystem, name, version))
+        results[(ecosystem, name, version)] = kept
+    return results, unread
+
+
+def unreadable_affected(record: dict, ecosystem: str, name: str) -> bool:
+    """Whether the record may list the package's versions in a part that is not of the type it is read in: its
+    ``affected`` not a list, an entry or its package not a record, or, in an entry of the package, versions that are
+    not a list of text, or ranges (of a version type) whose events are not records of text. :func:`affects` leaves
+    such a part out, so the record cannot be read as not affecting a version."""
+    value = record.get("affected")
+    if not isinstance(value, list):
+        return True
+    for entry in value:
+        if not isinstance(entry, dict):
+            return True
+        package = entry.get("package")
+        # An entry of a GIT range alone names no package.
+        if package is None:
+            continue
+        if not isinstance(package, dict) or not all(isinstance(package.get(k), str) for k in ("ecosystem", "name")):
+            return True
+        if package["ecosystem"] != OSV_ECOSYSTEM[ecosystem] or package["name"] != name:
+            continue
+        versions, ranges = entry.get("versions"), entry.get("ranges")
+        if versions is not None and not (isinstance(versions, list) and all(isinstance(v, str) for v in versions)):
+            return True
+        if ranges is not None and not isinstance(ranges, list):
+            return True
+        for range_ in ranges or []:
+            if not isinstance(range_, dict) or not isinstance(range_.get("type"), str):
+                return True
+            events = range_.get("events")
+            if range_["type"] in ("ECOSYSTEM", "SEMVER") and not (isinstance(events, list) and all(
+                    isinstance(e, dict) and all(isinstance(v, str) for v in e.values()) for e in events)):
+                return True
+    return False
+
+
+def unread_records(records: list, ecosystem: str, name: str) -> str | None:
+    """Why the records of a package cannot all be read, for advice that rests on every one of them; None when
+    they can."""
+    if any(not isinstance(r, dict) or not isinstance(r.get("id"), str) for r in records):
+        return "one is not a record, or has no id that can be read"
+    if any(unreadable_affected(r, ecosystem, name) for r in records):
+        return "one lists the versions it affects in a form that cannot be read"
+    return None
 
 
 def affects(record: dict, ecosystem: str, name: str, version: str) -> bool:
     """OSV's matching rule (OSV schema, "Evaluation"): an enumerated version, or a version inside one of
     the ``ECOSYSTEM`` / ``SEMVER`` ranges. ``GIT`` ranges name commits, which a binary does not carry."""
-    for affected in record.get("affected", []):
-        package = affected.get("package") or {}
+    for affected in _affected(record):
+        package = affected["package"]
         if package.get("ecosystem") != OSV_ECOSYSTEM[ecosystem] or package.get("name") != name:
             continue
-        if version in affected.get("versions", []):
+        if version in affected["versions"]:
             return True
-        if any(r.get("type") in ("ECOSYSTEM", "SEMVER") and _within(ecosystem, version, r.get("events", []))
-               for r in affected.get("ranges", [])):
+        if any(r.get("type") in ("ECOSYSTEM", "SEMVER") and _within(ecosystem, version, r["events"])
+               for r in affected["ranges"]):
             return True
     return False
 
@@ -131,7 +198,23 @@ def _within(ecosystem: str, version: str, events: list[dict]) -> bool:
     return inside
 
 
-def _instant(stamp: str) -> str:
+def _listed(answer: dict) -> tuple[list[tuple[str, str]], int]:
+    """(id, modified) of each vulnerability an OSV answer lists, and how many it lists with no id that can be read:
+    an item that is not a record, or has no id as text, or a list of them that is not a list (counted as one: a null
+    too, since OSV leaves the field out when it lists none)."""
+    if "vulns" not in answer:
+        return [], 0
+    listed = answer["vulns"]
+    if not isinstance(listed, list):
+        return [], 1
+    hits = [(x["id"], x.get("modified") if isinstance(x.get("modified"), str) else "")
+            for x in listed if isinstance(x, dict) and isinstance(x.get("id"), str)]
+    return hits, len(listed) - len(hits)
+
+
+def _instant(stamp) -> str:
+    if not isinstance(stamp, str):
+        return ""
     # querybatch states microseconds, the record itself nanoseconds ("...55.751943Z", "...55.751943207Z"). As
     # text the longer form sorts first, so every cached record looked stale and was fetched again.
     head, _, fraction = stamp.rstrip("Z").partition(".")
@@ -142,6 +225,32 @@ def kev(net: Net) -> dict[str, str]:
     """CVE -> date added to CISA's Known Exploited Vulnerabilities catalog."""
     data = net.get_json(KEV) or {}
     return {v["cveID"]: v.get("dateAdded", "") for v in data.get("vulnerabilities", [])}
+
+
+def cleaned(record: dict) -> dict:
+    """A record with the fields a scan reads in the types it expects them in. A record is an advisory database's or a
+    mirror's: a field of another type costs that field, not the scan."""
+    out = dict(record)
+    for key in ("aliases", "related"):
+        value = record.get(key)
+        out[key] = [i for i in value if isinstance(i, str)] if isinstance(value, list) else []
+    value = record.get("references")
+    out["references"] = [r for r in value if isinstance(r, dict) and isinstance(r.get("url"), str)] \
+        if isinstance(value, list) else []
+    value = record.get("severity")
+    out["severity"] = [s for s in value if isinstance(s, dict) and isinstance(s.get("score"), str)] \
+        if isinstance(value, list) else []
+    for key in ("summary", "details", "published", "modified"):
+        if key in out and not isinstance(out[key], str):
+            del out[key]
+    if "affected" in out:
+        out["affected"] = _affected(record)
+    specific = record.get("database_specific")
+    if not isinstance(specific, (dict, type(None))):
+        del out["database_specific"]
+    elif specific and "severity" in specific and not isinstance(specific["severity"], str):
+        out["database_specific"] = {k: v for k, v in specific.items() if k != "severity"}
+    return out
 
 
 def key_of(record: dict) -> str:
@@ -169,15 +278,37 @@ def severity(record: dict) -> tuple[str, str, str | None, float | None]:
 
 def fixed_versions(record: dict, ecosystem: str, name: str) -> list[str]:
     out = []
-    for affected in record.get("affected", []):
-        package = affected.get("package", {})
+    for affected in _affected(record):
+        package = affected["package"]
         if package.get("ecosystem") == OSV_ECOSYSTEM[ecosystem] and package.get("name") == name:
-            for range_ in affected.get("ranges", []):
+            for range_ in affected["ranges"]:
                 # A GIT range's events are commits, not versions a user could move to.
                 if range_.get("type") == "GIT":
                     continue
-                out += [e["fixed"] for e in range_.get("events", []) if "fixed" in e]
+                out += [e["fixed"] for e in range_["events"] if "fixed" in e]
     return list(dict.fromkeys(out))
+
+
+def _affected(record: dict) -> list[dict]:
+    """The record's ``affected`` entries, each with its package, versions, ranges and their events in the types
+    they are read in: what is of another type is left out (the vulnerability stays a finding, with fewer fixed
+    versions known), so that it costs that part of the record, not the scan."""
+    value = record.get("affected")
+    out = []
+    for entry in value if isinstance(value, list) else []:
+        if not isinstance(entry, dict):
+            continue
+        package, versions, ranges = entry.get("package"), entry.get("versions"), entry.get("ranges")
+        out.append({**entry, "package": package if isinstance(package, dict) else {},
+                    "versions": [v for v in versions if isinstance(v, str)] if isinstance(versions, list) else [],
+                    "ranges": [{**r, "events": _events(r.get("events"))}
+                               for r in (ranges if isinstance(ranges, list) else []) if isinstance(r, dict)]})
+    return out
+
+
+def _events(value) -> list[dict]:
+    return [{k: v for k, v in e.items() if isinstance(v, str)}
+            for e in (value if isinstance(value, list) else []) if isinstance(e, dict)]
 
 
 def rating(score: float) -> str:

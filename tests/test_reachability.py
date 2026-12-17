@@ -1,0 +1,1551 @@
+"""Reachability: the class-file reader's bytecode walk, the graph and its search, the annotation of findings, and a
+scan that carries them, online and replayed offline."""
+import re
+import time
+import types
+
+import pytest
+
+from binwitness import classfile, fixes, reachability
+from binwitness.net import Net
+from binwitness.reachability import Delivery, Entry, FixReader, Program, Unit, annotate, match_classes
+
+from helpers import ScriptedTransport, make_class, make_jar, make_zip
+
+LOOSE = reachability.LOOSE
+
+
+def unit(label, classes=(), resources=None):
+    held = Unit(label)
+    for data in classes:
+        name = classfile.read(data).name
+        held.take(f"{name}.class", data)
+    for name, text in (resources or {}).items():
+        held.take(name, text.encode())
+    return held
+
+
+def program(application, *libraries, **options):
+    # As a scan has it: the application's classes are the files outside any jar.
+    units = {LOOSE: application, **{f"lib{i}": lib for i, lib in enumerate(libraries)}}
+    return Program(units, {LOOSE: None}, **options)
+
+
+# ---- the class file ---------------------------------------------------------------------------------------------
+
+def test_the_bytecode_walk_finds_what_a_method_creates_and_the_class_literals_it_takes():
+    info = classfile.read(make_class("com/acme/App", interfaces=("com/acme/Api",), calls=(("org/lib/Util", "go"),),
+                                     fields=(("org/lib/Conf", "LEVEL"),), new=("org/lib/Impl",),
+                                     literals=("org/lib/Plugin", "[Lorg/lib/Array;", "java/lang/String"),
+                                     strings=("org.lib.Named",), main=True))
+    # The walk had to step over a tableswitch, a lookupswitch and two wide instructions to get there.
+    assert info.made == ("org/lib/Impl",)
+    assert info.literals == ("org/lib/Plugin",)
+    assert info.refs == {"org/lib/Impl": ("<init>()",), "org/lib/Util": ("go()",), "org/lib/Conf": ("LEVEL",)}
+    assert info.names == ("org.lib.Named",) and info.marks == ("main",)
+    assert info.virtual == () and info.concrete
+
+
+def test_only_what_the_code_uses_counts_not_what_the_constant_pool_holds():
+    info = classfile.read(make_class("com/acme/App", unused=(("org/lib/Hidden", "run"),)))
+    assert "org/lib/Hidden" not in info.refs and "org/lib/Hidden" not in info.made
+
+
+def test_calls_through_dispatch_and_the_methods_a_class_declares_are_told_apart():
+    info = classfile.read(make_class("com/acme/App", calls=(("org/lib/Util", "go"),),
+                                     virtual=(("org/lib/Base", "handle"),),
+                                     interface_calls=(("org/lib/Api", "decode"),), declares=("decode",)))
+    assert info.virtual == (("org/lib/Api", "decode()V"), ("org/lib/Base", "handle()V"))
+    assert info.refs["org/lib/Api"] == ("decode()",) and info.refs["org/lib/Base"] == ("handle()",)
+    assert "decode()V" in info.declared and "<init>()V" not in info.declared and "run()V" not in info.declared
+    assert not classfile.read(make_class("org/lib/Shape", abstract=True)).concrete
+
+
+def test_a_class_literal_past_index_255_is_read_from_ldc_w():
+    # The unused references fill the constant pool before the literal is put in it, so that it is loaded by ldc_w.
+    padding = tuple(("org/pad/Padding", f"m{i}") for i in range(100))
+    data = make_class("com/acme/App", unused=padding, literals=("org/lib/Late",))
+    assert re.search(rb"\x13[\x01-\xff].\x57", data, re.DOTALL)
+    info = classfile.read(data)
+    assert info.literals == ("org/lib/Late",)
+
+
+@pytest.mark.parametrize("change, message", [
+    ({"prefix": b"\xfe"}, "unknown instruction 0xfe"),
+    ({"prefix": b"\xc4\x00"}, "wide of an instruction it cannot modify"),
+    ({"literals": ("org.lib.Dotted",)}, "not a class name"),
+    ({"new": ("[Lorg/lib/Array;",)}, "an array type where a class is required"),
+    ({"prefix": b"\x01\xb9\x00\x01\x00\x00"}, "invokeinterface of wrong operands"),
+    ({"prefix": b"\xba\x00\x01\x00\x01"}, "invokedynamic of wrong operands"),
+    ({"annotations": ("Lorg/lib/Marker;",), "nesting": 5000}, "annotations nested too deep")])
+def test_code_that_is_not_bytecode_is_refused(change, message):
+    with pytest.raises(classfile.Malformed, match=message):
+        classfile.read(make_class("com/acme/App", **change))
+
+
+def test_an_interface_call_whose_count_is_not_the_slots_of_its_arguments_is_refused():
+    data = make_class("com/acme/App", interface_calls=(("org/lib/Codec", "decode"),))
+    *_, call = re.finditer(rb"\x01\xb9..\x01\x00", data, re.DOTALL)
+    assert classfile.read(data).virtual == (("org/lib/Codec", "decode()V"),)
+    with pytest.raises(classfile.Malformed, match="invokeinterface of wrong operands"):
+        classfile.read(data[:call.start() + 4] + b"\x02" + data[call.start() + 5:])
+    assert classfile.argument_slots("(JI[DLjava/lang/String;D)V") == 7
+    assert classfile.argument_slots("()[[Ljava/lang/Object;") == 0
+    for descriptor in ("()", "(I)QQ", "(Lfoo.bar;)V", "(L;)V", "(Ljava//String;)V", "(I)VV", "(" + "[" * 256 + "I)V",
+                       "I)V", "(I"):
+        with pytest.raises(classfile.Malformed, match="method descriptor"):
+            classfile.argument_slots(descriptor)
+
+
+def test_reading_bootstrap_methods_grows_with_their_number_not_its_square():
+    def fastest(count):
+        data = make_class("com/acme/App", lambdas=tuple(("org/lib/Impl", f"m{i}") for i in range(count)))
+        timings = []
+        for _ in range(5):
+            started = time.perf_counter()
+            classfile.read(data)
+            timings.append(time.perf_counter() - started)
+        return min(timings)
+    # Eight times the methods: about eight times the time when each is walked once, some fifty when re-walked.
+    assert fastest(4000) < 20 * fastest(500)
+
+
+def test_a_switch_whose_operands_run_past_its_code_is_refused_though_its_attribute_goes_on():
+    whole = make_class("com/acme/App")
+    end = whole.index(b"\xb1\x00\x00\x00\x00")    # run's return, then its empty exception table and attributes
+    with pytest.raises(classfile.Malformed):
+        classfile.read(whole[:end] + b"\xaa" + whole[end + 1:])
+
+
+# new, ldc, sipush, invokeinterface in the place of the last return: the code's and the attribute's lengths stay.
+@pytest.mark.parametrize("last", [b"\xbb", b"\x12", b"\x11", b"\xb9"])
+def test_an_instruction_whose_operands_run_past_its_code_is_refused_though_its_attribute_goes_on(last):
+    whole = make_class("com/acme/App")
+    end = whole.index(b"\xb1\x00\x00\x00\x00")    # run's return, then its empty exception table and attributes
+    with pytest.raises(classfile.Malformed, match="an instruction runs past the end of its code"):
+        classfile.read(whole[:end] + last + whole[end + 1:])
+
+
+def test_a_class_file_cut_short_or_with_bytes_after_it_is_refused():
+    whole = make_class("com/acme/App", new=("org/lib/Impl",))
+    code = whole.index(b"\xbb")    # the "new", cut off in the middle of its operand
+    with pytest.raises(classfile.Malformed):
+        classfile.read(whole[:code + 2])
+    with pytest.raises(classfile.Malformed, match="bytes after the end"):
+        classfile.read(whole + b"\x00")
+
+
+def test_a_class_that_cannot_be_read_is_said_so_and_left_out():
+    held = Unit("lib.jar")
+    held.take("org/lib/Bad.class", make_class("org/lib/Bad", literals=("org.lib.Dotted",)))
+    held.take("org/lib/Good.class", make_class("org/lib/Good"))
+    assert list(held.classes) == ["org/lib/Good"]
+    assert held.unreadable["org/lib/Bad.class"].startswith("not a class name")
+    assert not held.wants("org/lib/Huge.class", reachability.CLASS_MAX + 1)
+    assert "larger than" in held.unreadable["org/lib/Huge.class"]
+
+
+def test_finding_names_in_a_long_text_takes_time_in_proportion_to_it():
+    blob = "a" * 400_000 + "." + "b" * 400_000 + " org.lib.Named"
+    started = time.perf_counter()
+    found = [t for t in reachability._dotted_names(blob) if reachability._class_like(t)]
+    assert found == ["org.lib.Named"] and time.perf_counter() - started < 2
+
+
+def test_collecting_the_application_s_files_still_opens_an_archive_whatever_its_name(tmp_path):
+    from binwitness.archive import Walker
+    hidden = make_zip({"lib-1.0.jar": make_jar("org.example", "lib", "1.0")})
+    war = tmp_path / "shop.war"
+    war.write_bytes(make_zip({"WEB-INF/classes/META-INF/services/org.Api": "org.lib.Impl\n",
+                              "WEB-INF/classes/META-INF/services/org.Bundle": hidden}))
+    jar = ("jar", "shop.war!/WEB-INF/classes/META-INF/services/org.Bundle!/lib-1.0.jar")
+    collected = [(i.kind, i.location) for i in Walker(code=True).walk(war)]
+    assert jar in collected and ("resource", "shop.war!/WEB-INF/classes/META-INF/services/org.Api") in collected
+    assert [(i.kind, i.location) for i in Walker().walk(war)] == [jar]
+
+
+def test_a_class_named_only_in_a_comment_is_not_configured():
+    held = unit("app", [], {
+        "app.war!/WEB-INF/web.xml": "<web-app><!-- <servlet><servlet-class>org.lib.Old</servlet-class></servlet> -->"
+                                    "<servlet><servlet-class>org.lib.New</servlet-class></servlet></web-app>",
+        "lib.jar!/META-INF/services/org.lib.Api": "# org.lib.Retired\norg.lib.Current # the one in use\n",
+        "app.war!/WEB-INF/classes/app.properties": "! handler=org.lib.Skipped\nhandler=org.lib.Kept\n"})
+    assert list(held.declared) == ["org.lib.New"]
+    assert held.resources["META-INF/services/org.lib.Api"] == ("org.lib.Current",)
+    assert held.resources["app.properties"] == ("org.lib.Kept",)
+
+
+def test_a_comment_runs_to_a_line_end_as_java_reads_one():
+    # Java ends a line at CR, LF or CR LF; a NEL (a Latin-1 byte of a properties file) or U+2028 does not end it.
+    held = unit("app", [], {
+        "lib.jar!/META-INF/services/org.lib.Api": "# retired\u2028org.lib.Retired\rorg.lib.Current\r\n"
+                                                  "org.lib.Joined\u2028org.lib.Other\n",
+        "app.war!/WEB-INF/classes/app.properties": "! old\x85handler=org.lib.Skipped\rhandler=org.lib.Kept\n"})
+    assert held.resources["META-INF/services/org.lib.Api"] == ("org.lib.Current",)
+    assert held.resources["app.properties"] == ("org.lib.Kept",)
+
+
+# ---- the graph and its search -----------------------------------------------------------------------------------
+
+def test_a_path_confirmed_by_bytecode_runs_through_the_calls():
+    app = unit("app", [make_class("com/acme/App", calls=(("org/lib/Facade", "parse"),))])
+    lib = unit("lib.jar", [make_class("org/lib/Facade", calls=(("org/lib/FlawedParser", "run"),)),
+                           make_class("org/lib/FlawedParser"), make_class("org/lib/UnusedCodec")])
+    graph = program(app, lib)
+    graph.search()
+    assert [s["class"] for s in graph.chain("org/lib/FlawedParser")] == ["com.acme.App", "org.lib.Facade", "org.lib.FlawedParser"]
+    assert {s.get("evidence") for s in graph.chain("org/lib/FlawedParser")[1:]} == {"bytecode"}
+    assert graph.chain("org/lib/Facade")[1]["how"] == "calls parse"
+    assert "org/lib/UnusedCodec" not in graph.best
+
+
+def test_a_subtype_is_reached_through_the_code_that_creates_it_and_otherwise_only_on_condition():
+    app = unit("app", [make_class("com/acme/App", calls=(("org/lib/Codecs", "codec"),),
+                                  interface_calls=(("org/lib/Codec", "decode"),))])
+    lib = unit("lib.jar", [make_class("org/lib/Codec", interface=True),
+                           make_class("org/lib/Codecs", new=("org/lib/SafeCodec",)),
+                           make_class("org/lib/SafeCodec", interfaces=("org/lib/Codec",), declares=("decode",)),
+                           make_class("org/lib/FlawedCodec", interfaces=("org/lib/Codec",), declares=("decode",)),
+                           # Neither runs on a call of decode: one does not override it, the other cannot be made.
+                           make_class("org/lib/QuietCodec", interfaces=("org/lib/Codec",)),
+                           make_class("org/lib/AbstractCodec", interfaces=("org/lib/Codec",), declares=("decode",),
+                                      abstract=True)])
+    graph = program(app, lib)
+    graph.search()
+    assert [(s["class"], s.get("how")) for s in graph.chain("org/lib/SafeCodec")] == [
+        ("com.acme.App", None), ("org.lib.Codecs", "calls codec"), ("org.lib.SafeCodec", "creates it")]
+    # Nothing creates FlawedCodec: App's call of Codec.decode runs it only if something outside the analysis does.
+    assert "org/lib/FlawedCodec" not in graph.best
+    graph.search_assuming()
+    chain = graph.chain("org/lib/FlawedCodec", assumed=True)
+    assert [(s["class"], s.get("evidence")) for s in chain] == [("com.acme.App", None),
+                                                                ("org.lib.FlawedCodec", "type_hierarchy")]
+    assert chain[-1]["how"].startswith("calls Codec.decode through dispatch, which this subtype overrides")
+    assert "org/lib/QuietCodec" not in graph.assumed and "org/lib/AbstractCodec" not in graph.assumed
+    assert graph.assumed["org/lib/SafeCodec"][0][0] == 0
+
+
+def test_a_class_loaded_by_its_name_is_reached_as_an_inference_from_a_name():
+    app = unit("app", [make_class("com/acme/App", calls=(("org/lib/Lookups", "lookup"), ("org/lib/Lookup", "find")))])
+    lib = unit("lib.jar", [make_class("org/lib/Lookup", interface=True),
+                           make_class("org/lib/Lookups", strings=("org.lib.JndiLookup",)),
+                           make_class("org/lib/JndiLookup", interfaces=("org/lib/Lookup",))])
+    graph = program(app, lib)
+    graph.search()
+    step = graph.chain("org/lib/JndiLookup")[-1]
+    assert (step["evidence"], step["how"]) == ("name_rule", 'is named by its string constant "org.lib.JndiLookup"')
+    assert reachability.EVIDENCE[reachability._grade(graph.best["org/lib/JndiLookup"][0])] == "name_rule"
+
+
+def test_an_api_bound_to_its_implementation_by_a_service_file_and_a_class_literal_is_followed():
+    # log4j-api finds log4j-core's context factory through a provider, which takes Log4jContextFactory.class.
+    app = unit("app", [make_class("com/acme/App", calls=(("org/api/LogManager", "getLogger"),))])
+    api = unit("api.jar", [make_class("org/api/LogManager", calls=(("org/api/Provider", "load"),)),
+                           make_class("org/api/Provider"), make_class("org/api/Factory", interface=True)])
+    core = unit("core.jar", [make_class("org/core/CoreProvider", super_name="org/api/Provider",
+                                        literals=("org/core/ContextFactory",)),
+                             make_class("org/core/ContextFactory", interfaces=("org/api/Factory",))],
+                {"core.jar!/META-INF/services/org.api.Provider": "org.core.CoreProvider\n"})
+    graph = program(app, api, core)
+    graph.search()
+    assert [(s["class"], s.get("evidence")) for s in graph.chain("org/core/ContextFactory")] == [
+        ("com.acme.App", None), ("org.api.LogManager", "bytecode"), ("org.api.Provider", "bytecode"),
+        ("org.core.CoreProvider", "name_rule"), ("org.core.ContextFactory", "name_rule")]
+    assert graph.chain("org/core/ContextFactory")[-1]["how"] == "its class literal (ContextFactory.class) is taken"
+
+
+def test_the_cheapest_path_is_the_one_with_the_fewest_inferences_not_the_fewest_steps():
+    app = unit("app", [make_class("com/acme/App", calls=(("org/lib/A", "a"),), strings=("org.lib.FlawedParser",))])
+    lib = unit("lib.jar", [make_class("org/lib/A", calls=(("org/lib/B", "b"),)),
+                           make_class("org/lib/B", calls=(("org/lib/FlawedParser", "run"),)), make_class("org/lib/FlawedParser")])
+    graph = program(app, lib)
+    graph.search()
+    assert [s["class"] for s in graph.chain("org/lib/FlawedParser")] == ["com.acme.App", "org.lib.A", "org.lib.B",
+                                                                    "org.lib.FlawedParser"]
+
+
+def test_each_step_says_which_copy_of_a_class_it_is_read_from():
+    app = unit("app", [make_class("com/acme/App", calls=(("org/lib/Facade", "parse"),))])
+    old, new = (unit(label, [make_class("org/lib/Facade", calls=(("org/lib/FlawedParser", "run"),)),
+                             make_class("org/lib/FlawedParser")]) for label in ("lib-1.0.jar", "lib-1.1.jar"))
+    graph = Program({LOOSE: app, "old": old, "new": new}, {LOOSE: None})
+    graph.search()
+    # The component's own copy of the target; the other version's is only also there.
+    assert [(s["in"], s.get("also_in")) for s in graph.chain("org/lib/FlawedParser", own=["new"])][1:] == [
+        ("lib-1.0.jar", ["lib-1.1.jar"]), ("lib-1.1.jar", ["lib-1.0.jar"])]
+    assert graph.chain("org/lib/FlawedParser", own=["old"])[-1]["in"] == "lib-1.0.jar"
+    assert graph.chain("org/lib/FlawedParser")[0]["in"] == "com/acme/App.class"
+
+
+def test_web_xml_declares_entry_points_and_other_application_files_only_suggest_them():
+    app = unit("app", [], {
+        "shop.war!/WEB-INF/web.xml": "<web-app><servlet><servlet-class>org.lib.DispatcherServlet</servlet-class>"
+                                     "<init-param><param-value>org.lib.ContextClass</param-value></init-param>"
+                                     "</servlet></web-app>"})
+    lib = unit("lib.jar", [make_class("org/lib/DispatcherServlet"), make_class("org/lib/ContextClass")])
+    graph = program(app, lib)
+    # The container creates what web.xml declares: an inference from a file, as is a class it merely names.
+    assert graph.entries["org/lib/DispatcherServlet"] == Entry("servlet declared in web.xml", inferred=True,
+                                                               source="app!/WEB-INF/web.xml")
+    assert graph.entries["org/lib/ContextClass"] == Entry("named in an application file", inferred=True,
+                                                          source="app!/WEB-INF/web.xml")
+    graph.search()
+    assert graph.best["org/lib/DispatcherServlet"][0] == (0, 1, 0)
+    assert graph.best["org/lib/ContextClass"][0] == (0, 1, 0)
+
+
+def test_a_library_s_servlets_and_initializers_are_entry_points_only_in_a_war():
+    app = unit("app", [make_class("com/acme/App")])
+    lib = unit("lib.jar", [make_class("org/lib/Console", annotations=("Ljavax/servlet/annotation/WebServlet;",)),
+                           make_class("org/lib/Boot"), make_class("org/lib/Fragment"), make_class("org/lib/Plain"),
+                           make_class("org/lib/Bundled")], {
+        "lib.jar!/META-INF/services/javax.servlet.ServletContainerInitializer": "# org.lib.Plain\norg.lib.Boot\n",
+        "lib.jar!/META-INF/web-fragment.xml": "<web-fragment><filter><filter-class>org.lib.Fragment</filter-class>"
+                                              "</filter></web-fragment>",
+        "lib.jar!/META-INF/web.xml": "<web-app><servlet><servlet-class>org.lib.Bundled</servlet-class></servlet>"
+                                     "</web-app>"})
+    inferred = {name: (entry.kind, entry.source) for name, entry in program(app, lib, web=True).entries.items()
+                if entry.inferred}
+    assert inferred == {
+        "org/lib/Console": ("servlet annotation in a library", "lib.jar"),
+        "org/lib/Boot": ("ServletContainerInitializer",
+                         "lib.jar!/META-INF/services/javax.servlet.ServletContainerInitializer"),
+        "org/lib/Fragment": ("filter declared in web-fragment.xml", "lib.jar!/META-INF/web-fragment.xml")}
+    assert list(program(app, lib).entries) == ["com/acme/App"]
+
+
+def test_an_application_class_is_an_entry_point_of_the_kind_its_annotations_give():
+    app = unit("app", [make_class("com/acme/Orders", annotations=("Lorg/springframework/web/bind/annotation/"
+                                                                   "RestController;",)),
+                       make_class("com/acme/Main", main=True), make_class("com/acme/Plain"),
+                       make_class("com/acme/Hook", super_name="javax/servlet/http/HttpServlet")])
+    kinds = {name: entry.kind for name, entry in program(app).entries.items()}
+    assert kinds == {"com/acme/Orders": "Spring request mapping", "com/acme/Main": "main method",
+                     "com/acme/Plain": "application class", "com/acme/Hook": "servlet API type"}
+
+
+def test_match_classes_by_full_name_nested_relocated_or_simple_name():
+    held = ["org/lib/FlawedParser", "org/lib/FlawedParser$Inner", "shaded/org/lib/FlawedParser",
+            "shaded/org/lib/FlawedParser$Inner", "org/other/JndiLookup", "org/lib/Fla"]
+    assert match_classes(["org.lib.FlawedParser"], held) == [
+        "org/lib/FlawedParser", "org/lib/FlawedParser$Inner", "shaded/org/lib/FlawedParser",
+        "shaded/org/lib/FlawedParser$Inner"]
+    assert match_classes(["jndilookup"], held) == ["org/other/JndiLookup"]
+    assert match_classes(["org.lib.FlawedParser$Inner"], held) == ["org/lib/FlawedParser$Inner",
+                                                                   "shaded/org/lib/FlawedParser$Inner"]
+    assert match_classes(["FlawedParser$Inner"], held) == match_classes(["Inner"], held) == [
+        "org/lib/FlawedParser$Inner", "shaded/org/lib/FlawedParser$Inner"]
+
+
+# ---- annotation -------------------------------------------------------------------------------------------------
+
+LIB = "pkg:maven/org.lib/lib@1.0"
+
+
+def annotated(graph, advisory, held=("org/lib/Facade", "org/lib/FlawedParser", "org/lib/UnusedCodec"), reader=None,
+              ecosystem="maven", unit_key="lib0"):
+    table = {"CVE-1": {"affects": {LIB: {"fixed": ["1.1"]}}}}
+    delivery = Delivery([graph]) if isinstance(graph, Program) else graph
+    summary = annotate(delivery, table, [{"purl": LIB, "ecosystem": ecosystem}],
+                       lambda item: {unit_key: set(held)} if held else {}, {"CVE-1": advisory}, reader)
+    return table["CVE-1"]["affects"][LIB]["reachability"], summary
+
+
+def library_graph(**app):
+    app = unit("app", [make_class("com/acme/App", **(app or {"calls": (("org/lib/Facade", "parse"),)}))])
+    lib = unit("lib.jar", [make_class("org/lib/Facade", calls=(("org/lib/FlawedParser", "run"),)),
+                           make_class("org/lib/FlawedParser"), make_class("org/lib/UnusedCodec")])
+    return program(app, lib)
+
+
+def test_a_finding_whose_named_class_is_called_gets_a_potential_path_and_keeps_its_counts():
+    found, summary = annotated(library_graph(), {"text": "A flaw in FlawedParser lets an attacker run code."})
+    assert found["finding"] == "potential_path" and found["evidence"] == "bytecode"
+    assert found["target"] == "org.lib.FlawedParser" and found["targets_from"] == ["the advisory's text"]
+    assert found["entry"] == {"class": "com.acme.App", "kind": "application class", "in": "com/acme/App.class"}
+    assert found["application"] == "classes in no war or Spring Boot jar"
+    assert found["judged"] == reachability.JUDGED and "not judged" in found["judged"]
+    assert reachability.brief(found) == ("potential path (bytecode): App → Facade → FlawedParser [2 steps]; the "
+                                         "component is as identified; not judged: whether input reaches it, "
+                                         "privileges, configuration, environment")
+    assert summary == {"pairs": 1, "potential_path": 1, "no_path_found": 0, "not_analysed": 0,
+                       "not_analysed_share": 0.0, "not_analysed_by_reason": {}, "paths_by_evidence": {"bytecode": 1},
+                       "no_path_found_if_created": 0, "no_path_found_fix_incomplete": 0, "fix_partly_unread": 0,
+                       "targets_partly_searched": 0, "applications_partly_searched": 0}
+
+
+@pytest.mark.parametrize("split", [True, False])
+def test_a_multi_release_jar_s_versions_of_a_class_are_copies_and_a_step_only_some_make_is_inferred(split):
+    # As one Java runs it, the base A calls B, whose base version calls nothing; the Java 17 B calls FlawedParser,
+    # but the Java 17 A calls nothing. No Java runs App → A → B → FlawedParser in its code alone.
+    to_b, to_flawed = (("org/lib/B", "run"),), (("org/lib/FlawedParser", "run"),)
+    lib = Unit("lib.jar")
+    for prefix, calls in (("", {"A": to_b, "B": () if split else to_flawed}),
+                          ("META-INF/versions/17/", {"A": () if split else to_b, "B": to_flawed})):
+        for name, called in calls.items():
+            lib.take(f"{prefix}org/lib/{name}.class", make_class(f"org/lib/{name}", calls=called))
+    lib.take("org/lib/FlawedParser.class", make_class("org/lib/FlawedParser"))
+    app = unit("app", [make_class("com/acme/App", calls=(("org/lib/A", "run"),))])
+    found, _ = annotated(program(app, lib), {"text": "A flaw in FlawedParser lets an attacker run code."},
+                         held=("org/lib/A", "org/lib/B", "org/lib/FlawedParser"))
+    assert found["finding"] == "potential_path"
+    assert [s["class"] for s in found["chain"]] == ["com.acme.App", "org.lib.A", "org.lib.B", "org.lib.FlawedParser"]
+    assert found["evidence"] == ("name_rule" if split else "bytecode")
+    hows = " ".join(s.get("how", "") for s in found["chain"])
+    assert ("in its copy at org/lib/A.class in lib.jar; not every copy" in hows) is split
+    assert ("in its copy at META-INF/versions/17/org/lib/B.class in lib.jar; not every copy" in hows) is split
+
+
+def test_an_entry_point_inferred_from_a_file_is_said_so():
+    app = unit("app", [], {"app!/WEB-INF/web.xml": "<servlet-class>org.lib.Facade</servlet-class>"})
+    graph = program(app, unit("lib.jar", [make_class("org/lib/Facade", calls=(("org/lib/FlawedParser", "run"),)),
+                                          make_class("org/lib/FlawedParser")]))
+    found, _ = annotated(graph, {"text": "A flaw in FlawedParser."})
+    assert found["evidence"] == "name_rule"
+    assert found["entry"] == {"class": "org.lib.Facade", "kind": "servlet declared in web.xml", "in": "lib.jar",
+                              "inferred_from": "app!/WEB-INF/web.xml"}
+
+
+def test_no_path_found_states_what_was_searched_and_never_that_it_is_safe():
+    found, _ = annotated(library_graph(), {"text": "A flaw in UnusedCodec."})
+    assert found["finding"] == "no_path_found" and found["targets"] == ["org.lib.UnusedCodec"]
+    assert found["searched"] == {"applications": 1, "entry_classes": 1, "classes_reached": 3, "classes": 4}
+    assert "not proof it cannot be exploited" in reachability.brief(found)
+    assert "does not mean the flaw cannot be exploited" in reachability.FINDINGS["no_path_found"]
+    assert "if_created" not in found and found["judged"] == reachability.JUDGED
+
+
+def test_no_path_found_says_which_subtype_would_have_to_be_created_for_one():
+    app = unit("app", [make_class("com/acme/App", interface_calls=(("org/lib/Codec", "decode"),))])
+    lib = unit("lib.jar", [make_class("org/lib/Codec", interface=True),
+                           make_class("org/lib/FlawedCodec", interfaces=("org/lib/Codec",), declares=("decode",))])
+    found, summary = annotated(program(app, lib), {"text": "A flaw in FlawedCodec."}, held=("org/lib/FlawedCodec",))
+    assert found["finding"] == "no_path_found" and summary["no_path_found_if_created"] == 1
+    assert found["if_created"]["target"] == "org.lib.FlawedCodec"
+    assert found["if_created"]["assumes"] == [["org.lib.FlawedCodec"]]
+    assert [s.get("evidence") for s in found["if_created"]["chain"]] == [None, "type_hierarchy"]
+    assert "a path if FlawedCodec were created outside the analysis" in reachability.brief(found)
+
+
+def test_each_application_is_searched_on_its_own():
+    lib = unit("lib.jar", [make_class("org/lib/Facade", calls=(("org/lib/FlawedParser", "run"),)),
+                           make_class("org/lib/FlawedParser")])
+    calling = unit("a.war", [make_class("com/acme/Shop", calls=(("org/lib/Facade", "parse"),))])
+    quiet = unit("b.war", [make_class("com/acme/Admin")])
+    shop = Program({"loose:a": calling, "lib": lib}, {"loose:a": None}, scope="a.war", web=True)
+    admin = Program({"loose:b": quiet, "lib": lib}, {"loose:b": None}, scope="b.war", web=True)
+    found, _ = annotated(Delivery([shop, admin]), {"text": "A flaw in FlawedParser."}, unit_key="lib")
+    assert (found["finding"], found["application"]) == ("potential_path", "a.war")
+    assert found["applications"] == {"with_path": ["a.war"], "without_path": ["b.war"]}
+    # One war's code cannot call the classes of another: the library only in b.war has no path.
+    only_admin = Program({"loose:b": quiet, "lib": lib}, {"loose:b": None}, scope="b.war", web=True)
+    shop_alone = Program({"loose:a": calling}, {"loose:a": None}, scope="a.war", web=True)
+    found, _ = annotated(Delivery([shop_alone, only_admin]), {"text": "A flaw in FlawedParser."}, unit_key="lib")
+    assert found["finding"] == "no_path_found" and found["searched"]["applications"] == 1
+
+
+def test_the_reached_target_s_evidence_is_the_path_s():
+    # In a.war, the application's class of the target's name: no step, inferred. In b.war, the calls.
+    lib = unit("lib.jar", [make_class("org/lib/Facade", calls=(("org/lib/FlawedParser", "run"),)),
+                           make_class("org/lib/FlawedParser")])
+    named = unit("a.war", [make_class("org/lib/FlawedParser")])
+    calling = unit("b.war", [make_class("com/acme/Shop", calls=(("org/lib/Facade", "parse"),))])
+    first = Program({"loose:a": named, "lib": lib}, {"loose:a": None}, scope="a.war", web=True)
+    second = Program({"loose:b": calling, "lib": lib}, {"loose:b": None}, scope="b.war", web=True)
+    found, _ = annotated(Delivery([first, second]), {"text": "A flaw in FlawedParser."}, unit_key="lib")
+    assert (found["evidence"], found["application"]) == ("bytecode", "b.war")
+    assert found["reached"] == [{"class": "org.lib.FlawedParser", "evidence": "bytecode"}]
+
+
+@pytest.mark.parametrize("case, expected", [
+    ("not java", "not_java"), ("turned off", "turned_off"), ("no application", "no_application_code"),
+    ("unreadable", "application_unreadable"), ("classes unknown", "classes_unknown"), ("no target", "no_target")])
+def test_each_reason_not_to_analyse(case, expected):
+    broken = Unit("app")
+    broken.take("com/acme/App.class", b"\xca\xfe\xba\xbe")
+    graph = {"turned off": None,
+             "no application": Program({"lib0": unit("lib.jar", [make_class("org/lib/FlawedParser")])}, {}),
+             "unreadable": Program({LOOSE: broken, "lib0": unit("lib.jar", [make_class("org/lib/FlawedParser")])},
+                                   {LOOSE: None})}.get(case, library_graph())
+    found, summary = annotated(graph, {"text": "A flaw in FlawedParser." if case != "no target" else "A flaw."},
+                               held=() if case == "classes unknown" else ("org/lib/FlawedParser",),
+                               ecosystem="npm" if case == "not java" else "maven")
+    assert found == {"finding": "not_analysed", "reason_code": expected,
+                     "reason": reachability.NOT_ANALYSED[expected], "judged": reachability.JUDGED_NOTHING}
+    assert summary["not_analysed_by_reason"] == {expected: 1} and summary["not_analysed_share"] == 1.0
+
+
+def test_the_target_the_chain_leads_to_is_among_the_targets_listed():
+    targets = [f"org/lib/T{i:02}" for i in range(30)]
+    shown = reachability._listed(targets, "org/lib/T25")
+    assert len(shown) == reachability.LISTED and shown[-1] == "org.lib.T25" and shown[0] == "org.lib.T00"
+
+
+DIFF = (b"diff --git a/src/main/java/org/lib/FlawedParser.java b/src/main/java/org/lib/FlawedParser.java\n"
+        b"--- a/src/main/java/org/lib/FlawedParser.java\n+++ b/src/main/java/org/lib/FlawedParser.java\n@@ -1 +1 @@\n-a\n+b\n"
+        b"diff --git a/src/test/java/org/lib/FlawedParserTest.java b/src/test/java/org/lib/FlawedParserTest.java\n")
+COMMIT = "https://github.com/org-lib/lib/commit/0123456789abcdef0123456789abcdef01234567"
+
+
+def commit(n):
+    return f"https://github.com/org-lib/lib/commit/{n:040x}"
+
+
+def test_the_fix_commit_gives_the_targets_and_is_read_once_then_from_the_cache(tmp_path):
+    transport = ScriptedTransport({"/commit/0123456789abcdef": DIFF})
+    reader = FixReader(Net(cache_dir=tmp_path, transport=transport, sleep=lambda s: None))
+    found, _ = annotated(library_graph(), {"cves": ["CVE-1"], "references": [COMMIT], "text": "A flaw."},
+                         reader=reader)
+    assert found["targets_from"] == ["fix commits (cited, none marked as the fix)"]
+    assert found["target"] == "org.lib.FlawedParser"
+    assert found["fix"] == {"read": [COMMIT]}
+    assert [url for _, url, _ in transport.calls] == [COMMIT + ".diff"]
+    offline = FixReader(Net(cache_dir=tmp_path, offline=True, transport=None))
+    again, _ = annotated(library_graph(), {"cves": ["CVE-1"], "references": [COMMIT], "text": "A flaw."},
+                         reader=offline)
+    assert again == found
+
+
+def test_a_fix_that_cannot_be_read_is_said_so_and_the_text_still_counts(tmp_path):
+    reader = FixReader(Net(cache_dir=tmp_path, offline=True, transport=None))
+    found, _ = annotated(library_graph(), {"cves": ["CVE-1"], "references": [COMMIT], "text": "A flaw in FlawedParser."},
+                         reader=reader)
+    assert found["finding"] == "potential_path"
+    assert found["fix"] == {"not_read": [{"url": COMMIT, "reason": "not in the offline cache"}]}
+
+
+@pytest.mark.parametrize("answer", [b"<!DOCTYPE html><html>rate limit</html>", (206, DIFF[:40])])
+def test_an_answer_that_is_not_the_whole_diff_is_neither_used_nor_kept(tmp_path, answer):
+    reader = FixReader(Net(cache_dir=tmp_path, transport=ScriptedTransport({"/commit/": answer}),
+                           sleep=lambda s: None))
+    found, _ = annotated(library_graph(), {"references": [COMMIT], "text": "A flaw."}, reader=reader)
+    assert found["reason_code"] == "no_target" and found["fix"]["not_read"][0]["url"] == COMMIT
+    offline = FixReader(Net(cache_dir=tmp_path, offline=True, transport=None))
+    again, _ = annotated(library_graph(), {"references": [COMMIT], "text": "A flaw."}, reader=offline)
+    assert again["fix"]["not_read"] == [{"url": COMMIT, "reason": "not in the offline cache"}]
+
+
+def test_a_digest_of_part_of_a_diff_kept_by_an_earlier_version_is_not_used(tmp_path):
+    import base64
+    import json as json_module
+    url = COMMIT + ".diff"
+    net = Net(cache_dir=tmp_path, offline=True, transport=None)
+    path = net._path("GET", url, None, None, reachability.DIFF_DIGEST)
+    path.parent.mkdir(parents=True)
+    digest = {"main": [["modified", "src/main/java", "org.lib.FlawedParser"]]}
+    path.write_text(json_module.dumps({"url": url, "status": 206, "fetched": time.time(),
+                                       "body": base64.b64encode(json_module.dumps(digest).encode()).decode()}))
+    found, _ = annotated(library_graph(), {"references": [COMMIT], "text": "A flaw."}, reader=FixReader(net))
+    assert found["reason_code"] == "no_target"
+    assert found["fix"]["not_read"] == [{"url": COMMIT, "reason": "not in the offline cache"}]
+
+
+def test_once_github_stops_answering_what_the_cache_has_is_still_read(tmp_path):
+    FixReader(Net(cache_dir=tmp_path, transport=ScriptedTransport({"/commit/": DIFF}), sleep=lambda s: None)) \
+        ._read(f"org-lib/lib@{99:040x}")
+    failing = ScriptedTransport({"/commit/": (500, b"")})
+    reader = FixReader(Net(cache_dir=tmp_path, transport=failing, sleep=lambda s: None, retries=1))
+    stop = reachability.FIX_FAILURES_TO_STOP
+    fix = reader.fix({"references": [commit(n) for n in range(stop + 2)] + [commit(99)]})
+    assert len({url for _, url, _ in failing.calls}) == stop
+    assert [n["reason"] for n in fix.not_read][stop:] == ["not fetched: GitHub stopped answering"] * 2
+    assert fix.read == [commit(99)] and fix.classes == ["org.lib.FlawedParser"]
+
+
+def test_an_answer_from_the_cache_does_not_set_github_asking_again(tmp_path):
+    cached = [commit(90 + n) for n in range(reachability.FIX_FAILURES_TO_STOP + 2)]
+    for url in cached:
+        FixReader(Net(cache_dir=tmp_path, transport=ScriptedTransport({"/commit/": DIFF}), sleep=lambda s: None)) \
+            ._read(url.split("github.com/", 1)[1].replace("/commit/", "@"))
+    failing = ScriptedTransport({"/commit/": (500, b"")})
+    reader = FixReader(Net(cache_dir=tmp_path, transport=failing, sleep=lambda s: None, retries=1))
+    # A failure, an answer from the cache, a failure, and so on.
+    interleaved = [url for n, hit in enumerate(cached) for url in (commit(n), hit)]
+    reader.fix({"references": interleaved})
+    assert len({url for _, url, _ in failing.calls}) == reachability.FIX_FAILURES_TO_STOP
+
+
+def test_a_fix_that_changed_classes_the_jar_does_not_hold_says_which():
+    class Reader:
+        def prepare(self, wanted):
+            pass
+
+        def fix(self, advisory):
+            return reachability.Fix(classes=["org.lib.Elsewhere"], source="fix commits", read=[COMMIT])
+    found, _ = annotated(library_graph(), {"text": "A flaw."}, reader=Reader())
+    assert found["finding"] == "not_analysed" and found["reason_code"] == "no_target"
+    assert found["fix"] == {"read": [COMMIT], "classes_not_in_jar": ["org.lib.Elsewhere"]}
+
+
+def test_no_path_found_with_fix_commits_not_read_says_the_targets_may_be_incomplete():
+    class Reader:
+        def prepare(self, wanted):
+            pass
+
+        def fix(self, advisory):
+            return reachability.Fix(classes=["org.lib.UnusedCodec"], source="fix commits", read=[COMMIT],
+                                    not_read=[{"url": commit(1), "reason": "HTTP 500"}])
+    found, summary = annotated(library_graph(), {"text": "A flaw."}, reader=Reader())
+    assert found["finding"] == "no_path_found" and found["fix_incomplete"].startswith("1 of the 2 fix commits")
+    assert summary["no_path_found_fix_incomplete"] == 1
+    assert "some fix commits could not be read" in reachability.brief(found)
+
+
+def test_which_commits_and_pull_requests_are_read():
+    reader = FixReader(net=None)
+    database = "https://github.com/github/advisory-database/commit/" + "f" * 40
+    assert reader._chosen({"references": ["https://github.com/a/b/pull/7", COMMIT, database]}) == (
+        ["org-lib/lib@0123456789abcdef0123456789abcdef01234567"], "cited, none marked as the fix")
+    # The ones an advisory types as the fix, when it types any.
+    assert reader._chosen({"references": [COMMIT, commit(1)], "fix_references": [commit(1)]}) == (
+        [f"org-lib/lib@{1:040x}"], "typed as the fix by the advisory")
+    assert reader._chosen({"references": ["https://github.com/a/b/pull/7", database]}) == (["a/b#7"], "cited, none marked as the fix")
+    assert reader._chosen({"references": [None, 7, database]}) == ([], "")
+    assert fixes.commit_url("a/b#7") == "https://github.com/a/b/pull/7"
+
+
+def test_the_resource_name_a_class_loader_uses_and_the_application_a_location_is_part_of():
+    assert reachability.classpath_name("app.zip!/shop.war!/WEB-INF/classes/spring/beans.xml") == "spring/beans.xml"
+    assert reachability.classpath_name("lib.jar!/META-INF/services/org.Api") == "META-INF/services/org.Api"
+    assert reachability.scope_of("app.zip!/shop.war!/WEB-INF/lib/x.jar") == ("app.zip!/shop.war", "WEB-INF")
+    assert reachability.scope_of("app.ear!/web.war!/WEB-INF/classes/A.class") == ("app.ear!/web.war", "WEB-INF")
+    assert reachability.scope_of("boot.jar!/BOOT-INF/lib/x.jar") == ("boot.jar", "BOOT-INF")
+    assert reachability.scope_of("site/WEB-INF/classes/A.class") == ("site", "WEB-INF")
+    assert reachability.scope_of("release.zip!/lib/x.jar") == (None, None)
+
+
+def test_a_worst_finding_s_tag_counts_every_component_it_affects():
+    from binwitness.output import _reach_tag
+    path = {"finding": "potential_path", "evidence": "name_rule"}
+    none = {"finding": "no_path_found"}
+    idle = {"finding": "not_analysed", "reason_code": "classes_unknown"}
+
+    def finding(*found):
+        return {"affects": {f"pkg:maven/a/b{i}@1": {"reachability": f} for i, f in enumerate(found)}}
+    assert _reach_tag(finding(none, path)) == "[path: by name in 1 of 2 components]"
+    bytecode = {"finding": "potential_path", "evidence": "bytecode"}
+    # Each component's evidence counted on its own: the strongest is not lent to the others.
+    assert _reach_tag(finding(path, bytecode, none)) == "[path: bytecode in 1, by name in 1 of 3 components]"
+    assert _reach_tag(finding(none, {**none, "fix_incomplete": "1 of the 2"})) == \
+        "[no path found; some fix commits unread]"
+    assert _reach_tag(finding(path)) == "[path: by name]"
+    assert _reach_tag(finding(none, idle)) == "[no path found in 1 of 2 components, rest not analysed]"
+    assert _reach_tag(finding(none, none)) == "[no path found]"
+    assert _reach_tag(finding(idle)) == "[not analysed]"
+
+
+def test_a_lambda_runs_its_method_and_a_method_handle_only_loaded_is_an_inference():
+    lib = unit("lib.jar", [make_class("org/lib/FlawedParser")])
+
+    def judged(**code):
+        found, _ = annotated(program(unit("app", [make_class("com/acme/App", **code)]), lib),
+                             {"text": "A flaw in FlawedParser."}, held=("org/lib/FlawedParser",))
+        return found
+    found = judged(lambdas=(("org/lib/FlawedParser", "parse"),))
+    assert (found["finding"], found["evidence"]) == ("potential_path", "bytecode")
+    assert found["chain"][1]["how"].startswith("makes a lambda or method reference of its parse()")
+    found = judged(handles=(("org/lib/FlawedParser", "parse"),))
+    assert (found["finding"], found["evidence"]) == ("potential_path", "name_rule")
+    assert found["chain"][1]["how"] == "loads a method handle of its parse(); no call of it is seen"
+
+
+def test_dispatch_runs_a_method_of_the_name_and_descriptor_called_on_an_instance_of_a_class_that_has_it():
+    def judged(*subtypes):
+        app = unit("app", [make_class("com/acme/App", interface_calls=(("org/lib/Codec", "decode"),))])
+        lib = unit("lib.jar", [make_class("org/lib/Codec", interface=True), *subtypes])
+        found, _ = annotated(program(app, lib), {"text": "A flaw in FlawedCodec."}, held=("org/lib/FlawedCodec",))
+        assert found["finding"] == "no_path_found"
+        return found.get("if_created")
+    flawed = {"name": "org/lib/FlawedCodec", "interfaces": ("org/lib/Codec",)}
+    # A method of another descriptor, or a static one of the name, is not what the call runs.
+    assert judged(make_class(**flawed, declares=("decode(I)V",))) is None
+    assert judged(make_class(**flawed, declares=("static decode",))) is None
+    # An abstract class's method runs on an instance of a subclass that inherits it: that is what would be created.
+    inherited = make_class("org/lib/PlainCodec", super_name="org/lib/FlawedCodec")
+    found = judged(make_class(**flawed, declares=("decode",), abstract=True), inherited)
+    assert found["assumes"] == [["org.lib.PlainCodec"]] and "PlainCodec" in found["chain"][-1]["how"]
+    # One that overrides it is what would be created; its constructor runs the abstract class's.
+    overriding = make_class("org/lib/PlainCodec", super_name="org/lib/FlawedCodec", declares=("decode",))
+    assert judged(make_class(**flawed, declares=("decode",), abstract=True), overriding)["assumes"] == [[
+        "org.lib.PlainCodec"]]
+    assert judged(make_class(**flawed, declares=("decode",), abstract=True)) is None
+
+
+def test_the_conditional_path_names_its_entry_application_and_a_target_among_those_listed():
+    names = [f"FlawedCodec{i:02}" for i in range(reachability.LISTED + 2)]
+    app = unit("app", resources={"WEB-INF/web.xml": "<servlet-class>org.lib.Dispatcher</servlet-class>"})
+    lib = unit("lib.jar", [make_class("org/lib/Dispatcher", interface_calls=(("org/lib/Codec", "decode"),)),
+                           make_class("org/lib/Codec", interface=True),
+                           make_class("org/lib/ZedCodec", interfaces=("org/lib/Codec",), declares=("decode",)),
+                           *(make_class(f"org/lib/{n}") for n in names)])
+    found, _ = annotated(program(app, lib), {"text": f"Flaws in {', '.join(names)} and ZedCodec."},
+                         held=[f"org/lib/{n}" for n in [*names, "ZedCodec"]])
+    assert found["finding"] == "no_path_found" and found["targets_total"] == len(names) + 1
+    conditional = found["if_created"]
+    assert conditional["target"] == "org.lib.ZedCodec" and "org.lib.ZedCodec" in found["targets"]
+    assert conditional["application"] == "classes in no war or Spring Boot jar"
+    assert conditional["entry"] == {"class": "org.lib.Dispatcher", "kind": "servlet declared in web.xml",
+                                    "in": "lib.jar", "inferred_from": "app!/WEB-INF/web.xml"}
+
+
+def located(label, classes):
+    """A unit whose classes are read from the locations given, as a scan reads them."""
+    held = Unit(label)
+    for location, data in classes.items():
+        held.take(location, data)
+    return held
+
+
+def test_the_application_s_classes_folder_is_loaded_before_a_jar_holding_a_class_of_the_same_name():
+    calling = make_class("com/acme/App", calls=(("org/lib/FlawedParser", "run"),))
+    own = located("app", {"a.war!/WEB-INF/classes/com/acme/App.class": make_class("com/acme/App")})
+    lib = located("lib.jar", {"com/acme/App.class": calling,
+                              "org/lib/FlawedParser.class": make_class("org/lib/FlawedParser")})
+    war = Program({"loose:a": own, "lib": lib}, {"loose:a": None}, scope="a.war", web=True)
+    found, _ = annotated(war, {"text": "A flaw in FlawedParser."}, held=("org/lib/FlawedParser",), unit_key="lib")
+    assert found["finding"] == "no_path_found" and war.shadowed == {"com/acme/App": ["lib"]}
+    # A jar a parent class loader shares (an EAR's lib/) is not shadowed: which copy is loaded is not known.
+    shared = Program({"loose:a": own, "lib": lib}, {"loose:a": None}, scope="a.war", web=True, shared={"lib"})
+    found, _ = annotated(shared, {"text": "A flaw in FlawedParser."}, held=("org/lib/FlawedParser",), unit_key="lib")
+    assert (found["finding"], found["evidence"]) == ("potential_path", "name_rule")
+    assert "in its copy in lib.jar; not every copy of it" in found["chain"][1]["how"]
+    # A copy that names the target only by a string does not confirm the call another copy makes.
+    naming = located("app", {"a.war!/WEB-INF/classes/com/acme/App.class": make_class(
+        "com/acme/App", strings=("org.lib.FlawedParser",))})
+    shared = Program({"loose:a": naming, "lib": lib}, {"loose:a": None}, scope="a.war", web=True, shared={"lib"})
+    found, _ = annotated(shared, {"text": "A flaw in FlawedParser."}, held=("org/lib/FlawedParser",), unit_key="lib")
+    assert (found["finding"], found["evidence"]) == ("potential_path", "name_rule")
+    assert all(step.get("evidence") != "bytecode" for step in found["chain"][1:])
+    # When the target itself is shadowed, the component's copy is never loaded.
+    flawed = located("app", {"a.war!/WEB-INF/classes/com/acme/App.class": calling,
+                             "a.war!/WEB-INF/classes/org/lib/FlawedParser.class": make_class("org/lib/FlawedParser")})
+    war = Program({"loose:a": flawed, "lib": lib}, {"loose:a": None}, scope="a.war", web=True)
+    found, _ = annotated(war, {"text": "A flaw in FlawedParser."}, held=("org/lib/FlawedParser",), unit_key="lib")
+    assert (found["reason_code"], found["shadowed_targets"]) == ("target_shadowed", ["org.lib.FlawedParser"])
+
+
+def test_copies_of_a_class_that_differ_make_a_step_only_some_of_them_make_an_inference():
+    app = unit("app", [make_class("com/acme/App")])
+    lib = unit("lib.jar", [make_class("com/acme/App", calls=(("org/lib/FlawedParser", "run"),)),
+                           make_class("org/lib/FlawedParser")])
+    found, _ = annotated(program(app, lib), {"text": "A flaw in FlawedParser."}, held=("org/lib/FlawedParser",))
+    assert (found["finding"], found["evidence"]) == ("potential_path", "name_rule")
+    assert found["chain"][0]["in"] == "lib.jar"
+    # The application's class of the target's name is an entry point, not proof that the component's copy runs.
+    named = unit("app", [make_class("org/lib/FlawedParser")])
+    found, _ = annotated(program(named, unit("lib.jar", [make_class("org/lib/FlawedParser")])),
+                         {"text": "A flaw in FlawedParser."}, held=("org/lib/FlawedParser",))
+    assert (found["finding"], found["evidence"]) == ("potential_path", "name_rule") and "same_name" in found
+
+
+def test_an_application_not_searched_is_listed_with_why():
+    lib = unit("lib.jar", [make_class("org/lib/FlawedParser")])
+    broken = Unit("b.war")
+    broken.take("com/acme/Admin.class", b"\xca\xfe\xba\xbe")
+    shop = Program({"loose:a": unit("a.war", [make_class("com/acme/Shop")]), "lib": lib}, {"loose:a": None},
+                   scope="a.war", web=True)
+    admin = Program({"loose:b": broken, "lib": lib}, {"loose:b": None}, scope="b.war", web=True)
+    delivery = Delivery([shop, admin])
+    found, _ = annotated(delivery, {"text": "A flaw in FlawedParser."}, held=("org/lib/FlawedParser",),
+                         unit_key="lib")
+    assert found["finding"] == "no_path_found"
+    assert found["applications"] == {"with_path": [], "without_path": ["a.war"], "not_searched": [
+        {"application": "b.war", "reason_code": "application_unreadable"}]}
+    # Two jars of one name, each with a class that cannot be read at the same place: both are counted.
+    twins = [Unit("lib.jar"), Unit("lib.jar")]
+    for held in twins:
+        held.take("org/lib/Bad.class", b"\xca\xfe\xba\xbe")
+    assert len(Delivery([Program({"one": twins[0], "two": twins[1]}, {})]).unreadable()) == 2
+
+
+def test_a_nested_class_named_in_the_text_or_by_its_outer_name_is_found():
+    held = {"org/lib/FlawedParser$Inner", "x/Outer$Inner$Child", "org/lib/Other"}
+    assert reachability.named_in_text("Class FlawedParser$Inner has a flaw; so do $5 and a$b.", held) == [
+        "FlawedParser$Inner"]
+    assert match_classes(["x.Outer$Inner"], held) == ["x/Outer$Inner$Child"]
+    assert match_classes(["FlawedParser$Inner"], held) == ["org/lib/FlawedParser$Inner"]
+    # Only the deeper class held: the text's outer name finds it, whether or not it gives the package.
+    assert reachability.named_in_text("Class Outer$Inner has a flaw, as does x.Outer$Inner.", held) == [
+        "Outer$Inner", "x.Outer$Inner"]
+    assert match_classes(["Outer$Inner"], held) == ["x/Outer$Inner$Child"]
+    assert reachability.named_in_text("Class y.Outer$Inner and Outer$Other do not.", held) == []
+
+
+def test_matching_names_grows_with_their_length_not_its_square():
+    import tracemalloc
+
+    def peak(nesting):
+        name = "org/lib/A" + "$B" * nesting
+        tracemalloc.start()
+        match_classes([], [name])
+        match_classes(["A$B", "org.lib.A$B", "B", "x.y.A"], [name])
+        reachability.named_in_text("A$B is flawed.", {name})
+        _, top = tracemalloc.get_traced_memory()
+        tracemalloc.stop()
+        return top
+    peak(10)
+    # Eight times the length: about eight times the memory; the square was sixty-four times.
+    assert peak(8192) < 20 * peak(1024)
+
+
+@pytest.mark.parametrize("listing, entry", [
+    ("# one\norg.lib.boot\n", True), ("  org.lib.boot  # the one in use\r\n", True),
+    # ServiceLoader fails on a line that is not a class name: it names nothing.
+    ("bad line org.lib.boot blah\n", False), ("org.lib.boot;\n", False), ("org.lib.boot org.lib.Other\n", False),
+    # A Java name may be of any letters; the file is UTF-8.
+    ("org.lib.服务\n", True),
+    # A line ends at CR, LF or CR LF, as Java reads one; not at U+2028 or NEL, which a comment may hold.
+    ("# c\rorg.lib.boot", True), ("# ignored\u2028org.lib.boot\n", False), ("# ignored\x85org.lib.boot\n", False)])
+def test_a_service_file_s_classes_are_read_by_its_syntax_not_by_how_a_class_name_looks(listing, entry):
+    provider = "org/lib/服务" if "服务" in listing else "org/lib/boot"
+    lib = unit("lib.jar", [make_class(provider)],
+               {"META-INF/services/javax.servlet.ServletContainerInitializer": listing})
+    war = program(unit("app", [make_class("com/acme/App")]), lib, web=True)
+    assert (provider in war.entries) is entry
+    if entry:
+        assert war.entries[provider].kind == "ServletContainerInitializer"
+
+
+@pytest.mark.parametrize("listing, entry", [(b"org.lib.boot\n# \xff\n", True), (b"org.lib.bo\xffot\n", False)])
+def test_a_byte_of_a_service_file_that_is_not_utf_8_is_replaced_as_service_loader_does(listing, entry):
+    # What the byte would be read as in Latin-1 is a class too, so that a reading other than Java's would find it.
+    lib = unit("lib.jar", [make_class("org/lib/boot"), make_class("org/lib/bo\ufffdot"), make_class("org/lib/bo\u00ffot")])
+    lib.take("META-INF/services/javax.servlet.ServletContainerInitializer", listing)
+    war = program(unit("app", [make_class("com/acme/App")]), lib, web=True)
+    assert [name for name in war.entries if name.startswith("org/")] == (["org/lib/boot"] if entry else [])
+
+
+class Dataset:
+    """A local copy of the fixes dataset (and NVD's records) with the commits given."""
+
+    def __init__(self, commits=(), read=None, nvd=None, fixes=None, elsewhere=(), reason=None):
+        self.commits, self.read, self.nvd, self.elsewhere = list(commits), read or {}, nvd, list(elsewhere)
+        self.fixes, self.reason = self.nvd is None if fixes is None else fixes, reason
+
+    def has(self, name):
+        return name == "fixes" and self.fixes or name == "nvd" and self.nvd is not None
+
+    def fix_of(self, cve):
+        return {"commits": self.commits, "elsewhere": self.elsewhere, "elsewhere_reason": self.reason} \
+            if self.commits or self.elsewhere else None
+
+    def fix_commit(self, key):
+        return self.read.get(key)
+
+    def nvd_record(self, cve):
+        return {"fix_refs": self.nvd}
+
+
+def test_the_fix_is_read_from_the_first_tier_that_cites_one_and_from_the_dataset_when_it_has_read_it():
+    key = "org-lib/lib@0123456789abcdef0123456789abcdef01234567"
+    tagged = Dataset([{"url": COMMIT, "patch_tag": True}, {"url": commit(1), "patch_tag": False}])
+    advisory = {"cves": ["CVE-1"], "references": [commit(2)], "fix_references": [commit(3)]}
+    assert FixReader(None, tagged)._chosen(advisory) == ([key], "marked as the patch in the local fixes dataset")
+    # Tags known, none of them the patch: the advisory's typed ones, else every commit any of them cites.
+    untagged = Dataset([{"url": COMMIT, "patch_tag": False}])
+    assert FixReader(None, untagged)._chosen(advisory) == ([f"org-lib/lib@{3:040x}"], "typed as the fix by the advisory")
+    assert FixReader(None, untagged)._chosen({**advisory, "fix_references": []}) == (
+        [f"org-lib/lib@{2:040x}", key], "cited, none marked as the fix")
+    # Without the fixes dataset, NVD's own record's tags.
+    nvd = Dataset(nvd=[[COMMIT, True], [commit(4), False]])
+    assert FixReader(None, nvd)._chosen(advisory) == ([key], "tagged as the patch by NVD")
+    # The dataset holds the record yet marks none: NVD's record is read, and may tag what the dataset left out.
+    both = Dataset([{"url": commit(5), "patch_tag": False}], nvd=[[COMMIT, True]], fixes=True)
+    assert FixReader(None, both)._chosen(advisory) == ([key], "tagged as the patch by NVD")
+    # Where the dataset marks one and NVD tags another, both are taken: the dataset may be older than NVD's record,
+    # or mark a vendor's commit; one of them alone may not change the class the application reaches.
+    marked = Dataset([{"url": commit(5), "patch_tag": True}], nvd=[[COMMIT, True], [commit(5), True]], fixes=True)
+    assert FixReader(None, marked)._chosen(advisory) == (
+        [f"org-lib/lib@{5:040x}", key], "marked as the patch in the local fixes dataset; tagged as the patch by NVD")
+    # Save a commit the dataset sets apart as another project's: NVD's tag does not bring it back, and the tag
+    # left out is named.
+    other = "https://github.com/vendor/product/commit/" + f"{6:040x}"
+    apart = Dataset([{"url": commit(5), "patch_tag": True}], nvd=[[other, True]], fixes=True, elsewhere=[other],
+                    reason=fixes.OTHER_REPOSITORY)
+    assert FixReader(None, apart)._chosen(advisory) == (
+        [f"org-lib/lib@{5:040x}"], "marked as the patch in the local fixes dataset; left out as another repository's "
+                                   f"though marked as the patch: vendor/product@{6:040x}")
+    # A pull request NVD tags as the patch is the fix where no commit is tagged.
+    pull = Dataset(nvd=[["https://github.com/org-lib/lib/pull/9", True], [commit(4), False]])
+    assert FixReader(None, pull)._chosen(advisory) == (["org-lib/lib#9"], "tagged as the patch by NVD")
+    # A pull request the advisory types as the fix comes before a commit it only cites.
+    typed_pull = {**advisory, "fix_references": ["https://github.com/org-lib/lib/pull/7"]}
+    assert FixReader(None, untagged)._chosen(typed_pull) == (["org-lib/lib#7"], "typed as the fix by the advisory")
+    # An advisory database's own commit is no fix, whichever dataset cites it.
+    database = "https://github.com/github/advisory-database/commit/" + "ab" * 20
+    own = Dataset([{"url": database, "patch_tag": True}], nvd=[[database, True]], fixes=True)
+    assert FixReader(None, own)._chosen(advisory)[1] == "typed as the fix by the advisory"
+    # A commit the dataset has read is not fetched; one it read in a form it should not have been is.
+    read = Dataset([{"url": COMMIT, "patch_tag": True}],
+                   read={key: {"main": [["modified", "src/main/java", "org.lib.FlawedParser"]], "reader": fixes.READER}})
+    fix = FixReader(types.SimpleNamespace(offline=False), read).fix(advisory)
+    assert fix.classes == ["org.lib.FlawedParser"] and fix.read == [COMMIT]
+    assert fix.source == ("fix commits (marked as the patch in the local fixes dataset; read from the local fixes "
+                          "dataset)")
+    asked = []
+    net = types.SimpleNamespace(offline=False, get_digest=lambda url, *a, **k: asked.append(url) or {"main": []})
+    FixReader(net, Dataset([{"url": COMMIT, "patch_tag": True}], read={key: {"main": [None], "reader": fixes.READER}})).fix(
+        advisory)
+    assert asked == [COMMIT + ".diff"]
+    # One an older reader read may have been read short (a path git quotes was not read before 1.3.0): fetched again,
+    # or, offline, not read, until db sync fixes reads it again. What it could not read it read as this one does.
+    for reader, fetched in ((fixes.READER - 1, True), (None, True), (fixes.READER, False)):
+        asked.clear()
+        digest = {"main": [["added", "src/main/java", "org.lib.FlawedParser"]]} | ({"reader": reader} if reader else {})
+        FixReader(net, Dataset([{"url": COMMIT, "patch_tag": True}], read={key: digest})).fix(advisory)
+        assert asked == ([COMMIT + ".diff"] if fetched else [])
+    assert fixes.stale({"main": [], "reader": fixes.READER - 1}) and fixes.stale({"main": []})
+    assert not fixes.stale({"unread": "too large", "reader": fixes.READER - 1})
+    assert not fixes.stale({"main": [], "reader": fixes.READER})
+    assert fixes.stale(None) and fixes.stale({"main": [], "reader": str(fixes.READER)})
+
+
+def test_a_commit_nvd_tags_beside_the_one_the_dataset_marks_is_a_target_too():
+    # The dataset marks a commit that changes a class the application does not reach; NVD tags another, of the same
+    # project, that changes the one it does. With the second left out, "no path found" would rest on half the fix.
+    unused = f"org-lib/lib@{5:040x}"
+    key = "org-lib/lib@0123456789abcdef0123456789abcdef01234567"
+    read = {unused: {"main": [["modified", "src/main/java", "org.lib.UnusedCodec"]], "reader": fixes.READER},
+            key: {"main": [["modified", "src/main/java", "org.lib.FlawedParser"]], "reader": fixes.READER}}
+    advisory = {"cves": ["CVE-1"], "references": [], "fix_references": []}
+    for nvd, finding in (([[commit(5), True]], "no_path_found"), ([[commit(5), True], [COMMIT, True]], "potential_path")):
+        dataset = Dataset([{"url": commit(5), "patch_tag": True}, {"url": COMMIT, "patch_tag": False}], read=read,
+                          nvd=nvd, fixes=True)
+        found, _ = annotated(library_graph(), advisory, reader=FixReader(types.SimpleNamespace(offline=True), dataset))
+        assert found["finding"] == finding
+    assert found["targets"] == ["org.lib.FlawedParser", "org.lib.UnusedCodec"] and found["fix"]["read"] == [
+        commit(5), COMMIT]
+
+
+ONE_FILE = b"diff --git a/src/main/java/org/x/A.java b/src/main/java/org/x/A.java\n"
+
+
+@pytest.mark.parametrize("body", [b"", b" " * 2048 + b"<html>", b"From proxy", b"<!DOCTYPE html>", b"diff --git error",
+                                  b"diff --git \nerror", b"  " + ONE_FILE, b"\n" + ONE_FILE])
+def test_an_answer_that_is_not_a_diff_is_refused(body):
+    with pytest.raises(ValueError, match="not a diff"):
+        reachability._diff_classes(body)
+
+
+@pytest.mark.parametrize("header, change, name", [
+    (b'diff --git "a/src/main/java/org/x/Caf\\303\\251.java" "b/src/main/java/org/x/Caf\\303\\251.java"\n'
+     b"new file mode 100644\n", "added", "org.x.Caf\u00e9"),
+    (b'diff --git "a/src/main/java/org/x/Caf\\303\\251.java" b/src/main/java/org/x/B.java\nsimilarity index 90%\n'
+     b'rename from "src/main/java/org/x/Caf\\303\\251.java"\n', "renamed", "org.x.Caf\u00e9"),
+    (b'diff --git a/src/main/java/org/x/B.java "b/src/main/java/org/x/Caf\\303\\251.java"\nsimilarity index 90%\n'
+     b"rename from src/main/java/org/x/B.java\n", "renamed", "org.x.B"),
+    (b'diff --git a/src/main/java/org/x/B.java "b/src/main/java/org/x/Caf\\303\\251.java"\nindex 1..2 100644\n',
+     "modified", "org.x.B"),
+    (b'diff --git "a/src/main/java/org/x/Tab\\tbed.java" "b/src/main/java/org/x/Tab\\tbed.java"\n'
+     b"deleted file mode 100644\n", "deleted", "org.x.Tab\tbed")])
+def test_a_path_git_quoted_is_read_as_git_wrote_it(header, change, name):
+    found = reachability._diff_classes(ONE_FILE + header + b"--- a/x\n+++ b/x\n")["main"]
+    assert [[c, n] for c, _, n in found] == sorted([["modified", "org.x.A"], [change, name]])
+
+
+@pytest.mark.parametrize("header", [
+    b'diff --git "a/src/main/java/org/x/Bad\\q.java" "b/src/main/java/org/x/Bad\\q.java"\n',
+    b'diff --git "a/src/main/java/org/x/Open.java\n', b"diff --git src/main/java/org/x/A.java b/x\n",
+    b"diff --git a/src/main/java/org/x/A.java b/src/main/java/org/x/B.java\nsimilarity index 90%\n"
+    b'rename from "src/main/java/org/x/A.java" and more\n',
+    # The second path is read as well, though only the first is taken.
+    b'diff --git a/src/main/java/org/x/A.java "b/src/x\\q.java"\n',
+    b'diff --git a/src/main/java/org/x/A.java "b/src/main/java/org/x/A.java" more\n',
+    b'diff --git "a/src/main/java/org/x/A.java" "c/src/main/java/org/x/A.java"\n',
+    b'diff --git "a/src/main/java/org/x/A.java" b/src/main/java/org/x/A".java\n',
+    b"diff --git a/src/main/java/org/x/A.java\n"])
+def test_a_diff_with_a_path_not_written_as_git_writes_one_is_a_commit_not_read_rather_than_read_wrong(header):
+    assert reachability._diff_classes(ONE_FILE + header + b"new file mode 100644\n") == {"unread": fixes.UNPARSED_PATH}
+
+
+@pytest.mark.parametrize("digest", [[], {"main": [None]}, {"main": "x"}, {"unread": 7}, None])
+def test_a_digest_not_of_its_form_is_a_commit_not_read(digest):
+    net = types.SimpleNamespace(offline=False, get_digest=lambda *a, **k: digest)
+    fix = FixReader(net).fix({"references": [COMMIT]})
+    assert fix.read == [] and fix.not_read[0]["url"] == COMMIT
+
+
+# ---- a scan -----------------------------------------------------------------------------------------------------
+
+
+SHA = "0123456789abcdef0123456789abcdef01234567"
+FIX_COMMIT = f"https://github.com/example/lib/commit/{SHA}"
+FIX_DIFF = (b"diff --git a/src/main/java/org/example/FlawedReader.java b/src/main/java/org/example/FlawedReader.java\n"
+            b"--- a/src/main/java/org/example/FlawedReader.java\n+++ b/src/main/java/org/example/FlawedReader.java\n")
+LIBRARY_CLASSES = {
+    "org/example/Parser.class": make_class("org/example/Parser", calls=(("org/example/FlawedReader", "read"),)),
+    "org/example/FlawedReader.class": make_class("org/example/FlawedReader"),
+    "org/example/Other.class": make_class("org/example/Other")}
+LIBRARY = make_jar("org.example", "lib", "1.0", LIBRARY_CLASSES)
+PATH_TEXT = ("Orders → Parser → FlawedReader [2 steps]; the component is as identified; not judged: whether input "
+             "reaches it, privileges, configuration, environment")
+CONTROLLER = make_class("com/acme/web/Orders", calls=(("org/example/Parser", "parse"),),
+                        annotations=("Lorg/springframework/web/bind/annotation/RestController;",))
+
+
+@pytest.fixture
+def application(tmp_path):
+    war = make_zip({"WEB-INF/classes/com/acme/web/Orders.class": CONTROLLER, "WEB-INF/lib/lib-1.0.jar": LIBRARY,
+                    "WEB-INF/web.xml": "<web-app/>"})
+    path = tmp_path / "shop.zip"
+    path.write_bytes(make_zip({"shop.war": war}))
+    return path
+
+
+def application_routes(library=LIBRARY, **changed):
+    from test_scan import RECORDS, routes, sha1_b64
+    record = {**RECORDS["GHSA-aaaa"], "references": [{"type": "FIX", "url": FIX_COMMIT}],
+              "details": "The parser does not check its input.", **changed}
+    digest = sha1_b64(library).replace("+", "%2B").replace("/", "%2F").replace("=", "%3D")
+    return {f"hash.value={digest}": {"results": [{"version": {"versionKey": {
+                "system": "MAVEN", "name": "org.example:lib", "version": "1.0"}, "licenses": ["Apache-2.0"]}}]},
+            **routes(**{"/v1/vulns/": lambda m, url, b: record}), f"/commit/{SHA}.diff": FIX_DIFF}
+
+
+def scanned(tmp_path, application, transport, offline=False, **options):
+    from binwitness.scan import Options, scan
+    net = Net(cache_dir=tmp_path / "cache", transport=transport, sleep=lambda s: None, offline=offline)
+    return scan([application], net, Options(scan_js=False, **options), log=lambda m: None)
+
+
+def test_a_scan_annotates_a_finding_with_the_path_from_the_application_to_the_fixed_class(tmp_path, application):
+    transport = ScriptedTransport(application_routes())
+    result = scanned(tmp_path, application, transport)
+    found = result["vulnerabilities"]["CVE-2023-0001"]["affects"]["pkg:maven/org.example/lib@1.0"]["reachability"]
+    assert found["finding"] == "potential_path" and found["evidence"] == "bytecode"
+    assert [s["class"] for s in found["chain"]] == ["com.acme.web.Orders", "org.example.Parser",
+                                                    "org.example.FlawedReader"]
+    assert found["entry"]["kind"] == "Spring request mapping"
+    assert found["chain"][0]["in"] == "shop.zip!/shop.war!/WEB-INF/classes/com/acme/web/Orders.class"
+    assert found["chain"][1]["in"] == "lib-1.0.jar"
+    assert (found["targets_from"], found["fix"]) == (["fix commits (typed as the fix by the advisory)"],
+                                                     {"read": [FIX_COMMIT]})
+    assert [url for _, url, _ in transport.calls if "github.com" in url] == [FIX_COMMIT + ".diff"]
+    account = result["reachability"]
+    assert account["analysed"] and account["entry_classes"] == 1 and account["classes"] == 4
+    assert account["applications"] == [{"application": "shop.zip!/shop.war", "classes": 4, "entry_classes": 1,
+                                         "classes_reached": 3, "application_units": ["shop.zip!/shop.war"]}]
+    assert account["unreadable_classes"] == 0
+    assert result["summary"]["reachability"]["paths_by_evidence"] == {"bytecode": 1}
+
+    # Replayed offline, from the cache alone: the same annotation, and no request.
+    silent = ScriptedTransport()
+    replayed = scanned(tmp_path, application, silent, offline=True)
+    assert silent.calls == [] and replayed["options"]["offline"]
+    assert replayed["vulnerabilities"]["CVE-2023-0001"]["affects"] == result["vulnerabilities"]["CVE-2023-0001"][
+        "affects"]
+
+
+def test_the_annotation_changes_no_finding_and_no_count(tmp_path, application):
+    on = scanned(tmp_path, application, ScriptedTransport(application_routes()))
+    transport = ScriptedTransport(application_routes())
+    off = scanned(tmp_path / "off", application, transport, reachability=False)
+    assert not any("github.com" in url for _, url, _ in transport.calls)
+    assert sorted(on["vulnerabilities"]) == sorted(off["vulnerabilities"])
+    assert {k: v for k, v in on["summary"].items() if k != "reachability"} == {
+        k: v for k, v in off["summary"].items() if k != "reachability"}
+    found = off["vulnerabilities"]["CVE-2023-0001"]["affects"]["pkg:maven/org.example/lib@1.0"]["reachability"]
+    assert found["reason_code"] == "turned_off"
+    assert off["reachability"]["not_analysed"] == "turned off for this scan (--no-reachability)"
+    assert off["options"]["reachability"] is False
+
+
+def test_every_output_carries_the_annotation_and_none_reads_as_a_verdict(tmp_path, application):
+    from binwitness.output import cyclonedx, render_summary, write_all
+    result = scanned(tmp_path, application, ScriptedTransport(application_routes()))
+    summary = render_summary(result)
+    assert "reachable    of 1 finding-component pairs: potential path 1 (bytecode 1), no path found 0, " \
+           "not analysed 0 (0%)" in summary
+    assert "no path found is not proof of safety" in summary
+    assert "[path: bytecode]" in summary
+    properties = {p["name"]: p["value"] for v in cyclonedx(result)["vulnerabilities"] for p in v.get("properties", [])}
+    assert properties["binwitness:reachability"] == ("pkg:maven/org.example/lib@1.0: potential path (bytecode): "
+                                                     + PATH_TEXT)
+    paths = write_all(result, tmp_path / "out")
+    table = (tmp_path / "out" / "vulnerabilities.csv").read_text(encoding="utf-8-sig")
+    heading, row = table.splitlines()[:2]
+    assert heading.endswith("not a verdict on exploitability)")
+    assert row.endswith(f'"potential path (bytecode): {PATH_TEXT}"')
+    assert paths
+
+
+def test_mcp_answers_carry_the_annotation_with_what_it_rests_on(tmp_path, application):
+    from binwitness.output import write_all
+    from test_mcp import service
+    write_all(scanned(tmp_path, application, ScriptedTransport(application_routes())), tmp_path / "out")
+    served = service(tmp_path / "mcp")
+    scan_id = served.open_result(str(tmp_path / "out"))["scan_id"]
+    finding = served.get_component(scan_id, "org.example:lib@1.0")["component"]["findings"][0]["reachability"]
+    assert finding["finding"] == "potential_path" and "chain" not in finding
+    assert finding["text"] == "potential path (bytecode): " + PATH_TEXT
+    affected = served.get_vulnerability(scan_id, "CVE-2023-0001")["affects"][0]["reachability"]
+    assert len(affected["chain"]) == 3
+    overview = served.overview(scan_id)
+    assert overview["reachability"]["potential_path"] == 1
+    assert overview["reachability"]["meaning"]["no_path_found"].startswith("no chain was found")
+    assert overview["worst_findings"][0]["reachability"] == "potential path (bytecode): " + PATH_TEXT
+    coverage = overview["coverage"]["reachability"]
+    assert coverage["statement"] == reachability.STATEMENT and coverage["entry_classes"] == 1
+    assert coverage["unreadable_classes"] == 0 and coverage["applications"][0]["application"] == "shop.zip!/shop.war"
+    assert coverage["not_covered"] == list(reachability.NOT_COVERED)
+
+
+def test_a_war_s_classes_are_searched_apart_from_another_war_s(tmp_path):
+    quiet = make_class("com/acme/admin/Status")
+    first = make_zip({"WEB-INF/classes/com/acme/web/Orders.class": CONTROLLER, "WEB-INF/lib/lib-1.0.jar": LIBRARY})
+    second = make_zip({"WEB-INF/classes/com/acme/admin/Status.class": quiet, "WEB-INF/lib/lib-1.0.jar": LIBRARY})
+    path = tmp_path / "two.zip"
+    path.write_bytes(make_zip({"shop.war": first, "admin.war": second}))
+    result = scanned(tmp_path, path, ScriptedTransport(application_routes()))
+    found = result["vulnerabilities"]["CVE-2023-0001"]["affects"]["pkg:maven/org.example/lib@1.0"]["reachability"]
+    assert (found["finding"], found["application"]) == ("potential_path", "two.zip!/shop.war")
+    assert found["applications"] == {"with_path": ["two.zip!/shop.war"], "without_path": ["two.zip!/admin.war"]}
+    assert sorted(a["application"] for a in result["reachability"]["applications"]) == [
+        "two.zip!/admin.war", "two.zip!/shop.war"]
+
+
+def test_application_classes_that_cannot_be_read_are_counted_and_not_taken_for_no_code(tmp_path, application,
+                                                                                         monkeypatch):
+    from binwitness import archive
+    monkeypatch.setattr(archive, "CLASS_MAX_SIZE", 64)
+    result = scanned(tmp_path, application, ScriptedTransport(application_routes()))
+    found = result["vulnerabilities"]["CVE-2023-0001"]["affects"]["pkg:maven/org.example/lib@1.0"]["reachability"]
+    assert found["reason_code"] == "application_unreadable"
+    account = result["reachability"]
+    assert account["unreadable_classes"] == 1 and not account["analysed"]
+    assert account["unreadable_examples"] == ["shop.zip!/shop.war!/WEB-INF/classes/com/acme/web/Orders.class"]
+    assert account["unreadable_by_reason"] == {"larger than": 1}
+
+
+def test_a_library_both_in_a_jar_of_its_own_and_shaded_into_another_is_searched_in_both(monkeypatch):
+    from binwitness import scan as scanning
+    monkeypatch.setattr(scanning, "entries", lambda facts: facts)
+    own, host = Unit("lib-1.0.jar"), Unit("all-1.0.jar")
+    for held in (own, host):
+        held.take("org/example/lib/FlawedReader.class", make_class("org/example/lib/FlawedReader"))
+    host.take("org/example/all/Main.class", make_class("org/example/all/Main"))
+    jars = {sha1: types.SimpleNamespace(facts={path: (0, 0) for path in held.by_path}, code=held)
+            for sha1, held in (("aa", own), ("bb", host))}
+    hosts = {"all-1.0.jar": ["bb"]}
+    lib = {"purl": "pkg:maven/org.example/lib@1.0", "name": "org.example:lib", "files": [{"sha1": "aa"}],
+           "contained_in": ["all-1.0.jar"]}
+    everything = {"purl": "pkg:maven/org.example/all@1.0", "name": "org.example:all", "files": [{"sha1": "bb"}],
+                  "contained_in": []}
+    listings = scanning._Listings(jars, hosts, [everything, lib], every_shaded=True)
+    assert scanning._classes_of(lib, jars, hosts, listings) == {"aa": {"org/example/lib/FlawedReader"},
+                                                                "bb": {"org/example/lib/FlawedReader"}}
+    # Nor is the library's share of the host taken for the host's own code.
+    assert listings.shaded_into("all-1.0.jar") == {"org/example/lib/FlawedReader.class"}
+    # The listing the NVD checks use leaves a library with a jar of its own to that jar.
+    assert scanning._classes_of(lib, jars, hosts, scanning._Listings(jars, hosts, [everything, lib])) == {
+        "aa": {"org/example/lib/FlawedReader"}}
+
+
+def comparable(result):
+    """A result without what reachability adds: with the analysis off it is the same."""
+    def plain(finding):
+        return {**finding, "affects": {ref: {k: v for k, v in affected.items() if k != "reachability"}
+                                       for ref, affected in finding["affects"].items()}}
+    return ({k: v for k, v in result["summary"].items() if k != "reachability"}, result["components"],
+            {key: plain(v) for key, v in result["vulnerabilities"].items()}, sorted(result["warnings"]))
+
+
+def test_a_class_nested_past_the_limit_is_unreadable_and_changes_nothing_else(tmp_path):
+    deep = make_class("org/example/Deep", annotations=("Lorg/example/Marker;",), nesting=5000)
+    library = make_jar("org.example", "lib", "1.0", {**LIBRARY_CLASSES, "org/example/Deep.class": deep})
+    war = make_zip({"WEB-INF/classes/com/acme/web/Orders.class": CONTROLLER, "WEB-INF/lib/lib-1.0.jar": library,
+                    "WEB-INF/classes/com/acme/web/Deep.class": make_class(
+                        "com/acme/web/Deep", annotations=("Lorg/example/Marker;",), nesting=5000)})
+    path = tmp_path / "shop.zip"
+    path.write_bytes(make_zip({"shop.war": war}))
+    on = scanned(tmp_path, path, ScriptedTransport(application_routes(library)))
+    off = scanned(tmp_path / "off", path, ScriptedTransport(application_routes(library)), reachability=False)
+    assert comparable(on) == comparable(off)
+    found = on["vulnerabilities"]["CVE-2023-0001"]["affects"]["pkg:maven/org.example/lib@1.0"]["reachability"]
+    assert found["finding"] == "potential_path"
+    assert on["reachability"]["unreadable_by_reason"] == {"annotations nested too deep": 2}
+
+
+def test_a_class_that_fails_its_check_is_unreadable_at_every_level_and_no_warning(tmp_path):
+    from binwitness.output import write_all
+    from test_mcp import service
+    damaged = CONTROLLER.replace(b"RestController", b"RestKontroller")
+    war = bytearray(make_zip({"WEB-INF/classes/com/acme/web/Orders.class": CONTROLLER,
+                              "WEB-INF/lib/lib-1.0.jar": LIBRARY}))
+    at = war.index(CONTROLLER)
+    war[at:at + len(CONTROLLER)] = damaged    # the CRC stated is the old one's
+    path = tmp_path / "shop.zip"
+    path.write_bytes(make_zip({"shop.war": bytes(war)}))
+    on = scanned(tmp_path, path, ScriptedTransport(application_routes()))
+    off = scanned(tmp_path / "off", path, ScriptedTransport(application_routes()), reachability=False)
+    assert comparable(on) == comparable(off)
+    found = on["vulnerabilities"]["CVE-2023-0001"]["affects"]["pkg:maven/org.example/lib@1.0"]["reachability"]
+    assert found["reason_code"] == "application_unreadable"
+    account = on["reachability"]
+    assert account["unreadable_classes"] == 1 and account["unreadable_examples"] == [
+        "shop.zip!/shop.war!/WEB-INF/classes/com/acme/web/Orders.class"]
+    assert account["not_analysed"] == "the delivery holds application code, but none of its class files could be read"
+    write_all(on, tmp_path / "out")
+    served = service(tmp_path / "mcp")
+    scan_id = served.open_result(str(tmp_path / "out"))["scan_id"]
+    coverage = served.overview(scan_id)["coverage"]["reachability"]
+    assert (coverage["analysed"], coverage["not_analysed"]) == (False, account["not_analysed"])
+    assert coverage["completeness"] == {"complete": False, "gaps": {
+        "pairs_not_analysed": 1, "pairs_fix_partly_unread": 0, "pairs_targets_partly_searched": 0,
+        "pairs_applications_partly_searched": 0, "unreadable_classes": 1, "unreadable_resources": 0}}
+
+
+def test_a_war_s_class_outside_its_classes_folder_is_not_another_war_s(tmp_path):
+    first = make_zip({"com/acme/web/Orders.class": CONTROLLER, "WEB-INF/web.xml": "<web-app/>"})
+    second = make_zip({"WEB-INF/classes/com/acme/admin/Status.class": make_class("com/acme/admin/Status"),
+                       "WEB-INF/lib/lib-1.0.jar": LIBRARY})
+    path = tmp_path / "two.zip"
+    path.write_bytes(make_zip({"a.war": first, "b.war": second}))
+    result = scanned(tmp_path, path, ScriptedTransport(application_routes()))
+    found = result["vulnerabilities"]["CVE-2023-0001"]["affects"]["pkg:maven/org.example/lib@1.0"]["reachability"]
+    assert found["finding"] == "no_path_found" and found["searched"]["applications"] == 1
+
+
+@pytest.mark.parametrize("changed", [
+    {"references": 7}, {"references": [None, {"url": None}, "x", {"type": "FIX", "url": FIX_COMMIT}]},
+    {"aliases": None}, {"aliases": [None, "CVE-2023-0001"]}, {"summary": 7, "details": 7}, {"details": ["x"]},
+    {"severity": "high"}, {"database_specific": []}, {"database_specific": {"severity": 7}}, {"modified": 7},
+    {"id": None}, {"id": 7}, {"affected": None}, {"affected": [None]}, {"affected": [{"package": None}]},
+    {"affected": [{"ranges": None, "versions": [7]}]}, {"affected": [{"ranges": [None, {"events": [None, 7]}]}]},
+    {"affected": [{"ranges": [{"type": "ECOSYSTEM", "events": [{"introduced": "0"}, {"fixed": 7}]}]}]},
+    {"affected": [{"package": {"ecosystem": "Maven", "name": "org.example:lib"}, "versions": [7, "1.0"], "ranges": [
+        {"type": "ECOSYSTEM", "events": [{"introduced": "0"}, {"fixed": 7}, {"fixed": "1.1"}, None]}]}]}])
+@pytest.mark.parametrize("reach", [True, False])
+def test_a_record_with_fields_of_another_type_costs_those_fields_not_the_scan(tmp_path, application, changed, reach):
+    result = scanned(tmp_path, application, ScriptedTransport(application_routes(**changed)), reachability=reach)
+    (key, finding), = result["vulnerabilities"].items()
+    assert key in ("CVE-2023-0001", "GHSA-aaaa") and isinstance(finding["summary"], str)
+    assert all(isinstance(fixed, str) for fixed in finding["affects"]["pkg:maven/org.example/lib@1.0"]["fixed"])
+    # A record fetched by its id is that one, whatever its own id field says.
+    assert finding["osv_ids"] == ["GHSA-aaaa"] and result["summary"].get("incomplete", {}) == {}
+    if reach and changed.get("references") != 7:
+        assert finding["affects"]["pkg:maven/org.example/lib@1.0"]["reachability"]["finding"] == "potential_path"
+
+
+def test_an_affected_entry_keeps_of_each_part_only_what_is_of_its_type():
+    from binwitness import vulns
+    record = {"id": "GHSA-aaaa", "affected": [None, {"package": None, "versions": [7, "1.0"], "ranges": [
+        None, {"type": "ECOSYSTEM", "events": [None, {"introduced": "0", "fixed": 7}, {"fixed": "1.1"}]}]}]}
+    assert vulns.cleaned(record)["affected"] == [{"package": {}, "versions": ["1.0"], "ranges": [
+        {"type": "ECOSYSTEM", "events": [{"introduced": "0"}, {"fixed": "1.1"}]}]}]
+
+
+@pytest.mark.parametrize("garbled, said", [
+    (lambda result: {**result, "vulns": [{"modified": v["modified"]} for v in result["vulns"]]}, "without an id"),
+    (lambda result: {**result, "vulns": [None]}, "without an id"),
+    (lambda result: {**result, "vulns": [v["id"] for v in result["vulns"]]}, "without an id"),
+    (lambda result: {**result, "vulns": result["vulns"][0]}, "without an id"),
+    # OSV leaves the field out when it lists none: a null is no answer.
+    (lambda result: {**result, "vulns": None}, "without an id"),
+    (lambda result: None, "is not a record"), (lambda result: result["vulns"][0]["id"], "is not a record")])
+@pytest.mark.parametrize("reach", [True, False])
+def test_a_vulnerability_listed_without_an_id_leaves_its_package_not_checked(tmp_path, application, garbled, said,
+                                                                              reach):
+    from binwitness.cli import UNCHECKED
+    from test_scan import querybatch
+    def unnamed(method, url, body):
+        answer = querybatch(method, url, body)
+        answer["results"] = [garbled(result) if result.get("vulns") else result for result in answer["results"]]
+        return answer
+    routes = {**application_routes(), "querybatch": unnamed}
+    result = scanned(tmp_path, application, ScriptedTransport(routes), reachability=reach)
+    (item,) = [c for c in result["components"] if c["name"] == "org.example:lib"]
+    assert result["vulnerabilities"] == {} and item["vulnerabilities_checked"] is False
+    assert result["summary"]["incomplete"]["vulnerabilities_not_checked"] == 1
+    assert "vulnerabilities_not_checked" in UNCHECKED    # so --fail-on exits 4, not 0
+    assert any(said in w for w in result["warnings"])
+
+
+def test_a_local_record_without_an_id_leaves_its_package_not_checked():
+    from binwitness.scan import _attach_vulnerabilities
+    class Local:
+        def has(self, name):
+            return name == "osv-maven"
+        def osv_records(self, ecosystem, name):
+            from test_scan import RECORDS
+            return [{**RECORDS["GHSA-aaaa"], "id": None}] if self.unnamed else [None]
+    for unnamed in (True, False):
+        Local.unnamed = unnamed
+        items = [{"ecosystem": "maven", "name": "org.example:lib", "version": "1.0",
+                  "purl": "pkg:maven/org.example/lib@1.0"}]
+        warnings = []
+        table, _, _ = _attach_vulnerabilities(None, Local(), items, {}, 1, warnings, lambda m: None)
+        assert table == {} and items[0]["vulnerabilities_checked"] is False
+        assert warnings == ["OSV: records without an id for 1 package(s), whose vulnerabilities are not all shown"]
+
+
+@pytest.mark.parametrize("own", ["org/example/FlawedReader", "org/example/Parser"])
+@pytest.mark.parametrize("in_war_too", [True, False])
+def test_a_jar_both_in_an_ear_s_lib_and_a_war_s_is_not_shadowed_by_the_war_s_classes(tmp_path, own, in_war_too):
+    # The war's classes folder holds a class of the library's too (its own Parser calls nothing); the copy in the
+    # EAR's lib/ may still be the one loaded (a parent class loader's), though the war holds the same file in its own
+    # lib/: that copy adds nothing, and takes nothing away.
+    war = make_zip({"WEB-INF/classes/com/acme/web/Orders.class": CONTROLLER,
+                    f"WEB-INF/classes/{own}.class": make_class(own),
+                    **({"WEB-INF/lib/lib-1.0.jar": LIBRARY} if in_war_too else {})})
+    path = tmp_path / "shop.ear"
+    path.write_bytes(make_zip({"lib/lib-1.0.jar": LIBRARY, "shop.war": war}))
+    result = scanned(tmp_path, path, ScriptedTransport(application_routes()))
+    found = result["vulnerabilities"]["CVE-2023-0001"]["affects"]["pkg:maven/org.example/lib@1.0"]["reachability"]
+    assert (found["finding"], found["evidence"]) == ("potential_path", "name_rule")
+    assert "shadowed_targets" not in found and found["application"] == "shop.ear!/shop.war"
+
+
+def test_a_digest_not_of_its_form_in_the_fixes_dataset_is_one_not_read():
+    key = f"org-lib/lib@{1:040x}"
+    for damaged in ({"main": [None]}, {"main": "x"}, {"unread": 7}, [], "x", {"unread": "too large", "main": [None]}):
+        found = fixes.fix_of({"commits": [key], "patch": [key]}, {key: damaged})
+        state = "too large" if isinstance(damaged, dict) and damaged.get("unread") == "too large" else "not read"
+        assert found["commits"] == [{"url": commit(1), "patch_tag": True, "read": state}]
+        assert found["classes"] == [] and found["classes_from"] is None
+
+
+def test_a_pull_request_nvd_tags_as_the_patch_is_kept_with_its_tag():
+    from binwitness import nvd as nvd_module
+    pull = "https://github.com/org-lib/lib/pull/9"
+    record = {"references": [{"url": pull, "tags": ["Patch"]}, {"url": COMMIT, "tags": []},
+                             {"url": "https://example.org/notes", "tags": ["Patch"]}]}
+    assert nvd_module._fix_refs(record) == [[pull, True], [COMMIT, False]]
+
+
+@pytest.mark.parametrize("damaged", [False, True])
+def test_a_file_naming_classes_that_cannot_be_read_is_a_gap_in_the_analysis_and_no_warning(tmp_path, damaged):
+    from binwitness.output import write_all
+    from test_mcp import service
+    servlet = b"<web-app><servlet><servlet-class>org.example.Parser</servlet-class></servlet></web-app>"
+    war = bytearray(make_zip({"WEB-INF/classes/com/acme/web/Quiet.class": make_class("com/acme/web/Quiet"),
+                              "WEB-INF/lib/lib-1.0.jar": LIBRARY, "WEB-INF/web.xml": servlet}))
+    if damaged:
+        at = war.index(servlet)
+        war[at:at + len(servlet)] = servlet.replace(b"web-app", b"web-axe")    # the CRC stated is the old one's
+    path = tmp_path / "shop.zip"
+    path.write_bytes(make_zip({"shop.war": bytes(war)}))
+    on = scanned(tmp_path, path, ScriptedTransport(application_routes()))
+    off = scanned(tmp_path / "off", path, ScriptedTransport(application_routes()), reachability=False)
+    assert comparable(on) == comparable(off)
+    found = on["vulnerabilities"]["CVE-2023-0001"]["affects"]["pkg:maven/org.example/lib@1.0"]["reachability"]
+    assert found["finding"] == ("no_path_found" if damaged else "potential_path")
+    account = on["reachability"]
+    assert account["unreadable_resources"] == damaged
+    write_all(on, tmp_path / "out")
+    served = service(tmp_path / "mcp")
+    coverage = served.overview(served.open_result(str(tmp_path / "out"))["scan_id"])["coverage"]["reachability"]
+    assert coverage["completeness"]["complete"] is not damaged
+    if damaged:
+        (example,) = account["unreadable_resource_examples"]
+        assert example["file"] == "shop.zip!/shop.war!/WEB-INF/web.xml" and "Bad CRC-32" in example["why"]
+        assert coverage["completeness"]["gaps"]["unreadable_resources"] == 1
+
+
+def test_a_library_entry_that_fails_its_check_is_unreadable_with_the_entries_after_it(tmp_path):
+    from binwitness.jar import jar_facts
+    from binwitness.scan import file_digests
+    flawed = LIBRARY_CLASSES["org/example/FlawedReader.class"]
+    damaged = bytearray(LIBRARY)
+    at = damaged.index(flawed)
+    damaged[at:at + len(flawed)] = flawed.replace(b"FlawedReader", b"FlawedRaeder")
+    path = tmp_path / "lib-1.0.jar"
+    path.write_bytes(bytes(damaged))
+    collect = Unit("lib-1.0.jar")
+    facts = jar_facts("lib-1.0.jar", path, file_digests(path), collect)
+    assert facts.damaged and collect.unreadable == {
+        "org/example/FlawedReader.class": "cannot be read (BadZipFile: Bad CRC-32 for file "
+                                          "'org/example/FlawedReader.class'); nor were the jar's entries after it"}
+
+
+def test_a_target_shadowed_everywhere_is_said_so_at_every_level(tmp_path):
+    from binwitness.output import write_all
+    from test_mcp import service
+    war = make_zip({"WEB-INF/classes/com/acme/web/Orders.class": CONTROLLER, "WEB-INF/lib/lib-1.0.jar": LIBRARY,
+                    "WEB-INF/classes/org/example/FlawedReader.class": make_class("org/example/FlawedReader")})
+    path = tmp_path / "shop.zip"
+    path.write_bytes(make_zip({"shop.war": war}))
+    result = scanned(tmp_path, path, ScriptedTransport(application_routes()))
+    found = result["vulnerabilities"]["CVE-2023-0001"]["affects"]["pkg:maven/org.example/lib@1.0"]["reachability"]
+    assert (found["reason_code"], found["shadowed_targets"]) == ("target_shadowed", ["org.example.FlawedReader"])
+    assert result["reachability"]["not_analysed"] == "no finding was searched: 1 shadowed by the application's class"
+    write_all(result, tmp_path / "out")
+    served = service(tmp_path / "mcp")
+    coverage = served.overview(served.open_result(str(tmp_path / "out"))["scan_id"])["coverage"]["reachability"]
+    assert coverage["not_analysed"] == result["reachability"]["not_analysed"]
+    assert coverage["completeness"]["complete"] is False
+
+
+def test_targets_not_searched_are_counted_apart_and_said_in_the_brief():
+    # The fix's class is shadowed by the application's own; the class the advisory names is not.
+    app = located("app", {"a.war!/WEB-INF/classes/com/acme/App.class": make_class("com/acme/App"),
+                          "a.war!/WEB-INF/classes/org/lib/FlawedParser.class": make_class("org/lib/FlawedParser")})
+    lib = located("lib.jar", {"org/lib/FlawedParser.class": make_class("org/lib/FlawedParser"),
+                              "org/lib/UnusedCodec.class": make_class("org/lib/UnusedCodec")})
+    war = Program({"loose:a": app, "lib": lib}, {"loose:a": None}, scope="a.war", web=True)
+    reader = types.SimpleNamespace(prepare=lambda advisories: None, fix=lambda advisory: reachability.Fix(
+        classes=["org.lib.FlawedParser"], source="fix commits (typed as the fix by the advisory)", read=[COMMIT]))
+    found, summary = annotated(war, {"text": "A flaw in UnusedCodec."},
+                               held=("org/lib/FlawedParser", "org/lib/UnusedCodec"),
+                               unit_key="lib", reader=reader)
+    assert found["finding"] == "no_path_found"
+    assert (found["targets_total"], found["targets_searched"]) == (2, 1)
+    assert found["shadowed_targets"] == ["org.lib.FlawedParser"] and summary["targets_partly_searched"] == 1
+    assert "to 1 of 2 target classes (the others not searched: shadowed by the application's classes of the same " \
+           "name)" in reachability.brief(found)
+    assert reachability.brief(found).endswith(reachability.NOT_JUDGED_BRIEF)
+
+
+@pytest.mark.parametrize("shadowed", [True, False])
+def test_an_application_whose_targets_are_all_shadowed_is_listed_as_not_searched(shadowed):
+    lib = located("lib.jar", {"org/lib/FlawedParser.class": make_class("org/lib/FlawedParser")})
+    shadowing = located("a", {"a.war!/WEB-INF/classes/com/acme/App.class": make_class("com/acme/App"),
+                              "a.war!/WEB-INF/classes/org/lib/FlawedParser.class": make_class("org/lib/FlawedParser")})
+    quiet = located("b", {"b.war!/WEB-INF/classes/com/acme/Admin.class": make_class("com/acme/Admin")})
+    # Against it, a scope of no code of its own (an EAR's lib/): it runs nothing, and leaves no gap.
+    first = Program({"loose:a": shadowing, "lib": lib}, {"loose:a": None}, scope="a.war", web=True) if shadowed \
+        else Program({"lib": lib}, {}, scope="a.war", web=True)
+    second = Program({"loose:b": quiet, "lib": lib}, {"loose:b": None}, scope="b.war", web=True)
+    found, summary = annotated(Delivery([first, second]), {"text": "A flaw in FlawedParser."},
+                               held=("org/lib/FlawedParser",), unit_key="lib")
+    assert found["finding"] == "no_path_found" and found["searched"]["applications"] == 1
+    assert found["applications"] == {"with_path": [], "without_path": ["b.war"], "not_searched": [
+        {"application": "a.war", "reason_code": "target_shadowed" if shadowed else "no_application_code"}]}
+    # One application searched gives every target a search: the one not searched is counted apart, and said.
+    assert found["targets_searched"] == found["targets_total"] == 1
+    assert summary["applications_partly_searched"] == int(shadowed)
+    assert ("; 1 other application(s) holding it not searched;" in reachability.brief(found)) is shadowed
+
+
+def test_pairs_searched_in_part_are_said_in_the_summary_line_and_are_gaps_for_an_mcp_client():
+    from binwitness.mcp_server import Service
+    from binwitness.output import _reach_lines
+    found = {"pairs": 3, "potential_path": 0, "no_path_found": 3, "not_analysed": 0, "not_analysed_share": 0.0,
+             "not_analysed_by_reason": {}, "paths_by_evidence": {}, "no_path_found_if_created": 0,
+             "no_path_found_fix_incomplete": 0, "fix_partly_unread": 0, "targets_partly_searched": 1,
+             "applications_partly_searched": 2}
+    result = {"options": {"reachability": True}, "summary": {"reachability": found},
+              "reachability": {"analysed": True}}
+    line = _reach_lines(result)[0]
+    assert line.endswith("; 1 with targets not searched (shadowed, or held only where there is no entry point); 2 "
+                         "with an application holding the component not searched (its classes unreadable, or the "
+                         "targets shadowed)")
+    completeness = Service._reach_coverage(result)["completeness"]
+    assert completeness["complete"] is False and completeness["gaps"]["pairs_targets_partly_searched"] == 1
+    assert completeness["gaps"]["pairs_applications_partly_searched"] == 2
+
+
+def test_dispatch_runs_the_nearest_declaration_above_the_class_created():
+    # Override declares decode again: a Concrete runs Override's, not FlawedParser's, though its constructor runs
+    # FlawedParser's.
+    app = unit("app", [make_class("com/acme/App", interface_calls=(("org/lib/Codec", "decode"),))])
+    lib = unit("lib.jar", [
+        make_class("org/lib/Codec", interface=True),
+        make_class("org/lib/FlawedParser", interfaces=("org/lib/Codec",), declares=("decode",), abstract=True),
+        make_class("org/lib/Override", super_name="org/lib/FlawedParser", declares=("decode",), abstract=True),
+        make_class("org/lib/Concrete", super_name="org/lib/Override")])
+    found, _ = annotated(program(app, lib), {"text": "A flaw in FlawedParser."}, held=("org/lib/FlawedParser",))
+    created = found["if_created"]
+    assert created["assumes"] == [["org.lib.Concrete"]]
+    assert [step["class"] for step in created["chain"]] == ["com.acme.App", "org.lib.Override", "org.lib.FlawedParser"]
+    assert "Override.decode" not in created["chain"][1]["how"] and "Concrete" in created["chain"][1]["how"]
+    assert created["chain"][2]["evidence"] == "bytecode"
+
+
+def test_a_path_through_two_dispatches_assumes_a_class_created_for_each():
+    app = unit("app", [make_class("com/acme/App", interface_calls=(("org/lib/Codec", "decode"),))])
+    lib = unit("lib.jar", [
+        make_class("org/lib/Codec", interface=True), make_class("org/lib/Handler", interface=True),
+        make_class("org/lib/One", interfaces=("org/lib/Codec",), declares=("decode",),
+                   interface_calls=(("org/lib/Handler", "handle"),)),
+        make_class("org/lib/FlawedParser", interfaces=("org/lib/Handler",), declares=("handle",))])
+    found, _ = annotated(program(app, lib), {"text": "A flaw in FlawedParser."}, held=("org/lib/FlawedParser",))
+    assert found["if_created"]["assumes"] == [["org.lib.One"], ["org.lib.FlawedParser"]]
+    assert "a path if One and FlawedParser were created outside the analysis" in reachability.brief(found)
+    assert reachability._assumed([["a.A", "a.B"], ["a.C"]]) == "one of A, B and C"
+
+
+@pytest.mark.parametrize("reason", [fixes.NOT_CORROBORATED, None])
+def test_a_commit_set_apart_as_not_corroborated_is_taken_once_marked_but_not_on_a_citation_alone(reason):
+    # Both commits are of the module's own repository; the dataset (or one written before 1.3.0, which does not say
+    # why) set them apart because, when it was built, NVD had not tagged A and no other advisory cited the repository.
+    a, b, c = commit(7), commit(8), commit(9)
+    advisory = {"cves": ["CVE-1"], "references": [a, b], "fix_references": [b]}
+    later = Dataset(nvd=[[a, True], [b, False]], fixes=True, elsewhere=[a, b], reason=reason)
+    assert FixReader(None, later)._chosen(advisory) == ([f"org-lib/lib@{7:040x}"], "tagged as the patch by NVD")
+    untagged = Dataset(nvd=[[a, False], [b, False]], fixes=True, elsewhere=[a, b], reason=reason)
+    assert FixReader(None, untagged)._chosen(advisory) == ([f"org-lib/lib@{8:040x}"], "typed as the fix by the advisory")
+    assert FixReader(None, untagged)._chosen({**advisory, "fix_references": [], "references": [a, b, c]}) == (
+        [f"org-lib/lib@{9:040x}"], "cited, none marked as the fix")
+
+
+def test_another_project_s_commit_is_taken_as_the_advisory_s_typed_fix_not_on_nvd_s_tag():
+    a, b = commit(7), commit(8)
+    advisory = {"cves": ["CVE-1"], "references": [a, b], "fix_references": [a]}
+    other = Dataset(nvd=[[a, True]], fixes=True, elsewhere=[a], reason=fixes.OTHER_REPOSITORY)
+    # The advisory is of the package itself: its typing the commit as the fix outweighs a guess at whose repository
+    # it is. NVD's tag does not, and the tag left out is named.
+    assert FixReader(None, other)._chosen(advisory) == ([f"org-lib/lib@{7:040x}"], "typed as the fix by the advisory")
+    # Nor does NVD's tag on it, left out, keep the advisory's other fix from being read beside it.
+    assert FixReader(None, other)._chosen({**advisory, "fix_references": [b, a]}) == (
+        [f"org-lib/lib@{8:040x}", f"org-lib/lib@{7:040x}"], "typed as the fix by the advisory")
+    assert FixReader(None, other)._chosen({**advisory, "fix_references": []}) == (
+        [f"org-lib/lib@{8:040x}"], "cited, none marked as the fix; left out as another repository's though marked "
+                                   f"as the patch: org-lib/lib@{7:040x}")
+
+    class TwoRecords(Dataset):
+        """One CVE's record takes as the project's a commit another's sets apart."""
+
+        def fix_of(self, cve):
+            if cve == "CVE-1":
+                return {"commits": [], "elsewhere": [a], "elsewhere_reason": fixes.OTHER_REPOSITORY}
+            return {"commits": [{"url": a, "patch_tag": False}], "elsewhere": [], "elsewhere_reason": None}
+    both = TwoRecords(nvd=[[a, True]], fixes=True)
+    assert FixReader(None, both)._chosen({**advisory, "cves": ["CVE-1", "CVE-2"], "fix_references": []}) == (
+        [f"org-lib/lib@{7:040x}"], "tagged as the patch by NVD")
+
+
+LIB_PACKAGE = {"ecosystem": "Maven", "name": "org.example:lib"}
+
+
+def locally_attached(affected):
+    from binwitness.scan import _attach_vulnerabilities
+    from test_scan import RECORDS
+
+    class Local:
+        def has(self, name):
+            return name in ("osv-maven", "kev")
+
+        def osv_records(self, ecosystem, name):
+            return [RECORDS["GHSA-aaaa"], {**RECORDS["GHSA-aaaa"], "id": "GHSA-odd", "aliases": [], "affected": affected}]
+
+        def kev(self):
+            return {}
+    items = [{"ecosystem": "maven", "name": "org.example:lib", "version": "1.0", "purl": "pkg:maven/org.example/lib@1.0"}]
+    warnings = []
+    table, _, _ = _attach_vulnerabilities(None, Local(), items, {}, 1, warnings, lambda m: None)
+    return table, items[0], warnings
+
+
+@pytest.mark.parametrize("affected", [
+    [{"package": LIB_PACKAGE, "versions": "1.0"}], [{"package": LIB_PACKAGE, "versions": [1.0]}],
+    [{"package": LIB_PACKAGE, "ranges": [{"type": "ECOSYSTEM", "events": None}]}],
+    [{"package": LIB_PACKAGE, "ranges": [{"type": "SEMVER", "events": [{"introduced": 0}, {"fixed": "1.1"}]}]}],
+    [{"package": LIB_PACKAGE, "ranges": [{"type": "ECOSYSTEM", "events": [None]}]}],
+    [{"package": LIB_PACKAGE, "ranges": "x"}], [{"package": LIB_PACKAGE, "ranges": [None]}],
+    [{"package": LIB_PACKAGE, "ranges": [{"type": 7, "events": []}]}],
+    [None], [{"package": "org.example:lib"}], [{"package": {"ecosystem": "Maven", "name": 7}}], "x", None])
+def test_a_local_record_whose_affected_versions_cannot_be_read_leaves_its_package_not_checked(affected):
+    table, item, warnings = locally_attached(affected)
+    # The record read whole stays a finding; the other cannot be read as not affecting 1.0.
+    assert list(table) == ["CVE-2023-0001"] and item["vulnerabilities_checked"] is False
+    assert warnings == ["OSV: records whose affected versions cannot be read for 1 package(s), whose vulnerabilities "
+                        "are not all checked"]
+
+
+@pytest.mark.parametrize("affected", [
+    [{"package": LIB_PACKAGE, "versions": ["2.0"]}], [{"package": LIB_PACKAGE, "ranges": [{"type": "GIT", "events": None}]}],
+    [{"package": {"ecosystem": "Maven", "name": "org.other:lib"}, "versions": "1.0"}], [{"ranges": "x"}], []])
+def test_a_local_record_read_whole_or_naming_another_package_leaves_the_package_checked(affected):
+    table, item, warnings = locally_attached(affected)
+    assert list(table) == ["CVE-2023-0001"] and item["vulnerabilities_checked"] is True and warnings == []

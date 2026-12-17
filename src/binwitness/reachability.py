@@ -1,0 +1,1226 @@
+"""Whether the delivery's own code can call the code a finding is about: a search of the classes the delivery holds,
+from its application code to the classes the fix of the vulnerability changed.
+
+Of the four things that make a vulnerable component exploitable (the component is there; its flawed code is
+called; an attacker's input reaches that code; privileges, configuration and environment allow the flaw), this
+answers the second only, and at the granularity of classes. A finding is annotated, never removed or downgraded:
+"no path found" holds only for what was analysed, and the analysis does not follow reflection by names made at
+run time, dynamic proxies, dependency injection, deserialization or the JDK's callbacks. Each application (a war,
+a Spring Boot jar, what is in neither) is searched on its own: one cannot call another's classes.
+"""
+from __future__ import annotations
+
+import heapq
+import re
+import threading
+from collections.abc import Callable, Iterable, Iterator
+from dataclasses import dataclass, field, replace
+
+from binwitness import classfile, fixes, nvd
+from binwitness.net import Net, NetError, OfflineMiss, map_parallel
+
+# The grades of an edge, strongest first; a path is as strong as its weakest edge. A potential path is made of the
+# first two only.
+EVIDENCE = ("bytecode", "name_rule", "type_hierarchy")
+EVIDENCE_TEXT = {
+    "bytecode": "confirmed by bytecode: the class calls a method of the next one, uses a field of it, creates it, "
+                "or extends or implements it; or makes a lambda or a method reference of a method of it, which runs "
+                "when the function object made is called",
+    "name_rule": "inferred from a name or a framework's rule: a string constant or a class literal of the class, a "
+                 "META-INF/services file or a resource the class reads by name gives the next class's name; the "
+                 "class loads a method handle of the next one but no call of it is seen; or the step is made by only "
+                 "some of the copies of the class the delivery holds, and which is loaded is not known. Or the path "
+                 "starts at a class only a file or a rule makes an entry point (declared in web.xml or a library's "
+                 "web-fragment.xml, named in an application file, a library's servlet annotation or "
+                 "ServletContainerInitializer in a war). Reflection or the framework can create and call a class so "
+                 "named, which is not checked",
+    "type_hierarchy": "inferred from the type hierarchy (CHA): the class calls a method through dispatch "
+                      "(invokevirtual, invokeinterface) on a type, and the next class is a subtype of that type that "
+                      "declares an instance method of the same name and descriptor, but that no code the search "
+                      "reached creates; the call runs that method only if something outside the analysis creates "
+                      "the subtype, or a subclass of it that inherits the method (a framework configured to, a "
+                      "deserializer). Such a step never makes a potential path: it shows "
+                      "on what condition a finding with no path found would have one",
+}
+# Edges not drawn for want of evidence are counted instead (see Program.dynamic).
+INSUFFICIENT = ("classes that load or call classes by reflection with a name this analysis cannot resolve: "
+                "what they reach is not known")
+FINDINGS = {
+    "potential_path": "a chain of classes leads from application code to a class the fix changed (or the "
+                      "advisory names), each step confirmed by bytecode or inferred from a name",
+    "no_path_found": "no chain was found within the analysis; this does not mean the flaw cannot be exploited. "
+                     "``if_created`` gives the chain there would be if something outside the analysis created a "
+                     "class no analysed code creates (type hierarchy), when there is one",
+    "not_analysed": "no search was made; the reason says why",
+}
+STATEMENT = (
+    "Reachability answers the second of four questions: whether the delivery's own code can call the code a finding "
+    "is about (the classes its fix changed, or that its advisory names). That the component is there is the "
+    "finding's own evidence and is not judged again; whether an attacker's input reaches that code, and whether "
+    "privileges, configuration and the environment allow the flaw, are not judged. It is a search of classes, not of "
+    "methods: a chain means each class on it refers to the next, not that the methods connect. Each war or Spring "
+    "Boot jar is searched on its own. \"No path found\" holds only within the analysis and does not mean the flaw "
+    "cannot be exploited. No finding is removed, downgraded or left out of a count for it.")
+NOT_COVERED = (
+    "reflection with a class name made at run time (only string constants that name a class are followed)",
+    "dynamic proxies and bytecode generated at run time",
+    "dependency injection by type, and annotations other than the entry points listed (an application's own "
+    "classes are all entry points)",
+    "classes loaded from outside the delivery (an application server's, plugins, the JDK's)",
+    "callbacks from the JDK, unless the class called back is reached otherwise",
+    "deserialization: a Serializable class can be instantiated from an attacker's stream without any call path",
+    "configuration files that name classes other than by their full name (XML, YAML, properties)",
+    "scripts, templates and expression languages that call Java code",
+    "native code",
+)
+RESOURCE_MAX = 1 << 20
+# A class file is read whatever its size up to this: the largest a compiler makes are a few megabytes.
+CLASS_MAX = 16 << 20
+_TEXT_EXTENSIONS = (".xml", ".properties", ".factories", ".imports", ".yml", ".yaml", ".json", ".conf", ".cfg",
+                    ".dat", ".handlers", ".schemas", ".list", ".txt", ".mf", ".tld", ".ini")
+# A run of the characters a dotted class name is made of; split and checked after (see _dotted_names). A pattern
+# that matched the names themselves would backtrack over every long run of letters (a base64 blob) at each of its
+# characters.
+_RUN = re.compile(r"[\w$.]+")
+_NAME_MAX = 512
+# A nested class's name as text gives it: FlawedParser$Inner, org.lib.FlawedParser$Inner.
+_NESTED = re.compile(r"(?<![\w$.])(?:[A-Za-z_]\w*\.)*[A-Za-z_]\w*(?:\$\w+)+")
+_CLASSES_DIR = re.compile(r"(?:^|/)(?:WEB-INF|BOOT-INF)/classes/")
+# Where an application packed as one archive keeps its classes and libraries; what is before it is that archive.
+_PACKED = re.compile(r"(?:^|/)(WEB-INF|BOOT-INF)/")
+# A war is one application, whatever folder of it a class is in: its servlet container gives no other war its classes.
+_WAR = re.compile(r"\.war!/", re.IGNORECASE)
+# What a deployment descriptor has the servlet container create.
+_DECLARED = re.compile(r"<(servlet|filter|listener)-class>\s*([\w.$]+)\s*</\1-class>")
+_DESCRIPTORS = ("web.xml", "web-fragment.xml")
+SERIALIZABLE = {"java/io/Serializable", "java/io/Externalizable"}
+# The servlet API's types: a class of the delivery that is one is called by the container.
+SERVLET_TYPES = {f"{api}/servlet/{name}" for api in ("javax", "jakarta")
+                 for name in ("Servlet", "Filter", "ServletContextListener", "ServletContainerInitializer",
+                              "http/HttpServlet", "GenericServlet", "http/HttpSessionListener",
+                              "ServletRequestListener")}
+INITIALIZERS = tuple(f"META-INF/services/{api}.servlet.ServletContainerInitializer" for api in ("javax", "jakarta"))
+# "checked": only a body that is a diff is digested (see _diff_classes); a digest kept before that is not used.
+DIFF_DIGEST = f"fix classes, reader {fixes.READER}, checked"
+FIX_WORKERS = 4
+FIX_FAILURES_TO_STOP = 5
+CHAIN_SHOWN = 6
+LISTED = 20
+# Repositories of advisories, not of code: a commit or pull request of theirs edits an advisory, not the fix.
+_ADVISORY_REPOSITORIES = re.compile(r"https?://github\.com/[^/]+/(?:advisory-database|security-advisories|"
+                                    r"cvelist(?:v5)?|vuln(?:erability)?-?(?:db|list))/", re.I)
+
+
+class Unit:
+    """The classes, and the resources that may name classes, of one jar or of the files of one application found
+    outside any jar."""
+
+    def __init__(self, label: str):
+        self.label = label
+        self.classes: dict[str, classfile.ClassInfo] = {}
+        self.paths: dict[str, str] = {}               # class -> the entry or location it was read from
+        self.by_path: dict[str, str] = {}             # entry -> the class it holds
+        # class -> each of its versions with the entry it was read from, when the unit holds more than one (a
+        # multi-release jar's): ``classes`` has them merged
+        self.versions: dict[str, list[tuple[str, classfile.ClassInfo]]] = {}
+        self.resources: dict[str, tuple[str, ...]] = {}  # resource, as a class loader names it -> dotted names
+        self.declared: dict[str, tuple[str, str]] = {}  # dotted name -> what a descriptor declares it as, and which
+        self.unreadable: dict[str, str] = {}          # entry or location -> why its class was not read
+        # entry or location -> why a file that may name classes (web.xml, a service file) was not read
+        self.unreadable_resources: dict[str, str] = {}
+        # "WEB-INF" or "BOOT-INF" when the jar is an application packed as one archive (a Spring Boot jar)
+        self.packed: str | None = None
+
+    def wants(self, name: str, size: int | None) -> bool:
+        lower = name.lower()
+        if lower.endswith(".class"):
+            if lower.endswith("module-info.class"):
+                return False
+            if size is not None and size > CLASS_MAX:
+                self.unreadable[name] = f"larger than {CLASS_MAX} bytes, not read"
+                return False
+            return True
+        if not (lower.endswith(_TEXT_EXTENSIONS) or "meta-inf/services/" in lower):
+            return False
+        if size is not None and size > RESOURCE_MAX:
+            self.unreadable_resources[name] = f"larger than {RESOURCE_MAX} bytes, not read"
+            return False
+        return True
+
+    def not_read(self, name: str, why: str):
+        """An entry that could not be read: a class file, or a file that may name classes."""
+        (self.unreadable if name.lower().endswith(".class") else self.unreadable_resources)[name] = why
+
+    def take(self, name: str, data: bytes):
+        packed = _PACKED.match(name)
+        if packed:
+            self.packed = self.packed or packed.group(1)
+        if name.lower().endswith(".class"):
+            if len(data) > CLASS_MAX:
+                self.unreadable[name] = f"larger than {CLASS_MAX} bytes, not read"
+                return
+            try:
+                info = classfile.read(data)
+            # The analysis only annotates: whatever a class file does to the reader, the scan goes on without it.
+            except Exception as error:   # noqa: BLE001
+                self.unreadable[name] = str(error) if isinstance(error, classfile.Malformed) else \
+                    f"unreadable class file: {error.__class__.__name__}: {error}"
+                return
+            known = self.classes.get(info.name)
+            # A multi-release jar holds a class once per Java version: what any of them refers to counts, and each is
+            # kept, so that a step only some of them make is not put as confirmed.
+            if known is not None:
+                self.versions.setdefault(info.name, [(self.paths[info.name], known)]).append((name, info))
+            self.classes[info.name] = info if known is None else _merged(known, info)
+            self.paths.setdefault(info.name, name)
+            self.by_path[name] = info.name
+            return
+        service = "meta-inf/services/" in name.lower()
+        # ServiceLoader reads a services file as UTF-8, a byte that is not replaced (so a name holding one is no name);
+        # the other files are searched for names in ASCII, whatever their encoding.
+        text = _uncommented(name.lower(), data.decode("utf-8", "replace") if service else data.decode("latin-1"))
+        if service:
+            found = set(_service_names(text))
+        else:
+            found = {t for t in _dotted_names(text) if _class_like(t)}
+        if found:
+            self.resources[classpath_name(name)] = tuple(sorted(found))
+        if name.rsplit("/", 1)[-1].lower() in _DESCRIPTORS:
+            for kind, declared in _DECLARED.findall(text):
+                self.declared.setdefault(declared, (kind, classpath_name(name)))
+
+
+def scope_of(location: str) -> tuple[str | None, str | None]:
+    """The application a location is part of: the war, Spring Boot jar or folder of one it is in (its location,
+    "" for the folder walked), None when it is in none; and "WEB-INF" or "BOOT-INF", by which that is told."""
+    found = war = None
+    for found in _PACKED.finditer(location):
+        pass
+    for war in _WAR.finditer(location):
+        pass
+    if war is not None and (found is None or war.end() > found.start()):
+        return location[:war.start() + len(".war")], "WEB-INF"
+    return (None, None) if found is None else (location[:found.start()].removesuffix("!"), found.group(1))
+
+
+def classpath_name(location: str) -> str:
+    """A resource as a class loader names it: the part of its location within the jar or the classes folder."""
+    inner = location.rsplit("!/", 1)[-1]
+    found = None
+    for found in _CLASSES_DIR.finditer(inner):
+        pass
+    return inner[found.end():] if found else inner
+
+
+def _uncommented(lower: str, text: str) -> str:
+    """A resource's text without its comments: a class named only in a comment is not configured."""
+    if lower.endswith((".xml", ".tld")):
+        kept, at = [], 0
+        while (start := text.find("<!--", at)) >= 0:
+            kept.append(text[at:start])
+            end = text.find("-->", start + 4)
+            at = len(text) if end < 0 else end + 3
+        kept.append(text[at:])
+        return "".join(kept)
+    service = "meta-inf/services/" in lower
+    if service or lower.endswith((".properties", ".factories", ".imports", ".yml", ".yaml", ".conf", ".cfg",
+                                  ".ini", ".list", ".handlers", ".schemas")):
+        marks = ("#", "!") if lower.endswith(".properties") else ("#",)
+        kept = []
+        for line in _LINE_END.split(text):
+            if line.lstrip().startswith(marks):
+                continue
+            # A service file's comment may follow a name; YAML's, a value after a space.
+            if service:
+                line = line.split("#", 1)[0]
+            elif lower.endswith((".yml", ".yaml")):
+                line = line.split(" #", 1)[0]
+            kept.append(line)
+        return "\n".join(kept)
+    return text
+
+
+def _dotted_names(text: str) -> Iterator[str]:
+    for match in _RUN.finditer(text):
+        token = match.group().strip(".")
+        if "." in token and len(token) <= _NAME_MAX and all(
+                part and not part[0].isdigit() for part in token.split(".")):
+            yield token
+
+
+# Java ends a line of a services or properties file at CR, LF or CR LF only; str.splitlines also at U+2028, NEL
+# and others, which would split a comment and make its rest a line.
+_LINE_END = re.compile(r"\r\n|\r|\n")
+
+# A binary class name as a service file gives one, a line to itself (java.util.ServiceLoader).
+_PROVIDER = re.compile(r"(?:(?:[^\W\d]|\$)[\w$]*\.)*(?:[^\W\d]|\$)[\w$]*")
+
+
+def _service_names(text: str) -> Iterator[str]:
+    """The providers a service file (comments taken out) lists: each line, trimmed, that is a class name. They need
+    not look like one (org.lib.boot); a line that is anything else names none, as ServiceLoader fails on it."""
+    for line in _LINE_END.split(text):
+        line = line.strip()
+        if line and len(line) <= _NAME_MAX and _PROVIDER.fullmatch(line):
+            yield line
+
+
+def _class_like(token: str) -> bool:
+    last = token.rsplit(".", 1)[-1]
+    return bool(last) and (last[0].isupper() or "$" in last) and token[0].islower()
+
+
+def _merged(a: classfile.ClassInfo, b: classfile.ClassInfo) -> classfile.ClassInfo:
+    refs = _merged_members(a.refs, b.refs)
+    kind = classfile.ACC_INTERFACE | classfile.ACC_ABSTRACT
+    return replace(a, interfaces=tuple(dict.fromkeys(a.interfaces + b.interfaces)), refs=refs,
+                   other_supers=tuple(dict.fromkeys(s for s in (*a.other_supers, b.super_name, *b.other_supers)
+                                                    if s and s != a.super_name)),
+                   # A class one version of which can be created can be created.
+                   flags=(a.flags | b.flags) & ~kind | a.flags & b.flags & kind,
+                   names=tuple(dict.fromkeys(a.names + b.names)), marks=tuple(sorted(set(a.marks) | set(b.marks))),
+                   dynamic=a.dynamic or b.dynamic, made=tuple(sorted(set(a.made) | set(b.made))),
+                   literals=tuple(sorted(set(a.literals) | set(b.literals))),
+                   virtual=tuple(sorted(set(a.virtual) | set(b.virtual))),
+                   declared=tuple(sorted(set(a.declared) | set(b.declared))),
+                   functions=_merged_members(a.functions, b.functions), handles=_merged_members(a.handles, b.handles))
+
+
+def _merged_members(a: dict[str, tuple[str, ...]], b: dict[str, tuple[str, ...]]) -> dict[str, tuple[str, ...]]:
+    out = dict(a)
+    for owner, members in b.items():
+        out[owner] = tuple(sorted(set(out.get(owner, ())) | set(members)))
+    return out
+
+
+def dotted(name: str) -> str:
+    return name.replace("/", ".")
+
+
+@dataclass
+class Entry:
+    kind: str
+    inferred: bool = False   # named in a file, or picked by a framework's rule, rather than the application's code
+    source: str | None = None   # the file that names it, or the jar a framework's rule picks it from
+
+
+@dataclass
+class Program:
+    """The classes one application can load, as a graph searched from its entry points. ``scope``: the war or
+    Spring Boot jar it is (its location), or None for what is in neither; its units are its own and those in no
+    application (see Delivery)."""
+    units: dict[str, Unit]
+    # unit -> the classes of it that are the application's own (None: all of them), for the application's units
+    applications: dict[str, set[str] | None]
+    scope: str | None = None
+    web: bool = False   # a servlet container runs it: its libraries' servlet annotations and initializers count
+    copies: dict[str, list[tuple[str, classfile.ClassInfo]]] = field(default_factory=dict)
+    subtypes: dict[str, list[str]] = field(default_factory=dict)
+    services: dict[str, list[tuple[str, str, str]]] = field(default_factory=dict)
+    resources: dict[str, list[tuple[str, tuple[str, ...]]]] = field(default_factory=dict)
+    entries: dict[str, Entry] = field(default_factory=dict)
+    # class -> (cost, previous class, grade, how, unit of the previous class's copy that the step is read from) of
+    # the best way to it: by bytecode and names only
+    best: dict[str, tuple] = field(default_factory=dict)
+    # the same with steps down the type hierarchy as well, made only to tell when a missing path would exist
+    assumed: dict[str, tuple] = field(default_factory=dict)
+    searched: bool = False
+    # class -> the units whose copy of it is never loaded: the application's classes folder holds it too
+    shadowed: dict[str, list[str]] = field(default_factory=dict)
+    # (class, subtype) -> the classes one of which something outside the analysis would have to create for a call
+    # of the class through dispatch to run the subtype's method (see _dispatched)
+    created_for: dict[tuple[str, str], list[str]] = field(default_factory=dict)
+    # the units visible to the application but not in it (an EAR's lib/): a parent class loader's, which may load
+    # its classes before the application's own
+    shared: set[str] = field(default_factory=set)
+    _instantiable: set[str] | None = None
+    _below: dict[str, list[str]] = field(default_factory=dict)
+
+    def __post_init__(self):
+        for key, unit in self.units.items():
+            for name, info in unit.classes.items():
+                self.copies.setdefault(name, []).append((key, info))
+            for resource, names in unit.resources.items():
+                self.resources.setdefault(resource, []).append((key, names))
+        # A war's class loader, and a Spring Boot jar's, load the classes folder (WEB-INF/classes, BOOT-INF/classes)
+        # before any jar: a jar's copy of a class it holds is never loaded.
+        if self.scope is not None:
+            for name, held in self.copies.items():
+                first = [(k, i) for k, i in held if _CLASSES_DIR.search(self.units[k].paths.get(name, ""))]
+                kept = first + [(k, i) for k, i in held if k in self.shared and (k, i) not in first]
+                if first and len(kept) < len(held):
+                    self.shadowed[name] = [k for k, i in held if (k, i) not in kept]
+                    self.copies[name] = kept
+        for name, held in self.copies.items():
+            for supertype in {s for _, info in held for s in info.supertypes}:
+                if supertype in self.copies:
+                    self.subtypes.setdefault(supertype, []).append(name)
+        for resource, held in self.resources.items():
+            if resource.startswith("META-INF/services/"):
+                service = resource[len("META-INF/services/"):].replace(".", "/")
+                for key, names in held:
+                    for name in names:
+                        target = self.class_named(name)
+                        if target:
+                            self.services.setdefault(service, []).append(
+                                (target, f"{self.units[key].label}!/{resource}", key))
+        self._find_entries()
+
+    @property
+    def label(self) -> str:
+        return self.scope or "classes in no war or Spring Boot jar"
+
+    # ---- the graph ------------------------------------------------------------------------------------------
+
+    def class_named(self, text: str) -> str | None:
+        """The delivery's class a string names (org.example.Foo, org/example/Foo, org.example.Foo$Inner)."""
+        name = text.replace(".", "/")
+        if name in self.copies:
+            return name
+        # A name read from a binary file may have the byte of its length before it.
+        return name[1:] if name[1:] in self.copies and not text[0].islower() else None
+
+    def resource_named(self, text: str) -> str | None:
+        for prefix in ("classpath*:", "classpath:", "/"):
+            text = text.removeprefix(prefix)
+        return text if text in self.resources and not text.endswith(".class") else None
+
+    def edges(self, name: str, hierarchy: bool = False) -> Iterator[tuple[str, int, str, str]]:
+        """(next class, grade of the evidence as an index of EVIDENCE, how, the unit whose copy of ``name`` the
+        step is read from). The steps to subtypes only with ``hierarchy``: no other step depends on them, since
+        code that creates a subtype refers to it."""
+        held = self.copies.get(name, ())
+        # Two jars may hold a class, and which of them is loaded is not known; a multi-release jar holds one per
+        # Java version, and which of them runs depends on the Java the application runs on. A step only some copies
+        # make is inferred, not confirmed; so is one some make only by a name (a string), the others in their code.
+        found = [(key, entry, list(self._steps(name, info))) for key, merged in held
+                 for entry, info in self.units[key].versions.get(name, [(None, merged)])]
+        everywhere = confirmed = None
+        if len(found) > 1:
+            everywhere = set.intersection(*({target for target, _, _ in steps} for _, _, steps in found))
+            confirmed = set.intersection(*({target for target, grade, _ in steps if grade == 0}
+                                           for _, _, steps in found))
+        seen = set()
+        for key, entry, steps in found:
+            for target, grade, how in steps:
+                if everywhere is not None and (target not in everywhere or (grade == 0 and target not in confirmed)):
+                    copy = f"its copy at {classpath_name(entry)}" if entry else "its copy"
+                    grade, how = max(grade, 1), (f"{how}, in {copy} in {self.units[key].label}; not every copy of "
+                                                 f"it the delivery holds does, and which is loaded is not known")
+                if (target, grade, how, key) not in seen:
+                    seen.add((target, grade, how, key))
+                    yield target, grade, how, key
+        for target, where, key in self.services.get(name, ()):
+            yield target, 1, f"is registered as its implementation in {where}", held[0][0]
+        if hierarchy:
+            yield from self._dispatched(name, held)
+
+    def _steps(self, name: str, info: classfile.ClassInfo) -> Iterator[tuple[str, int, str]]:
+        """The steps one copy of a class makes: (next class, grade, how)."""
+        for owner, members in info.refs.items():
+            if owner in self.copies:
+                yield owner, 0, _uses(members, owner in info.made)
+        # "new" is always followed by a call of the constructor; a class file made otherwise still creates one.
+        for made in info.made:
+            if made in self.copies and made not in info.refs:
+                yield made, 0, "creates it"
+        for supertype in info.supertypes:
+            if supertype in self.copies:
+                yield supertype, 0, "implements it" if supertype in info.interfaces else "extends it"
+        for owner, members in info.functions.items():
+            if owner in self.copies:
+                yield owner, 0, (f"makes a lambda or method reference of its {_listed_members(members)}, which "
+                                 f"runs when the function object made is called")
+        for owner, members in info.handles.items():
+            if owner in self.copies:
+                yield owner, 1, f"loads a method handle of its {_listed_members(members)}; no call of it is seen"
+        for literal in info.literals:
+            if literal in self.copies:
+                yield literal, 1, f"its class literal ({dotted(literal).rsplit('.', 1)[-1]}.class) is taken"
+        for text in info.names:
+            target = self.class_named(text)
+            if target and target != name:
+                yield target, 1, f'is named by its string constant "{text}"'
+            resource = self.resource_named(text)
+            if resource:
+                for holder, names in self.resources[resource]:
+                    for token in names:
+                        target = self.class_named(token)
+                        if target and target != name:
+                            yield target, 1, (f"is named in {self.units[holder].label}!/{resource}, which it "
+                                              f'reads by the name "{text}"')
+
+    def _dispatched(self, name: str, held) -> Iterator[tuple[str, int, str, str]]:
+        """The classes whose method a call through dispatch may run, though no code searched creates them: the
+        subtypes of the type called that declare an instance method of the name and descriptor called, and of
+        which, or of a subclass that inherits the method, an instance can be made."""
+        for key, info in held:
+            for owner, method in info.virtual:
+                for subtype in self.below(owner):
+                    if subtype in self.best or not any(method in i.declared for _, i in self.copies[subtype]):
+                        continue
+                    makers = self.makers(subtype, method)
+                    if not makers:
+                        continue
+                    self.created_for.setdefault((name, subtype), makers)
+                    called = f"{dotted(owner).rsplit('.', 1)[-1]}.{method.split('(', 1)[0]}"
+                    what = "no code searched creates one" if makers == [subtype] else (
+                        f"it runs on an instance of {dotted(makers[0]).rsplit('.', 1)[-1]}"
+                        + (f" or of {len(makers) - 1} more of its subclasses" if len(makers) > 1 else "")
+                        + ", which no code searched creates")
+                    yield subtype, 2, (f"calls {called} through dispatch, which this subtype overrides; {what}, so "
+                                       f"something outside the analysis would have to"), key
+
+    def makers(self, name: str, method: str) -> list[str]:
+        """The classes an instance of which runs ``name``'s ``method`` when it is called through dispatch: the
+        class itself when it is concrete, else its concrete subtypes that inherit the method from it, none of the
+        classes between declaring it again."""
+        if any(info.concrete for _, info in self.copies[name]):
+            return [name]
+        return [s for s in self.below(name) if any(i.concrete for _, i in self.copies[s])
+                and self._inherits(s, name, method)]
+
+    def _inherits(self, subtype: str, name: str, method: str) -> bool:
+        """Whether a way up from ``subtype`` to ``name`` meets no class declaring ``method``: dispatch runs the
+        nearest declaration, so one between hides ``name``'s. Every copy's supertypes are followed, as any copy
+        may be the one loaded."""
+        seen, stack = set(), [subtype]
+        while stack:
+            current = stack.pop()
+            if current == name:
+                return True
+            if current in seen or any(method in i.declared for _, i in self.copies.get(current, ())):
+                continue
+            seen.add(current)
+            stack.extend(s for _, i in self.copies.get(current, ()) for s in i.supertypes)
+        return False
+
+    def assumptions(self, target: str) -> list[list[str]]:
+        """For each step down the type hierarchy on the assumed way to ``target``, in order, the classes one of
+        which something outside the analysis would have to create: one of each list, all the lists."""
+        out = []
+        while self.assumed[target][1] is not None:
+            _, previous, grade, _, _ = self.assumed[target]
+            if grade == 2:
+                out.insert(0, self.created_for.get((previous, target), [target]))
+            target = previous
+        return out
+
+    def below(self, name: str) -> list[str]:
+        """Every subtype of a class the delivery holds."""
+        found = self._below.get(name)
+        if found is None:
+            seen, stack = set(), [name]
+            while stack:
+                for subtype in self.subtypes.get(stack.pop(), ()):
+                    if subtype not in seen:
+                        seen.add(subtype)
+                        stack.append(subtype)
+            found = self._below[name] = sorted(seen)
+        return found
+
+    def instantiable(self) -> set[str]:
+        """The classes of which an instance can be made: concrete ones, and those with a concrete subtype."""
+        if self._instantiable is None:
+            found: set[str] = set()
+            for name, held in self.copies.items():
+                if any(info.concrete for _, info in held):
+                    stack = [name]
+                    while stack:
+                        current = stack.pop()
+                        if current in found:
+                            continue
+                        found.add(current)
+                        stack += [s for _, info in self.copies.get(current, ()) for s in info.supertypes
+                                  if s in self.copies]
+            self._instantiable = found
+        return self._instantiable
+
+    # ---- entry points ---------------------------------------------------------------------------------------
+
+    def _find_entries(self):
+        own: set[str] = set()
+        for key, chosen in self.applications.items():
+            unit = self.units.get(key)
+            if unit is not None:
+                own |= set(unit.classes) if chosen is None else chosen & set(unit.classes)
+        for name in sorted(own):
+            self.entries[name] = Entry(self._kind(name))
+        # The rest are named in a file, or picked by a framework's rule, rather than in code: each an inference.
+        # The servlet container creates and calls what a web.xml declares, a library's class as well; in a war, what
+        # a library's web-fragment.xml declares, what its classes' servlet annotations mark (unless a descriptor
+        # says it is complete, which is not read) and its ServletContainerInitializers.
+        for key, unit in self.units.items():
+            library = key not in self.applications
+            if library and not self.web:
+                continue
+            for text, (kind, descriptor) in sorted(unit.declared.items()):
+                if not library or descriptor == "META-INF/web-fragment.xml":
+                    self._infer(self.class_named(text), f"{kind} declared in {descriptor.rsplit('/', 1)[-1]}",
+                                f"{unit.label}!/{descriptor}")
+            if library:
+                for name, info in sorted(unit.classes.items()):
+                    if "servlet annotation" in info.marks:
+                        self._infer(name, "servlet annotation in a library", unit.label)
+                for resource in INITIALIZERS:
+                    for token in unit.resources.get(resource, ()):
+                        self._infer(self.class_named(token), "ServletContainerInitializer", f"{unit.label}!/{resource}")
+        # A class another application file names (a Spring XML's beans, a context class in web.xml) is likely made
+        # by the framework that reads the file; the file's format is not read.
+        for key in self.applications:
+            unit = self.units.get(key)
+            for resource, names in sorted((unit.resources if unit else {}).items()):
+                for token in names:
+                    self._infer(self.class_named(token), "named in an application file", f"{unit.label}!/{resource}")
+
+    def _infer(self, name: str | None, kind: str, source: str):
+        if name and name not in self.entries:
+            self.entries[name] = Entry(kind, inferred=True, source=source)
+
+    def _kind(self, name: str) -> str:
+        marks = {m for _, info in self.copies[name] for m in info.marks}
+        for kind in ("Spring request mapping", "JAX-RS resource", "servlet annotation", "web service",
+                     "RPC service", "main"):
+            if kind in marks:
+                return "main method" if kind == "main" else kind
+        if self.ancestors(name) & SERVLET_TYPES:
+            return "servlet API type"
+        if marks:
+            return sorted(marks)[0]
+        return "application class"
+
+    def ancestors(self, name: str) -> set[str]:
+        """Every supertype of a class, the JDK's among them by name only (theirs are not read)."""
+        seen, stack = set(), [name]
+        while stack:
+            for _, info in self.copies.get(stack.pop(), ()):
+                for supertype in info.supertypes:
+                    if supertype not in seen:
+                        seen.add(supertype)
+                        stack.append(supertype)
+        return seen
+
+    # ---- the search -----------------------------------------------------------------------------------------
+
+    def search(self):
+        """The best way to every class from the entry points, by bytecode and names: fewest steps inferred from
+        names (an inferred entry point counts as one), then fewest steps (Dijkstra's)."""
+        if not self.searched:
+            self.searched = True
+            self.best = self._dijkstra(False)
+
+    def search_assuming(self):
+        """The best way to every class with steps down the type hierarchy as well: fewest of those, then of names,
+        then of steps."""
+        self.search()
+        if not self.assumed:
+            self.assumed = self._dijkstra(True)
+
+    def _dijkstra(self, hierarchy: bool) -> dict[str, tuple]:
+        best: dict[str, tuple] = {}
+        heap = []
+        for name, entry in self.entries.items():
+            cost = (0, 1 if entry.inferred else 0, 0)
+            best[name] = (cost, None, None, None, None)
+            heap.append((cost, name))
+        heapq.heapify(heap)
+        settled = set()
+        while heap:
+            cost, name = heapq.heappop(heap)
+            if name in settled:
+                continue
+            settled.add(name)
+            for target, grade, how, key in self.edges(name, hierarchy):
+                if target in settled:
+                    continue
+                step = (cost[0] + (grade == 2), cost[1] + (grade == 1), cost[2] + 1)
+                known = best.get(target)
+                if known is None or step < known[0]:
+                    best[target] = (step, name, grade, how, key)
+                    heapq.heappush(heap, (step, target))
+        return best
+
+    def chain(self, target: str, own: Iterable[str] = (), assumed: bool = False) -> list[dict]:
+        """The classes from an entry point to ``target``, each with the unit it is read from: the unit whose copy
+        of it makes the next step, and for the target, one of ``own`` (the component's units) that holds it."""
+        found = self.assumed if assumed else self.best
+        steps = []
+        own = set(own)
+        name, key = target, next((k for k, _ in self.copies[target] if k in own), None)
+        while name is not None:
+            _, previous, grade, how, from_key = found[name]
+            held = [k for k, _ in self.copies[name]]
+            key = key if key in held else held[0]
+            step = {"class": dotted(name), "in": self.where(name, key)}
+            others = [self.units[k].label for k in held if k != key]
+            if others:
+                step["also_in"] = others[:3] + ([f"{len(others) - 3} more"] if len(others) > 3 else [])
+            if previous is not None:
+                step["evidence"] = EVIDENCE[grade]
+                step["how"] = how
+            steps.append(step)
+            name, key = previous, from_key
+        return steps[::-1]
+
+    def origin(self, target: str, assumed: bool = False) -> str:
+        """The entry point the best way to ``target`` starts from."""
+        found = self.assumed if assumed else self.best
+        while found[target][1] is not None:
+            target = found[target][1]
+        return target
+
+    def where(self, name: str, key: str) -> str:
+        """Where a class was read from in the unit ``key``."""
+        unit = self.units[key]
+        return unit.paths[name] if key.startswith(LOOSE) else unit.label
+
+    def dynamic(self) -> list[str]:
+        """The reached classes that load or call classes by reflection: the edges they make are not drawn."""
+        return sorted(name for name in self.best if any(info.dynamic for _, info in self.copies[name]))
+
+    def serializable(self, name: str) -> bool:
+        """Whether a deserializer could make the class run: it is Serializable, and it or a subtype concrete."""
+        return name in self.instantiable() and bool(self.ancestors(name) & SERIALIZABLE)
+
+    def classes_count(self) -> int:
+        return len(self.copies)
+
+
+LOOSE = "loose"
+
+
+def _listed_members(members: tuple[str, ...]) -> str:
+    shown = ["constructor" if m == "<init>()" else m for m in members]
+    return ", ".join(shown[:3]) + (f" and {len(shown) - 3} more" if len(shown) > 3 else "")
+
+
+def _uses(members: tuple[str, ...], creates: bool) -> str:
+    called = [m[:-2] for m in members if m.endswith("()")]
+    fields = [m for m in members if not m.endswith("()")]
+    parts = []
+    if "<init>" in called:
+        # A constructor is called without "new" by a subclass's constructor (super(...)).
+        parts.append("creates it" if creates else "calls its constructor")
+        called.remove("<init>")
+    if called:
+        parts.append("calls " + ", ".join(called[:3]) + (f" and {len(called) - 3} more" if len(called) > 3 else ""))
+    if fields:
+        parts.append("uses its field" + ("s " if len(fields) > 1 else " ") + ", ".join(fields[:3])
+                     + (f" and {len(fields) - 3} more" if len(fields) > 3 else ""))
+    return "; ".join(parts) or "refers to it"
+
+
+@dataclass
+class Delivery:
+    """The applications of a delivery, each searched on its own: a war, a Spring Boot jar, and what is in
+    neither (a folder of jars, an EAR's own). An application sees its own units and those in no application
+    (an EAR's lib/ is visible to its wars); one application's classes cannot call another's."""
+    programs: list[Program]
+    # unit -> the applications (scopes) it is part of
+    scopes: dict[str, set[str | None]] = field(default_factory=dict)
+
+    def unreadable(self, resources: bool = False) -> list[tuple[str, str]]:
+        """(where, why) of each class file that could not be read, or with ``resources`` of each file that may name
+        classes; two jars may have one name."""
+        found: list[tuple[str, str]] = []
+        seen = set()
+        for program in self.programs:
+            for key, unit in program.units.items():
+                if key not in seen:
+                    seen.add(key)
+                    held = unit.unreadable_resources if resources else unit.unreadable
+                    found += [(e if key.startswith(LOOSE) else f"{unit.label}!/{e}", why)
+                              for e, why in sorted(held.items())]
+        return found
+
+    def has_entries(self) -> bool:
+        return any(program.entries for program in self.programs)
+
+# ---- what a finding is about ------------------------------------------------------------------------------
+
+def match_classes(wanted: Iterable[str], held: Iterable[str]) -> list[str]:
+    """The classes (internal names) of a component that a fix or an advisory names: by full name, with the classes
+    nested in them, also relocated (shaded under a prefix); a simple name (JndiLookup, Outer$Inner) matches a class
+    of that name. Case is not trusted: advisories misspell it now and then."""
+    return sorted(set().union(*_matches(wanted, held).values()))
+
+
+def _matches(wanted: Iterable[str], held: Iterable[str]) -> dict[str, set[str]]:
+    """Each name wanted -> the classes held it matches (see match_classes). Outer$Inner$Child is found by Outer,
+    Outer$Inner and by each of its parts. The work grows with the length of the names, not its square: the nested
+    names a class's could be shortened to are not each made (a name of thousands of $ made megabytes of them)."""
+    wanted = list(dict.fromkeys(wanted))
+    out: dict[str, set[str]] = {text: set() for text in wanted}
+    if not wanted:
+        return out
+    # By the first part of the simple name, the only part every name a class is found by starts with.
+    words: dict[str, list[str]] = {}
+    prefixes: dict[str, list[tuple[str, str]]] = {}
+    for text in wanted:
+        lower = text.replace(".", "/").lower() if "." in text else text.lower()
+        simple = lower.rsplit("/", 1)[-1]
+        if "." in text or "$" in simple:
+            prefixes.setdefault(simple.split("$", 1)[0], []).append((text, lower))
+        else:
+            words.setdefault(simple, []).append(text)
+    for name in held:
+        lower = name.lower()
+        simple = lower.rsplit("/", 1)[-1]
+        parts = simple.split("$")
+        for part in set(parts) & words.keys():
+            for text in words[part]:
+                out[text].add(name)
+        for text, form in prefixes.get(parts[0], ()):
+            if "." in text:
+                if lower == form or lower.startswith(form + "$") or lower.endswith("/" + form) \
+                        or ("/" + form + "$") in lower:
+                    out[text].add(name)
+            elif simple == form or simple.startswith(form + "$"):
+                out[text].add(name)
+    return out
+
+
+@dataclass
+class Fix:
+    """What a finding's fix changed, as far as it could be read."""
+    classes: list[str] = field(default_factory=list)
+    source: str | None = None       # where the classes came from
+    read: list[str] = field(default_factory=list)       # URLs of the commits or pull requests read
+    not_read: list[dict] = field(default_factory=list)  # {"url", "reason"}
+
+
+class FixReader:
+    """The classes the fix of a finding changed, from the diffs of the commits its advisories cite, read once:
+    from the local fixes dataset when it has read them, else from GitHub (and its cache)."""
+
+    def __init__(self, net: Net, db=None, log=None):
+        self.net, self.db, self.log = net, db, log or (lambda message: None)
+        self.diffs: dict[str, dict | Exception] = {}
+        self.failures = 0
+        # Once set, GitHub is asked no more: an answer from the cache does not show it answers again.
+        self.stopped = False
+        self._lock = threading.Lock()
+
+    def prepare(self, wanted: Iterable[dict]):
+        """Fetches, a few at a time, the diffs each finding's advisories cite: {"cves", "references",
+        "fix_references"} of each."""
+        keys = [key for advisory in wanted for key in self._chosen(advisory)[0]]
+        keys = [k for k in dict.fromkeys(keys) if k not in self.diffs and self._stored(k) is None]
+        if keys:
+            self.log(f"reachability: reading {len(keys)} fix commit or pull request diff(s) "
+                     f"{'from the cache' if self.net.offline else 'from GitHub'}")
+        for key, answer in zip(keys, map_parallel(self._read, keys, FIX_WORKERS)):
+            self.diffs[key] = answer
+
+    def fix(self, advisory: dict) -> Fix:
+        chosen, tier = self._chosen(advisory)
+        out, changed, stored, fetched = Fix(), set(), 0, 0
+        for key in chosen:
+            url = fixes.commit_url(key)
+            answer = self._stored(key)
+            in_dataset = answer is not None
+            if answer is None:
+                answer = self.diffs.get(key)
+                if answer is None:
+                    answer = self.diffs[key] = self._read(key)
+            if isinstance(answer, Exception) or answer.get("unread"):
+                out.not_read.append({"url": url, "reason": str(answer) if isinstance(answer, Exception)
+                                     else answer["unread"]})
+                continue
+            stored += in_dataset
+            fetched += not in_dataset
+            out.read.append(url)
+            changed |= {name for change, _, name in answer["main"] if change != "added"}
+        if changed:
+            notes = [tier] if tier else []
+            if stored:
+                notes.append("read from the local fixes dataset" + (" and GitHub" if fetched else ""))
+            kind = "pull request" if all("#" in k for k in chosen) else "fix commits"
+            out.source = kind + (f" ({'; '.join(notes)})" if notes else "")
+            out.classes = sorted(changed)
+        return out
+
+    def _chosen(self, advisory: dict) -> tuple[list[str], str]:
+        """The commits or pull requests whose diffs give the fix, and which of the advisories' citations they are.
+        By tier: those marked as the patch (in the local fixes dataset, or by NVD), else those an OSV record
+        types as the fix, else all the advisories cite; of the first tier that cites any, its commits, else its
+        pull requests. Never an advisory database's own commits."""
+        def code(urls):
+            return [u for u in urls if isinstance(u, str) and not _ADVISORY_REPOSITORIES.match(u)]
+        marked: dict[str, list[str]] = {DATASET_MARKED: [], NVD_TAGGED: []}
+        cited = code(advisory.get("references") or [])
+        own, apart, unconfirmed = set(), set(), set()
+        for cve in advisory.get("cves") or []:
+            # The fixes dataset holds the commits of the component's project a record cites, each marked or not as
+            # the patch (by NVD's tag, or a vendor's security page), and sets apart the others (fixes.OTHER_REPOSITORY).
+            # NVD's own record is read beside it: the dataset may be older than it, or mark the vendor's commit where
+            # NVD tags another, or a pull request.
+            dataset = (self.db.fix_of(cve) if self.db is not None and self.db.has("fixes") else None) or {}
+            commits = [c for c in dataset.get("commits") or [] if isinstance(c, dict)]
+            marked[DATASET_MARKED] += code(c.get("url") for c in commits if c.get("patch_tag"))
+            cited += code(c.get("url") for c in commits)
+            own.update(fixes.commits_cited(code(c.get("url") for c in commits)))
+            # A commit the dataset takes to be another project's is not taken on NVD's tag or a citation; the
+            # advisory, of the component's own package, typing it as the fix outweighs that guess. One nothing
+            # corroborated when the dataset was built (or of a dataset that does not say why) is not taken on a
+            # citation alone; once NVD tags it as the patch, or the advisory types it as the fix, it is: the dataset
+            # would take it now.
+            (apart if dataset.get("elsewhere_reason") == fixes.OTHER_REPOSITORY else unconfirmed).update(
+                fixes.commits_cited(code(dataset.get("elsewhere") or [])))
+            if self.db is not None and self.db.has("nvd"):
+                refs = (self.db.nvd_record(cve) or {}).get("fix_refs") or []
+                refs = [r for r in refs if isinstance(r, (list, tuple)) and len(r) == 2]
+                marked[NVD_TAGGED] += code(url for url, patch in refs if patch is True)
+                cited += code(url for url, _ in refs)
+
+        def kept(urls, left_out):
+            return [u for u in urls if not set(fixes.commits_cited([u])) & (left_out - own)]
+        tagged = {key for urls in marked.values() for key in fixes.commits_cited(urls)}
+        marked = {by: kept(urls, apart) for by, urls in marked.items()}
+        left_aside = tagged - {key for urls in marked.values() for key in fixes.commits_cited(urls)}
+        typed = code(advisory.get("fix_references") or [])
+        cited = kept(cited, apart | unconfirmed)
+        # The tier is named even at the last, so that a reviewer sees targets resting on commits no one marked.
+        tiers = ((None, [u for urls in marked.values() for u in urls]), ("typed as the fix by the advisory", typed),
+                 ("cited, none marked as the fix", cited))
+        for tier, urls in tiers:
+            for cited_in, key in ((fixes.commits_cited, "{}@{}"), (fixes.pulls_cited, "{}#{}")):
+                found = cited_in(urls)
+                if found:
+                    # Of the first tier, who marked the ones taken: the dataset, NVD, or both (one CVE each).
+                    named = tier or "; ".join(by for by, own in marked.items() if set(cited_in(own)) & set(found))
+                    # A patch left out on the guess that it is another project's is named, for a reviewer to weigh.
+                    unused = sorted(left_aside - set(found))
+                    if unused:
+                        named += ("; " if named else "") + "left out as another repository's though marked as " \
+                            "the patch: " + ", ".join("{}@{}".format(*k) for k in unused)
+                    return [key.format(*f) for f in found], named
+        return [], ""
+
+    def _stored(self, key: str) -> dict | None:
+        """The fixes dataset's read of a commit, when it has read it."""
+        if self.db is None or "#" in key or not self.db.has("fixes"):
+            return None
+        found = self.db.fix_commit(key)
+        # One an older reader read (db sync fixes reads it again) is fetched, or, offline, not read.
+        return found if fixes.readable_digest(found) and not fixes.stale(found) else None
+
+    def _read(self, key: str) -> dict | Exception:
+        with self._lock:
+            stopped = self.stopped
+        try:
+            # Once GitHub has stopped answering, what an earlier scan read is still used.
+            found = self.net.get_digest(fixes.commit_url(key) + ".diff", _diff_classes, DIFF_DIGEST,
+                                        cached_only=stopped)
+        except OfflineMiss:
+            return NetError("not fetched: GitHub stopped answering" if stopped else "not in the offline cache")
+        except NetError as error:
+            with self._lock:
+                self.failures += 1
+                self.stopped = self.stopped or self.failures >= FIX_FAILURES_TO_STOP
+            return error
+        if found is None:
+            return {"unread": "not found"}
+        return found if fixes.readable_digest(found) else NetError("the cached digest of the diff is not of its form")
+
+
+DATASET_MARKED = "marked as the patch in the local fixes dataset"
+NVD_TAGGED = "tagged as the patch by NVD"
+
+
+# Git quotes a path with characters it escapes: diff --git "a/caf\303\251.txt" "b/caf\303\251.txt".
+_DIFF_START = re.compile(rb'diff --git "?a/.+ "?b/.+')
+
+
+def _diff_classes(body: bytes) -> dict:
+    """The classes a commit's or pull request's diff changes; ValueError when the body is not a diff (empty, or a
+    page a proxy or a rate limit answers with): GitHub's diffs start with a "diff --git a/... b/..." line, at their
+    first byte, as the reader reads them."""
+    if not _DIFF_START.match(body[:4096].split(b"\n", 1)[0]):
+        raise ValueError("the answer is not a diff")
+    return fixes.read_diff(body.splitlines(keepends=True))
+
+
+# ---- annotation -------------------------------------------------------------------------------------------
+
+JUDGED = ("only whether the application's classes can call the classes the finding is about (the second of four "
+          "questions); whether an attacker's input reaches them, and whether privileges, configuration and the "
+          "environment allow the flaw, are not judged")
+JUDGED_NOTHING = ("nothing: no search was made, so neither whether the application's classes can call the classes "
+                  "the finding is about, nor whether an attacker's input reaches them, nor privileges, "
+                  "configuration and the environment")
+
+
+def named_in_text(text: str, held: set[str]) -> list[str]:
+    """The class names an advisory's text gives (JndiLookup, org.example.Foo); a two-word one (DataSource) counts
+    only when the component holds a class of that name, as does a nested class's (FlawedParser$Inner)."""
+    simple = {part.lower() for name in held for part in name.rsplit("/", 1)[-1].split("$")}
+    found = list(nvd.Naming.of({"description": text}, lambda word: word.lower() in simple).classes)
+    # A nested name counts when it is one of the component's, or the outer one of a class nested deeper.
+    matched = _matches(_NESTED.findall(text), held)
+    found += [token for token, names in matched.items() if names]
+    return list(dict.fromkeys(found))
+
+
+def annotate(delivery: Delivery | None, table: dict, items: list[dict],
+             classes_of: Callable[[dict], dict[str, set[str]] | None], advisories: dict[str, dict],
+             reader: FixReader | None, log=None) -> dict:
+    """Adds ``reachability`` to each (finding, component) of the table; returns the scan's account of it.
+    ``classes_of``: a component's classes by the unit they are in. ``advisories``: finding -> {"cves",
+    "references", "fix_references", "text"}."""
+    log = log or (lambda message: None)
+    named = {item["purl"]: item for item in items}
+    pairs = [(key, ref) for key, entry in sorted(table.items()) for ref in entry["affects"]]
+    java = [(key, ref) for key, ref in pairs if (named.get(ref) or {}).get("ecosystem") == "maven"]
+    if reader is not None and delivery is not None and delivery.has_entries():
+        reader.prepare(advisories.get(key, {}) for key in sorted({k for k, _ in java}))
+    counts = {grade: 0 for grade in FINDINGS}
+    reasons: dict[str, int] = {}
+    evidence: dict[str, int] = {}
+    conditional = incomplete = unread = partly = apart = 0
+    for key, ref in pairs:
+        item = named.get(ref) or {}
+        found = _judge(delivery, item, advisories.get(key, {}), classes_of, reader)
+        table[key]["affects"][ref]["reachability"] = found
+        counts[found["finding"]] += 1
+        unread += bool((found.get("fix") or {}).get("not_read"))
+        partly += found.get("targets_searched", 0) < found.get("targets_total", 0)
+        apart += found["finding"] != "not_analysed" and bool(unsearched(found))
+        if found["finding"] == "not_analysed":
+            reasons[found["reason_code"]] = reasons.get(found["reason_code"], 0) + 1
+        elif found["finding"] == "potential_path":
+            evidence[found["evidence"]] = evidence.get(found["evidence"], 0) + 1
+        else:
+            conditional += "if_created" in found
+            incomplete += "fix_incomplete" in found
+    total = len(pairs)
+    summary = {"pairs": total, **counts,
+               "not_analysed_share": round(counts["not_analysed"] / total, 3) if total else 0.0,
+               "not_analysed_by_reason": dict(sorted(reasons.items())),
+               "paths_by_evidence": {grade: evidence[grade] for grade in EVIDENCE if grade in evidence},
+               "no_path_found_if_created": conditional, "no_path_found_fix_incomplete": incomplete,
+               "fix_partly_unread": unread, "targets_partly_searched": partly, "applications_partly_searched": apart}
+    if total:
+        log(f"reachability: {counts['potential_path']} potential path(s), {counts['no_path_found']} with no path "
+            f"found, {counts['not_analysed']} not analysed, of {total} finding-component pairs")
+    return summary
+
+
+NOT_ANALYSED = {
+    "not_java": "only Java components are analysed",
+    "no_application_code": "the application this component is part of holds no application code to search from: "
+                           "every class in it belongs to an identified library",
+    "application_unreadable": "the application this component is part of holds application code, but none of its "
+                              "class files could be read",
+    "classes_unknown": "the classes of this component are not known: none were read from its jar, or it was "
+                       "found by a declaration alone",
+    "no_target": "neither a fix commit that could be read nor the advisory's text names a class this component "
+                 "holds",
+    "turned_off": "reachability analysis was turned off for this scan",
+    "target_shadowed": "the application's classes folder holds a class of the name of each target this component "
+                       "holds, which the application's class loader loads instead of the component's copy",
+}
+NOT_ANALYSED_SHORT = {"not_java": "not Java", "no_application_code": "no application code",
+                      "application_unreadable": "application code unreadable",
+                      "classes_unknown": "classes not read", "no_target": "no fix or named class",
+                      "turned_off": "turned off", "target_shadowed": "shadowed by the application's class"}
+
+
+def _judge(delivery: Delivery | None, item: dict, advisory: dict, classes_of, reader) -> dict:
+    def not_analysed(code, **extra):
+        return {"finding": "not_analysed", "reason_code": code, "reason": NOT_ANALYSED[code], **extra,
+                "judged": JUDGED_NOTHING}
+    if item.get("ecosystem") != "maven":
+        return not_analysed("not_java")
+    if delivery is None:
+        return not_analysed("turned_off")
+    held = classes_of(item) or {}
+    holding = [p for p in delivery.programs if any(k in p.units for k in held)]
+    if not delivery.has_entries():
+        # Then the fix's commits are not fetched either: they could change nothing.
+        return not_analysed(idle_reason(holding or delivery.programs))
+    if not held:
+        return not_analysed("classes_unknown")
+    every = set().union(*held.values())
+    fix = reader.fix(advisory) if reader else Fix()
+    from_fix = match_classes(fix.classes, every)
+    # The classes the advisory names are targets beside the fix's: a fix often changes a class other than the
+    # flawed one (Log4Shell's restricts JndiManager; its advisory names JndiLookup).
+    from_text = set(match_classes(named_in_text(advisory.get("text", ""), every), every))
+    targets = sorted(set(from_fix) | from_text)
+    sources = ([fix.source] if from_fix else []) + (["the advisory's text"] if from_text else [])
+    fix_note = {k: v for k, v in (("read", fix.read), ("not_read", fix.not_read)) if v}
+    if fix.classes and not from_fix:
+        fix_note["classes_not_in_jar"] = [dotted(c) for c in fix.classes[:LISTED]]
+    if not targets:
+        return not_analysed("no_target", **({"fix": fix_note} if fix_note else {}))
+    # Each application the component is part of is searched for the targets its copy there holds, unless the
+    # application's classes folder holds a class of the same name, which is loaded instead.
+    searched, idle, hidden, shadowed = [], [], [], set()
+    for program in holding:
+        own = [k for k in held if k in program.units]
+        mine = [t for t in targets if any(k in own for k, _ in program.copies.get(t, ()))]
+        lost = {t for t in targets if t not in mine and any(t in held[k] for k in own)}
+        shadowed |= lost
+        if mine:
+            (searched if program.entries else idle).append((program, own, mine))
+        elif lost:
+            hidden.append(program)
+    # The applications not searched, and why: no entry point, or every target's copy there shadowed.
+    skipped = sorted([(p, idle_reason([p])) for p, _, _ in idle] + [(p, "target_shadowed") for p in hidden],
+                     key=lambda found: found[0].label)
+    elsewhere = {"applications": {"not_searched": [{"application": p.label, "reason_code": why}
+                                                   for p, why in skipped]}} if len(skipped) > 1 else {}
+    notes = {"shadowed_targets": sorted(dotted(t) for t in shadowed)[:LISTED]} if shadowed else {}
+    if fix_note:
+        notes["fix"] = fix_note
+    if not searched:
+        reason = "target_shadowed" if not idle else idle_reason([p for p, _, _ in idle])
+        return not_analysed(reason, **notes, **elsewhere)
+    # Fewer than all when a target's copy is shadowed, or held only where there is no entry point.
+    base = {"targets_total": len(targets), "targets_searched": len({t for _, _, mine in searched for t in mine}),
+            "targets_from": sources, **notes}
+
+    def ranked(program, own, target, found):
+        # The strongest evidence first; at that, a class the advisory names before one the fix merely touched;
+        # then the fewest steps inferred from names (or assumed), then the fewest steps.
+        cost, grade = found[target][0], _grade(found[target][0])
+        if found[target][1] is None and any(k not in own for k, _ in program.copies[target]):
+            # An entry point only as the application's class of the same name: whether that copy or the
+            # component's is loaded is not known.
+            grade = max(grade, 1)
+        return (grade, target not in from_text, cost, program.label, target), program, own
+
+    paths = []
+    for program, own, mine in searched:
+        program.search()
+        paths += [ranked(program, own, t, program.best) for t in mine if t in program.best]
+    if len(searched) + len(skipped) > 1:
+        reached_in = {p.label for _, p, _ in paths}
+        base["applications"] = {"with_path": sorted(reached_in),
+                                "without_path": sorted({p.label for p, _, _ in searched} - reached_in)}
+        if skipped:
+            base["applications"]["not_searched"] = [{"application": p.label, "reason_code": why}
+                                                    for p, why in skipped]
+    if not paths:
+        assumed = []
+        for program, own, mine in searched:
+            program.search_assuming()
+            assumed += [ranked(program, own, t, program.assumed) for t in mine if t in program.assumed]
+        chosen = min(assumed, key=lambda found: found[0]) if assumed else None
+        out = {"finding": "no_path_found", **base, "targets": _listed(targets, chosen and chosen[0][-1]),
+               "serializable_targets": sorted({dotted(t) for p, _, mine in searched for t in mine
+                                               if p.serializable(t)})[:LISTED],
+               "searched": {"applications": len(searched),
+                            "entry_classes": sum(len(p.entries) for p, _, _ in searched),
+                            "classes_reached": sum(len(p.best) for p, _, _ in searched),
+                            "classes": sum(p.classes_count() for p, _, _ in searched)}}
+        if fix.not_read:
+            out["fix_incomplete"] = (f"{len(fix.not_read)} of the {len(fix.read) + len(fix.not_read)} fix commits or "
+                                     f"pull requests cited could not be read: classes only they changed are not "
+                                     f"among the targets")
+        if chosen:
+            (*_, target), program, own = chosen
+            chain = program.chain(target, own, assumed=True)
+            out["if_created"] = {"target": dotted(target),
+                                 "assumes": [[dotted(c) for c in each] for each in program.assumptions(target)],
+                                 "entry": _entry(program, target, chain, assumed=True),
+                                 "application": program.label, "chain": chain}
+        return {**out, "judged": JUDGED}
+    (grade, _, cost, _, target), program, own = min(paths, key=lambda found: found[0])
+    chain = program.chain(target, own)
+    if program.best[target][1] is None and any(k not in own for k, _ in program.copies[target]):
+        base["same_name"] = ("the application holds a class of the target's name, and is searched from it; which "
+                             "copy is loaded is not known")
+    # Ranked as the path is chosen, the evidence before the steps: the chosen target's is the path's.
+    strongest: dict[str, tuple] = {}
+    for (each_grade, _, each_cost, _, each), _, _ in paths:
+        strongest[each] = min(strongest.get(each, (each_grade, each_cost)), (each_grade, each_cost))
+    reached = sorted(strongest.items(), key=lambda found: (found[1], found[0]))
+    return {"finding": "potential_path", "evidence": EVIDENCE[grade], **base,
+            "targets": _listed(targets, target), "target": dotted(target),
+            "reached": [{"class": dotted(name), "evidence": EVIDENCE[each_grade]}
+                        for name, (each_grade, _) in reached[:LISTED]],
+            "reached_total": len(reached),
+            "entry": _entry(program, target, chain),
+            "application": program.label, "chain": chain, "judged": JUDGED}
+
+
+def _entry(program: Program, target: str, chain: list[dict], assumed: bool = False) -> dict:
+    """The entry point a chain starts at: its kind, and the file or rule that makes it one when it is inferred."""
+    entry = program.entries[program.origin(target, assumed)]
+    return {"class": chain[0]["class"], "kind": entry.kind, "in": chain[0]["in"],
+            **({"inferred_from": entry.source} if entry.inferred else {})}
+
+
+def unsearched(found: dict) -> list[dict]:
+    """The applications holding the component a finding did not search though they have code of their own: its
+    classes unreadable, or the targets' copies there shadowed. A scope with no application code (an EAR's lib/)
+    runs nothing of its own, and is no gap."""
+    return [a for a in (found.get("applications") or {}).get("not_searched", [])
+            if a["reason_code"] != "no_application_code"]
+
+
+def idle_reason(programs: list[Program]) -> str:
+    """Why the applications a component is part of were not searched: no application code, or none readable."""
+    for program in programs:
+        if any(program.units[k].unreadable for k in program.applications if k in program.units):
+            return "application_unreadable"
+    return "no_application_code"
+
+
+def _listed(targets: list[str], chosen: str | None = None) -> list[str]:
+    """The targets as a finding lists them, at most LISTED, the one its chain leads to among them."""
+    shown = targets[:LISTED]
+    if chosen and chosen not in shown:
+        shown = shown[:LISTED - 1] + [chosen]
+    return [dotted(t) for t in shown]
+
+
+def _grade(cost: tuple[int, int, int]) -> int:
+    """The weakest evidence on a path, as an index of EVIDENCE."""
+    return 2 if cost[0] else 1 if cost[1] else 0
+
+
+NOT_JUDGED_BRIEF = "not judged: whether input reaches it, privileges, configuration, environment"
+
+
+def _assumed(groups: list[list[str]]) -> str:
+    """``if_created``'s ``assumes`` in words: "A", "one of A, B", "A and one of B, C"."""
+    def each(group):
+        names = [c.rsplit(".", 1)[-1] for c in group]
+        if len(names) == 1:
+            return names[0]
+        return "one of " + ", ".join(names[:3]) + (f" or {len(names) - 3} more" if len(names) > 3 else "")
+    return " and ".join(each(g) for g in groups)
+
+
+def brief(found: dict | None) -> str:
+    """One line for a table cell."""
+    if not found:
+        return ""
+    if found["finding"] == "not_analysed":
+        return (f"not analysed: {found['reason']}; so nothing is judged: whether the component's classes are called, "
+                f"whether input reaches them, privileges, configuration, environment")
+    if found["finding"] == "no_path_found":
+        created = found.get("if_created")
+        condition = (f"; a path if {_assumed(created['assumes'])} were created outside the analysis"
+                     if created else "")
+        incomplete = "; some fix commits could not be read" if found.get("fix_incomplete") else ""
+        total, searched = found["targets_total"], found.get("targets_searched", found["targets_total"])
+        aimed = f"{searched} target class(es)" if searched == total else (
+            f"{searched} of {total} target classes (the others not searched"
+            + (": shadowed by the application's classes of the same name" if found.get("shadowed_targets") else "")
+            + ")")
+        others = len(unsearched(found))
+        apart = f"; {others} other application(s) holding it not searched" if others else ""
+        return (f"no path found from {found['searched']['entry_classes']} entry classes to {aimed} "
+                f"({' and '.join(found['targets_from'])}){condition}{incomplete}{apart}; not proof it cannot be "
+                f"exploited: "
+                f"reflection, proxies, injection by type and configuration that names a class other than by its "
+                f"full name are not followed; {NOT_JUDGED_BRIEF}")
+    names = [step["class"].rsplit(".", 1)[-1] for step in found["chain"]]
+    shown = names if len(names) <= CHAIN_SHOWN else names[:2] + ["…"] + names[-(CHAIN_SHOWN - 3):]
+    return (f"potential path ({found['evidence'].replace('_', ' ')}): {' → '.join(shown)}"
+            f" [{len(names) - 1} step{'' if len(names) == 2 else 's'}]; the component is as identified; "
+            f"{NOT_JUDGED_BRIEF}")

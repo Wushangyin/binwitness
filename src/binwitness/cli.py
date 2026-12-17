@@ -231,6 +231,10 @@ def _main(argv: list[str] | None) -> int:
     run.add_argument("--no-upgrades", action="store_true",
                      help="skip upgrade advice (which published version leaves the findings behind; reads each "
                           "vulnerable package's version list and all of its advisories)")
+    run.add_argument("--no-reachability", action="store_true",
+                     help="skip reachability (whether the application's classes can call the classes each finding's "
+                          "fix changed; parses every class file, and fetches the fix commits the advisories cite from "
+                          "GitHub)")
     run.add_argument("--unpacker", help="rar/7z extractor to use (unrar, 7z or bsdtar; default: first on PATH)")
     run.add_argument("--fail-on", choices=[s.lower() for s in SEVERITIES[:4]],
                      help="exit with status 3 if any vulnerability at or above this severity is found, or 4 if "
@@ -302,6 +306,7 @@ def _main(argv: list[str] | None) -> int:
                           scan_js=not args.no_js, licenses=not args.no_licenses,
                           vulnerabilities=not args.no_vulns, workers=args.workers, unpacker=args.unpacker,
                           class_search=args.class_search, maven_repos=repositories, upgrades=not args.no_upgrades,
+                          reachability=not args.no_reachability,
                           lookup="local" if args.offline and args.lookup == "auto" else args.lookup)
         local = args.offline or args.lookup == "local"
         db = None if args.lookup == "online" else LocalDb.open(args.db_dir)

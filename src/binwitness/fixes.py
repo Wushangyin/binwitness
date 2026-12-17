@@ -13,6 +13,7 @@ import re
 from collections.abc import Iterable
 
 COMMIT = re.compile(r"https?://github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)/commits?/([0-9a-fA-F]{7,40})(?![0-9a-fA-F])")
+PULL = re.compile(r"https?://github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)/pull/(\d+)(?!\d)")
 GITHUB = re.compile(r"https?://github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)")
 # github.com paths that are not repositories.
 NOT_OWNERS = {"advisories", "orgs", "users", "topics", "marketplace", "sponsors", "settings", "features", "about"}
@@ -21,14 +22,18 @@ NOT_OWNERS = {"advisories", "orgs", "users", "topics", "marketplace", "sponsors"
 MAIN_SOURCE = re.compile(r"(?:^|/)src/main/([^/]+)/(.+)\.java$|^(java)/(.+)\.java$")
 # What read_diff gives changed with 2 (0.4.5, the java/ directory): commits read before with Java files outside
 # main code are read again.
-READER = 2
+READER = 3
 # Vendors that publish the commit of each fix on a security page of their own, where CVE records cite none.
 VENDOR_PAGES = [f"https://tomcat.apache.org/security-{line}.html" for line in (8, 9, 10, 11)]
 _PAGE_ENTRY = re.compile(r"<p>\s*<strong>", re.I)
 _PAGE_CVE = re.compile(r"[?&]name=(CVE-\d{4}-\d{4,})|>(CVE-\d{4}-\d{4,})<")
 # A diff larger than this rewrites a tree (a merge, a reformat) rather than fixes a flaw.
 MAX_DIFF_BYTES = 16 << 20
-DIFF_FILE = b"diff --git a/"
+DIFF_HEADER = b"diff --git "
+UNPARSED_PATH = "a file path not written as git writes one"
+# The escapes git writes in a path it quotes (quote_c_style), besides a byte's three octal digits.
+_GIT_ESCAPES = {ord(k): v for k, v in (("a", 7), ("b", 8), ("t", 9), ("n", 10), ("v", 11), ("f", 12), ("r", 13),
+                                       ('"', 34), ("\\", 92))}
 
 
 def commits_cited(references: Iterable[str]) -> list[tuple[str, str]]:
@@ -38,6 +43,16 @@ def commits_cited(references: Iterable[str]) -> list[tuple[str, str]]:
         match = COMMIT.match(url)
         if match and match.group(1).lower() not in NOT_OWNERS:
             found.setdefault((f"{match.group(1)}/{match.group(2)}".lower(), match.group(3).lower()), None)
+    return list(found)
+
+
+def pulls_cited(references: Iterable[str]) -> list[tuple[str, str]]:
+    """(repository, number) of each GitHub pull request among a record's references."""
+    found = {}
+    for url in references:
+        match = PULL.match(url)
+        if match and match.group(1).lower() not in NOT_OWNERS:
+            found.setdefault((f"{match.group(1)}/{match.group(2)}".lower(), match.group(3)), None)
     return list(found)
 
 
@@ -52,6 +67,10 @@ def repositories_cited(references: Iterable[str]) -> set[str]:
 
 
 def commit_url(key: str) -> str:
+    """The page of a commit (``owner/name@sha``), or of a pull request (``owner/name#number``)."""
+    if "#" in key:
+        repository, _, number = key.partition("#")
+        return f"https://github.com/{repository}/pull/{number}"
     repository, _, sha = key.partition("@")
     return f"https://github.com/{repository}/commit/{sha}"
 
@@ -65,9 +84,25 @@ def main_source(path: str) -> tuple[str, str] | None:
     return directory, name.replace("/", ".")
 
 
-def stale(read: dict) -> bool:
-    """Whether a commit was read before the reader knew a layout its Java files may be in."""
-    return read.get("reader", 1) < READER and not read.get("unread") and read.get("java_elsewhere", 0) > 0
+# Why the dataset set a cited commit apart from the component project's (the "elsewhere_reason" of a record; a
+# dataset written before 1.3.0 gives none): its repository is not one the project's records cite (none, when they
+# cite none), so it is taken to be another project's (of a product bundling the component, say; a guess, as those
+# records may cite only some of the project's repositories); or, of a project of several modules, nothing showed it
+# to be the module's own when the dataset was built (NVD had not tagged it as the patch, no other advisory cited its
+# repository).
+OTHER_REPOSITORY = "other_repository"
+NOT_CORROBORATED = "not_corroborated"
+
+
+def stale(read) -> bool:
+    """Whether a commit was read by an older reader, which may have read it short: before 1.2.x knew a layout its
+    Java files may be in, or before 1.3.0 read a path git quotes (one holding a non-ASCII byte), whose file's lines
+    it took for the file before's. What it did not read (not found, too large) it read as this one does. One not of
+    a digest's form is read again too."""
+    if not isinstance(read, dict):
+        return True
+    reader = read.get("reader", 1)
+    return not read.get("unread") and not (isinstance(reader, int) and reader >= READER)
 
 
 def page_commits(html: str) -> dict[str, list[str]]:
@@ -91,10 +126,13 @@ def read_diff(lines: Iterable[bytes], limit: int = MAX_DIFF_BYTES) -> dict:
         size += len(line)
         if size > limit:
             return {"unread": "too large"}
-        if line.startswith(DIFF_FILE):
+        if line.startswith(DIFF_HEADER):
             if current:
                 files.append(current)
-            old, _, _ = line[len(DIFF_FILE):].rstrip(b"\r\n").decode("utf-8", "replace").partition(" b/")
+            old = _old_path(line[len(DIFF_HEADER):].rstrip(b"\r\n"))
+            # One not parsed makes the diff not read rather than read wrong, its file's lines taken for the one before's.
+            if old is None:
+                return {"unread": UNPARSED_PATH}
             current = ["modified", old]
         elif current is None:
             continue
@@ -103,7 +141,13 @@ def read_diff(lines: Iterable[bytes], limit: int = MAX_DIFF_BYTES) -> dict:
         elif line.startswith(b"deleted file mode"):
             current[0] = "deleted"
         elif line.startswith(b"rename from "):
-            current = ["renamed", line[len(b"rename from "):].rstrip(b"\r\n").decode("utf-8", "replace")]
+            named = line[len(b"rename from "):].rstrip(b"\r\n")
+            if named.startswith(b'"'):
+                found = _unquoted(named)
+                if found is None or found[1]:
+                    return {"unread": UNPARSED_PATH}
+                named = found[0]
+            current = ["renamed", named.decode("utf-8", "replace")]
     if current:
         files.append(current)
     main, java_elsewhere, other = [], 0, 0
@@ -116,6 +160,62 @@ def read_diff(lines: Iterable[bytes], limit: int = MAX_DIFF_BYTES) -> dict:
         else:
             other += 1
     return {"main": sorted(main), "java_elsewhere": java_elsewhere, "other": other, "reader": READER}
+
+
+def _old_path(header: bytes) -> str | None:
+    """The path a "diff --git" line names first, less its "a/"; None when either path is not written as git writes
+    one: "a/..." then "b/...", each quoted or not."""
+    if header.startswith(b'"'):
+        found = _unquoted(header)
+        if found is None:
+            return None
+        path, rest = found
+    else:
+        # A path git leaves unquoted holds no '"', so one after it starts the other path, quoted.
+        path, separator, after = header.partition(b' "b/' if b' "b/' in header else b" b/")
+        if not separator:
+            return None
+        rest = separator + after
+    if rest.startswith(b' "'):
+        other = _unquoted(rest[1:])
+        if other is None or other[1] or not other[0].startswith(b"b/"):
+            return None
+    elif not rest.startswith(b" b/") or b'"' in rest:
+        return None
+    return path[2:].decode("utf-8", "replace") if path.startswith(b"a/") else None
+
+
+def _unquoted(text: bytes) -> tuple[bytes, bytes] | None:
+    """A path git quoted at the start of ``text`` (it does when the path holds a byte it escapes, as a non-ASCII one:
+    "a/Caf\\303\\251.java"), as its bytes, and what follows it; None when it is not quoted as git quotes."""
+    out, at = bytearray(), 1
+    while at < len(text):
+        byte = text[at]
+        if byte == ord('"'):
+            return bytes(out), text[at + 1:]
+        if byte != ord("\\"):
+            out.append(byte)
+            at += 1
+        elif at + 1 < len(text) and text[at + 1] in _GIT_ESCAPES:
+            out.append(_GIT_ESCAPES[text[at + 1]])
+            at += 2
+        elif re.fullmatch(rb"[0-3][0-7][0-7]", text[at + 1:at + 4]):
+            out.append(int(text[at + 1:at + 4], 8))
+            at += 4
+        else:
+            return None
+    return None
+
+
+def readable_digest(found) -> bool:
+    """Whether a digest of a diff (see read_diff) is of its form: one from a cache or a dataset may not be."""
+    if not isinstance(found, dict):
+        return False
+    if found.get("unread"):
+        return isinstance(found["unread"], str)
+    main = found.get("main")
+    return isinstance(main, list) and all(
+        isinstance(m, list) and len(m) == 3 and all(isinstance(part, str) for part in m) for m in main)
 
 
 def fix_of(entry: dict | None, commits: dict) -> dict | None:
@@ -132,17 +232,21 @@ def fix_of(entry: dict | None, commits: dict) -> dict | None:
     cited, changed, added, variants = [], set(), set(), set()
     for key in own:
         read = commits.get(key)
+        # A digest not of its form, from a dataset written by another version or damaged, is one not read.
+        read = read if readable_digest(read) else None
         state = "not read" if read is None else read.get("unread") or (
             "main classes" if read["main"] else "no main-code class")
         cited.append({"url": commit_url(key), "patch_tag": None if tagged is None else key in tagged, "read": state})
-        if key not in used:
+        # A digest of a commit not read lists no classes, whatever else it holds.
+        if key not in used or read is None or read.get("unread"):
             continue
-        for change, variant, name in (read or {}).get("main") or []:
+        for change, variant, name in read["main"]:
             variants.add(variant)
             (added if change == "added" else changed).add(name)
     source = "patch-tagged commits" if tagged else "commits not tagged as the patch" if tagged is not None \
         else "commits, tags not known"
-    return {"commits": cited, "elsewhere": list(entry.get("elsewhere") or []), "classes": sorted(changed),
+    return {"commits": cited, "elsewhere": list(entry.get("elsewhere") or []),
+            "elsewhere_reason": entry.get("elsewhere_reason"), "classes": sorted(changed),
             "classes_added": sorted(added - changed), "source_directories": sorted(variants),
             "classes_from": source if changed or added else None}
 

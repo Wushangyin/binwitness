@@ -19,12 +19,12 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 
-from binwitness import __version__, upgrades, vulns
+from binwitness import __version__, reachability, upgrades, vulns
 from binwitness.crosscheck import CLASSES, crosscheck, load_other
 from binwitness.localdb import LocalDb
 from binwitness.maven import CENTRAL
 from binwitness.net import Net, NetError, default_cache_dir
-from binwitness.output import INCOMPLETE, families_of, finding_advice, upgrade_text, worst_findings
+from binwitness.output import INCOMPLETE, families_of, finding_advice, reach_across, upgrade_text, worst_findings
 from binwitness.vulns import SEVERITIES
 
 # In the order of what leaves the machine: nothing, what the local datasets lack, everything.
@@ -40,8 +40,9 @@ SCAN_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,80}$")
 STATEMENT = ("Findings are the advisories OSV attributes to the components that were identified, as of the dates "
              "in data_sources. A component without findings has no such advisory as of then, which is not evidence "
              "that it has no flaws. Jars and scripts counted under not_identified are not covered, and first-party "
-             "jars are not looked up. There is no reachability analysis: nothing here says whether the application "
-             "uses the affected code.")
+             "jars are not looked up. A finding means the version is affected. Its reachability annotation says "
+             "only whether the application's classes can call the classes the finding is about (see "
+             "reachability in coverage); it never removes, downgrades or filters a finding.")
 CANDIDATE_NOTE = ("Candidates are CVE records that no advisory in the local OSV data attributes to a package. Each "
                   "reaches a component through a CPE (an NVD product name) learned from the CVEs OSV does attribute "
                   "to it, and NVD's version range for that CPE; or, for a record NVD has given no CPE yet, through "
@@ -104,7 +105,8 @@ CANDIDATE_JUDGING = [
 ]
 PLAN_NOTES = {
     "compatibility": "Each target is the nearest published version outside the package's advisories. Whether the "
-                     "application builds and works with it is not checked, and there is no reachability analysis.",
+                     "application builds and works with it is not checked, and the plan does not weigh findings "
+                     "by reachability.",
     "bom-managed": "A Maven dependency's version is often set by a BOM or parent POM (a framework's dependency "
                    "management): change it there, or override it in dependencyManagement, rather than in the module "
                    "that uses it.",
@@ -119,8 +121,10 @@ SENDS_SCAN = ("Network use follows the lookup level: local sends nothing; auto a
               "local datasets (binwitness db sync) lack; online asks them everything. What is sent: SHA-1 hashes of "
               "jars and SHA-256 hashes of JavaScript files that may be copied libraries (deps.dev, Maven Central, "
               "jsDelivr), component "
-              "coordinates and versions (OSV, Maven Central, npm registry, license sources), and with class_search "
-              "one class name per jar nothing else identified. File contents are never sent.")
+              "coordinates and versions (OSV, Maven Central, npm registry, license sources), the fix commits and pull "
+              "requests the findings' advisories cite (GitHub, for reachability, unless the local fixes dataset holds "
+              "them as this version reads them), and with class_search one class name per jar nothing else identified. File contents are never "
+              "sent.")
 
 
 class Refused(Exception):
@@ -207,7 +211,7 @@ class Service:
                    licenses: bool = True, upgrade_advice: bool = True, javascript: bool = True,
                    class_search: bool = False, first_party_groups: list[str] | None = None,
                    first_party_jars: list[str] | None = None, first_party_npm: list[str] | None = None,
-                   exclude: list[str] | None = None) -> dict:
+                   exclude: list[str] | None = None, reachability_analysis: bool = True) -> dict:
         lookup = self._lookup(lookup)
         if class_search and not self.config.allow_class_search:
             raise Refused("class search sends class names to Maven Central and is off on this server; it is "
@@ -237,6 +241,7 @@ class Service:
                     command += [flag, value]
             command += [flag for flag, off in (("--no-vulns", not vulnerabilities), ("--no-licenses", not licenses),
                                                 ("--no-upgrades", not upgrade_advice), ("--no-js", not javascript),
+                                                ("--no-reachability", not reachability_analysis),
                                                 ("--class-search", class_search)) if off]
             job = {"id": scan_id, "inputs": inputs, "lookup": lookup, "class_search": class_search,
                    "started": _now(), "served_by": __version__}
@@ -303,7 +308,8 @@ class Service:
                           "component": ref, "other_components": len(entry["affects"]) - 1,
                           "advice": finding_advice(component, entry["id"], affected,
                                                    families.get(component.get("upgrade_family"))).removeprefix(", ")
-                          if component else ""})
+                          if component else "",
+                          **_reach_of_worst(entry)})
         options = result["options"]
         upgrades_block = dict(s.get("upgrades") or {})
         if upgrades_block.get("by_verdict"):
@@ -317,6 +323,7 @@ class Service:
             "vulnerabilities": s["vulnerabilities"] if options.get("vulnerabilities", True) else "not looked up",
             "worst_findings": worst,
             "worst_findings_total": len(worst_findings(result)),
+            "reachability": self._reach_summary(result),
             "upgrades": upgrades_block if options.get("upgrades") else self._no_upgrades(result),
             "licenses": s["licenses"] if options.get("licenses", True) else "not looked up",
             "candidates": self._candidate_state(result),
@@ -382,7 +389,8 @@ class Service:
                              "summary": entry["summary"], "known_exploited_since": entry["kev_date_added"],
                              "malicious": entry["malicious"], "fixed": affected["fixed"],
                              "via": affected.get("via"),
-                             "advice": finding_advice(component, key, affected, family).removeprefix(", ")})
+                             "advice": finding_advice(component, key, affected, family).removeprefix(", "),
+                             "reachability": _reach_brief(affected.get("reachability"))})
         out["findings"] = findings
         if not findings:
             out["findings_note"] = (
@@ -429,7 +437,8 @@ class Service:
         families = families_of(result)
         affects = [{"component": ref, "fixed": x["fixed"], "via": x.get("via"),
                     "advice": finding_advice(named[ref], key, x, families.get(named[ref].get("upgrade_family")))
-                    .removeprefix(", ") if ref in named else ""}
+                    .removeprefix(", ") if ref in named else "",
+                    "reachability": x.get("reachability")}
                    for ref, x in entry["affects"].items()]
         packages = {(named[ref]["ecosystem"], named[ref]["name"]) for ref in entry["affects"] if ref in named}
         return {"coverage": self._coverage(result, path),
@@ -735,6 +744,7 @@ class Service:
             "not_covered": {k: len(v) for k, v in (result.get("not_covered") or {}).items()},
             "turned_off": off,
             "candidates": self._candidate_brief(result),
+            "reachability": self._reach_coverage(result),
             "statement": STATEMENT,
             "lookup": options.get("lookup"),
             "data_sources": result.get("data_sources"),
@@ -743,6 +753,46 @@ class Service:
             "scan_finished": result.get("finished"),
             "result": str(path),
         }
+
+    @staticmethod
+    def _reach_coverage(result: dict) -> dict:
+        """What the reachability annotations rest on and leave out, once for every answer; in the same shape when
+        nothing was analysed, so that a client reads ``completeness`` alike."""
+        account = result.get("reachability")
+        if account is None:
+            return {"analysed": False,
+                    "not_analysed": f"this result was made by binwitness {result['tool']['version']}, before 1.3.0",
+                    "completeness": {"complete": False, "gaps": {"made_before_the_analysis": True}}}
+        out = {"analysed": bool(account.get("analysed"))}
+        if not out["analysed"]:
+            out["not_analysed"] = account.get("not_analysed", "turned off")
+        out |= {k: account[k] for k in ("statement", "not_covered", "classes", "classes_reached", "entry_classes",
+                                       "entries_by_kind", "unreadable_classes", "unreadable_by_reason",
+                                       "unreadable_resources", "unreadable_resource_examples")
+               if k in account}
+        out["applications"] = [{k: v for k, v in a.items() if k != "application_units"}
+                               for a in account.get("applications", [])]
+        # Apart from lookups_complete, which is about the lookups: what the annotations could not take into account.
+        found = (result.get("summary") or {}).get("reachability") or {}
+        gaps = {"pairs_not_analysed": found.get("not_analysed", 0),
+                "pairs_fix_partly_unread": found.get("fix_partly_unread", 0),
+                "pairs_targets_partly_searched": found.get("targets_partly_searched", 0),
+                "pairs_applications_partly_searched": found.get("applications_partly_searched", 0),
+                "unreadable_classes": account.get("unreadable_classes", 0),
+                "unreadable_resources": account.get("unreadable_resources", 0)}
+        if not out["analysed"] and not found.get("pairs"):
+            gaps["not_analysed"] = True
+        out["completeness"] = {"complete": not any(gaps.values()), "gaps": gaps}
+        return out
+
+    @staticmethod
+    def _reach_summary(result: dict) -> dict | str:
+        found = (result.get("summary") or {}).get("reachability")
+        account = result.get("reachability") or {}
+        if not found:
+            return "not analysed"
+        return {**found, "meaning": account.get("findings"), "evidence": account.get("evidence"),
+                "insufficient_evidence": account.get("insufficient_evidence")}
 
     @classmethod
     def _candidate_brief(cls, result: dict) -> str:
@@ -905,8 +955,12 @@ through a learned CPE. open_result reads a binwitness.json made earlier on the c
 When reporting to the user:
 - Lead with coverage: name what was not identified or not checked. A component without findings has no \
 advisory in the data used, as of its date; do not present that as proof of absence.
-- There is no reachability analysis: a finding means the version is affected, not that the application \
-uses the affected code.
+- A finding means the version is affected. Its reachability annotation answers one question only, at the \
+level of classes: can the application's code call the classes the fix changed or the advisory names \
+(potential_path, with the chain and how strong its evidence is; no_path_found; not_analysed, with why). Whether \
+attacker input reaches that code, and whether configuration or environment allow the flaw, is not judged. Never \
+present no_path_found as "not exploitable" or use it to drop or downgrade a finding; name what the search does \
+not cover (coverage.reachability.not_covered).
 - An upgrade target's compatibility with the application is not checked; say so when recommending it.
 - Candidates are leads, not findings: keep them out of finding counts, and when you judge one, say it is a \
 first pass from the NVD record and why (get_candidate lists what to check).
@@ -988,9 +1042,12 @@ def build_server(service: Service):
             first_party_npm: Annotated[list[str] | None, Field(description="npm name prefixes of the user's own "
                                                                            "code, e.g. @acme/")] = None,
             exclude: Annotated[list[str] | None, Field(description="glob patterns of locations to skip")] = None,
+            reachability: Annotated[bool, Field(description="annotate each Java finding with whether the "
+                                                            "application's classes can call the classes it is "
+                                                            "about")] = True,
     ) -> dict[str, Any]:
         return await call(service.start_scan, paths, lookup, vulnerabilities, licenses, upgrade_advice, javascript,
-                          class_search, first_party_groups, first_party_jars, first_party_npm, exclude)
+                          class_search, first_party_groups, first_party_jars, first_party_npm, exclude, reachability)
 
     @server.tool(title="Scan status", structured_output=True, annotations=reading,
                  description="State of a scan started with start_scan: running (with elapsed time and the last "
@@ -1120,3 +1177,28 @@ def build_server(service: Service):
 
 def serve(service: Service):
     build_server(service).run(transport="stdio")
+
+
+def _reach_of_worst(finding: dict) -> dict:
+    """The strongest reachability annotation of a finding over the components it affects, the component it is of,
+    and how many got each."""
+    strongest, counts, ref = reach_across(finding)
+    out = {"reachability": reachability.brief(strongest) or None}
+    if sum(counts.values()) > 1:
+        # Not always "component": that is the first the finding affects, which the advice is about.
+        out["reachability_component"] = ref
+        out["reachability_by_component"] = counts
+    return out
+
+
+def _reach_brief(found: dict | None) -> dict | None:
+    """A finding's reachability without the whole chain (get_vulnerability has it)."""
+    if not found:
+        return None
+    out = {k: v for k, v in found.items() if k not in ("chain", "reached", "targets", "fix")}
+    if found.get("fix", {}).get("not_read"):
+        out["fix_not_read"] = len(found["fix"]["not_read"])
+    if "if_created" in out:
+        out["if_created"] = {k: v for k, v in out["if_created"].items() if k != "chain"}
+    out["text"] = reachability.brief(found)
+    return out

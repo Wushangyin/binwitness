@@ -57,6 +57,12 @@ NOT_ARCHIVES = frozenset("""
     mp3 mp4 wav ogg webm avi mov flv woff woff2 ttf otf eot pdf so dll dylib exe o a lib obj node wasm docx xlsx
     pptx doc xls ppt odt ods odp epub apk ipa xpi crx vsix nupkg whl egg jmod deb rpm dmg iso msi cab
 """.split())
+# Files outside a jar that may name the classes a framework makes (Walker.code), and the folders they are in.
+CODE_RESOURCES = (".xml", ".properties", ".yml", ".yaml", ".factories", ".imports")
+CODE_FOLDERS = {"WEB-INF", "META-INF", "BOOT-INF", "classes"}
+CODE_MAX_SIZE = 1 << 20
+# A class file is read whatever its size up to this: the largest a compiler makes are a few megabytes.
+CLASS_MAX_SIZE = 16 << 20
 # Vendored scripts below this size are almost never a library worth a registry lookup.
 JS_MIN_SIZE = 1024
 JS_MAX_SIZE = 16 * 1024 * 1024
@@ -78,7 +84,7 @@ JAVA_HOME_MARKERS = ("bin/java", "bin/java.exe", "lib/modules", "lib/rt.jar", "j
 
 @dataclass
 class Item:
-    kind: str          # "jar" | "lockfile" | "npm-package" | "js"
+    kind: str          # "jar" | "lockfile" | "npm-package" | "js" | "class" | "resource" (see Walker.code)
     location: str
     # The content, or for jars the path of a file holding it: a file on disk, or an entry too large to keep
     # in memory, valid until the walk moves on to the next item.
@@ -118,10 +124,17 @@ class Walker:
     exclude: tuple[str, ...] = ()
     max_depth: int = 8
     unpacker: str | None = None
+    # Also yield the class files outside any jar (a war's WEB-INF/classes) and, beside them, the files that may name
+    # classes (web.xml, a Spring XML): the application's own code, for reachability.
+    code: bool = False
     warnings: list[str] = field(default_factory=list)
     skipped_runtime_jars: int = 0
     skipped_caches: list[str] = field(default_factory=list)
     not_covered: dict[str, list[str]] = field(default_factory=dict)
+    # (location, why) of the class files outside any jar that were not read (see code), and of the files beside them
+    # that may name classes
+    skipped_classes: list[tuple[str, str]] = field(default_factory=list)
+    skipped_resources: list[tuple[str, str]] = field(default_factory=list)
 
     def walk(self, path: Path, label: str | None = None) -> Iterator[Item]:
         path = Path(path)
@@ -212,10 +225,45 @@ class Walker:
             self.not_covered.setdefault(kind.split(":", 1)[1], []).append(location)
             return
         try:
-            if kind in ("sniff", "rar"):
-                kind = self._sniffed_kind(entry, kind, location)
+            if kind in ("sniff", "rar", "sniff-resource"):
+                sniffed = self._sniffed_kind(entry, "sniff" if kind == "sniff-resource" else kind, location)
+                # A file under a name a resource may have (spring.factories) is one unless it is an archive.
+                kind = "resource" if sniffed is None and kind == "sniff-resource" else sniffed
                 if kind is None:
                     return
+            if kind == "class":
+                if entry.size is not None and entry.size > CLASS_MAX_SIZE:
+                    self.skipped_classes.append((location, f"larger than {CLASS_MAX_SIZE} bytes, not read"))
+                elif self._bomb(entry, location, warn=False):
+                    self.skipped_classes.append((location, "a likely decompression bomb, not read"))
+                else:
+                    # Read only for reachability: a class that cannot be read is listed there, and is no warning
+                    # (without the analysis it would not have been read at all).
+                    try:
+                        data = entry.read()
+                    except (zipfile.BadZipFile, tarfile.TarError, OSError, EOFError, ValueError, RuntimeError,
+                            NotImplementedError, zlib.error, lzma.LZMAError) as error:
+                        self.skipped_classes.append((location, f"cannot be read ({error.__class__.__name__}: "
+                                                               f"{error})"))
+                        return
+                    yield Item(kind, location, data)
+                return
+            if kind == "resource":
+                # Read only for reachability, as a class is: one not read is listed there, and is no warning.
+                if entry.size is not None and entry.size > CODE_MAX_SIZE:
+                    self.skipped_resources.append((location, f"larger than {CODE_MAX_SIZE} bytes, not read"))
+                elif self._bomb(entry, location, warn=False):
+                    self.skipped_resources.append((location, "a likely decompression bomb, not read"))
+                else:
+                    try:
+                        data = entry.read()
+                    except (zipfile.BadZipFile, tarfile.TarError, OSError, EOFError, ValueError, RuntimeError,
+                            NotImplementedError, zlib.error, lzma.LZMAError) as error:
+                        self.skipped_resources.append((location, f"cannot be read ({error.__class__.__name__}: "
+                                                                 f"{error})"))
+                        return
+                    yield Item(kind, location, data)
+                return
             if kind in ("lockfile", "npm-package", "js"):
                 limit = JS_MAX_SIZE if kind == "js" else MANIFEST_MAX_SIZE
                 if entry.size is not None and entry.size > limit:
@@ -280,6 +328,13 @@ class Walker:
             return ("js" if self.scan_js and "node_modules" not in parts
                     and not lower.endswith((".map.js", ".d.js")) else None)
         extension = posixpath.splitext(lower)[1][1:]
+        if self.code and not (_is_java_runtime(inner_name) or inner_name.startswith(homes)):
+            if lower.endswith(".class"):
+                return None if lower == "module-info.class" else "class"
+            # A service file is named for the interface it lists implementations of, without an extension of its own.
+            if CODE_FOLDERS & set(parts[:-1]) and (lower.endswith(CODE_RESOURCES) or parts[-3:-1] == ["META-INF",
+                                                                                                    "services"]):
+                return "resource" if extension in NOT_ARCHIVES else "sniff-resource"
         # Shared libraries (libc.so.6) and manual pages carry numbered extensions.
         if extension in NOT_ARCHIVES or extension.isdigit():
             return None
@@ -301,11 +356,13 @@ class Walker:
             raise _Unsupported("zstd compression is not supported")
         return "zip-or-jar" if found == "zip" else found
 
-    def _bomb(self, entry: _Entry, location: str) -> bool:
+    def _bomb(self, entry: _Entry, location: str, warn: bool = True) -> bool:
+        """``warn``: False for a file read only for reachability, which without it would not be read at all."""
         if (entry.compressed is not None and entry.size is not None and entry.size > SPOOL_SIZE
                 and entry.size > BOMB_RATIO * max(entry.compressed, 1)):
-            self.warnings.append(f"{location}: expands {entry.size // max(entry.compressed, 1)}:1 to "
-                                 f"{entry.size} bytes, skipped as a likely decompression bomb")
+            if warn:
+                self.warnings.append(f"{location}: expands {entry.size // max(entry.compressed, 1)}:1 to "
+                                     f"{entry.size} bytes, skipped as a likely decompression bomb")
             return True
         return False
 

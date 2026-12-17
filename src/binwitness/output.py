@@ -10,7 +10,7 @@ from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
 
-from binwitness import __version__, dependencies
+from binwitness import __version__, dependencies, reachability
 from binwitness.licenses import is_spdx_expression, spdx_id
 from binwitness.scan import HASH_INDEX_MISSING, OFFLINE_UNKNOWN
 from binwitness.versions import compare
@@ -149,8 +149,16 @@ def cyclonedx(result: dict) -> dict:
             entry["references"] = [{"id": a, "source": {"name": "OSV",
                                                          "url": f"https://osv.dev/vulnerability/{a}"}}
                                    for a in v["aliases"]]
+        properties = []
         if v["kev_date_added"]:
-            entry["properties"] = [{"name": "binwitness:cisa-kev-date-added", "value": v["kev_date_added"]}]
+            properties.append({"name": "binwitness:cisa-kev-date-added", "value": v["kev_date_added"]})
+        # Not CycloneDX's analysis (VEX): that states whether the component is exploitable, which this does not.
+        for purl, affected in v["affects"].items():
+            if affected.get("reachability"):
+                properties.append({"name": "binwitness:reachability",
+                                   "value": f"{purl}: {reachability.brief(affected['reachability'])}"})
+        if properties:
+            entry["properties"] = properties
         vulnerabilities.append(entry)
     metadata = {"timestamp": result["finished"],
                 "tools": {"components": [{"type": "application", "name": "binwitness", "version": __version__}]}}
@@ -409,14 +417,19 @@ def vulnerabilities_csv(result: dict, path: Path):
     with path.open("w", newline="", encoding="utf-8-sig") as handle:
         writer = _Sheet(handle)
         writer.writerow(["id", "aliases", "severity", "severity source", "cvss score", "cvss vector",
-                         "known exploited (CISA KEV)", "malicious package", "published", "affects", "summary"])
+                         "known exploited (CISA KEV)", "malicious package", "published", "affects", "summary",
+                         "reachability (whether application code can call the affected classes; not a verdict on "
+                         "exploitability)"])
         for v in result["vulnerabilities"].values():
             affects = "; ".join(f"{ref} (fixed: {', '.join(x['fixed']) or 'none listed'}"
                                 + (f"; advisory names {x['via']})" if x.get("via") else ")")
                                 for ref, x in v["affects"].items())
+            reached = [(ref, x["reachability"]) for ref, x in v["affects"].items() if x.get("reachability")]
+            reach = reachability.brief(reached[0][1]) if len(reached) == 1 else " | ".join(
+                f"{ref}: {reachability.brief(found)}" for ref, found in reached)
             writer.writerow([v["id"], " ".join(v["aliases"]), v["severity"], v["severity_source"], v["cvss_score"],
                              v["cvss_vector"], v["kev_date_added"] or "", "yes" if v["malicious"] else "",
-                             v["published"], affects, v["summary"]])
+                             v["published"], affects, v["summary"], reach])
 
 
 CANDIDATE_COLUMNS = ["id", "severity", "cvss score", "cvss vector", "cvss source", "nvd status", "disputed",
@@ -550,6 +563,7 @@ def render_summary(result: dict) -> str:
             + [("known exploited", v["known_exploited"]), ("MALICIOUS", v["malicious_packages"])])
             if v["total"] else ""))
         lines += _worst(result)
+        lines += _reach_lines(result)
         advice = (s.get("upgrades") or {})
         if options.get("upgrades") and advice.get("by_verdict"):
             unpublished = advice.get("fix_versions_not_published")
@@ -681,6 +695,72 @@ def _listing(pairs) -> str:
     return ", ".join(f"{k} {n}" for k, n in pairs if n) or "none"
 
 
+_EVIDENCE_TAG = {"bytecode": "bytecode", "name_rule": "by name"}
+
+
+def _reach_lines(result: dict) -> list[str]:
+    """How many findings the reachability search could annotate, and with what."""
+    if not result["options"].get("reachability", False):
+        return ["reachable    not analysed (--no-reachability)"] if "reachability" in result["options"] else []
+    found = (result["summary"] or {}).get("reachability")
+    if not found or not found["pairs"]:
+        return []
+    paths = found["potential_path"]
+    by_evidence = _listing((_EVIDENCE_TAG[k], n) for k, n in found["paths_by_evidence"].items())
+    reasons = _listing((reachability.NOT_ANALYSED_SHORT[k], n) for k, n in found["not_analysed_by_reason"].items())
+    return [f"reachable    of {found['pairs']} finding-component pairs: potential path {paths}"
+            + (f" ({by_evidence})" if paths else "") + f", no path found {found['no_path_found']}"
+            + (f" ({found['no_path_found_if_created']} with one if a subtype were created outside the analysis)"
+               if found.get("no_path_found_if_created") else "") + ", "
+            f"not analysed {found['not_analysed']} ({found['not_analysed_share']:.0%})"
+            + (f": {reasons}" if reasons else "")
+            + (f"; {found['fix_partly_unread']} with fix commits that could not be read"
+               if found.get("fix_partly_unread") else "")
+            + (f"; {found['targets_partly_searched']} with targets not searched (shadowed, or held only where "
+               f"there is no entry point)" if found.get("targets_partly_searched") else "")
+            + (f"; {found['applications_partly_searched']} with an application holding the component not searched "
+               f"(its classes unreadable, or the targets shadowed)" if found.get("applications_partly_searched")
+               else ""),
+            "             classes, not methods; a path is not proof of exploitability, and no path found is not proof "
+            "of safety (README: Reachability)"]
+
+
+def reach_across(finding: dict) -> tuple[dict | None, dict[str, int], str | None]:
+    """A finding's reachability over every component it affects: the strongest annotation (a potential path, the
+    one with the firmest evidence, before no path found, before not analysed), how many components got each, and
+    the component the strongest is of."""
+    found = [(ref, a["reachability"]) for ref, a in finding["affects"].items() if a.get("reachability")]
+    counts = Counter(f["finding"] for _, f in found)
+
+    def strength(pair):
+        # FINDINGS lists them strongest first.
+        f = pair[1]
+        return (list(reachability.FINDINGS).index(f["finding"]),
+                reachability.EVIDENCE.index(f["evidence"]) if "evidence" in f else 0)
+    ref, strongest = min(found, key=strength) if found else (None, None)
+    return strongest, dict(counts), ref
+
+
+def _reach_tag(finding: dict) -> str | None:
+    strongest, counts, _ = reach_across(finding)
+    if strongest is None:
+        return None
+    total = sum(counts.values())
+    if strongest["finding"] == "potential_path":
+        if total == 1:
+            return f"[path: {_EVIDENCE_TAG[strongest['evidence']]}]"
+        by = Counter(a["reachability"]["evidence"] for a in finding["affects"].values()
+                     if (a.get("reachability") or {}).get("finding") == "potential_path")
+        shown = ", ".join(f"{_EVIDENCE_TAG[e]} in {by[e]}" for e in reachability.EVIDENCE if by[e])
+        return f"[path: {shown} of {total} components]"
+    if strongest["finding"] == "no_path_found":
+        unread = any((a.get("reachability") or {}).get("fix_incomplete") for a in finding["affects"].values())
+        return ("[no path found" if counts["no_path_found"] == total else
+                f"[no path found in {counts['no_path_found']} of {total} components, rest not analysed") \
+            + ("; some fix commits unread]" if unread else "]")
+    return "[not analysed]"
+
+
 def worst_findings(result: dict) -> list[dict]:
     """Malicious packages, known-exploited and critical or high findings, worst first."""
     worst = [x for x in result["vulnerabilities"].values()
@@ -694,6 +774,9 @@ def _worst(result: dict) -> list[str]:
     named = {c["purl"]: c for c in result["components"]}
     families = families_of(result)
     worst = worst_findings(result)
+    found = (result.get("summary") or {}).get("reachability") or {}
+    # When no search was made at all, the reachable line says why once; a tag on every line would only repeat it.
+    tagged = bool(found.get("potential_path") or found.get("no_path_found"))
     lines = []
     for x in worst[:WORST_SHOWN]:
         ref, affected = next(iter(x["affects"].items()))
@@ -703,6 +786,9 @@ def _worst(result: dict) -> list[str]:
         fixed = finding_advice(component, x["id"], affected, families.get(component.get("upgrade_family"))) \
             if component else ""
         flags = "".join((" MALICIOUS" if x["malicious"] else "", " KEV" if x["kev_date_added"] else ""))
+        reach = _reach_tag(x) if tagged else None
+        if reach:
+            flags += " " + reach
         lines.append(f"  {x['severity'].lower():8} {x['id']:20} {label}{more}{fixed}{flags}")
     listed = {x["id"] for x in worst}
     rest = Counter(x["severity"] for x in result["vulnerabilities"].values() if x["id"] not in listed)

@@ -10,9 +10,17 @@ from binwitness.net import Net, NetError, OfflineMiss
 from binwitness.output import cyclonedx, render_summary, write_all
 from binwitness.scan import Options, scan
 
-from binwitness import maven
+from binwitness import maven, reachability
 
 from helpers import ScriptedTransport, Served, make_jar, make_zip
+
+# A delivery made of libraries only has nothing to search from.
+NO_APPLICATION_CODE = {"finding": "not_analysed", "reason_code": "no_application_code",
+                       "reason": reachability.NOT_ANALYSED["no_application_code"],
+                       "judged": reachability.JUDGED_NOTHING}
+# The delivery's unidentified jar is application code; its one class file is two bytes.
+APPLICATION_UNREADABLE = {**NO_APPLICATION_CODE, "reason_code": "application_unreadable",
+                          "reason": reachability.NOT_ANALYSED["application_unreadable"]}
 
 PUBLISHED = make_jar("org.example", "lib", "1.0")
 REBUILT = make_jar("org.example", "patched", "2.0", {"extra.txt": "local change"})
@@ -144,7 +152,8 @@ def test_scan_vulnerabilities_are_deduplicated_by_cve(tmp_path, delivery):
     assert table["CVE-2023-0002"]["severity"] == "MEDIUM"          # the higher of the two records
     assert sorted(table["CVE-2023-0002"]["osv_ids"]) == ["CVE-2023-0002", "GHSA-bbbb"]
     assert table["CVE-2023-0001"]["kev_date_added"] == "2024-02-02"
-    assert table["CVE-2023-0001"]["affects"] == {"pkg:maven/org.example/lib@1.0": {"fixed": ["1.1"]}}
+    assert table["CVE-2023-0001"]["affects"] == {"pkg:maven/org.example/lib@1.0": {
+        "fixed": ["1.1"], "reachability": APPLICATION_UNREADABLE}}
     summary = result["summary"]
     assert summary["vulnerabilities"]["by_severity"]["CRITICAL"] == 1
     assert summary["jars"]["differ_from_published"] == 1
@@ -477,7 +486,8 @@ def test_advisory_filed_under_the_other_coordinate_of_the_same_file_counts(tmp_p
     assert component["files"][0]["also_published_as"] == ["pkg:maven/net.sf.json-lib/json-lib@2.4"]
     assert component["vulnerabilities"] == ["CVE-2023-0003"]
     assert result["vulnerabilities"]["CVE-2023-0003"]["affects"] == {
-        "pkg:maven/com.example.mirror/json-lib@2.4": {"fixed": ["2.5"], "via": "pkg:maven/net.sf.json-lib/json-lib@2.4"}}
+        "pkg:maven/com.example.mirror/json-lib@2.4": {"fixed": ["2.5"], "via": "pkg:maven/net.sf.json-lib/json-lib@2.4",
+                                                      "reachability": NO_APPLICATION_CODE}}
     # Whichever of the two the registry lists first, the file gets the same name and advisories.
     swapped, _ = run(tmp_path / "swapped", twin,
                      ScriptedTransport(twin_routes("com.example.mirror:json-lib", "net.sf.json-lib:json-lib")))

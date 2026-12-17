@@ -379,11 +379,11 @@ def pom(relocated_to=None):
     return f"<project><distributionManagement>{inner}</distributionManagement></project>".encode()
 
 
-def relocation_scan(tmp_path, relocated_to, offline=False, pom_answer=None):
+def relocation_scan(tmp_path, relocated_to, offline=False, pom_answer=None, extra=()):
     records = [record("CVE-2026-0010", "org.example:connector", [{"introduced": "0"}, {"fixed": "1.1"}]),
                # Never fixed under the old name: the fix came out after the move.
                record("CVE-2026-0011", "org.example:connector", [{"introduced": "0"}]),
-               record("GHSA-new1-0011", "org.moved:connector", [{"introduced": "0"}, {"fixed": "1.3"}])]
+               record("GHSA-new1-0011", "org.moved:connector", [{"introduced": "0"}, {"fixed": "1.3"}]), *extra]
     records[2]["aliases"] = ["CVE-2026-0011"]
     # The hash index has jars only: not 1.2, a POM that relocates the artifact. The repository lists it.
     versions = {"org.example:connector": ["1.0", "1.1"], "org.moved:connector": ["1.2", "1.3", "2.0"]}
@@ -452,6 +452,16 @@ def test_a_move_that_could_not_be_checked_is_said_not_passed_over(tmp_path):
         assert reason in unchecked["text"]
 
 
+def test_a_move_whose_new_advisories_cannot_be_read_is_said_not_passed_over(tmp_path):
+    odd_there = {"id": "GHSA-odd", "affected": [{"package": {"ecosystem": "Maven", "name": "org.moved:connector"},
+                                                 "versions": "1.3"}]}
+    block = relocation_scan(tmp_path, "org.moved", extra=[odd_there])
+    assert (block["verdict"], block["target"]) == ("partial", "1.1")
+    unchecked = next(c for c in block["caveats"] if c["code"] == "relocation-unchecked")
+    assert "org.moved:connector, where it moved: OSV advisories of the package" in unchecked["text"]
+    assert "cannot be read" in unchecked["text"]
+
+
 def declared(family, *names):
     return {"names": list(names), "family": family}
 
@@ -500,3 +510,85 @@ def test_a_release_family_names_the_members_whose_license_tightens():
     assert [c["package"] for c in change["changes"]] == ["org.example:web", "org.example:cli"]
     assert change["text"] == ("the target is licensed differently: org.example:web, org.example:cli 2.0 BUSL-1.1 "
                               "(source-available) against 1.0 MIT (permissive); read the new terms before upgrading")
+
+
+class Mirror(Store):
+    """A local copy of OSV as a mirror may hold it: every record it lists for the package, whatever its form."""
+
+    def osv_records(self, ecosystem, name):
+        return list(self.records)
+
+
+def odd(**entry):
+    return {"id": "GHSA-odd", "database_specific": {"severity": "HIGH"},
+            "affected": [{"package": {"ecosystem": "Maven", "name": "org.example:core"}, **entry}]}
+
+
+CORE_VERSIONS = {"org.example:core": ["1.0", "1.1", "1.2"]}
+
+
+def advice_with(tmp_path, listed):
+    items = [item("org.example:core", "1.0", ["CVE-2026-0001"])]
+    net = Net(cache_dir=tmp_path, offline=True, transport=ScriptedTransport({}))
+    upgrades.attach(net, Mirror([FAMILY_RECORDS[0], listed], CORE_VERSIONS), items, table_for(items))
+    return items[0]["upgrade"]
+
+
+@pytest.mark.parametrize("listed, said", [
+    (None, "not a record"), ({"id": None}, "no id"), ({"id": 7}, "no id"),
+    (odd(versions="1.1"), "cannot be read"), (odd(ranges=[{"type": "ECOSYSTEM", "events": None}]), "cannot be read"),
+    (odd(ranges=[{"type": "ECOSYSTEM", "events": [{"introduced": 0}, {"fixed": "1.2"}]}]), "cannot be read"),
+    ({"id": "GHSA-odd", "affected": "org.example:core"}, "cannot be read")])
+def test_advice_resting_on_a_record_that_cannot_be_read_is_unverified(tmp_path, listed, said):
+    block = advice_with(tmp_path, listed)
+    assert (block["verdict"], block["target"]) == ("unverified", None) and said in block["reason"]
+
+
+def test_a_record_read_whole_moves_the_advice_past_the_versions_it_lists(tmp_path):
+    # 1.1 fixes the finding, but the other advisory lists it.
+    assert advice_with(tmp_path, odd(versions=["1.1"]))["target"] == "1.2"
+    # One of another package, whatever its form, has no say.
+    other = {"id": "GHSA-odd", "affected": [{"package": {"ecosystem": "Maven", "name": "org.other:x"}, "versions": "1.1"}]}
+    assert advice_with(tmp_path, other)["target"] == "1.1"
+
+
+MALICIOUS = {"id": "MAL-2026-0001",
+             "affected": [{"package": {"ecosystem": "Maven", "name": "org.example:core"}, "versions": ["1.0"]}]}
+
+
+def malicious_items():
+    items = [item("org.example:core", "1.0", ["MAL-2026-0001"])]
+    table = table_for(items)
+    table["MAL-2026-0001"]["malicious"] = True
+    return items, table
+
+
+@pytest.mark.parametrize("listed", [odd(versions="1.1"), None])
+def test_a_malicious_package_is_removed_though_another_of_its_records_cannot_be_read(tmp_path, listed):
+    items, table = malicious_items()
+    warnings = []
+    net = Net(cache_dir=tmp_path, offline=True, transport=ScriptedTransport({}))
+    assert upgrades.attach(net, Mirror([MALICIOUS, listed], CORE_VERSIONS), items, table, warnings=warnings) == 0
+    block = items[0]["upgrade"]
+    assert (block["verdict"], block["target"], block["remaining"]) == ("remove-malicious", None, ["MAL-2026-0001"])
+    unread = next(c for c in block["caveats"] if c["code"] == "advisories-unread")
+    assert unread["text"].startswith("OSV advisories of the package: ") and "own findings" in unread["text"]
+    assert len(warnings) == 1 and "OSV advisories of the package" in warnings[0]
+    # Online, the advisories asked of OSV.
+    items, table = malicious_items()
+    routes = {"maven-metadata.xml": metadata("1.0", "1.1"), "/v1/query": {"vulns": [MALICIOUS, listed]}}
+    upgrades.attach(Net(cache_dir=tmp_path / "online", transport=ScriptedTransport(routes)), None, items, table)
+    assert items[0]["upgrade"]["verdict"] == "remove-malicious"
+
+
+@pytest.mark.parametrize("answer", [{"vulns": [FAMILY_RECORDS[0], None]}, {"vulns": None}, {"vulns": FAMILY_RECORDS[0]},
+                                    [FAMILY_RECORDS[0]], {"vulns": [FAMILY_RECORDS[0]]}])
+def test_an_online_listing_not_of_records_leaves_the_advice_unverified(tmp_path, answer):
+    routes = {"maven-metadata.xml": metadata("1.0", "1.1", "1.2"), "/v1/query": answer}
+    items = [item("org.example:core", "1.0", ["CVE-2026-0001"])]
+    upgrades.attach(Net(cache_dir=tmp_path, transport=ScriptedTransport(routes)), None, items, table_for(items))
+    block = items[0]["upgrade"]
+    if answer == {"vulns": [FAMILY_RECORDS[0]]}:
+        assert (block["verdict"], block["target"]) == ("upgrade", "1.1")
+    else:
+        assert block["verdict"] == "unverified" and "OSV advisories of the package" in block["reason"]

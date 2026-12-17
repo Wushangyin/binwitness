@@ -8,7 +8,7 @@ import time
 
 import pytest
 
-from binwitness import upgrades
+from binwitness import reachability, upgrades
 from binwitness.cli import main
 from binwitness.mcp_server import INSTRUCTIONS, PLAN_NOTES, SENDS_SCAN, STATEMENT, Config, Refused, Service
 from binwitness.net import Net
@@ -30,6 +30,15 @@ def result_dir(tmp_path, delivery):  # noqa: F811
     out = tmp_path / "out"
     write_all(result, out)
     return out
+
+
+# The delivery is made of libraries only: nothing to search from.
+NO_APPLICATION_CODE = {"finding": "not_analysed", "reason_code": "no_application_code",
+                       "reason": reachability.NOT_ANALYSED["no_application_code"],
+                       "judged": reachability.JUDGED_NOTHING}
+# The delivery's unidentified jar is application code; its one class file is two bytes.
+APPLICATION_UNREADABLE = {**NO_APPLICATION_CODE, "reason_code": "application_unreadable",
+                          "reason": reachability.NOT_ANALYSED["application_unreadable"]}
 
 
 def service(tmp_path, transport=None, **config):
@@ -125,7 +134,7 @@ def test_a_vulnerability_by_any_alias_with_its_record_unless_lookups_are_local(t
     answer = served.get_vulnerability(scan_id, "ghsa-aaaa")
     assert answer["vulnerability"]["id"] == "CVE-2023-0001"
     assert answer["affects"] == [{"component": "pkg:maven/org.example/lib@1.0", "fixed": ["1.1"], "via": None,
-                                  "advice": "upgrade to 1.1"}]
+                                  "advice": "upgrade to 1.1", "reachability": APPLICATION_UNREADABLE}]
     record = answer["advisories"][0]
     assert (record["id"], record["source"], record["summary"]) == ("GHSA-aaaa", "api.osv.dev",
                                                                    "flaw in org.example:lib")
@@ -394,6 +403,33 @@ def test_a_release_family_is_one_step_with_what_each_member_would_need_alone(tmp
     shown = served.get_component(scan_id, "org.example:lib@1.0")["component"]
     assert shown["upgrade_family"]["target"] == "1.2" and shown["upgrade"]["target"] == "1.1"
     assert shown["findings"][0]["advice"] == "upgrade to 1.2 with the other 1 org.example artifact"
+
+
+def test_a_malicious_component_stays_a_removal_in_the_plan_though_another_record_cannot_be_read(tmp_path, result_dir):
+    result = json.loads((result_dir / "binwitness.json").read_text())
+    lib = next(c for c in result["components"] if c["name"] == "org.example:lib")
+    table = result["vulnerabilities"]
+    table["MAL-2026-0001"] = {**next(iter(table.values())), "id": "MAL-2026-0001", "malicious": True,
+                              "affects": {lib["purl"]: {"fixed": []}}}
+    lib["vulnerabilities"] = ["MAL-2026-0001"]
+    package = {"ecosystem": "Maven", "name": "org.example:lib"}
+
+    class Mirror:
+        def has(self, name):
+            return name == "osv-maven"
+
+        def osv_records(self, ecosystem, name):
+            return [{"id": "MAL-2026-0001", "affected": [{"package": package, "versions": ["1.0"]}]},
+                    {"id": "GHSA-odd", "affected": [{"package": package, "versions": "1.1"}]}]
+    net = Net(cache_dir=tmp_path / "advice", offline=True, transport=ScriptedTransport({}))
+    upgrades.attach(net, Mirror(), [lib], table)
+    (result_dir / "binwitness.json").write_text(json.dumps(result))
+    served = service(tmp_path)
+    plan = served.upgrade_plan(served.open_result(str(result_dir))["scan_id"])
+    step = next(s for s in plan["plan"] if s.get("component") == lib["purl"])
+    assert (step["action"], step["verdict"]) == ("remove", "remove-malicious")
+    assert any("OSV advisories of the package" in text for text in step["caveats"])
+    assert lib["purl"] not in json.dumps(plan.get("not_checked"))
 
 
 def test_a_family_step_lists_only_the_members_with_something_to_say(tmp_path, result_dir):

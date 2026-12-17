@@ -33,7 +33,8 @@ USER_AGENT = f"binwitness/{__version__}"
 STABLE_MAX_AGE = 30 * 24 * 3600
 RETRY_STATUSES = {429, 500, 502, 503, 504}
 # Maven Central's search endpoint throttles hard; everything else tolerates the default pool size.
-HOST_CONCURRENCY = {"search.maven.org": 2}
+# github.com: a fix's diff is a page of the site, not of its API, and the site turns away an address that asks fast.
+HOST_CONCURRENCY = {"search.maven.org": 2, "github.com": 4}
 # Answers normally arrive within two seconds, but now and then a connection stalls without ever replying.
 # A long timeout parks a worker on each stall for its full length; a short one gets it back to a retry.
 REQUEST_TIMEOUT = 30
@@ -183,6 +184,20 @@ class Net:
         status, body = self.request("GET", url, stable=stable, headers=headers, refresh=refresh)
         return None if status == 404 else body
 
+    def get_digest(self, url: str, digest: Callable[[bytes], object], name: str, *, stable: bool = True,
+                   cached_only: bool = False):
+        """What ``digest`` makes of a GET's body, cached in its place (as JSON): a diff of megabytes is kept as the
+        few names read from it. ``name`` tells digests of one URL apart; None when the server says 404. ``digest``
+        raises ValueError for a body it cannot read, which is then neither used nor cached. ``cached_only``: what
+        the cache has, however old, else OfflineMiss."""
+        status, body = self.request("GET", url, stable=stable, digest=(name, digest), cached_only=cached_only)
+        if status == 404:
+            return None
+        try:
+            return json.loads(body)
+        except ValueError:
+            raise NetError(f"GET {url}: the cached digest cannot be read") from None
+
     def get_json(self, url: str, *, stable: bool = False, headers: dict | None = None, refresh: bool = False):
         body = self.get(url, stable=stable, headers=headers, refresh=refresh)
         return None if body is None else self._json("GET", url, None, headers, body)
@@ -216,19 +231,26 @@ class Net:
     # ---- core -----------------------------------------------------------------------------------------
 
     def request(self, method: str, url: str, payload=None, *, stable: bool = False,
-                headers: dict | None = None, refresh: bool = False) -> tuple[int, bytes]:
+                headers: dict | None = None, refresh: bool = False,
+                digest: tuple[str, Callable[[bytes], object]] | None = None,
+                cached_only: bool = False) -> tuple[int, bytes]:
         # Routed before the cache key is made, so a mirror's answers are cached and reported as the mirror's.
         url = self.route(url)
         body = self._body(payload)
-        path = self._path(method, url, body, headers)
+        path = self._path(method, url, body, headers, digest[0] if digest else None)
         cached = self._load(path)
+        if digest and cached and cached["status"] not in (200, 404):
+            # Never stored now; an earlier version kept part of a body's digest, which reads as all of it.
+            cached = None
         # "Not there" is stable only until it is published: a release the registry had not indexed yet would
         # otherwise stay unidentified for a month.
         lasting = stable and not (cached and cached["status"] == 404)
         max_age = STABLE_MAX_AGE if lasting else self.max_age_hours * 3600
-        if cached and (self.offline or (not refresh and time.time() - cached["fetched"] <= max_age)):
+        if cached and (self.offline or cached_only or (not refresh and time.time() - cached["fetched"] <= max_age)):
             self._note(url, cached["fetched"])
             return cached["status"], base64.b64decode(cached["body"])
+        if cached_only and not self.offline:
+            raise OfflineMiss(url)
         if self.offline:
             with self._lock:
                 self.offline_misses += 1
@@ -240,7 +262,13 @@ class Net:
         sent.update(headers or {})
         status, content = self._send(method, url, body, sent)
         now = time.time()
-        if status in (200, 206, 404):
+        if digest and status == 200:
+            try:
+                content = json.dumps(digest[1](content)).encode()
+            except ValueError as error:
+                raise NetError(f"{method} {url}: {error}") from None
+        # A digest is of a whole body: part of one is not kept in its place.
+        if status in (200, 404) or status == 206 and not digest:
             self._store(path, {"url": url, "status": status, "fetched": now,
                                "body": base64.b64encode(content).decode()})
             self._note(url, now)
@@ -251,10 +279,12 @@ class Net:
     def _body(payload) -> bytes | None:
         return None if payload is None else json.dumps(payload, sort_keys=True).encode()
 
-    def _path(self, method: str, url: str, body: bytes | None, headers: dict | None) -> Path:
+    def _path(self, method: str, url: str, body: bytes | None, headers: dict | None,
+              digest: str | None = None) -> Path:
         # A byte range is a different answer from the same URL; other headers do not change the answer.
         span = (headers or {}).get("Range")
-        material = f"{method} {url}\n" + (f"Range: {span}\n" if span else "")
+        material = (f"{method} {url}\n" + (f"Range: {span}\n" if span else "")
+                    + (f"Digest: {digest}\n" if digest else ""))
         key = hashlib.sha256(material.encode() + (body or b"")).hexdigest()
         return self.cache_dir / key[:2] / f"{key}.json"
 

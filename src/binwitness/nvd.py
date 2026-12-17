@@ -233,11 +233,12 @@ def score(cve: dict) -> dict | None:
 
 
 def _fix_refs(cve: dict) -> list[list]:
-    """The commit references, beyond the references kept, each with whether NVD tagged it as the patch."""
+    """The commit and pull request references, beyond the references kept, each with whether NVD tagged it as the
+    patch."""
     tagged: dict[str, bool] = {}
     for reference in cve.get("references") or []:
         url = reference.get("url") or ""
-        if fixes.COMMIT.match(url):
+        if fixes.COMMIT.match(url) or fixes.PULL.match(url):
             tagged[url] = tagged.get(url, False) or "Patch" in (reference.get("tags") or [])
     return [[url, patch] for url, patch in tagged.items()]
 

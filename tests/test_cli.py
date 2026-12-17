@@ -4,8 +4,10 @@ import threading
 import pytest
 
 from binwitness import cli
+from binwitness.localdb import LocalDb
 
-from helpers import make_jar
+from helpers import ScriptedTransport, make_jar
+from test_localdb import fetcher, osv_zip
 
 
 @pytest.fixture
@@ -25,6 +27,23 @@ def test_fail_on_exits_4_when_nothing_was_found_because_nothing_could_be_checked
     captured = capsys.readouterr()
     assert "could not check everything" in captured.err and "INCOMPLETE" in captured.out
     assert cli.main(offline(tmp_path, jar, "-o", str(tmp_path / "out"))) == 0
+
+
+def lib_record(osv_id, severity, **affected):
+    return {"id": osv_id, "modified": "2026-01-01T00:00:00Z", "aliases": [], "database_specific": {"severity": severity},
+            "affected": [{"package": {"ecosystem": "Maven", "name": "org.example:lib"}, **affected}]}
+
+
+@pytest.mark.parametrize("records, status", [
+    ([lib_record("GHSA-ok", "CRITICAL", versions=["2.0"])], 0),
+    # Read whole, it would not affect 1.0 either; it cannot be read, so 1.0 is not checked.
+    ([lib_record("GHSA-odd", "LOW", versions="2.0")], 4),
+    # What is found at the threshold comes first.
+    ([lib_record("GHSA-odd", "LOW", versions="2.0"), lib_record("GHSA-crit", "CRITICAL", versions=["1.0"])], 3)])
+def test_fail_on_with_a_local_record_that_cannot_be_read(tmp_path, jar, capsys, records, status):
+    LocalDb(tmp_path / "db").sync(["osv-maven"], fetcher=fetcher(ScriptedTransport({"/Maven/all.zip": osv_zip(*records)})),
+                                  log=lambda m: None)
+    assert cli.main(offline(tmp_path, jar, "-o", str(tmp_path / "out"), "--fail-on", "high")) == status
 
 
 def test_fail_on_exits_4_for_an_input_with_nothing_to_check(tmp_path, capsys):

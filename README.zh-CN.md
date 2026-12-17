@@ -25,6 +25,8 @@ vulns        133 distinct: critical 12, high 73, medium 46, low 2, known exploit
   critical CVE-2020-9546        com.fasterxml.jackson.core:jackson-databind 2.9.10, upgrade to 2.18.11
   critical CVE-2020-9547        com.fasterxml.jackson.core:jackson-databind 2.9.10, upgrade to 2.18.11
   ... 75 more, and medium 46, low 2 not listed here (vulnerabilities.csv)
+reachable    of 135 finding-component pairs: potential path 0, no path found 0, not analysed 135 (100%): no application code 135
+             classes, not methods; a path is not proof of exploitability, and no path found is not proof of safety (README: Reachability)
 upgrades     upgrade on the same line 22; 2 advisories name a fixed version that is not published
 candidates   2 NVD records not attributed to a package in the local OSV data, not counted above; leads for manual review: high 1, medium 1, disputed 1 (candidates.csv)
              looked for in 22 components whose CPE could be learned; 12 without one were not checked; NVD has given no CPE yet to 74,887 records (local nvd of 2026-10-29, osv-maven of 2026-10-28, osv-npm of 2026-10-29)
@@ -32,7 +34,7 @@ candidates   2 NVD records not attributed to a package in the local OSV data, no
 licenses     permissive 34
 ```
 
-示例中的 `release.zip` 装有从 Maven Central 下载的五个 jar：log4j-core 2.14.1、jackson-databind 2.9.10、commons-collections 3.2.1、mybatis 3.4.6 和 netty-all 4.1.54.Final。扫描从中识别出 34 个组件：netty-all 内含的 27 个模块，以及 shade 进 mybatis 的 ognl 和 javassist。`netty-all` 本身名下的公告都不影响 4.1.54，它的模块名下有 71 条。摘要先列最严重的发现（恶意包、已知被利用、严重、高危），全部发现见 `vulnerabilities.csv`。每条都附上离开该包全部公告的最近已发布版本：jackson-databind 给的是 2.18.11，而不是修复其第一条发现的 2.9.10.1，因为此后几十条公告同样覆盖 2.9.10.1（见[升级建议](#升级建议)）。两条候选是没有任何公告归到具体包名下的 NVD 记录；它们需要本地的 `nvd` 数据集，没装时摘要会写明候选未检查（见 [NVD 候选](#nvd-候选)）。（数字基于 2026 年 10 月的数据，会随新公告的发布而增长。）
+示例中的 `release.zip` 装有从 Maven Central 下载的五个 jar：log4j-core 2.14.1、jackson-databind 2.9.10、commons-collections 3.2.1、mybatis 3.4.6 和 netty-all 4.1.54.Final。扫描从中识别出 34 个组件：netty-all 内含的 27 个模块，以及 shade 进 mybatis 的 ognl 和 javassist。`netty-all` 本身名下的公告都不影响 4.1.54，它的模块名下有 71 条。摘要先列最严重的发现（恶意包、已知被利用、严重、高危），全部发现见 `vulnerabilities.csv`。每条都附上离开该包全部公告的最近已发布版本：jackson-databind 给的是 2.18.11，而不是修复其第一条发现的 2.9.10.1，因为此后几十条公告同样覆盖 2.9.10.1（见[升级建议](#升级建议)）。这五个 jar 都是库，没有可作为起点的应用代码，所以每条发现的[可达性](#可达性)都没有分析，摘要会写明这一点。两条候选是没有任何公告归到具体包名下的 NVD 记录；它们需要本地的 `nvd` 数据集，没装时摘要会写明候选未检查（见 [NVD 候选](#nvd-候选)）。（数字基于 2026 年 10 月的数据，会随新公告的发布而增长。）
 
 ## 为什么还要一个 SCA 工具
 
@@ -44,6 +46,7 @@ Trivy、Syft/Grype 和 OSV-Scanner 在识别 jar、报告漏洞方面都做得�
 - **能核对其他扫描工具的结论**。`binwitness crosscheck` 读入另一个工具的结果，对其中 binwitness 没有复现的每条发现，到 GitHub 已审核的漏洞库里查原始公告，再归入以下一类：确属漏报、属于同一项目的另一个模块、属于另一个包、版本不在受影响范围内、上游登记时未指明任何包。按产品名（CPE）匹配的工具会把一条公告挂到同一产品的所有模块上，这个命令能看出一份报告里有多少是这类噪声。
 - **未归属的 CVE 是线索，不是发现**。有些 CVE 始终没有归到任何包名下：GitHub 没审核，或者根本没有记录，NVD 只按产品（CPE）描述它们。binwitness 从 OSV 已归属到某个包的那些 CVE 学出哪个 CPE 代表这个包，从不按名称猜，再把 NVD 中该 CPE 的其他记录列为[候选](#nvd-候选)；记录点名了模块的，只落在该模块上。NVD 还没给记录配 CPE 之前，按同样的方式读 CNA 自己发布的记录（[cvelist](#nvd-之前cna-的记录)）。候选与发现分开，不计入发现及其计数。
 - **升级目标经过核实，不照抄公告**。公告里的「修复版本」只是某一个缺陷的首个修复。binwitness 读取该包的全部公告和实际发布过的版本，给出离开所有公告的最近版本。公告写了、但从未发布的修复版本会如实列出，从不作为建议。
+- **可达性是证据，不是过滤器**。对 Java，每条发现都注明应用自己的类能否到达修复改动的类或公告点名的类，附上调用链和每一步的证据（字节码，或类名），没分析的写明原因。不因此删除、降级任何发现，也不从计数里扣除；「未发现路径」从不表述为「不可利用」。见[可达性](#可达性)。
 - **结果注明数据时效**。每个响应都连同获取时间一起缓存，结果中记录每个数据源用到的最旧和最新数据。`--offline` 可以在不联网的机器上用缓存重放一次扫描。
 - **联网、本地，或两者结合**。漏洞库和 Maven Central 的哈希索引可以保存在本地并增量更新，这样识别 jar、匹配漏洞时不必向外发送任何内容。保留多少由你决定，见[本地数据集](#本地数据集)。
 - **零依赖**。只用 Python 标准库（3.10+）。可选的 MCP 服务需要 MCP SDK。
@@ -78,6 +81,7 @@ binwitness scan INPUT... -o OUTDIR [options]
 | `--maven-repo URL` | 另一个发布了 Maven Central 没有的版本的 Maven 仓库：里程碑仓库、厂商或贵公司自己的仓库。在中央仓之后按给出的顺序查询校验和、jar 目录和 POM 许可证。可重复 |
 | `--no-js` / `--no-licenses` / `--no-vulns` | 不查询随项目拷入的 JavaScript 文件 / 许可证 / 漏洞 |
 | `--no-upgrades` | 不计算[升级建议](#升级建议)（省掉每个有漏洞的包的公告查询和版本列表查询） |
+| `--no-reachability` | 不搜索发现的[可达性](#可达性)：每一对 Java 的都标 `not_analysed`（`turned_off`），不解析类文件，不取修复提交 |
 | `--fail-on high` | 发现该等级及以上的问题时以状态码 3 退出；没有发现、但扫描未能查全（查询失败或离线查不到）或什么都没找到时以状态码 4 退出（用于 CI） |
 | `--unpacker PROGRAM` | 指定 rar/7z 解压程序（`unrar`、`7z` 或 `bsdtar`），默认用 `PATH` 中找到的第一个 |
 | `--lookup auto\|local\|online` | 由谁回答查询，见[本地数据集](#本地数据集)。默认 `auto` |
@@ -111,13 +115,13 @@ binwitness scan INPUT... -o OUTDIR [options]
 
 | 文件 | 内容 |
 |---|---|
-| `binwitness.json` | 全部信息：组件及其证据、位置、文件哈希、与发布件的比对、同一文件的其他坐标、许可证、漏洞、升级建议；自有文件和未识别文件；警告；各数据源及获取时间 |
-| `sbom.cdx.json` | CycloneDX 1.5 SBOM，含漏洞、识别证据、出现位置和[依赖关系图](#依赖关系图)。同一组件出现在几个不同文件里的，每个文件一条，各带哈希；自有 jar 和未识别 jar 作为 `file` 组件列出，带哈希。有 SPDX 编号的许可证写在 `license.id` 中。`metadata.component` 描述被扫描的对象 |
+| `binwitness.json` | 全部信息：组件及其证据、位置、文件哈希、与发布件的比对、同一文件的其他坐标、许可证、漏洞及每个受影响组件的[可达性](#可达性)、升级建议；自有文件和未识别文件；警告；各数据源及获取时间 |
+| `sbom.cdx.json` | CycloneDX 1.5 SBOM，含漏洞、识别证据、出现位置和[依赖关系图](#依赖关系图)。同一组件出现在几个不同文件里的，每个文件一条，各带哈希；自有 jar 和未识别 jar 作为 `file` 组件列出，带哈希。有 SPDX 编号的许可证写在 `license.id` 中。`metadata.component` 描述被扫描的对象。漏洞的可达性写成 `binwitness:reachability` 属性，而不是 VEX 的 `analysis`：「未发现路径」不等于「不受影响」 |
 | `sbom.spdx.json` | SPDX 2.3 SBOM，包与 CycloneDX 相同：每个输入、每个文件一个，各带校验和、purl 和声明的许可证。`CONTAINS` 按各自的发现位置给出（war 里的 jar、shade 进某个 jar 的库），`DEPENDS_ON` 即依赖关系图。漏洞写成受影响包上指向 OSV 的 `SECURITY` 引用。没有 SPDX 编号的许可证名称声明为带有该名称的 `LicenseRef-` |
-| `components.csv`、`vulnerabilities.csv` | 同样的内容，表格形式，UTF-8 带字节顺序标记，Excel 打开非 ASCII 路径不会乱码。`components.csv` 的最后两列是升级建议和发布族；发布族成员的升级建议写族的目标，自己单独升级的目标放在括号里。会被表格软件当成公式执行的单元格（如文件名以 `=` 开头）前面加一个撇号 |
+| `components.csv`、`vulnerabilities.csv` | 同样的内容，表格形式，UTF-8 带字节顺序标记，Excel 打开非 ASCII 路径不会乱码。`components.csv` 的最后两列是升级建议和发布族；发布族成员的升级建议写族的目标，自己单独升级的目标放在括号里。`vulnerabilities.csv` 的最后一列是每个受影响组件的可达性，一行写完。会被表格软件当成公式执行的单元格（如文件名以 `=` 开头）前面加一个撇号 |
 | `candidates.csv` | [NVD 候选](#nvd-候选)，每条记录、每个组件一行。没有查候选时，只有一行写明原因 |
 
-查询失败时（服务宕机，或 `--offline` 时缓存里没有），摘要中会有一行 `INCOMPLETE` 说明哪些没查，`binwitness.json` 的 `summary.incomplete` 给出计数，没查漏洞的组件标有 `vulnerabilities_checked: false`。这些组件漏洞为零的意思是「没查」，不是「没有」。
+查询失败时（服务宕机，或 `--offline` 时缓存里没有），摘要中会有一行 `INCOMPLETE` 说明哪些没查，`binwitness.json` 的 `summary.incomplete` 给出计数，没查漏洞的组件标有 `vulnerabilities_checked: false`。这些组件漏洞为零的意思是「没查」，不是「没有」。本地 OSV 副本里有记录没读出影响在用的版本、却把受影响版本写成读不了的形式（版本不是文本、范围缺少事件）时也一样：读不出它不影响这个版本，该包算作没查。
 
 严重等级优先取公告自己给出的等级（GitHub 的评级），没有时按 CVSS v3 向量计算。来自 OpenSSF 恶意包数据源的记录按严重（critical）计。发现按 CVE 合并，同一漏洞的 GHSA 与 CVE 只计一次。每条发现都列出各组件的修复版本；已列入 CISA 已知被利用漏洞目录（KEV）的，注明列入日期。
 
@@ -212,8 +216,8 @@ NVD 记录的各项标记照样适用，从 CNA 的描述和它点名的程序�
 | `partial` | 这条线上最好的版本仍在部分公告范围内，其他版本线也不比它好 |
 | `relocated` | 构件已迁到新坐标（其 POM 写明），新坐标下有版本比旧坐标的任何版本都能离开更多公告：`target_package` 给出新坐标，`same_coordinates` 保留针对旧坐标的建议 |
 | `no-published-fix` | 这个坐标没有任何已发布版本能离开更多公告（log4j 1.x）：替换或移除 |
-| `remove-malicious` | 恶意包：移除，它的任何版本都不算升级 |
-| `unverified` | 读不到版本列表或公告；列出公告自己写的修复版本，未经核实 |
+| `remove-malicious` | 恶意包：移除，它的任何版本都不算升级。它有公告读不了时照样给出，并加注意事项（`advisories-unread`） |
+| `unverified` | 读不到版本列表或公告（有一条不是记录，或受影响版本写成读不了的形式）；读到了的话，列出公告自己写的修复版本，未经核实 |
 
 目标版本的选法：
 
@@ -225,7 +229,61 @@ NVD 记录的各项标记照样适用，从 CNA 的描述和它点名的程序�
 - 同一 group、同一版本的 Maven 构件（`spring-core`、`spring-web`、`spring-webmvc` 5.3.4）是一起发布、一起升级的，因此算作一个发布族，只给一个目标：所有成员都发布过的某个版本，按全体成员的公告来选。发布族列在 `upgrade_families` 中，每个成员在 `upgrade_family` 中写明所属的族，`per_member` 给出各成员单独升级时需要的版本。有成员停止发布时，注意事项会说明。
 - 注意事项写明建议本身不知道的情况：打包在别的构件里的组件要随宿主一起换；被修改过的 jar 可能带有本地改动；声明出来的坐标未经核实；经同一文件的另一个坐标查到的发现，其修复版本单独列出；开发依赖可能并不随产品交付；目标版本的许可证比当前版本更严、或是 binwitness 不认识的许可证时，两边的许可证都会写明（`license-changes`，例如 Elasticsearch 7.11 从 Apache-2.0 改成了 Elastic-2.0 或 SSPL-1.0）。两边都以包仓库登记的为准，查许可证时才核对。
 
-版本列表来自 Maven Central 上的 `maven-metadata.xml`（指定 `--maven-mirror` 时经由镜像）和 `--maven-repo` 仓库，以及 npm registry。装了本地哈希索引时，`auto` 模式下只要索引里包含公告提到的全部修复版本，就用索引，建议中会注明列表截至索引的日期。`local` 模式下索引是唯一的列表，所以索引中没有的修复版本会让结论成为 `unverified`，而不是 `no-published-fix`；npm 的升级建议需要 registry 或缓存中的回答。结论为 `partial`、`no-published-fix` 或 `upgrade-across-major` 的 Maven 构件，是否迁到了新坐标要读它最新一版的 POM，离线扫描时从缓存里读；版本列表或这份 POM 读不到时，注意事项会写明（`relocation-unchecked`），否则单看结论会以为新坐标也查过了。
+版本列表来自 Maven Central 上的 `maven-metadata.xml`（指定 `--maven-mirror` 时经由镜像）和 `--maven-repo` 仓库，以及 npm registry。装了本地哈希索引时，`auto` 模式下只要索引里包含公告提到的全部修复版本，就用索引，建议中会注明列表截至索引的日期。`local` 模式下索引是唯一的列表，所以索引中没有的修复版本会让结论成为 `unverified`，而不是 `no-published-fix`；npm 的升级建议需要 registry 或缓存中的回答。结论为 `partial`、`no-published-fix` 或 `upgrade-across-major` 的 Maven 构件，是否迁到了新坐标要读它最新一版的 POM，离线扫描时从缓存里读；版本列表、这份 POM 或新坐标的公告读不到时，注意事项会写明（`relocation-unchecked`），否则单看结论会以为新坐标也查过了。
+
+### 可达性
+
+一条发现说明交付的版本受影响。缺陷能否被利用，要依次看四层：组件在不在；有缺陷的代码会不会被调用；攻击者的输入能否到达这段代码；权限、配置和环境是否满足缺陷的条件。对 Java，binwitness 回答第二层，粒度到类，并把答案标注在每条发现上。其他三层不做判断。不因标注删除、降级任何发现，也不从计数里扣除：它是给审查者的证据，不是过滤器。
+
+每一对「发现 + 它影响的组件」得到三种答案之一，写在 `reachability.finding`：
+
+| 答案 | 含义 |
+|---|---|
+| `potential_path` | 从应用的代码出发，有一条类链通到修复改动的类或公告点名的类。每一步注明是字节码确认的，还是按名称或框架规则推断的；`evidence` 取最弱一步的证据，起点也算在内。类链在 `chain`，起点在 `entry`（只因某个文件或规则才算入口的，带 `inferred_from`），搜索的是哪个应用在 `application`，到达的目标在 `reached`。链从应用自己的、与目标同名的类出发时带 `same_name`：运行时加载的是哪一份不确定，这样的答案最高只到 `name_rule` |
+| `no_path_found` | 在分析范围内没找到类链。**这不代表缺陷不可利用**：分析看不到下面列出的那些情形。`searched` 给出搜索从多少个应用、多少个入口类出发、到达了多少个类；有 `if_created` 时，它给出假如分析之外的东西（按配置行事的框架、反序列化器）创建了分析到的代码都没有创建的某个类时会有的那条链：目标 `target`、必须创建的类 `assumes`（按链上每一次动态分派依次列一组，每组创建其中之一，各组都要满足）、链的起点 `entry`（`inferred_from` 同上）、应用 `application` 和类链 `chain`。`serializable_targets` 列出实现了 `Serializable`、并且它本身或它的某个子类可以实例化的目标：攻击者的序列化流不经任何调用路径就能造出一个。这只是从类型看出的提示：应用是否反序列化攻击者可控的数据，不作判断。有的修复提交没读到时带 `fix_incomplete`：只有这些提交改动的类不在目标里 |
+| `not_analysed` | 没有搜索，`reason_code` 写明原因：组件不是 Java（`not_java`）；组件所在的应用里没有应用代码（`no_application_code`），或者有、但一个类文件也读不了（`application_unreadable`）；没读到组件的类（`classes_unknown`）；修复和公告都没点名它含有的类（`no_target`）；每个目标在应用的类目录里都有同名的类，加载的是那个类而不是组件里的（`target_shadowed`）；选项关闭（`turned_off`：加了 `--no-reachability` 时每一对 Java 的仍给出这个答案，免得把「没有标注」读成「不可达」） |
+
+每个答案都带 `judged`，写明它判断了什么：应用的类能否调用到发现涉及的类；不判断攻击者的输入能否到达，也不判断权限、配置和环境。`not_analysed` 什么都没判断。一个组件出现在几个应用里（两个 war）时，取其中最强的答案，`applications` 分别列出有路径的、没路径的，以及没有搜索的应用和原因（`not_searched`；应用自己的类遮住了它含有的每个目标时是 `target_shadowed`）。组件含有、但被应用自己的同名类遮住的目标列在 `shadowed_targets`；简述里写明搜索了几个目标。`no_path_found` 的组件还在别的应用里、而那个应用因为类文件读不了或自己的类遮住了目标而没有搜索时，简述里会写明。
+
+搜索用标准库的解析器读交付物里的每个类文件，什么都不加载、不运行。
+
+- **应用**各自单独搜索：每个 war、每个 Spring Boot jar，以及两者之外的部分。一个 war 的类，不论放在 war 的哪个目录，都调用不到另一个 war 的类。war 还看得到交付物里不在任何 war 或 Spring Boot jar 里的 jar（EAR 的 `lib/`、随附的服务器库），因为它的类加载器的父加载器可能装着它们，但看不到 jar 之外的散类文件；Spring Boot jar 只看得到自己的。应用的类加载器先加载类目录（`WEB-INF/classes`、`BOOT-INF/classes`），后加载 jar，所以 jar 里与类目录同名的类不计入；共享 jar 里的那份保留，因为父加载器可能先加载它。同名类剩下几份且内容不同时，不确定加载的是哪一份：只有其中几份才有的一步记为 `name_rule`，并注明是哪一份。jar 在 `META-INF/versions/` 下放的同一个类的各版本也算几份，因为加载哪一份取决于应用跑在哪个 Java 上。
+- **入口**是应用自己的类，各注明种类（Spring 请求映射、JAX-RS 资源、servlet、Web 服务、RPC 服务、`main` 方法、应用类）：所有 jar 之外的类（`WEB-INF/classes`、`BOOT-INF/classes`），以及不属于任何已发布库的 jar（自有的、未识别且不在某个库里面的、或声明的坐标在哪个仓库都没有的）里的类，shade 进去的库除外。另一些入口是推断的，与按名称推断的一步同级：应用的 `web.xml` 声明的 servlet、filter 和 listener；被另一个应用文件点名的类（Spring XML 里的 bean、`web.xml` 里的上下文类）；以及在 war 里，库的 `web-fragment.xml` 声明的、或库的 servlet 注解标出的 servlet、filter、listener，和库的 `ServletContainerInitializer`。只在注释里出现的类名不算。
+- **目标**是修复改动的类，以及公告正文点名的类（嵌套类也算，如 `Parser$Inner`）。两者都算：Log4Shell 的修复改的是 `JndiManager`，公告点名的是 `JndiLookup`。修复从发现的各条记录所引用的 GitHub 提交的 diff 读出，按层取：标为补丁的（本地 `fixes` 数据集标的，以及本地 `nvd` 数据集里 NVD 记录标的，提交或拉取请求；两边都读），没有就取 OSV 记录标为修复的，再没有就取引用到的全部；在第一个有引用的层里取它的提交，没有提交才取拉取请求。从不取：漏洞库自己的提交。被引用的提交所在仓库不在该包已归属记录引用过的仓库之中时（这些记录一个仓库都没引用时就是全部），`fixes` 数据集把它当作其他项目（比如捆绑了该组件的产品）的提交。这是推断，因为那些记录可能只引用了项目的部分仓库：这样的提交不凭 NVD 的补丁标记（`targets_from` 写明被略过的标记）或单纯引用取用，OSV 记录标为修复时照取。数据集因为没有旁证（NVD 没标、也没有别的记录引用那个仓库）而划开的提交，等 NVD 标为补丁或 OSV 记录标为修复后就取，只被引用时不取；1.3.0 之前同步的数据集没写划开的原因，在 `db sync fixes` 之前都按这一种对待。本地 `fixes` 数据集已读过的提交直接用；其余的，以及较早版本读的，本版本取过的从缓存读，没取过的去取（离线时算没读），直到 `db sync fixes` 重新读过。git 加了引号的路径（比如含非 ASCII 字节的）照 git 的写法还原；diff 超过 16 MB 的，或文件头读不了的（带引号的名字里有 git 不会写的转义、缺第二个路径），不读，并注明。`targets_from` 写明来源、层、谁标的、diff 从哪里读的，如 `fix commits (marked as the patch in the local fixes dataset; read from the local fixes dataset)`；最后一层写 `cited, none marked as the fix`，让依据较弱这一点看得出来。`targets_total` 是目标数，`targets_searched` 是其中在有入口的应用里、没被遮住的个数：有目标被遮住（`shadowed_targets`）或只在没有入口的地方时，它比前者少。
+- 从一个类到下一个类的**每一步**，按证据分：
+
+| 证据 | 走这一步的条件 |
+|---|---|
+| `bytecode` | 这个类调用下一个类的方法、使用它的字段、创建它、继承或实现它，或用它的方法做 lambda、方法引用（造出的函数对象被调用时就会执行） |
+| `name_rule` | 这个类的字符串常量或类字面量（`Foo.class`）写着下一个类的名字，`META-INF/services` 文件把下一个类登记为实现，这个类按名称读取的资源列出了它，或这个类把下一个类的某个方法的方法句柄当常量加载、却看不到对句柄的调用。反射可以创建、调用这样点了名的类。同名类内容不同的几份里只有部分才有的一步，以及起点是按文件或框架规则推断的入口的整条链，也是这一级 |
+| `type_hierarchy` | 这个类经动态分派（`invokevirtual`、`invokeinterface`）调用某个类型的实例方法，下一个类是这个类型的子类型、声明了同名同描述符的实例方法，它本身或继承这个方法（中间没有别的类再声明它）的子类可以实例化，但搜索到达的代码都没有创建它（类层次分析，CHA）。这样的一步从不构成潜在路径，只用于 `if_created`，其 `assumes` 点名必须被创建的类 |
+
+只算类的代码真正做的事：调用、读写、创建、加载的指令，以及它执行的 `invokedynamic` 的引导方法；常量池里有、代码没用到的引用不构成一步。读不了的类文件连同原因列出，不做猜测：文件被截断、含不该有的指令、操作数或常量、注解嵌套超过 32 层，或大于 16 MB。读的同时检查读到的部分；这不是 JVM 的校验，没读的部分不检查。读不了的类文件不影响扫描的其他结果：组件、发现、计数和警告都与加 `--no-reachability` 时相同。`META-INF/services` 文件照 `ServiceLoader` 的解码方式按 UTF-8 解码，不合 UTF-8 的字节换成替换字符，含这种字节的名字不点名任何类；其他文件不论什么编码，都按 ASCII 找类名。服务文件，以及注释按行写的其他文件（`.properties`、`spring.factories`、YAML），注释到行尾为止，行尾同 Java 一样只认 CR、LF 或两者相连，不认别的行分隔符；XML 注释到 `-->` 为止。
+
+到达的目标里，给出的链通向证据最强的那个；同样强的，公告点名的类优先于只是修复改动过的类；再取按名称推断的步数最少的，再取总步数最少的。在类这一级，经接口的调用不需要推断：创建实现类的那个类引用了它，搜索从那里就能到。按运行时才拼出的名字加载或调用类的类，计入 `insufficient_evidence`，因为不知道它们会到达什么。
+
+Spring Web 应用里的 Log4Shell 说明了为什么要跟着名称走。log4j-api 在运行时经 `META-INF/services` 文件和一个类字面量找到 log4j-core，log4j-core 的 `Interpolator` 又按类名加载 `JndiLookup`：
+
+```
+OrderController → LogManager → Provider → Log4jProvider → Log4jContextFactory → AbstractConfiguration
+  → Interpolator → JndiLookup
+```
+
+这条发现得到按名称推断的潜在路径；只看直接引用的搜索会报告未发现路径。
+
+「未发现路径」只在分析看得到的范围内成立。分析不跟踪：
+
+- 运行时拼出类名的反射（只跟踪写着类名的字符串常量）
+- 动态代理和运行时生成的字节码
+- 按类型的依赖注入，以及上面所列入口之外的注解（应用自己的类全部算作入口）
+- 从交付物之外加载的类（应用服务器的、插件的、JDK 的）
+- JDK 的回调，除非被回调的类从别处能到达
+- 反序列化：`Serializable` 类可以不经任何调用路径，从攻击者的流里实例化
+- 不写完整类名来点名类的配置文件（XML、YAML、properties）
+- 调用 Java 代码的脚本、模板和表达式语言
+- 原生代码
+
+`binwitness.json` 在顶层的 `reachability` 里把这些统一写明一次：声明、每个应用读到和到达的类、按种类分的入口类、读不了的类文件及原因、读不了的可能点名类的文件（`web.xml`、服务文件等，`unreadable_resources`：算分析的缺口，不算警告）、不覆盖的内容。摘要的 `reachable` 一行统计各答案的数量，给出未分析的占比及原因、有多少对所依据的修复提交没能读全（JSON 摘要里的 `fix_partly_unread`）、有多少对有目标没被搜索（`targets_partly_searched`），以及有多少对有含该组件的应用没被搜索（`applications_partly_searched`）；最严重的发现标的是它影响的各组件里最强的答案，影响几个组件时再注明各条路径的证据（`[path: bytecode in 1, by name in 1 of 2 components]`、`[no path found; some fix commits unread]`）。读取并搜索一个含 24 个 jar、10,224 个类的 war，扫描约多花两秒半；每个修复 diff 只取一次，同时最多取四个，缓存的是从中读出的类名。失败五次后，这次扫描不再向 GitHub 发请求；以前扫描读到的结果照样使用。
 
 ## 本地数据集
 
@@ -252,7 +310,7 @@ binwitness db remove osv-npm
 
 分组：`vulns`（两个 OSV 数据集和 `kev`）、`java`（`osv-maven`、`kev`、`maven-hashes`）、`all`（以上全部再加 `nvd`、`cvelist`、`spring` 和 `fixes`）。数据集保存在 `~/.cache/binwitness/datasets`（可用 `--db-dir` 或 `$BINWITNESS_DB` 指定）。
 
-发布方允许的地方都做增量更新。OSV 维护一份按修改时间排列的记录清单，所以每次更新只取上次以来改动过的记录。改动超过 5,000 条，或距上次完整下载已满一个月时，改为重新下载整个压缩包，这样也会去掉上游已删除的记录。KEV 目录和 Spring 公告都很小，每次整份获取；spring.io 修订公告时不注明修订日期，所以按内容比对，有变化就整份替换。提交一经生成就不会再变，所以每个提交只取一次，之后的同步只取新增记录所引用的提交。CNA 记录引用的提交只在装了 `cvelist` 时才读：先同步 `cvelist` 再同步 `fixes`（`all` 就是这个顺序）。同步带来了 `osv-maven`、`nvd` 或 `cvelist` 的新记录、却没有同步 `fixes` 时，会写明这些记录引用了多少个 `fixes` 还没读的提交。GitHub 限制单个地址的获取量：提交每次只并发取几个，GitHub 不再应答时，同步保留已取到的部分，下一次从那里接着取。Tomcat 安全页每次同步整页读取。
+发布方允许的地方都做增量更新。OSV 维护一份按修改时间排列的记录清单，所以每次更新只取上次以来改动过的记录。改动超过 5,000 条，或距上次完整下载已满一个月时，改为重新下载整个压缩包，这样也会去掉上游已删除的记录。KEV 目录和 Spring 公告都很小，每次整份获取；spring.io 修订公告时不注明修订日期，所以按内容比对，有变化就整份替换。提交一经生成就不会再变，所以每个提交只取一次，之后的同步只取新增记录所引用的提交。1.3.0 会读 git 加了引号的路径，较早的版本读错了，所以升级后第一次同步 `fixes` 会把它们读过的提交全部重新取一遍（在此之前 `db status` 显示的是上次同步时的计数，把它们算作已读）。CNA 记录引用的提交只在装了 `cvelist` 时才读：先同步 `cvelist` 再同步 `fixes`（`all` 就是这个顺序）。同步带来了 `osv-maven`、`nvd` 或 `cvelist` 的新记录、却没有同步 `fixes` 时，会写明这些记录引用了多少个 `fixes` 还没读的提交。GitHub 限制单个地址的获取量：提交每次只并发取几个，GitHub 不再应答时，同步保留已取到的部分，下一次从那里接着取。Tomcat 安全页每次同步整页读取。
 
 NVD 每年发布一份数据，另有一份最近八天改动过的记录。第一次同步读取每一年的数据；之后只要副本不超过七天，就只读改动记录，其摘要没变时连它也跳过。更旧的副本从各年的数据重新建。每份数据都用 NVD 在旁边公布的 SHA-256 校验。0.4.3 及更早版本存下的副本没有 NVD 给修复提交打的标签，下次同步时会整份重新下载（约 235 MB）；下载完成前，以及任何时候没有网络时，照常使用手头的副本。
 
@@ -357,7 +415,7 @@ Claude Desktop、Cursor 等用 `mcpServers` JSON 文件配置的客户端填同�
 | `get_candidate` | 一条候选：截至上次同步的 NVD 记录，NVD 还没配 CPE 时则是 CNA 的记录（状态、描述、CVSS、CWE、参考链接、CNA 及其日期）、它落到的组件及版本范围和由谁判定、每个组件的标记、每个 CPE 是怎么学到的，以及把它当作发现之前要核对什么 | 无 |
 | `crosscheck` | 拿另一个扫描工具的导出结果与某次扫描核对归类，完整报告存盘 | 与 `crosscheck` 相同；`--lookup local` 时不提供 |
 
-每个关于结果的回答都以 `coverage` 开头：是否每次查询都成功、哪些没识别或没查、哪些查询被关闭、各数据源及其日期、做扫描的和提供服务的 binwitness 版本。它还写明结果说明不了什么：没有发现的组件，只表示截至数据日期所用数据中没有针对它的公告，不能证明它没有缺陷；也不做可达性分析。升级计划另外写明：不检查与应用的兼容性；Maven 依赖的版本常由 BOM 或父 POM 决定；npm 包可能是依赖的依赖。候选作为待复核的线索给出，不计入发现，并附上助手对其做初步判断时要核对的要点。列表分页，文件位置只给计数，要求时才列出，以免撑满助手的上下文。
+每个关于结果的回答都以 `coverage` 开头：是否每次查询都成功、哪些没识别或没查、哪些查询被关闭、各数据源及其日期、做扫描的和提供服务的 binwitness 版本。它还写明结果说明不了什么：没有发现的组件，只表示截至数据日期所用数据中没有针对它的公告，不能证明它没有缺陷；发现的可达性标注只回答应用的类能否调用到受影响的类，并写明依据和不覆盖的内容（`coverage.reachability`，其中 `completeness` 统计未分析的对数、修复提交没读全的对数、有目标或应用没被搜索的对数，以及读不了的类文件和其他文件数）：未发现路径不能证明缺陷不可利用。影响几个组件的最严重发现，写明可达性答案是对哪个组件说的（`reachability_component`）。升级计划另外写明：不检查与应用的兼容性；Maven 依赖的版本常由 BOM 或父 POM 决定；npm 包可能是依赖的依赖。候选作为待复核的线索给出，不计入发现，并附上助手对其做初步判断时要核对的要点。列表分页，文件位置只给计数，要求时才列出，以免撑满助手的上下文。
 
 ## 哪些信息会离开你的机器
 
@@ -367,6 +425,7 @@ binwitness 会向公共服务发送以下内容：
 - 组件坐标和版本
 - CVE 编号
 - 计算升级建议时，有漏洞的包的名称：发给 OSV 以取其全部公告，发给 Maven Central、`--maven-repo` 仓库或 npm registry 以取其已发布版本
+- 计算[可达性](#可达性)时，发现的公告所引用的 GitHub 提交和拉取请求，用来读出每个修复改动了哪些类，本地 `fixes` 数据集里有本版本读法的除外。这些是取自公告的公开地址，不发送交付物的任何代码。`--no-reachability` 可关闭
 - 仅在开启 `--class-search` 时：为其他方式都认不出的每个 jar 发送一个完整类名，并查询其文件名和 manifest 提示的坐标。`--first-party-group` 前缀下的类从不发送。未识别的 jar 可能是私有代码，其类名可能暴露包名，介意的话不要开启这个选项。
 
 不会上传任何文件内容。自有 jar 不做查询。使用 `--maven-mirror` 时，对中央仓文件的请求改发给镜像，镜像的运营方能看到你查了哪些坐标。`--maven-repo` 仓库的运营方同样能看到向它查询的坐标。使用 `--lookup local` 时不发送任何内容。MCP 服务发送的只是它所运行的扫描和工具发送的内容。`binwitness db sync` 只下载公开数据集，不发送任何与你的文件有关的信息。要在不联网的机器上扫描，从联网的机器上拷贝数据集目录，需要的话再拷贝响应缓存（`--cache-dir`，默认 `~/.cache/binwitness`）。
@@ -386,7 +445,7 @@ binwitness 会向公共服务发送以下内容：
 | [NVD 数据源](https://nvd.nist.gov/vuln/data-feeds) | `nvd` 数据集的 `db sync` |
 | [Spring 安全公告](https://spring.io/security) | `spring` 数据集的 `db sync` |
 | [cvelistV5](https://github.com/CVEProject/cvelistV5) | `cvelist` 数据集的 `db sync`：从 github.com 取快照和改动，从 raw.githubusercontent.com 逐条取记录 |
-| [GitHub 提交](https://github.com) | `fixes` 数据集的 `db sync`：候选的记录或 Tomcat 安全页所引用的每个提交的 diff |
+| [GitHub 提交](https://github.com) | `fixes` 数据集的 `db sync`：候选的记录或 Tomcat 安全页所引用的每个提交的 diff；扫描时为可达性取发现的公告所引用的每个提交或拉取请求的 diff |
 | [Apache Tomcat 安全页](https://tomcat.apache.org/security.html) | `fixes` 数据集的 `db sync`：每个 CVE 列出的提交 |
 | [GitHub 安全公告](https://github.com/advisories) | 仅 `crosscheck` |
 
@@ -398,7 +457,9 @@ binwitness 会向公共服务发送以下内容：
 - **漏洞覆盖范围就是 OSV 的覆盖范围**。没有指明包的公告（GitHub "unreviewed"、只有 CPE 的 NVD 记录）无法匹配到组件，至多成为能学到 CPE 或产品名的组件的[候选](#nvd-候选)。不查询厂商私有漏洞库和各国的国家漏洞库。漏洞数应视为下限。拿 `crosscheck` 去核对商业工具的输出，是了解这类数据库能补充多少的实用办法。
 - **候选读的是记录的字面**。记录的正文和字段是按字面匹配的，并不理解其含义，已知有几种读法会出错。语言只从描述里读，不读 CNA 记录给出的包名或仓库地址；小写的语言名只在绑定列表里才算。写得像类名、其实不是 Java 类的名字（TLS 消息、原生函数）会被当成 jar 里缺的类：上文那份约 1,100 个 jar 的交付物里，两条记录落在 netty-tcnative 各构建上的 8 个组件对因此被标出，而记录点名的正是这个包。shade 进另一个 jar 的库，不拥有其所在目录拼不出其 artifactId 的类（netty-handler 的 `io/netty/handler/ssl`），所以这些类对它从不算缺失，它的组件对也就标得少。修复改动的类在较早的版本里可能叫别的名字，所以旧版本上的组件对可能被标出，缺陷却在；修复没改 Java 代码的什么也不标；合并了许多改动的提交会整个被当作修复来读。反过来，旧版本里类都在、但修复改动的那段代码还不存在时（hutool 的 `StrSplitter` 改用 `PatternFinder` 之前），或者记录没引用提交、除缺陷所在的类之外还点名了旧版本也有的类时（netty 的 `SslClientHelloHandler`，4.1.29 里还没有），组件对不会标出：不比较类的成员。
 - **识别需要已发布的构件或声明**。私有构建、分叉版本，以及不带 `pom.properties` 的改包名副本会保持未识别，除非同一交付物里还有一份已识别的副本（或者 `--class-search` 找到了它）。只在其他仓库发布的版本（里程碑版、厂商自己的构建）要用 `--maven-repo` 才认得出。每个未识别的 jar 都写明原因，并给出 manifest 或文件名提示的身份（`hint`，未经核实）。shade 时没带上 `pom.properties` 的类认不出；binwitness 不做字节码或源码指纹。内容比对比较的是 CRC-32，能发现重新构建和一般修改，防不了蓄意伪造的碰撞。只含 manifest、许可证和 notice 的 jar（Spring Boot starter）在不同构件之间看起来都一样，从不按内容匹配，报告为不含代码。分类器 jar（`-linux-x86_64`）只与主构件比较。
-- **升级建议只针对公告，不涉及兼容性**。它说明哪个已发布版本不在 OSV 中该包公告的影响范围内。应用换上它能否构建和运行、版本是否由 BOM、父 POM 或其他包决定、受影响的代码是否可达，都不做评估。读取版本列表之后才发布的版本不在考虑之内。
+- **升级建议只针对公告，不涉及兼容性**。它说明哪个已发布版本不在 OSV 中该包公告的影响范围内。应用换上它能否构建和运行、版本是否由 BOM、父 POM 或其他包决定，都不做评估，也不按可达性给发现排轻重。读取版本列表之后才发布的版本不在考虑之内。
+- **可达性搜索的是类，不是方法**。一条链表示链上每个类都引用了下一个类，不表示有缺陷的方法被调用：应用调用了某个库类的一个方法，就到达了这个类的全部，并经它到达它引用的东西。所以路径远比对缺陷代码的调用常见：一个含 24 个 jar 的 Spring Web 应用里，7 个入口类到达了 10,224 个类中的 5,861 个。攻击者的输入能否到达代码、配置和环境是否满足缺陷的条件，完全不做判断；搜索不跟踪的情形列在[可达性](#可达性)里。修复没改 jar 里的任何类、公告也没点名任何类的发现，不做分析。只分析 Java。按方法搜索能收窄路径，是以后版本的方向。
+- **可达性有几处已知缺口，留待以后的版本补上**。`META-INF/services` 文件或 `spring.factories` 在初次探测归档时就没通过检查（CRC-32 不对）的，会给出警告，但不计入 `unreadable_resources`，`completeness` 里看不出来。两个组件都含有同名的目标类时，到它的一步算在当前这条发现的组件上，不判断加载的是哪一份。jar 的 manifest 没有声明 `Multi-Release: true` 时，只在 `META-INF/versions/` 下才有的类 Java 不会加载，这里仍照常读取。服务文件里点名的类，名字含组合用字符或 `$` 以外的货币符号时，这里不算点名，Java 却会加载它。1.3.0 之前同步的 `nvd` 数据集里的记录，在被 1.3.0 及以后版本的同步重新写入（NVD 改动它时）之前，可能缺少 NVD 标为补丁的拉取请求；`binwitness db sync nvd --full` 重新下载整个数据集（约 235 MB）后全部重写。[NVD 候选](#nvd-候选)按 `fixes` 数据集现有的内容取修复改动的类：在 `db sync fixes` 重新读过较早版本读的提交之前，diff 里有加引号路径的，可能还沿用那个版本错误的读法。修复只读第一层：NVD 或 `fixes` 数据集把一个提交标为补丁、OSV 记录把另一个标为修复时，后者不读；同一层里有提交时，拉取请求也不读。读到的修复改的若不是有缺陷的类，就可能在有路径时给出「分析范围内未发现路径」。`targets_from` 写明目标来自哪一层。
 - **前端打包产物是不透明的**。webpack 或 rollup 合并进 chunk 的代码无法按哈希匹配。请把锁文件，或构建时用的 `node_modules`，随打包产物一起交付。文件头注释只能覆盖一部分。认出的打包产物单独计数（`bundled_scripts`），不当作未知的库。
 - **生态：Java（Maven）和 JavaScript（npm）**。操作系统软件包、Python、Go、.NET 和原生库不在范围内；镜像的操作系统层请用 Trivy 或 Syft。这些生态的依赖文件会在警告中点名。JDK/JRE 运行时 jar 会跳过。
 - **依赖关系图只反映 POM 的声明**。父 POM 或 profile 里加的依赖不追，构建在 POM 之外解析出的东西（Gradle 模块元数据、shade）也不追。groupId 交给 POM 自己没定义的属性的，只有在一起交付的 jar 里恰好一个有该 artifactId 时才按 artifactId 连上。散放在被扫描目录里的 jar 算作一起交付，所以一个目录里放了几个应用时，会跨应用连线。使用 `--lookup local` 或 `--offline` 时，已发布的 POM 只从缓存里读。npm 包没有依赖边。
