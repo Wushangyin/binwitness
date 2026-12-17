@@ -10,7 +10,7 @@ import pytest
 from binwitness import cli, codestore, disassembly
 from binwitness.net import Net
 from binwitness.scan import Options, scan
-from tests.helpers import ScriptedTransport, make_class, make_jar, make_zip
+from helpers import ScriptedTransport, make_class, make_jar, make_zip
 
 
 def _sample_war_and_net(tmp_path):

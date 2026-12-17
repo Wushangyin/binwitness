@@ -6,7 +6,7 @@ import struct
 import pytest
 
 from binwitness import classfile, disassembly
-from tests.helpers import _Pool, make_class, make_constants_class
+from helpers import _Pool, make_class, make_constants_class
 
 
 def _build_custom_class(
