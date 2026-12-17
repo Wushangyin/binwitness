@@ -38,6 +38,8 @@ def lib_record(osv_id, severity, **affected):
     ([lib_record("GHSA-ok", "CRITICAL", versions=["2.0"])], 0),
     # Read whole, it would not affect 1.0 either; it cannot be read, so 1.0 is not checked.
     ([lib_record("GHSA-odd", "LOW", versions="2.0")], 4),
+    ([lib_record("GHSA-empty", "LOW")], 4),
+    ([lib_record("GHSA-no-intro", "LOW", ranges=[{"type": "ECOSYSTEM", "events": [{"fixed": "1.1"}]}])], 4),
     # What is found at the threshold comes first.
     ([lib_record("GHSA-odd", "LOW", versions="2.0"), lib_record("GHSA-crit", "CRITICAL", versions=["1.0"])], 3)])
 def test_fail_on_with_a_local_record_that_cannot_be_read(tmp_path, jar, capsys, records, status):

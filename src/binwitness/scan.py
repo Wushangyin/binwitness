@@ -1149,11 +1149,13 @@ def _attach_vulnerabilities(net, db, items, also_published, workers, warnings, l
                                 for r in found.get(p, [])]:
             key = vulns.key_of(record)
             label, source, vector, score = vulns.severity(record)
+            is_malicious = record["id"].startswith("MAL-")
             entry = table.setdefault(key, {
                 "id": key, "aliases": [], "osv_ids": [], "severity": "UNKNOWN", "severity_source": "none",
                 "cvss_vector": None, "cvss_score": None, "summary": vulns.summary(record),
                 "published": record.get("published"), "modified": record.get("modified"),
-                "malicious": record["id"].startswith("MAL-"), "kev_date_added": None, "affects": {}})
+                "malicious": False, "kev_date_added": None, "affects": {}})
+            entry["malicious"] = entry["malicious"] or is_malicious
             if record["id"] not in entry["osv_ids"]:
                 entry["osv_ids"].append(record["id"])
                 if advisories is not None:
@@ -1172,7 +1174,8 @@ def _attach_vulnerabilities(net, db, items, also_published, workers, warnings, l
                 entry.update(severity=label, severity_source=source, cvss_vector=vector, cvss_score=score)
             elif entry["cvss_vector"] is None and vector:
                 entry.update(cvss_vector=vector, cvss_score=score)
-            affected = entry["affects"].setdefault(item["purl"], {"fixed": []})
+            affected = entry["affects"].setdefault(item["purl"], {"fixed": [], "malicious": False})
+            affected["malicious"] = affected["malicious"] or is_malicious
             if package != own and key not in per_key:
                 # Fixed versions of the other coordinate, and the reader needs to know which one it was.
                 affected["via"] = purl(*package)

@@ -113,7 +113,10 @@ def advisories(net: Net, cve: str, kind: str, token: str | None) -> list[dict]:
     headers = {"Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28"}
     if token:
         headers["Authorization"] = f"Bearer {token}"
-    return net.get_json(f"{GITHUB}/advisories?cve_id={cve}&type={kind}&per_page=100", headers=headers) or []
+    found = net.get_json(f"{GITHUB}/advisories?cve_id={cve}&type={kind}&per_page=100", headers=headers)
+    if not isinstance(found, list):
+        raise NetError("not found" if found is None else "the answer is not a list of advisories")
+    return found
 
 
 def classify(net: Net, ecosystem: str, name: str, version: str, vuln_id: str, bundled: list[tuple[str, str]],
@@ -196,7 +199,9 @@ def _group_advisories(net: Net, group: str) -> list[dict]:
     bodies = [{"package": {"name": module, "ecosystem": "Maven"}} for module in modules]
     ids = set()
     for start in range(0, len(bodies), 500):
-        answer = net.post_json(f"{vulns.OSV}/querybatch", {"queries": bodies[start:start + 500]}) or {}
+        answer = net.post_json(f"{vulns.OSV}/querybatch", {"queries": bodies[start:start + 500]})
+        if not isinstance(answer, dict):
+            raise NetError("not found" if answer is None else "the answer is not a record")
         ids |= {x["id"] for result in answer.get("results", []) for x in result.get("vulns", [])}
     return [r for r in (net.get_json(f"{vulns.OSV}/vulns/{i}", stable=True) for i in sorted(ids)) if r]
 

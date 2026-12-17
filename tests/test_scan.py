@@ -153,7 +153,7 @@ def test_scan_vulnerabilities_are_deduplicated_by_cve(tmp_path, delivery):
     assert sorted(table["CVE-2023-0002"]["osv_ids"]) == ["CVE-2023-0002", "GHSA-bbbb"]
     assert table["CVE-2023-0001"]["kev_date_added"] == "2024-02-02"
     assert table["CVE-2023-0001"]["affects"] == {"pkg:maven/org.example/lib@1.0": {
-        "fixed": ["1.1"], "reachability": APPLICATION_UNREADABLE}}
+        "fixed": ["1.1"], "malicious": False, "reachability": APPLICATION_UNREADABLE}}
     summary = result["summary"]
     assert summary["vulnerabilities"]["by_severity"]["CRITICAL"] == 1
     assert summary["jars"]["differ_from_published"] == 1
@@ -486,7 +486,8 @@ def test_advisory_filed_under_the_other_coordinate_of_the_same_file_counts(tmp_p
     assert component["files"][0]["also_published_as"] == ["pkg:maven/net.sf.json-lib/json-lib@2.4"]
     assert component["vulnerabilities"] == ["CVE-2023-0003"]
     assert result["vulnerabilities"]["CVE-2023-0003"]["affects"] == {
-        "pkg:maven/com.example.mirror/json-lib@2.4": {"fixed": ["2.5"], "via": "pkg:maven/net.sf.json-lib/json-lib@2.4",
+        "pkg:maven/com.example.mirror/json-lib@2.4": {"fixed": ["2.5"], "malicious": False,
+                                                      "via": "pkg:maven/net.sf.json-lib/json-lib@2.4",
                                                       "reachability": NO_APPLICATION_CODE}}
     # Whichever of the two the registry lists first, the file gets the same name and advisories.
     swapped, _ = run(tmp_path / "swapped", twin,
@@ -1017,3 +1018,19 @@ def test_inputs_of_one_name_keep_their_locations_apart(tmp_path):
     alone = scan(inputs[:1], Net(cache_dir=tmp_path / "cache", offline=True, transport=ScriptedTransport({})),
                  Options(lookup="local", vulnerabilities=False), log=lambda message: None)
     assert [e["locations"] for e in alone["unidentified"]] == [["app.war!/WEB-INF/lib/inner-1.0.jar"]]
+
+
+@pytest.mark.parametrize("answer", [None, [], False, {}])
+def test_a_kev_catalog_answer_that_is_not_a_catalog_is_reported_unavailable(tmp_path, delivery, answer):
+    result, _ = run(tmp_path, delivery, ScriptedTransport(routes(known_exploited=answer)))
+    assert result["summary"]["incomplete"].get("kev_catalog_unavailable") == 1
+    assert any("CISA KEV catalog unavailable" in w for w in result["warnings"])
+
+
+@pytest.mark.parametrize("answer", [None, {}, False])
+def test_crosscheck_reports_lookup_failed_when_github_advisories_answer_is_not_a_list(tmp_path, answer):
+    from binwitness.crosscheck import classify
+    net = Net(cache_dir=tmp_path / "cache", transport=ScriptedTransport({"api.github.com": answer}),
+              sleep=lambda s: None)
+    kind, detail = classify(net, "maven", "org.example:lib", "1.0", "CVE-2023-9999", [], None)
+    assert kind == "lookup-failed" and detail

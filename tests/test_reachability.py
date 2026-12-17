@@ -595,7 +595,7 @@ def test_which_commits_and_pull_requests_are_read():
     reader = FixReader(net=None)
     database = "https://github.com/github/advisory-database/commit/" + "f" * 40
     assert reader._chosen({"references": ["https://github.com/a/b/pull/7", COMMIT, database]}) == (
-        ["org-lib/lib@0123456789abcdef0123456789abcdef01234567"], "cited, none marked as the fix")
+        ["org-lib/lib@0123456789abcdef0123456789abcdef01234567", "a/b#7"], "cited, none marked as the fix")
     # The ones an advisory types as the fix, when it types any.
     assert reader._chosen({"references": [COMMIT, commit(1)], "fix_references": [commit(1)]}) == (
         [f"org-lib/lib@{1:040x}"], "typed as the fix by the advisory")
@@ -835,39 +835,52 @@ class Dataset:
     def nvd_record(self, cve):
         return {"fix_refs": self.nvd}
 
+    def provenance(self):
+        return {}
 
-def test_the_fix_is_read_from_the_first_tier_that_cites_one_and_from_the_dataset_when_it_has_read_it():
+    def stale(self):
+        return []
+
+
+def test_every_explicit_fix_is_read_together_and_from_the_dataset_when_it_has_read_it():
     key = "org-lib/lib@0123456789abcdef0123456789abcdef01234567"
+    typed_key = f"org-lib/lib@{3:040x}"
     tagged = Dataset([{"url": COMMIT, "patch_tag": True}, {"url": commit(1), "patch_tag": False}])
     advisory = {"cves": ["CVE-1"], "references": [commit(2)], "fix_references": [commit(3)]}
-    assert FixReader(None, tagged)._chosen(advisory) == ([key], "marked as the patch in the local fixes dataset")
+    untyped = {**advisory, "fix_references": []}
+    assert FixReader(None, tagged)._chosen(advisory) == (
+        [key, typed_key], "marked as the patch in the local fixes dataset; typed as the fix by the advisory")
     # Tags known, none of them the patch: the advisory's typed ones, else every commit any of them cites.
     untagged = Dataset([{"url": COMMIT, "patch_tag": False}])
-    assert FixReader(None, untagged)._chosen(advisory) == ([f"org-lib/lib@{3:040x}"], "typed as the fix by the advisory")
-    assert FixReader(None, untagged)._chosen({**advisory, "fix_references": []}) == (
+    assert FixReader(None, untagged)._chosen(advisory) == ([typed_key], "typed as the fix by the advisory")
+    assert FixReader(None, untagged)._chosen(untyped) == (
         [f"org-lib/lib@{2:040x}", key], "cited, none marked as the fix")
-    # Without the fixes dataset, NVD's own record's tags.
+    # Without the fixes dataset, NVD's own record's tags beside the advisory's typed fix.
     nvd = Dataset(nvd=[[COMMIT, True], [commit(4), False]])
-    assert FixReader(None, nvd)._chosen(advisory) == ([key], "tagged as the patch by NVD")
+    assert FixReader(None, nvd)._chosen(advisory) == (
+        [key, typed_key], "tagged as the patch by NVD; typed as the fix by the advisory")
     # The dataset holds the record yet marks none: NVD's record is read, and may tag what the dataset left out.
     both = Dataset([{"url": commit(5), "patch_tag": False}], nvd=[[COMMIT, True]], fixes=True)
-    assert FixReader(None, both)._chosen(advisory) == ([key], "tagged as the patch by NVD")
-    # Where the dataset marks one and NVD tags another, both are taken: the dataset may be older than NVD's record,
-    # or mark a vendor's commit; one of them alone may not change the class the application reaches.
+    assert FixReader(None, both)._chosen(advisory) == (
+        [key, typed_key], "tagged as the patch by NVD; typed as the fix by the advisory")
+    # Where the dataset marks one, NVD tags another, and the advisory types a third, every one of them is taken.
     marked = Dataset([{"url": commit(5), "patch_tag": True}], nvd=[[COMMIT, True], [commit(5), True]], fixes=True)
     assert FixReader(None, marked)._chosen(advisory) == (
-        [f"org-lib/lib@{5:040x}", key], "marked as the patch in the local fixes dataset; tagged as the patch by NVD")
+        [f"org-lib/lib@{5:040x}", key, typed_key],
+        "marked as the patch in the local fixes dataset; tagged as the patch by NVD; typed as the fix by the advisory")
     # Save a commit the dataset sets apart as another project's: NVD's tag does not bring it back, and the tag
     # left out is named.
     other = "https://github.com/vendor/product/commit/" + f"{6:040x}"
     apart = Dataset([{"url": commit(5), "patch_tag": True}], nvd=[[other, True]], fixes=True, elsewhere=[other],
                     reason=fixes.OTHER_REPOSITORY)
     assert FixReader(None, apart)._chosen(advisory) == (
-        [f"org-lib/lib@{5:040x}"], "marked as the patch in the local fixes dataset; left out as another repository's "
-                                   f"though marked as the patch: vendor/product@{6:040x}")
-    # A pull request NVD tags as the patch is the fix where no commit is tagged.
+        [f"org-lib/lib@{5:040x}", typed_key],
+        "marked as the patch in the local fixes dataset; typed as the fix by the advisory; left out as another "
+        f"repository's though marked as the patch: vendor/product@{6:040x}")
+    # A pull request NVD tags as the patch is read beside a commit the advisory types, commits first.
     pull = Dataset(nvd=[["https://github.com/org-lib/lib/pull/9", True], [commit(4), False]])
-    assert FixReader(None, pull)._chosen(advisory) == (["org-lib/lib#9"], "tagged as the patch by NVD")
+    assert FixReader(None, pull)._chosen(advisory) == (
+        [typed_key, "org-lib/lib#9"], "tagged as the patch by NVD; typed as the fix by the advisory")
     # A pull request the advisory types as the fix comes before a commit it only cites.
     typed_pull = {**advisory, "fix_references": ["https://github.com/org-lib/lib/pull/7"]}
     assert FixReader(None, untagged)._chosen(typed_pull) == (["org-lib/lib#7"], "typed as the fix by the advisory")
@@ -878,26 +891,52 @@ def test_the_fix_is_read_from_the_first_tier_that_cites_one_and_from_the_dataset
     # A commit the dataset has read is not fetched; one it read in a form it should not have been is.
     read = Dataset([{"url": COMMIT, "patch_tag": True}],
                    read={key: {"main": [["modified", "src/main/java", "org.lib.FlawedParser"]], "reader": fixes.READER}})
-    fix = FixReader(types.SimpleNamespace(offline=False), read).fix(advisory)
+    fix = FixReader(types.SimpleNamespace(offline=False), read).fix(untyped)
     assert fix.classes == ["org.lib.FlawedParser"] and fix.read == [COMMIT]
     assert fix.source == ("fix commits (marked as the patch in the local fixes dataset; read from the local fixes "
                           "dataset)")
     asked = []
     net = types.SimpleNamespace(offline=False, get_digest=lambda url, *a, **k: asked.append(url) or {"main": []})
     FixReader(net, Dataset([{"url": COMMIT, "patch_tag": True}], read={key: {"main": [None], "reader": fixes.READER}})).fix(
-        advisory)
+        untyped)
     assert asked == [COMMIT + ".diff"]
     # One an older reader read may have been read short (a path git quotes was not read before 1.3.0): fetched again,
     # or, offline, not read, until db sync fixes reads it again. What it could not read it read as this one does.
     for reader, fetched in ((fixes.READER - 1, True), (None, True), (fixes.READER, False)):
         asked.clear()
         digest = {"main": [["added", "src/main/java", "org.lib.FlawedParser"]]} | ({"reader": reader} if reader else {})
-        FixReader(net, Dataset([{"url": COMMIT, "patch_tag": True}], read={key: digest})).fix(advisory)
+        FixReader(net, Dataset([{"url": COMMIT, "patch_tag": True}], read={key: digest})).fix(untyped)
         assert asked == ([COMMIT + ".diff"] if fetched else [])
     assert fixes.stale({"main": [], "reader": fixes.READER - 1}) and fixes.stale({"main": []})
     assert not fixes.stale({"unread": "too large", "reader": fixes.READER - 1})
     assert not fixes.stale({"main": [], "reader": fixes.READER})
     assert fixes.stale(None) and fixes.stale({"main": [], "reader": str(fixes.READER)})
+
+
+def test_fix_selection_combines_explicit_sources_and_keeps_pull_requests_beside_commits():
+    a, b, c = commit(1), commit(2), commit(3)
+    ka, kb, kc = (f"org-lib/lib@{n:040x}" for n in (1, 2, 3))
+    pull = "https://github.com/org-lib/lib/pull/12"
+    # NVD tags B; the advisory types A and B: both are read and both sources are named.
+    nvd = Dataset(nvd=[[b, True]])
+    assert FixReader(None, nvd)._chosen({"cves": ["CVE-1"], "references": [], "fix_references": [a, b]}) == (
+        [kb, ka], "tagged as the patch by NVD; typed as the fix by the advisory")
+    # NVD tags B; the advisory types only A: both are read.
+    assert FixReader(None, nvd)._chosen({"cves": ["CVE-1"], "references": [], "fix_references": [a]}) == (
+        [kb, ka], "tagged as the patch by NVD; typed as the fix by the advisory")
+    # The advisory types a pull request and a commit: both are read (commits first) and Fix.source names both kinds.
+    advisory = {"cves": ["CVE-1"], "references": [], "fix_references": [pull, b]}
+    assert FixReader(None)._chosen(advisory) == ([kb, "org-lib/lib#12"], "typed as the fix by the advisory")
+    net = types.SimpleNamespace(
+        offline=False,
+        get_digest=lambda url, *a, **k: {"main": [["modified", "src/main/java", "org.lib.FlawedParser"]]})
+    fix = FixReader(net).fix(advisory)
+    assert fix.read == [b, pull]
+    assert fix.source == "fix commits and pull requests (typed as the fix by the advisory)"
+    # Control: only the dataset marks C, nothing is typed.
+    only_dataset = Dataset([{"url": c, "patch_tag": True}])
+    assert FixReader(None, only_dataset)._chosen({"cves": ["CVE-1"], "references": [a], "fix_references": []}) == (
+        [kc], "marked as the patch in the local fixes dataset")
 
 
 def test_a_commit_nvd_tags_beside_the_one_the_dataset_marks_is_a_target_too():
@@ -1002,10 +1041,27 @@ def application_routes(library=LIBRARY, **changed):
             **routes(**{"/v1/vulns/": lambda m, url, b: record}), f"/commit/{SHA}.diff": FIX_DIFF}
 
 
-def scanned(tmp_path, application, transport, offline=False, **options):
+def scanned(tmp_path, application, transport, offline=False, db=None, **options):
     from binwitness.scan import Options, scan
     net = Net(cache_dir=tmp_path / "cache", transport=transport, sleep=lambda s: None, offline=offline)
-    return scan([application], net, Options(scan_js=False, **options), log=lambda m: None)
+    return scan([application], net, Options(scan_js=False, **options), log=lambda m: None, db=db)
+
+
+def test_a_scan_reads_an_advisory_s_typed_fix_beside_a_marked_patch_commit(tmp_path, application):
+    other_sha = "f" * 40
+    other_commit = f"https://github.com/example/lib/commit/{other_sha}"
+    other_diff = (b"diff --git a/src/main/java/org/example/Other.java b/src/main/java/org/example/Other.java\n"
+                  b"--- a/src/main/java/org/example/Other.java\n+++ b/src/main/java/org/example/Other.java\n")
+    routes = {**application_routes(), f"/commit/{other_sha}.diff": other_diff}
+    dataset = Dataset([{"url": other_commit, "patch_tag": True}])
+    result = scanned(tmp_path, application, ScriptedTransport(routes), db=dataset)
+    found = result["vulnerabilities"]["CVE-2023-0001"]["affects"]["pkg:maven/org.example/lib@1.0"]["reachability"]
+    assert found["finding"] == "potential_path" and found["evidence"] == "bytecode"
+    assert [s["class"] for s in found["chain"]] == ["com.acme.web.Orders", "org.example.Parser",
+                                                    "org.example.FlawedReader"]
+    assert found["fix"] == {"read": [other_commit, FIX_COMMIT]}
+    assert found["targets_from"] == [
+        "fix commits (marked as the patch in the local fixes dataset; typed as the fix by the advisory)"]
 
 
 def test_a_scan_annotates_a_finding_with_the_path_from_the_application_to_the_fixed_class(tmp_path, application):
@@ -1472,7 +1528,9 @@ def test_a_commit_set_apart_as_not_corroborated_is_taken_once_marked_but_not_on_
     a, b, c = commit(7), commit(8), commit(9)
     advisory = {"cves": ["CVE-1"], "references": [a, b], "fix_references": [b]}
     later = Dataset(nvd=[[a, True], [b, False]], fixes=True, elsewhere=[a, b], reason=reason)
-    assert FixReader(None, later)._chosen(advisory) == ([f"org-lib/lib@{7:040x}"], "tagged as the patch by NVD")
+    assert FixReader(None, later)._chosen(advisory) == (
+        [f"org-lib/lib@{7:040x}", f"org-lib/lib@{8:040x}"],
+        "tagged as the patch by NVD; typed as the fix by the advisory")
     untagged = Dataset(nvd=[[a, False], [b, False]], fixes=True, elsewhere=[a, b], reason=reason)
     assert FixReader(None, untagged)._chosen(advisory) == ([f"org-lib/lib@{8:040x}"], "typed as the fix by the advisory")
     assert FixReader(None, untagged)._chosen({**advisory, "fix_references": [], "references": [a, b, c]}) == (
@@ -1529,11 +1587,17 @@ def locally_attached(affected):
 
 @pytest.mark.parametrize("affected", [
     [{"package": LIB_PACKAGE, "versions": "1.0"}], [{"package": LIB_PACKAGE, "versions": [1.0]}],
+    [{"package": LIB_PACKAGE}], [{"package": LIB_PACKAGE, "versions": None, "ranges": None}],
+    [{"package": LIB_PACKAGE, "versions": [], "ranges": []}],
+    [{"package": LIB_PACKAGE, "ranges": [{"type": "GIT", "events": [{"introduced": "abc"}]}]}],
     [{"package": LIB_PACKAGE, "ranges": [{"type": "ECOSYSTEM", "events": None}]}],
+    [{"package": LIB_PACKAGE, "ranges": [{"type": "ECOSYSTEM", "events": []}]}],
+    [{"package": LIB_PACKAGE, "ranges": [{"type": "ECOSYSTEM", "events": [{}]}]}],
+    [{"package": LIB_PACKAGE, "ranges": [{"type": "SEMVER", "events": [{"fixed": "1.1"}]}]}],
     [{"package": LIB_PACKAGE, "ranges": [{"type": "SEMVER", "events": [{"introduced": 0}, {"fixed": "1.1"}]}]}],
     [{"package": LIB_PACKAGE, "ranges": [{"type": "ECOSYSTEM", "events": [None]}]}],
     [{"package": LIB_PACKAGE, "ranges": "x"}], [{"package": LIB_PACKAGE, "ranges": [None]}],
-    [{"package": LIB_PACKAGE, "ranges": [{"type": 7, "events": []}]}],
+    [{"package": LIB_PACKAGE, "versions": ["2.0"], "ranges": [{"type": 7, "events": []}]}],
     [None], [{"package": "org.example:lib"}], [{"package": {"ecosystem": "Maven", "name": 7}}], "x", None])
 def test_a_local_record_whose_affected_versions_cannot_be_read_leaves_its_package_not_checked(affected):
     table, item, warnings = locally_attached(affected)
@@ -1544,7 +1608,9 @@ def test_a_local_record_whose_affected_versions_cannot_be_read_leaves_its_packag
 
 
 @pytest.mark.parametrize("affected", [
-    [{"package": LIB_PACKAGE, "versions": ["2.0"]}], [{"package": LIB_PACKAGE, "ranges": [{"type": "GIT", "events": None}]}],
+    [{"package": LIB_PACKAGE, "versions": ["2.0"]}],
+    [{"package": LIB_PACKAGE, "versions": ["2.0"], "ranges": [{"type": "GIT", "events": None}]}],
+    [{"package": LIB_PACKAGE, "ranges": [{"type": "ECOSYSTEM", "events": [{"introduced": "2.0"}]}]}],
     [{"package": {"ecosystem": "Maven", "name": "org.other:lib"}, "versions": "1.0"}], [{"ranges": "x"}], []])
 def test_a_local_record_read_whole_or_naming_another_package_leaves_the_package_checked(affected):
     table, item, warnings = locally_attached(affected)

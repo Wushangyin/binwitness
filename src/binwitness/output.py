@@ -769,6 +769,14 @@ def worst_findings(result: dict) -> list[dict]:
     return worst
 
 
+def shown_component(finding: dict) -> tuple[str, dict]:
+    """The component a line about the finding names. Of a malicious finding, a package whose own record is
+    malicious: one merged in only by sharing the CVE would otherwise be named beside the flag."""
+    pairs = list(finding["affects"].items())
+    # A result from before 1.3.1 has no flag per component, so its first component is named, as it was.
+    return ([pair for pair in pairs if pair[1].get("malicious")] or pairs)[0]
+
+
 def _worst(result: dict) -> list[str]:
     """The worst findings, each with what it affects; how many others there are, so that the counts add up."""
     named = {c["purl"]: c for c in result["components"]}
@@ -779,7 +787,7 @@ def _worst(result: dict) -> list[str]:
     tagged = bool(found.get("potential_path") or found.get("no_path_found"))
     lines = []
     for x in worst[:WORST_SHOWN]:
-        ref, affected = next(iter(x["affects"].items()))
+        ref, affected = shown_component(x)
         component = named.get(ref)
         label = f"{component['name']} {component['version']}" if component else ref
         more = f" and {len(x['affects']) - 1} more" if len(x["affects"]) > 1 else ""

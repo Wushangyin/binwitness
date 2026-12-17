@@ -210,13 +210,17 @@ When a lookup fails (a service is down, or `--offline` finds nothing cached), th
 each component whose vulnerabilities were not looked up has `vulnerabilities_checked: false`. No
 vulnerabilities there means "not checked", not "none". So does a record of the local OSV copy that is not read
 as affecting the version in use but lists the versions it affects in a form that cannot be read (a version
-that is not text, a range without its events): it cannot be read as leaving that version out, so the
-package is not checked.
+that is not text, a range without its events or without an `introduced` event, an entry of the package with
+neither versions nor a version range): it cannot be read as leaving that version out, so the package is not
+checked.
 
 Severity comes from the advisory where it states one (GitHub's rating). Otherwise it is computed from the
 CVSS v3 vector. Records from the OpenSSF malicious-packages feed count as critical. Findings are merged by
-CVE, so a GHSA and its CVE are counted once. Each finding lists the fixed versions per component and the
-date CISA added it to the Known Exploited Vulnerabilities catalog, if it is there.
+CVE, so a GHSA and its CVE are counted once. A finding is `malicious` when any record merged into it comes
+from the malicious-packages feed; each component under `affects` has a `malicious` of its own, which upgrade
+advice and the summary go by, so that a package that only shares the CVE with a malicious one is not taken
+for one. Each finding lists the fixed versions per component and the date CISA added it to the Known
+Exploited Vulnerabilities catalog, if it is there.
 
 Licenses are taken from the artifact first: the embedded `pom.xml`, the `Bundle-License` header or a
 LICENSE file, read in full so that exceptions appended after a GPL text are seen. When the artifact has
@@ -613,11 +617,11 @@ or run.
   `ServletContainerInitializer`s. A class named only in a comment is not counted.
 - **Targets** are the classes the fix changed and the classes the advisory's text names (a nested class
   too, as `Parser$Inner`). Both count: Log4Shell's fix changed `JndiManager`, its advisory names
-  `JndiLookup`. The fix is read from the diffs of the GitHub commits the finding's records cite, taken in
-  tiers: those marked as the patch, by the local `fixes` dataset or by NVD's record in the local `nvd`
-  dataset (a commit or a pull request; both are read), else those an OSV record types as the fix, else
-  every one cited; of the first tier that cites any, its commits, else its pull requests. Never taken: an
-  advisory database's own commits. The `fixes` dataset takes a cited commit to be another project's (of a
+  `JndiLookup`. The fix is read from the diffs of the GitHub commits and pull requests the finding's records
+  cite, taken in two tiers: first everything marked as the patch (by the local `fixes` dataset or by NVD's
+  record in the local `nvd` dataset) or typed as the fix by an OSV record; else every one cited. In whichever
+  tier is taken, both its commits and its pull requests are read. Never taken: an advisory database's own
+  commits. The `fixes` dataset takes a cited commit to be another project's (of a
   product bundling the component, say) when its repository is not one the package's attributed records
   cite (any, when they cite none). That is a guess, as those records may cite only some of the project's
   repositories: such a commit is not taken on NVD's patch tag (`targets_from` names the tag left out) or a
@@ -1030,11 +1034,7 @@ These limits are deliberate, so read them before relying on a result:
   writes it again (when NVD changes it); `binwitness db sync nvd --full` downloads the dataset again
   (about 235 MB) to write them all. The [NVD candidates](#nvd-candidates) take the classes a fix changed
   from the `fixes` dataset as it stands: until `db sync fixes` reads again the commits an earlier version
-  read, those of a diff that quotes a path may rest on that version's wrong reading. Only the first tier of
-  a fix is read: where NVD or the `fixes` dataset marks one commit as the patch and an OSV record types
-  another as the fix, the other is not read, nor is a pull request of a tier that also cites a commit; when
-  what is read changed classes other than the flawed one, a finding can have no path found where there is
-  one. `targets_from` names the tier the targets came from.
+  read, those of a diff that quotes a path may rest on that version's wrong reading.
 - **Front-end bundles are opaque.** Code that webpack or rollup merged into chunks cannot be matched by
   hash. Ship the lockfile, or the `node_modules` the build used, alongside the bundle. Banner comments
   give only partial coverage. Recognised bundles are counted apart (`bundled_scripts`) so that they are not

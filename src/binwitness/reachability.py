@@ -835,16 +835,19 @@ class FixReader:
             notes = [tier] if tier else []
             if stored:
                 notes.append("read from the local fixes dataset" + (" and GitHub" if fetched else ""))
-            kind = "pull request" if all("#" in k for k in chosen) else "fix commits"
+            has_pulls = any("#" in k for k in chosen)
+            has_commits = any("#" not in k for k in chosen)
+            kind = ("fix commits and pull requests" if has_commits and has_pulls
+                    else "pull request" if has_pulls else "fix commits")
             out.source = kind + (f" ({'; '.join(notes)})" if notes else "")
             out.classes = sorted(changed)
         return out
 
     def _chosen(self, advisory: dict) -> tuple[list[str], str]:
-        """The commits or pull requests whose diffs give the fix, and which of the advisories' citations they are.
-        By tier: those marked as the patch (in the local fixes dataset, or by NVD), else those an OSV record
-        types as the fix, else all the advisories cite; of the first tier that cites any, its commits, else its
-        pull requests. Never an advisory database's own commits."""
+        """The commits and pull requests whose diffs give the fix, and which of the advisories' citations they are.
+        In two tiers: everything marked as the patch (in the local fixes dataset or by NVD) or typed as the fix by
+        an OSV record, else everything the advisories cite. In whichever tier is taken, both commits and pull
+        requests are read. Never an advisory database's own commits."""
         def code(urls):
             return [u for u in urls if isinstance(u, str) and not _ADVISORY_REPOSITORIES.match(u)]
         marked: dict[str, list[str]] = {DATASET_MARKED: [], NVD_TAGGED: []}
@@ -878,23 +881,24 @@ class FixReader:
         tagged = {key for urls in marked.values() for key in fixes.commits_cited(urls)}
         marked = {by: kept(urls, apart) for by, urls in marked.items()}
         left_aside = tagged - {key for urls in marked.values() for key in fixes.commits_cited(urls)}
-        typed = code(advisory.get("fix_references") or [])
+        explicit = {**marked, ADVISORY_TYPED: code(advisory.get("fix_references") or [])}
         cited = kept(cited, apart | unconfirmed)
-        # The tier is named even at the last, so that a reviewer sees targets resting on commits no one marked.
-        tiers = ((None, [u for urls in marked.values() for u in urls]), ("typed as the fix by the advisory", typed),
-                 ("cited, none marked as the fix", cited))
+        # Every explicit fix source (dataset mark, NVD tag, advisory FIX typing) is read together, commits and pull
+        # requests alike; what is merely cited is read only when none gives anything, and is named so that a
+        # reviewer sees targets resting on commits no one marked.
+        tiers = ((None, [u for urls in explicit.values() for u in urls]), ("cited, none marked as the fix", cited))
         for tier, urls in tiers:
-            for cited_in, key in ((fixes.commits_cited, "{}@{}"), (fixes.pulls_cited, "{}#{}")):
-                found = cited_in(urls)
-                if found:
-                    # Of the first tier, who marked the ones taken: the dataset, NVD, or both (one CVE each).
-                    named = tier or "; ".join(by for by, own in marked.items() if set(cited_in(own)) & set(found))
-                    # A patch left out on the guess that it is another project's is named, for a reviewer to weigh.
-                    unused = sorted(left_aside - set(found))
-                    if unused:
-                        named += ("; " if named else "") + "left out as another repository's though marked as " \
-                            "the patch: " + ", ".join("{}@{}".format(*k) for k in unused)
-                    return [key.format(*f) for f in found], named
+            commits, pulls = fixes.commits_cited(urls), fixes.pulls_cited(urls)
+            if commits or pulls:
+                named = tier or "; ".join(
+                    by for by, source_urls in explicit.items()
+                    if fixes.commits_cited(source_urls) or fixes.pulls_cited(source_urls))
+                # A patch left out on the guess that it is another project's is named, for a reviewer to weigh.
+                unused = sorted(left_aside - set(commits))
+                if unused:
+                    named += ("; " if named else "") + "left out as another repository's though marked as " \
+                        "the patch: " + ", ".join("{}@{}".format(*k) for k in unused)
+                return [f"{repo}@{sha}" for repo, sha in commits] + [f"{repo}#{num}" for repo, num in pulls], named
         return [], ""
 
     def _stored(self, key: str) -> dict | None:
@@ -926,6 +930,7 @@ class FixReader:
 
 DATASET_MARKED = "marked as the patch in the local fixes dataset"
 NVD_TAGGED = "tagged as the patch by NVD"
+ADVISORY_TYPED = "typed as the fix by the advisory"
 
 
 # Git quotes a path with characters it escapes: diff --git "a/caf\303\251.txt" "b/caf\303\251.txt".

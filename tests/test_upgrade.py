@@ -582,7 +582,7 @@ def test_a_malicious_package_is_removed_though_another_of_its_records_cannot_be_
 
 
 @pytest.mark.parametrize("answer", [{"vulns": [FAMILY_RECORDS[0], None]}, {"vulns": None}, {"vulns": FAMILY_RECORDS[0]},
-                                    [FAMILY_RECORDS[0]], {"vulns": [FAMILY_RECORDS[0]]}])
+                                    [FAMILY_RECORDS[0]], [], None, False, 0, "", {"vulns": [FAMILY_RECORDS[0]]}])
 def test_an_online_listing_not_of_records_leaves_the_advice_unverified(tmp_path, answer):
     routes = {"maven-metadata.xml": metadata("1.0", "1.1", "1.2"), "/v1/query": answer}
     items = [item("org.example:core", "1.0", ["CVE-2026-0001"])]
@@ -592,3 +592,116 @@ def test_an_online_listing_not_of_records_leaves_the_advice_unverified(tmp_path,
         assert (block["verdict"], block["target"]) == ("upgrade", "1.1")
     else:
         assert block["verdict"] == "unverified" and "OSV advisories of the package" in block["reason"]
+
+
+@pytest.mark.parametrize("second_page", [[], None, b"null", False, 0, "", {}])
+def test_a_second_osv_query_page_that_is_not_an_object_leaves_the_advice_unverified(tmp_path, second_page):
+    def paged(method, url, body):
+        if json.loads(body).get("page_token") == "page-2":
+            return second_page
+        return {"vulns": [FAMILY_RECORDS[0]], "next_page_token": "page-2"}
+
+    routes = {"maven-metadata.xml": metadata("1.0", "1.1", "1.2"), "/v1/query": paged}
+    items = [item("org.example:core", "1.0", ["CVE-2026-0001"])]
+    upgrades.attach(Net(cache_dir=tmp_path, transport=ScriptedTransport(routes)), None, items, table_for(items))
+    block = items[0]["upgrade"]
+    if second_page == {}:
+        assert (block["verdict"], block["target"]) == ("upgrade", "1.1")
+    else:
+        assert block["verdict"] == "unverified" and "OSV advisories of the package" in block["reason"]
+
+
+def test_a_malicious_flag_is_per_component_when_two_packages_share_a_cve_alias(tmp_path):
+    from binwitness.scan import _attach_vulnerabilities
+    bad_pkg = {"ecosystem": "Maven", "name": "org.example:bad"}
+    good_pkg = {"ecosystem": "Maven", "name": "org.example:good"}
+    mal = {"id": "MAL-2026-0001", "aliases": ["CVE-2026-7777"],
+           "affected": [{"package": bad_pkg, "versions": ["1.0"]}]}
+    ghsa = {"id": "GHSA-good-0001", "aliases": ["CVE-2026-7777"],
+            "database_specific": {"severity": "HIGH"},
+            "affected": [{"package": good_pkg,
+                          "ranges": [{"type": "ECOSYSTEM", "events": [{"introduced": "0"}, {"fixed": "1.1"}]}]}]}
+    unreadable = {"id": "GHSA-good-odd", "affected": [{"package": good_pkg, "versions": "1.1"}]}
+
+    class TwoPackages:
+        def __init__(self, records_by_name):
+            self.records_by_name = records_by_name
+
+        def has(self, name):
+            return name in ("osv-maven", "kev", "maven-hashes")
+
+        def osv_records(self, ecosystem, name):
+            return self.records_by_name[name]
+
+        def maven_versions(self, group, artifact):
+            return ["1.0", "1.1"]
+
+        def kev(self):
+            return {}
+
+        def data_as_of(self, name):
+            return "2026-10-29"
+
+    def attached(good_records):
+        bad = item("org.example:bad", "1.0", [])
+        good = item("org.example:good", "1.0", [])
+        db = TwoPackages({"org.example:bad": [mal], "org.example:good": [ghsa]})
+        table, _, _ = _attach_vulnerabilities(None, db, [bad, good], {}, 1, [], lambda m: None)
+        advice_db = TwoPackages({"org.example:bad": [mal], "org.example:good": good_records})
+        net = Net(cache_dir=tmp_path / "c", offline=True, transport=ScriptedTransport({}))
+        upgrades.attach(net, advice_db, [bad, good], table)
+        return table, bad, good
+
+    table, bad, good = attached([ghsa])
+    entry = table["CVE-2026-7777"]
+    assert entry["malicious"] is True
+    assert entry["affects"][bad["purl"]]["malicious"] is True
+    assert entry["affects"][good["purl"]]["malicious"] is False
+    assert bad["upgrade"]["verdict"] == "remove-malicious"
+    assert (good["upgrade"]["verdict"], good["upgrade"]["target"]) == ("upgrade", "1.1")
+
+    _, bad_unread, good_unread = attached([ghsa, unreadable])
+    assert bad_unread["upgrade"]["verdict"] == "remove-malicious"
+    assert good_unread["upgrade"]["verdict"] == "unverified"
+
+
+def test_a_line_about_a_malicious_finding_names_the_malicious_package_not_one_sharing_its_cve():
+    from binwitness import output
+    good = item("org.example:good", "1.0", ["CVE-2026-7777"])
+    bad = item("org.example:bad", "1.0", ["CVE-2026-7777"])
+    entry = {"id": "CVE-2026-7777", "severity": "CRITICAL", "kev_date_added": None, "malicious": True,
+             "summary": "", "affects": {good["purl"]: {"fixed": ["1.1"], "malicious": False},
+                                        bad["purl"]: {"fixed": [], "malicious": True}}}
+    result = {"components": [good, bad], "vulnerabilities": {entry["id"]: entry}, "summary": {}}
+    line = output._worst(result)[0]
+    assert "org.example:bad 1.0 and 1 more" in line and line.endswith("MALICIOUS")
+    # A result from before 1.3.1 has no flag per component: the first one is named, as it was.
+    entry["affects"] = {ref: {"fixed": affected["fixed"]} for ref, affected in entry["affects"].items()}
+    assert "org.example:good 1.0 and 1 more" in output._worst(result)[0]
+
+
+def test_a_malicious_record_merged_after_a_ghsa_still_marks_the_entry_and_component():
+    from binwitness.scan import _attach_vulnerabilities
+    pkg = {"ecosystem": "Maven", "name": "org.example:both"}
+    ghsa = {"id": "GHSA-both-0001", "aliases": ["CVE-2026-8888"],
+            "database_specific": {"severity": "MEDIUM"},
+            "affected": [{"package": pkg,
+                          "ranges": [{"type": "ECOSYSTEM", "events": [{"introduced": "0"}, {"fixed": "1.1"}]}]}]}
+    mal = {"id": "MAL-2026-0002", "aliases": ["CVE-2026-8888"],
+           "affected": [{"package": pkg, "versions": ["1.0"]}]}
+
+    class Local:
+        def has(self, name):
+            return name in ("osv-maven", "kev")
+
+        def osv_records(self, ecosystem, name):
+            return [ghsa, mal]
+
+        def kev(self):
+            return {}
+
+    both = item("org.example:both", "1.0", [])
+    table, _, _ = _attach_vulnerabilities(None, Local(), [both], {}, 1, [], lambda m: None)
+    entry = table["CVE-2026-8888"]
+    assert entry["malicious"] is True
+    assert entry["affects"][both["purl"]]["malicious"] is True

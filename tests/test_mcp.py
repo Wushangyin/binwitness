@@ -450,3 +450,50 @@ def test_a_family_step_lists_only_the_members_with_something_to_say(tmp_path, re
     step = served.upgrade_plan(served.open_result(str(result_dir))["scan_id"])["plan"][0]
     assert len(step["members"]) == 3
     assert [m["component"] for m in step["per_member"]] == [lib["purl"], left["component"]]
+
+
+def test_mcp_uses_per_component_malicious_flag_and_falls_back_for_pre_1_3_1_results(tmp_path, result_dir):
+    # A saved result written before 1.3.1 has no per-component malicious flag: upgrade_plan and get_component
+    # fall back to the entry flag, even when the vulnerability key does not start with MAL-.
+    result = json.loads((result_dir / "binwitness.json").read_text())
+    lib = next(c for c in result["components"] if c["name"] == "org.example:lib")
+    table = result["vulnerabilities"]
+    table["CVE-2026-9999"] = {**next(iter(table.values())), "id": "CVE-2026-9999", "malicious": True,
+                              "affects": {lib["purl"]: {"fixed": []}}}
+    lib["vulnerabilities"] = ["CVE-2026-9999"]
+    package = {"ecosystem": "Maven", "name": "org.example:lib"}
+
+    class Mirror:
+        def has(self, name):
+            return name == "osv-maven"
+
+        def osv_records(self, ecosystem, name):
+            return [{"id": "GHSA-odd", "affected": [{"package": package, "versions": "1.1"}]}]
+
+    net = Net(cache_dir=tmp_path / "advice", offline=True, transport=ScriptedTransport({}))
+    upgrades.attach(net, Mirror(), [lib], table)
+    (result_dir / "binwitness.json").write_text(json.dumps(result))
+    served = service(tmp_path)
+    scan_id = served.open_result(str(result_dir))["scan_id"]
+    step = next(s for s in served.upgrade_plan(scan_id)["plan"] if s.get("component") == lib["purl"])
+    assert (step["action"], step["verdict"]) == ("remove", "remove-malicious")
+    assert served.get_component(scan_id, lib["purl"])["component"]["findings"][0]["malicious"] is True
+
+    # When the per-component flag is present and False, get_component reports False though the entry flag is True.
+    table["CVE-2026-9999"]["affects"][lib["purl"]]["malicious"] = False
+    (result_dir / "binwitness.json").write_text(json.dumps(result))
+    served_new = service(tmp_path / "new")
+    scan_id_new = served_new.open_result(str(result_dir))["scan_id"]
+    assert served_new.get_component(scan_id_new, lib["purl"])["component"]["findings"][0]["malicious"] is False
+
+
+def test_the_overview_names_the_malicious_package_of_a_finding_another_package_shares(tmp_path, result_dir):
+    result = json.loads((result_dir / "binwitness.json").read_text())
+    lib = next(c for c in result["components"] if c["name"] == "org.example:lib")
+    sharing = "pkg:maven/org.example/sharing@1.0"
+    result["vulnerabilities"]["CVE-2026-9999"] = {
+        **next(iter(result["vulnerabilities"].values())), "id": "CVE-2026-9999", "malicious": True,
+        "affects": {sharing: {"fixed": ["1.1"], "malicious": False}, lib["purl"]: {"fixed": [], "malicious": True}}}
+    (result_dir / "binwitness.json").write_text(json.dumps(result))
+    worst = service(tmp_path).open_result(str(result_dir))["worst_findings"][0]
+    assert (worst["id"], worst["component"], worst["malicious"]) == ("CVE-2026-9999", lib["purl"], True)

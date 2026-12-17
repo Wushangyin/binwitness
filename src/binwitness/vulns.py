@@ -118,8 +118,9 @@ def query_local(db, packages: list[tuple[str, str, str]]) -> tuple[dict, set]:
 def unreadable_affected(record: dict, ecosystem: str, name: str) -> bool:
     """Whether the record may list the package's versions in a part that is not of the type it is read in: its
     ``affected`` not a list, an entry or its package not a record, or, in an entry of the package, versions that are
-    not a list of text, or ranges (of a version type) whose events are not records of text. :func:`affects` leaves
-    such a part out, so the record cannot be read as not affecting a version."""
+    not a list of text, ranges (of a version type) whose events are not records of text or lack an ``introduced``
+    event, or neither versions nor a version range. :func:`affects` leaves such a part out, so the record cannot be
+    read as not affecting a version."""
     value = record.get("affected")
     if not isinstance(value, list):
         return True
@@ -139,13 +140,19 @@ def unreadable_affected(record: dict, ecosystem: str, name: str) -> bool:
             return True
         if ranges is not None and not isinstance(ranges, list):
             return True
+        version_ranges = False
         for range_ in ranges or []:
             if not isinstance(range_, dict) or not isinstance(range_.get("type"), str):
                 return True
-            events = range_.get("events")
-            if range_["type"] in ("ECOSYSTEM", "SEMVER") and not (isinstance(events, list) and all(
-                    isinstance(e, dict) and all(isinstance(v, str) for v in e.values()) for e in events)):
-                return True
+            if range_["type"] in ("ECOSYSTEM", "SEMVER"):
+                version_ranges = True
+                events = range_.get("events")
+                if not (isinstance(events, list) and all(
+                        isinstance(e, dict) and all(isinstance(v, str) for v in e.values()) for e in events)) \
+                        or not any("introduced" in e for e in events):
+                    return True
+        if not versions and not version_ranges:
+            return True
     return False
 
 
@@ -223,8 +230,11 @@ def _instant(stamp) -> str:
 
 def kev(net: Net) -> dict[str, str]:
     """CVE -> date added to CISA's Known Exploited Vulnerabilities catalog."""
-    data = net.get_json(KEV) or {}
-    return {v["cveID"]: v.get("dateAdded", "") for v in data.get("vulnerabilities", [])}
+    data = net.get_json(KEV)
+    if not isinstance(data, dict) or not isinstance(data.get("vulnerabilities"), list):
+        raise NetError("not found" if data is None else "the answer is not a KEV catalog")
+    return {v["cveID"]: v.get("dateAdded", "") for v in data["vulnerabilities"]
+            if isinstance(v, dict) and isinstance(v.get("cveID"), str)}
 
 
 def cleaned(record: dict) -> dict:

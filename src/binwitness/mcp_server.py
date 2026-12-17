@@ -24,7 +24,8 @@ from binwitness.crosscheck import CLASSES, crosscheck, load_other
 from binwitness.localdb import LocalDb
 from binwitness.maven import CENTRAL
 from binwitness.net import Net, NetError, default_cache_dir
-from binwitness.output import INCOMPLETE, families_of, finding_advice, reach_across, upgrade_text, worst_findings
+from binwitness.output import (INCOMPLETE, families_of, finding_advice, reach_across, shown_component,
+                               upgrade_text, worst_findings)
 from binwitness.vulns import SEVERITIES
 
 # In the order of what leaves the machine: nothing, what the local datasets lack, everything.
@@ -301,7 +302,7 @@ class Service:
         families = families_of(result)
         worst = []
         for entry in worst_findings(result)[:10]:
-            ref, affected = next(iter(entry["affects"].items()))
+            ref, affected = shown_component(entry)
             component = named.get(ref)
             worst.append({"id": entry["id"], "severity": entry["severity"], "summary": entry["summary"],
                           "known_exploited_since": entry["kev_date_added"], "malicious": entry["malicious"],
@@ -387,7 +388,7 @@ class Service:
             entry, affected = table[key], table[key]["affects"].get(component["purl"], {"fixed": []})
             findings.append({"id": key, "aliases": entry["aliases"], "severity": entry["severity"],
                              "summary": entry["summary"], "known_exploited_since": entry["kev_date_added"],
-                             "malicious": entry["malicious"], "fixed": affected["fixed"],
+                             "malicious": affected.get("malicious", entry["malicious"]), "fixed": affected["fixed"],
                              "via": affected.get("via"),
                              "advice": finding_advice(component, key, affected, family).removeprefix(", "),
                              "reachability": _reach_brief(affected.get("reachability"))})

@@ -160,7 +160,7 @@ def _choose(ecosystem: str, version: str, pool: list[str], hits, severity_of) ->
 
 
 def advise(ecosystem: str, name: str, version: str, records: list[dict], listing: Listing,
-           reported: dict[str, dict] | None = None) -> dict:
+           reported: dict[str, dict] | None = None, purl: str | None = None) -> dict:
     """The upgrade block for one component. ``records``: every OSV record of the package. ``reported``: the
     scan's findings for this version from the package's own advisories, id -> table entry."""
     reported = reported or {}
@@ -174,7 +174,7 @@ def advise(ecosystem: str, name: str, version: str, records: list[dict], listing
     block = {"verdict": None, "target": None, "clears": [], "remaining": ordered(current), "introduced": [],
              "caveats": [caveat("range-unreadable", ids=", ".join(ordered(unread)))] if unread else []}
 
-    if any(k.startswith("MAL-") or reported.get(k, {}).get("malicious")
+    if any(k.startswith("MAL-") or _is_malicious(reported.get(k, {}), purl)
            or any(r["id"].startswith("MAL-") for r in by_key.get(k, [])) for k in current):
         return block | {"verdict": "remove-malicious"}
     if listing.versions is None:
@@ -375,7 +375,7 @@ def package_records(net: Net, db, ecosystem: str, name: str) -> list:
         body = {"package": {"name": name, "ecosystem": vulns.OSV_ECOSYSTEM[ecosystem]}}
         records, token = [], None
         while True:
-            page = net.post_json(f"{vulns.OSV}/query", body | ({"page_token": token} if token else {})) or {}
+            page = net.post_json(f"{vulns.OSV}/query", body | ({"page_token": token} if token else {}))
             listed = page.get("vulns", []) if isinstance(page, dict) else None
             records += listed if isinstance(listed, list) else [None]
             token = page.get("next_page_token") if isinstance(page, dict) else None
@@ -557,8 +557,14 @@ def _own(item: dict, table: dict) -> dict:
     return {k: table[k] for k in item["vulnerabilities"] if not table[k]["affects"].get(item["purl"], {}).get("via")}
 
 
-def _malicious(own: dict) -> bool:
-    return any(key.startswith("MAL-") or entry.get("malicious") for key, entry in own.items())
+def _is_malicious(entry: dict, purl: str | None = None) -> bool:
+    """Whether ``entry`` marks ``purl`` as malicious, falling back to the entry flag for results from before 1.3.1."""
+    affected = (entry.get("affects") or {}).get(purl, {}) if purl else {}
+    return bool(affected.get("malicious", entry.get("malicious")))
+
+
+def _malicious(own: dict, purl: str | None = None) -> bool:
+    return any(key.startswith("MAL-") or _is_malicious(entry, purl) for key, entry in own.items())
 
 
 def _families(items: list[dict], table: dict) -> dict[tuple[str, str], list[dict]]:
@@ -612,7 +618,7 @@ def attach(net: Net, db, items: list[dict], table: dict, repositories: tuple[str
         records, listing = gathered[(item["ecosystem"], item["name"])]
         own = _own(item, table)
         aliases = alias_findings(item, table)
-        if records is None and _malicious(own):
+        if records is None and _malicious(own, item["purl"]):
             # Advisories not read keep a version from being called clear of them, not a malicious package from
             # removal.
             block = {"verdict": "remove-malicious", "target": None, "clears": [], "remaining": list(own),
@@ -625,7 +631,7 @@ def attach(net: Net, db, items: list[dict], table: dict, repositories: tuple[str
             block = {"verdict": "unverified", "target": None, "clears": [], "remaining": [], "introduced": [],
                      "caveats": [], "reason": "every finding comes from another coordinate of the same file"}
         else:
-            block = advise(item["ecosystem"], item["name"], item["version"], records, listing, own)
+            block = advise(item["ecosystem"], item["name"], item["version"], records, listing, own, item["purl"])
         if block["verdict"] == "unverified" and own:
             not_checked += 1
             warnings.append(f"upgrade advice for {item['purl']}: {block.get('reason')}")
