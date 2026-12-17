@@ -36,8 +36,8 @@ EVIDENCE_TEXT = {
                  "named, which is not checked",
     "type_hierarchy": "inferred from the type hierarchy (CHA): the class calls a method through dispatch "
                       "(invokevirtual, invokeinterface) on a type, and the next class is a subtype of that type that "
-                      "declares an instance method of the same name and descriptor, but that no code the search "
-                      "reached creates; the call runs that method only if something outside the analysis creates "
+                      "declares a non-abstract instance method of the same name and descriptor, but that no code "
+                      "the search reached creates; the call runs that method only if something outside the analysis creates "
                       "the subtype, or a subclass of it that inherits the method (a framework configured to, a "
                       "deserializer). Such a step never makes a potential path: it shows "
                       "on what condition a finding with no path found would have one",
@@ -134,7 +134,12 @@ class Unit:
         # "WEB-INF" or "BOOT-INF" when the jar is an application packed as one archive (a Spring Boot jar)
         self.packed: str | None = None
 
+    def _notice_layout(self, name: str):
+        if not self.packed and (packed := _PACKED.match(name)):
+            self.packed = packed.group(1)
+
     def wants(self, name: str, size: int | None) -> bool:
+        self._notice_layout(name)
         lower = name.lower()
         if lower.endswith(".class"):
             if lower.endswith("module-info.class"):
@@ -150,14 +155,17 @@ class Unit:
             return False
         return True
 
-    def not_read(self, name: str, why: str):
-        """An entry that could not be read: a class file, or a file that may name classes."""
-        (self.unreadable if name.lower().endswith(".class") else self.unreadable_resources)[name] = why
+    def not_read(self, name: str | None, why: str):
+        # An unopened jar leaves one gap of unknown size in the classes searched.
+        if name is None:
+            self.unreadable[""] = why
+        elif name.lower().endswith(".class"):
+            self.unreadable[name] = why
+        else:
+            self.unreadable_resources[name] = why
 
     def take(self, name: str, data: bytes):
-        packed = _PACKED.match(name)
-        if packed:
-            self.packed = self.packed or packed.group(1)
+        self._notice_layout(name)
         if name.lower().endswith(".class"):
             if len(data) > CLASS_MAX:
                 self.unreadable[name] = f"larger than {CLASS_MAX} bytes, not read"
@@ -175,7 +183,8 @@ class Unit:
             if known is not None:
                 self.versions.setdefault(info.name, [(self.paths[info.name], known)]).append((name, info))
             self.classes[info.name] = info if known is None else _merged(known, info)
-            self.paths.setdefault(info.name, name)
+            if known is None or _CLASSES_DIR.search(name):
+                self.paths[info.name] = name
             self.by_path[name] = info.name
             return
         service = "meta-inf/services/" in name.lower()
@@ -187,7 +196,9 @@ class Unit:
         else:
             found = {t for t in _dotted_names(text) if _class_like(t)}
         if found:
-            self.resources[classpath_name(name)] = tuple(sorted(found))
+            resource = classpath_name(name)
+            found.update(self.resources.get(resource, ()))
+            self.resources[resource] = tuple(sorted(found))
         if name.rsplit("/", 1)[-1].lower() in _DESCRIPTORS:
             for kind, declared in _DECLARED.findall(text):
                 self.declared.setdefault(declared, (kind, classpath_name(name)))
@@ -212,7 +223,8 @@ def classpath_name(location: str) -> str:
     found = None
     for found in _CLASSES_DIR.finditer(inner):
         pass
-    return inner[found.end():] if found else inner
+    resource = inner[found.end():] if found else inner
+    return re.sub(r"^META-INF/versions/[0-9]+/(?=META-INF/services/)", "", resource)
 
 
 def in_classes_dir(path: str) -> bool:
@@ -392,6 +404,9 @@ class Program:
     def resource_named(self, text: str) -> str | None:
         for prefix in ("classpath*:", "classpath:", "/"):
             text = text.removeprefix(prefix)
+        # Reading a manifest does not run the classes the JVM or OSGi starts from its headers.
+        if text.upper() == "META-INF/MANIFEST.MF":
+            return None
         return text if text in self.resources and not text.endswith(".class") else None
 
     def resources_named(self, text: str) -> list[str]:
@@ -598,7 +613,12 @@ class Program:
             unit = self.units.get(key)
             for resource, names in sorted((unit.resources if unit else {}).items()):
                 for token in names:
-                    self._infer(self.class_named(token), "named in an application file", f"{unit.label}!/{resource}")
+                    name = self.class_named(token)
+                    # A packed jar's launcher starts the application but is part of Spring Boot itself.
+                    if (unit.packed and name and name.startswith("org/springframework/boot/loader/")
+                            and name in unit.paths and not in_classes_dir(unit.paths[name])):
+                        continue
+                    self._infer(name, "named in an application file", f"{unit.label}!/{resource}")
 
     def _infer(self, name: str | None, kind: str, source: str):
         if name and name not in self.entries:
@@ -756,7 +776,7 @@ class Delivery:
                 if key not in seen:
                     seen.add(key)
                     held = unit.unreadable_resources if resources else unit.unreadable
-                    found += [(e if key.startswith(LOOSE) else f"{unit.label}!/{e}", why)
+                    found += [(e if key.startswith(LOOSE) else f"{unit.label}!/{e}" if e else unit.label, why)
                               for e, why in sorted(held.items())]
         return found
 
@@ -814,6 +834,7 @@ class Fix:
     source: str | None = None       # where the classes came from
     read: list[str] = field(default_factory=list)       # URLs of the commits or pull requests read
     not_read: list[dict] = field(default_factory=list)  # {"url", "reason"}
+    note: str = ""
 
 
 class FixReader:
@@ -841,6 +862,8 @@ class FixReader:
 
     def fix(self, advisory: dict) -> Fix:
         chosen, tier = self._chosen(advisory)
+        if not chosen:
+            return Fix(note=tier)
         out, changed, stored, fetched = Fix(), set(), 0, 0
         for key in chosen:
             url = fixes.commit_url(key)
@@ -908,6 +931,14 @@ class FixReader:
         tagged = {key for urls in marked.values() for key in fixes.commits_cited(urls)}
         marked = {by: kept(urls, apart) for by, urls in marked.items()}
         left_aside = tagged - {key for urls in marked.values() for key in fixes.commits_cited(urls)}
+
+        def omitted(commits):
+            unused = sorted(left_aside - set(commits))
+            if not unused:
+                return ""
+            return "left out as another repository's though marked as the patch: " + ", ".join(
+                f"{repo}@{sha}" for repo, sha in unused)
+
         explicit = {**marked, ADVISORY_TYPED: code(advisory.get("fix_references") or [])}
         cited = kept(cited, apart | unconfirmed)
         # Every explicit fix source (dataset mark, NVD tag, advisory FIX typing) is read together, commits and pull
@@ -921,12 +952,10 @@ class FixReader:
                     by for by, source_urls in explicit.items()
                     if fixes.commits_cited(source_urls) or fixes.pulls_cited(source_urls))
                 # A patch left out on the guess that it is another project's is named, for a reviewer to weigh.
-                unused = sorted(left_aside - set(commits))
-                if unused:
-                    named += ("; " if named else "") + "left out as another repository's though marked as " \
-                        "the patch: " + ", ".join("{}@{}".format(*k) for k in unused)
+                if note := omitted(commits):
+                    named += "; " + note
                 return [f"{repo}@{sha}" for repo, sha in commits] + [f"{repo}#{num}" for repo, num in pulls], named
-        return [], ""
+        return [], omitted(())
 
     def _stored(self, key: str) -> dict | None:
         """The fixes dataset's read of a commit, when it has read it."""
@@ -1085,6 +1114,8 @@ def _judge(delivery: Delivery | None, item: dict, advisory: dict, classes_of, re
     targets = sorted(set(from_fix) | from_text)
     sources = ([fix.source] if from_fix else []) + (["the advisory's text"] if from_text else [])
     fix_note = {k: v for k, v in (("read", fix.read), ("not_read", fix.not_read)) if v}
+    if fix.note:
+        fix_note["note"] = fix.note
     if fix.classes and not from_fix:
         fix_note["classes_not_in_jar"] = [dotted(c) for c in fix.classes[:LISTED]]
     if not targets:

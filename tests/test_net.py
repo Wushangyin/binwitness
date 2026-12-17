@@ -1,6 +1,7 @@
 """The real transport: name lookups bounded by the request timeout."""
 import http.client
 import http.server
+import json
 import socket
 import threading
 import time
@@ -182,3 +183,42 @@ def test_an_answer_is_returned_when_the_cache_cannot_be_written(tmp_path):
     blocked.write_text("a file where the cache directory should be")
     client = net.Net(cache_dir=blocked, transport=answering, sleep=lambda seconds: None)
     assert client.get("https://example.test/a") is not None
+
+
+@pytest.mark.parametrize("value", ["-5", "NaN", "Infinity", "-Infinity"])
+def test_invalid_retry_after_uses_backoff(tmp_path, value):
+    waits = []
+    answers = [(429, b"", {"Retry-After": value}), (200, b"ok", {})]
+    client = net.Net(cache_dir=tmp_path, transport=lambda *args: answers.pop(0), sleep=waits.append)
+    assert client.get("https://example.test/retry") == b"ok"
+    assert len(waits) == 1 and 2 <= waits[0] < 3
+
+
+@pytest.mark.parametrize("record", [
+    [1], {"status": 200}, {"status": "200", "fetched": 9999999999, "body": ""},
+    {"status": True, "fetched": 9999999999, "body": ""},
+    {"status": 200, "fetched": "now", "body": ""}, {"status": 200, "fetched": False, "body": ""},
+    {"status": 200, "fetched": 9999999999, "body": []},
+    {"status": 200, "fetched": 9999999999, "body": "!!!!"},
+    {"status": 200, "fetched": 9999999999, "body": "bad"},
+])
+def test_malformed_cache_is_a_miss(tmp_path, record):
+    client = net.Net(cache_dir=tmp_path, offline=True, transport=answering)
+    url = "https://example.test/cached"
+    path = client._path("GET", url, None, {})
+    path.parent.mkdir()
+    path.write_text(json.dumps(record), "utf-8")
+    with pytest.raises(net.OfflineMiss):
+        client.get(url)
+    client.offline = False
+    assert client.get(url) == b"answer"
+
+
+def test_connect_passes_timeout_to_resolver(monkeypatch):
+    def resolve(host, port, timeout=net.REQUEST_TIMEOUT):
+        assert timeout == 8
+        raise TimeoutError("no answer")
+
+    monkeypatch.setattr(net, "resolve", resolve)
+    with pytest.raises(TimeoutError, match="no answer"):
+        net._connect(("search.maven.org", 443), timeout=8)

@@ -879,15 +879,17 @@ def test_the_classes_of_a_library_shaded_into_a_jar_are_told_by_their_package(mo
     xml, other_xml = item("net-codec-xml", contained_in=["net-all-4.1.jar"]), \
         item("acme-codec-xml", contained_in=["net-all-4.1.jar"])
     gone = item("net-buffer", contained_in=["net-other-4.1.jar"])
-    listings = scanning._Listings(jars, {"net-all-4.1.jar": ["aa"], "net-other-4.1.jar": ["bb"]},
-                                  [host, mqtt, codec, socks, handler, xml, other_xml, gone])
-    # A class is the library's whose words are all folders of its path, the last one of them its own folder.
+    libraries = [mqtt, codec, socks, handler, xml, other_xml]
+    hosts = {library["purl"]: {"aa"} for library in libraries}
+    hosts[gone["purl"]] = {"bb"}
+    listings = scanning._Listings(jars, hosts, [host, *libraries, gone])
+    # The deeper mqtt match takes precedence over codec.
     assert listings.of(mqtt) == {"io/acme/net/codec/mqtt/MqttEncoder.class"}
-    assert listings.of(codec) == {"io/acme/net/codec/ByteToMessageDecoder.class"}
-    # One in a folder no library is named after (socksx/v4, ssl) is no one's: each may or may not hold it.
+    assert listings.of(codec) == {"io/acme/net/codec/ByteToMessageDecoder.class",
+                                  "io/acme/net/codec/socksx/v4/Socks4ClientDecoder.class"}
+    # No component matches ssl, and socks does not match socksx.
     assert listings.of(socks) == set() and listings.of(handler) == set()
-    assert listings.unsure(socks) == {"io/acme/net/codec/socksx/v4/Socks4ClientDecoder.class",
-                                      "io/acme/net/ssl/SslHandler.class", "io/acme/net/codec/xml/XmlFrameDecoder.class"}
+    assert listings.unsure(socks) == {"io/acme/net/ssl/SslHandler.class", "io/acme/net/codec/xml/XmlFrameDecoder.class"}
     # Nor is one that two libraries are found for.
     assert listings.of(xml) == set() and listings.of(other_xml) == set()
     assert listings.of(host) == set(host_entries) and listings.unsure(host) == set()
@@ -899,9 +901,9 @@ def test_the_classes_of_a_library_shaded_into_a_jar_are_told_by_their_package(mo
     mqtt_fix, socks_fix = ["io.acme.net.codec.mqtt.MqttEncoder"], ["io.acme.net.codec.socksx.v4.Socks4ClientDecoder"]
     assert fixes.held(mqtt_fix, listings.of(mqtt)) == mqtt_fix and fixes.held(mqtt_fix, listings.of(socks)) == []
     assert fixes.held(mqtt_fix, listings.unsure(socks)) == []
-    assert fixes.held(socks_fix, listings.of(socks)) == [] and fixes.held(socks_fix, listings.unsure(socks)) == socks_fix
+    assert fixes.held(socks_fix, listings.of(socks)) == [] and fixes.held(socks_fix, listings.of(codec)) == socks_fix
     # Nor are the classes a record names: may the jar hold one of them, none counts as missing.
-    named = nvd.Naming.of({"description": "Socks4ClientDecoder and ByteToMessageDecoder let a peer read memory."})
+    named = nvd.Naming.of({"description": "XmlFrameDecoder and ByteToMessageDecoder let a peer read memory."})
     assert named.placed(listings.of(socks), listings.unsure(socks)) == ([], [])
     assert named.placed(listings.of(mqtt), listings.unsure(mqtt)) == ([], [])
     assert named.placed(listings.of(codec), listings.unsure(codec)) == (["ByteToMessageDecoder"], [])
@@ -1014,7 +1016,7 @@ def test_inputs_of_one_name_keep_their_locations_apart(tmp_path):
     result = scan(inputs, Net(cache_dir=tmp_path / "cache", offline=True, transport=ScriptedTransport({})),
                   Options(lookup="local", vulnerabilities=False), log=lambda message: None)
     locations = sorted(location for entry in result["unidentified"] for location in entry["locations"])
-    assert [location.split("!")[0] for location in locations] == [path.as_posix() for path in inputs]
+    assert [location.split("!")[0] for location in locations] == ["first/app.war", "second/app.war"]
     alone = scan(inputs[:1], Net(cache_dir=tmp_path / "cache", offline=True, transport=ScriptedTransport({})),
                  Options(lookup="local", vulnerabilities=False), log=lambda message: None)
     assert [e["locations"] for e in alone["unidentified"]] == [["app.war!/WEB-INF/lib/inner-1.0.jar"]]
@@ -1034,3 +1036,177 @@ def test_crosscheck_reports_lookup_failed_when_github_advisories_answer_is_not_a
               sleep=lambda s: None)
     kind, detail = classify(net, "maven", "org.example:lib", "1.0", "CVE-2023-9999", [], None)
     assert kind == "lookup-failed" and detail
+
+
+def offline_inventory(tmp_path, paths, **options):
+    return scan(paths, Net(cache_dir=tmp_path / "cache", offline=True),
+                Options(licenses=False, vulnerabilities=False, **options), log=lambda message: None)
+
+
+def test_a_first_party_jar_keeps_its_only_shaded_library(tmp_path):
+    path = tmp_path / "acme-service.jar"
+    path.write_bytes(make_jar("org.other", "inner", "1", {
+        "META-INF/maven/org.other/inner/pom.xml": "<project/>"}))
+    result = offline_inventory(tmp_path, [path], first_party_jars=("acme-",))
+    host, = result["first_party"]
+    assert host["coordinate"] is None and "dependencies" not in host
+    inner, = result["components"]
+    assert inner["name"] == "org.other:inner" and inner["contained_in"] == [path.name] and not inner["files"]
+
+
+@pytest.mark.parametrize("prefix", ["io.net", "io.net."])
+def test_first_party_groups_match_whole_segments(tmp_path, prefix, monkeypatch):
+    searched = []
+    monkeypatch.setattr(maven, "find_by_class", lambda net, name, versions: searched.append(name) or [])
+    path = tmp_path / "release.zip"
+    path.write_bytes(make_zip({
+        "renamed.jar": make_jar("io.net", "app", "1"),
+        "app-1.jar": make_jar("io.net.app", "app", "1", {
+            "META-INF/maven/io.netty/inner/pom.properties": "groupId=io.netty\nartifactId=inner\nversion=1"}),
+        "other-1.jar": make_jar("io.netty", "other", "1"),
+        "private-1.jar": make_jar(extra={"io/net/Private.class": "code"}),
+        "public-1.jar": make_jar(extra={"io/netty/Public.class": "code"})}))
+    result = offline_inventory(tmp_path, [path], first_party_groups=(prefix,), class_search=True)
+    assert searched == ["io.netty.Public"]
+    assert [item["coordinate"] for item in result["first_party"]] == ["io.net.app:app:1", "io.net:app:1"]
+    assert [item["name"] for item in result["components"]] == ["io.netty:inner", "io.netty:other"]
+
+
+def test_all_names_of_one_jar_count_for_first_party_and_pom_selection(tmp_path):
+    path = tmp_path / "delivery.zip"
+    jar = make_jar("org.other", "lib", "1", {
+        "META-INF/maven/com.acme/acme-app/pom.properties": "groupId=com.acme\nartifactId=acme-app\nversion=2",
+        "META-INF/maven/com.acme/acme-app/pom.xml": "<project/>"})
+    path.write_bytes(make_zip({"a/copy.jar": jar, "b/acme-app-2.jar": jar, "c/local-app.jar": jar}))
+    result = offline_inventory(tmp_path, [path], first_party_jars=("local-",))
+    host, = result["first_party"]
+    assert host["coordinate"] == "com.acme:acme-app:2" and len(host["locations"]) == 3
+    assert host["dependencies"]["declared"] == []
+    assert [item["name"] for item in result["components"]] == ["org.other:lib"]
+
+
+def test_backslash_zip_entries_use_the_same_paths_everywhere(tmp_path):
+    from binwitness.jar import entries, jar_facts
+    path = tmp_path / "windows.zip"
+    inner = make_zip({r"META-INF\maven\org.example\app\pom.properties":
+                      "groupId=org.example\nartifactId=app\nversion=1", r"BOOT-INF\classes\app\Main.class": "code"})
+    path.write_bytes(make_zip({r"WEB-INF\lib\app-1.jar": inner,
+                               r"node_modules\pkg\package.json": '{"name":"pkg","version":"1.0"}',
+                               r"jdk\release": "", r"jdk\lib\modules": "", r"jdk\lib\custom.jar": PUBLISHED}))
+    result = offline_inventory(tmp_path, [path], first_party_jars=("app-",))
+    assert [item["name"] for item in result["components"]] == ["pkg"]
+    host, = result["first_party"]
+    assert host["coordinate"] == "org.example:app:1" and host["locations"] == ["windows.zip!/WEB-INF/lib/app-1.jar"]
+    code = reachability.Unit("app-1.jar")
+    facts = jar_facts("app-1.jar", inner, collect=code)
+    assert code.packed == "BOOT-INF" and "BOOT-INF/classes/app/Main.class" in entries(facts)
+
+
+def test_duplicate_inputs_and_dot_have_distinct_relative_sbom_roots(tmp_path, monkeypatch):
+    from pathlib import Path
+    from binwitness.output import spdx
+    paths = []
+    for folder in ("a/dist", "b/dist", "c"):
+        path = tmp_path / folder / "app.war"
+        path.parent.mkdir(parents=True)
+        library = make_jar("org.lib", f"dep-{len(paths)}", "1.0")
+        path.write_bytes(make_zip({"WEB-INF/lib/dep.jar": library}))
+        paths.append(path)
+    current = tmp_path / "current"
+    current.mkdir()
+    (current / "lib.jar").write_bytes(PUBLISHED)
+    monkeypatch.chdir(current)
+    result = offline_inventory(tmp_path, [*paths, Path(".")])
+    names = ["a/dist/app.war", "b/dist/app.war", "c/app.war", "current"]
+    assert [item["name"] for item in result["inputs"]] == names
+    assert {location for item in result["components"] for location in item["locations"]} == {
+        *(name + "!/WEB-INF/lib/dep.jar" for name in names[:3]), "current/lib.jar"}
+    roots = [node for node in cyclonedx(result)["dependencies"] if node["ref"].startswith("input:")]
+    assert len(roots) == 4 and all(len(node["dependsOn"]) == 1 for node in roots)
+    assert len([edge for edge in spdx(result)["relationships"] if edge["relationshipType"] == "CONTAINS"]) == 4
+
+
+def test_input_ownership_uses_the_longest_matching_label():
+    from binwitness.dependencies import input_of
+    assert input_of("a/app.war!/lib.jar", ["a", "a/app.war", "b/app.war"]) == 1
+
+
+def test_crosscheck_pairs_ghsa_and_aliases_without_case(tmp_path, monkeypatch):
+    monkeypatch.setattr("binwitness.crosscheck.github_token", lambda: None)
+    ghsa = "GHSA-xpw8-rcwv-8f8p"
+    other = tmp_path / "other.csv"
+    other.write_text("component,version,vulnerability\ng:a,1,GHSA-XPW8-RCWV-8F8P\ng:a,1,ghsa-abcd-abcd-abcd\n"
+                     "g:a,1,GHSA-ONLY-ONLY-ONLY\n", encoding="utf-8")
+    table = {ghsa: {"aliases": [], "severity": "HIGH", "published": ""},
+             "CVE-2026-1000": {"aliases": ["GHSA-Abcd-Abcd-Abcd"], "severity": "HIGH", "published": ""}}
+    component = {"ecosystem": "maven", "name": "g:a", "version": "1", "purl": "pkg:maven/g/a@1",
+                 "files": [], "contained_in": [], "vulnerabilities": list(table)}
+    transport = ScriptedTransport()
+    report = crosscheck({"components": [component], "vulnerabilities": table}, load_other(str(other)),
+                        Net(cache_dir=tmp_path, transport=transport))
+    assert {finding["id"] for finding in report["both"]} == set(table)
+    assert not report["only_ours"] and [finding["id"] for finding in report["only_theirs"]] == ["GHSA-ONLY-ONLY-ONLY"]
+    assert [url for _, url, _ in transport.calls] == ["https://api.github.com/advisories/GHSA-only-only-only"]
+
+
+@pytest.mark.parametrize("primary,alias,expected", [
+    (">= 1 < 2", "", "range-unreadable"), ("", "< 1", "version-not-affected"), ("> 2", "<= 138", "confirmed")])
+def test_crosscheck_considers_all_names_and_readable_ranges(tmp_path, primary, alias, expected):
+    from binwitness.crosscheck import classify
+    records = [{"vulnerabilities": [{"package": {"ecosystem": "maven", "name": name},
+                                     "vulnerable_version_range": expression}
+                                    for name, expression in (("new:lib", primary), ("old:lib", alias))]}]
+    net = Net(cache_dir=tmp_path, transport=ScriptedTransport({"api.github.com": records}))
+    assert classify(net, "maven", "new:lib", "1.38", "CVE-2025-1202", [], None, [("old:lib", "138")])[0] == expected
+
+
+@pytest.mark.parametrize("answer", [{"results": None}, {"results": [
+    {"version": {"versionKey": {"system": "MAVEN", "name": "bad", "version": "1"}}}]}])
+def test_malformed_hash_lookup_fails(tmp_path, answer):
+    net = Net(cache_dir=tmp_path, transport=ScriptedTransport({"deps.dev": answer}))
+    with pytest.raises(NetError):
+        maven.lookup_hash(net, "00" * 20, "x.jar")
+
+
+@pytest.mark.parametrize("lookup,arguments", [(maven.lookup_hash, ("00" * 20, "x.jar")),
+                                             (maven.find_by_class, ("x.Foo", ["1"])),
+                                             (maven.find_artifacts_by_class, ("x.Foo",)),
+                                             (maven.group_artifacts, ("x",))])
+def test_null_search_response_fails(tmp_path, lookup, arguments):
+    net = Net(cache_dir=tmp_path, transport=ScriptedTransport({"solrsearch": {"response": None}}))
+    with pytest.raises(NetError):
+        lookup(net, *arguments)
+
+
+@pytest.mark.parametrize("body,status", [(b"SHA1(x.jar)= " + b"AB" * 20, "identical"),
+                                         (b"<html>error</html>", "not-on-central"), (b"a" * 41, "not-on-central")])
+def test_published_checksum_needs_a_digest(tmp_path, body, status):
+    net = Net(cache_dir=tmp_path, transport=ScriptedTransport({".sha1": body}))
+    assert maven.published_status(net, ("g", "x", "1"), "x.jar", "ab" * 20)[0] == status
+
+
+def test_null_cyclonedx_purl_is_reported(tmp_path):
+    other = tmp_path / "other.json"
+    other.write_text(json.dumps({"components": [{"purl": None}, {"purl": "pkg:maven/g/a@1"}]}), encoding="utf-8")
+    with pytest.warns(UserWarning, match="purl"):
+        assert load_other(str(other)) == {("maven", "g:a", "1"): set()}
+
+
+def test_unreadable_cited_record_fails_lookup(tmp_path):
+    from binwitness.crosscheck import classify
+    net = Net(cache_dir=tmp_path, transport=ScriptedTransport({"api.github.com": []}))
+    records = [{"id": "GHSA-test", "aliases": ["CVE-2025-1234"], "affected": None}]
+    kind, detail = classify(net, "maven", "g:a", "1", "CVE-2025-1234", [], None, group_advisories=lambda group: records)
+    assert kind == "lookup-failed" and "affected" in detail
+
+
+def test_repeated_page_preserves_hits_and_marks_incomplete(tmp_path):
+    from binwitness import vulns
+    pages = iter([{"results": [{"vulns": [{"id": "GHSA-test"}], "next_page_token": "again"}]},
+                  {"next_page_token": "again"}])
+    net = Net(cache_dir=tmp_path, transport=ScriptedTransport({"/vulns/": {"id": "GHSA-test"}}))
+    net.post_json = lambda *args: next(pages)
+    package = ("maven", "g:a", "1")
+    results, failures, incomplete = vulns.query(net, [package])
+    assert results[package] == [{"id": "GHSA-test"}] and incomplete == {package}
+    assert "page token" in failures[0]

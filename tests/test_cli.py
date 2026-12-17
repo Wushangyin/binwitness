@@ -1,4 +1,6 @@
 """The command line: argument checks made before a scan starts, and exit statuses. Offline throughout."""
+import csv
+import json
 import threading
 
 import pytest
@@ -113,3 +115,27 @@ def test_a_scan_with_no_workers_is_refused_at_the_command_line(tmp_path, capsys,
     with pytest.raises(SystemExit) as stop:
         cli.main(["scan", str(tmp_path), "-o", str(tmp_path / "out"), "--workers", workers])
     assert stop.value.code == 2 and "must be 1 or more" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("text", ["SEE LICENSE IN LICENSE.md", "Apache 2.0", "BSD", "MIT WITH AND"])
+def test_cyclonedx_keeps_non_spdx_license_text_as_name(tmp_path, text):
+    package = tmp_path / "app" / "node_modules" / "example" / "package.json"
+    package.parent.mkdir(parents=True)
+    package.write_text(json.dumps({"name": "example", "version": "1.0.0", "license": text}), "utf-8")
+    out = tmp_path / "out"
+    assert cli.main(offline(tmp_path, tmp_path / "app", "--no-vulns", "-o", str(out))) == 0
+    document = json.loads((out / "sbom.cdx.json").read_text("utf-8"))
+    assert document["components"][0]["licenses"] == [{"license": {"name": text}}]
+
+
+def test_unchecked_candidates_row_matches_header(tmp_path):
+    from binwitness.output import candidates_csv
+
+    path = tmp_path / "candidates.csv"
+    summary = {"checked": False, "not_checked": "missing NVD", "data_as_of": {"kev": "2026-01-01"}}
+    candidates_csv({"summary": {"candidates": summary}}, path)
+    with path.open(encoding="utf-8-sig", newline="") as stream:
+        header, row = csv.reader(stream)
+    assert len(row) == len(header)
+    assert {key: value for key, value in zip(header, row) if value} == {
+        "id": "not checked", "description": "missing NVD", "data as of": "kev 2026-01-01"}

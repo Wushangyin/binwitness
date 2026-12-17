@@ -705,3 +705,94 @@ def test_a_malicious_record_merged_after_a_ghsa_still_marks_the_entry_and_compon
     entry = table["CVE-2026-8888"]
     assert entry["malicious"] is True
     assert entry["affects"][both["purl"]]["malicious"] is True
+
+
+@pytest.mark.parametrize("later", [{"high"}, {"high", "extra"}])
+def test_cross_major_must_improve_on_current(later):
+    hits = {"1.0": {"high"}, "1.1": {"critical"}, "2.0": later}
+    severity = {"critical": "CRITICAL", "high": "HIGH", "extra": "HIGH"}
+    assert upgrades._choose("maven", "1.0", ["1.1", "2.0"], hits.get, severity)[:2] == ("no-published-fix", None)
+
+
+def test_relocation_counts_new_findings_at_the_old_target():
+    records = [advisory("old", "0", "1.1", "CRITICAL"), advisory("introduced", "1.1", "1.2")]
+    old = upgrades._Advisories("maven", "org.example:lib", "1.0", records)
+    block = advise("maven", old.name, "1.0", records, Listing(["1.1"]))
+    assert block["introduced"] == ["introduced"] and not block["remaining"]
+    moved = upgrades.relocated("maven", "1.0", block, old, "new:lib", [], Listing(["1.2"]), "POM")
+    assert moved and moved["target"] == "1.2"
+
+
+@pytest.mark.parametrize("builds,target,dropped", [
+    (["32.0-android", "32.0-jre"], "32.0-jre", False), (["32.0"], "32.0", True)])
+def test_relocation_preserves_or_flags_the_build(builds, target, dropped):
+    records = [advisory("old", "0", "32.0")]
+    old = upgrades._Advisories("maven", "org.example:lib", "31.1-jre", records)
+    block = advise("maven", old.name, "31.1-jre", records, Listing(["31.1-jre"]))
+    moved = upgrades.relocated("maven", "31.1-jre", block, old, "new:lib", [], Listing(builds), "POM")
+    assert moved["target"] == target and ("flavor-dropped" in codes(moved)) is dropped
+
+
+def test_relocation_uses_the_higher_severity():
+    records = [advisory("current", "0", "1.1"), advisory("shared", "1.2", "1.3", "LOW")]
+    old = upgrades._Advisories("maven", "org.example:lib", "1.0", records)
+    block = advise("maven", old.name, "1.0", records, Listing(["1.0"]))
+    moved = [advisory("shared", "1.2", "1.3", "CRITICAL", "new:lib")]
+    assert upgrades.relocated("maven", "1.0", block, old, "new:lib", moved, Listing(["1.2"]), "POM") is None
+
+
+def test_relocation_reports_an_unavailable_version_list(tmp_path, monkeypatch):
+    monkeypatch.setattr(Store, "maven_versions", lambda db, group, artifact: [] if group == "org.moved" else ["1.1"])
+    block = relocation_scan(tmp_path, "org.moved")
+    assert any(c["code"] == "relocation-unchecked" and "org.moved:connector" in c["reason"]
+               and "maven-metadata.xml" in c["reason"] for c in block["caveats"])
+
+
+@pytest.mark.parametrize("suffix", ["-RC1", "-alpha1", "-SNAPSHOT", "-preview"])
+def test_preview_does_not_publish_a_final_fix(tmp_path, suffix):
+    transport = ScriptedTransport({"maven-metadata.xml": metadata("2.0.0")})
+    net = Net(cache_dir=tmp_path, transport=transport)
+    index = IndexOnly(["2.0.0" + suffix])
+    assert published_versions(net, index, "maven", "org.example:lib").versions == index.versions
+    assert not transport.calls
+    assert "2.0.0" in published_versions(net, index, "maven", "org.example:lib", expected=("2.0.0",)).versions
+
+
+@pytest.mark.parametrize("versions", [None, [], ["1"], {"1": None}, {"1": "bad"}])
+def test_malformed_npm_listing_is_unavailable(tmp_path, versions):
+    net = Net(cache_dir=tmp_path, transport=ScriptedTransport({"registry.npmjs.org": {"versions": versions}}))
+    listing = published_versions(net, None, "npm", "lib")
+    assert listing.versions is None and "npm registry" in listing.error
+
+
+def test_empty_family_listing_is_unverified():
+    member = upgrades._Advisories("maven", "org.example:lib", "1.0", [])
+    block = upgrades.family_advice("maven", "org.example", "1.0", [("lib", member, Listing([]))], {})
+    assert block["verdict"] == "unverified" and "lib" in block["reason"]
+
+
+def test_repeated_advisory_page_leaves_advice_unverified(tmp_path):
+    pages = iter([{"vulns": [FAMILY_RECORDS[0]], "next_page_token": "again"}, {"next_page_token": "again"}])
+    net = Net(cache_dir=tmp_path)
+    net.post_json = lambda *args: next(pages)
+    items = [item("org.example:core", "1.0", ["CVE-2026-0001"])]
+    upgrades.attach(net, None, items, table_for(items))
+    block = items[0]["upgrade"]
+    assert block["verdict"] == "unverified" and "page token" in block["reason"]
+
+
+def test_numbered_jre_build_stays_on_its_runtime():
+    block = advise("maven", "org.example:lib", "12.4.1.jre11", [advisory("old", "0", "12.6.1")],
+                   Listing(["12.6.1.jre8", "12.6.1.jre11"]))
+    assert block["target"] == "12.6.1.jre11"
+
+
+def test_unchecked_move_distinguishes_known_destination(tmp_path):
+    broken = {"id": "GHSA-bad", "affected": [{"package": {"ecosystem": "Maven", "name": "org.moved:connector"},
+                                             "versions": "bad"}]}
+    unknown = relocation_scan(tmp_path / "unknown", "org.moved", offline=True)
+    known = relocation_scan(tmp_path / "known", "org.moved", extra=[broken])
+    for block in (unknown, known):
+        note = next(c for c in block["caveats"] if c["code"] == "relocation-unchecked")
+        assert "upgrade" in note["text"] and note["reason"] in note["text"]
+        assert ("org.moved:connector, where it moved" in note["text"]) == (block is known)

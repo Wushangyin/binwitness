@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 
 from binwitness.jar import entries, jar_facts, name_hints
-from binwitness.licenses import detect, expression_family, family, spdx_id
+from binwitness.licenses import detect, expression_family, family, is_spdx_expression, spdx_id
 from binwitness.npm import parse
 from binwitness.versions import compare, in_range, prerelease, variant
 from binwitness.vulns import cvss3_score
@@ -374,3 +374,107 @@ def test_a_preview_by_any_name_is_no_release_to_move_to(version):
 @pytest.mark.parametrize("version", ["31.1-jre", "1.2.83_noneautotype", "1.0-incubating", "5.2.8.RELEASE", "1.0-sp1"])
 def test_a_build_or_a_release_by_another_name_is_a_release(version):
     assert not prerelease("maven", version)
+
+
+@pytest.mark.parametrize("filename", ["commons-lang3-ext-1.0.jar", "commons-lang3-3.12.01.jar"])
+def test_jar_filename_must_match_the_artifact_and_version(filename):
+    facts = jar_facts(filename, make_jar("org.apache.commons", "commons-lang3", "3.12.0"))
+    assert not facts.named_by_file
+
+
+@pytest.mark.parametrize("version", ["2.0", "bar"])
+def test_classifier_jar_prefers_the_longest_matching_artifact(version):
+    data = make_jar("org.x", "foo", version, {
+        "META-INF/maven/org.y/foo-bar/pom.properties": "groupId=org.y\nartifactId=foo-bar\nversion=1.0\n"})
+    facts = jar_facts("foo-bar-1.0-shaded.jar", data)
+    assert facts.named_by_file and facts.coordinate == ("org.y", "foo-bar", "1.0")
+    assert facts.embedded == [("org.x", "foo", version)]
+
+
+def test_exact_version_wins_over_a_classifier_for_the_same_artifact():
+    data = make_jar("org.x", "foo", "1", {
+        "META-INF/maven/org.y/foo/pom.properties": "groupId=org.y\nartifactId=foo\nversion=1-rc1\n"})
+    assert jar_facts("foo-1-rc1.jar", data).coordinate == ("org.y", "foo", "1-rc1")
+
+
+@pytest.mark.parametrize("marker", ["Final", "GA", "release"])
+def test_internal_release_marker_is_padding(marker):
+    for suffix in ("-sp1", ".1"):
+        assert compare("maven", f"1.0.0.{marker}{suffix}", "1.0.0" + suffix) == 0
+
+
+@pytest.mark.parametrize("letter,stage", [("a", "alpha"), ("b", "beta"), ("m", "milestone")])
+def test_short_stage_needs_an_adjacent_digit(letter, stage):
+    for ending in ("", ".1", "-1"):
+        version = "1.0.2" + letter + ending
+        assert compare("maven", version, "1.0.2") > 0 and not prerelease("maven", version)
+    assert compare("maven", "1.0.2" + letter + "1", "1.0.2-" + stage + "1") == 0
+    assert prerelease("maven", "1.0.2" + letter + "1")
+
+
+@pytest.mark.parametrize("suffix", [".jre11", ".jre8", "-jdk15", ".JDK"])
+def test_runtime_variant_and_base_version(suffix):
+    from binwitness.versions import without_variant
+    version = "1.2" + suffix
+    assert variant("maven", version) == suffix[1:].lower() and without_variant(version) == "1.2"
+
+
+@pytest.mark.parametrize("text, expected", [
+    ("MIT GPL-3.0", "strong-copyleft"), ("MIT, GPL-3.0", "strong-copyleft"),
+    ("MIT) AND GPL-3.0", "strong-copyleft"), ("(MIT OR GPL-3.0", "strong-copyleft"),
+    ("MIT OR GPL-3.0)", "strong-copyleft"), ("Apache 2.0", "permissive"),
+])
+def test_unparsed_license_text_uses_all_mentions(text, expected):
+    assert expression_family(text) == expected
+
+
+@pytest.mark.parametrize("exception", [
+    "AND", "OR", "WITH", "(", ")", "LicenseRef-x", "DocumentRef-y", "LLVM-exception+",
+])
+def test_invalid_spdx_exception_is_rejected_even_from_registry(exception):
+    assert not is_spdx_expression(f"MIT WITH {exception}", any_id=True)
+
+
+@pytest.mark.parametrize("expression", [
+    "GPL-1.0-or-later", "GPL-3.0-only", "LGPL-2.1-or-later", "AGPL-1.0-only", "AGPL-3.0-or-later",
+    "GPL-2.0-only WITH Classpath-exception-2.0", "Apache-2.0 WITH LLVM-exception",
+    "GPL-3.0-or-later WITH GCC-exception-3.1",
+])
+def test_spdx_ids_and_exceptions_in_package_declarations(expression):
+    from binwitness.output import _spdx_license
+
+    assert is_spdx_expression(expression)
+    assert _spdx_license({"source": "package-lock v3", "expressions": [expression]}, {}) == expression
+
+
+def test_spdx_ids_and_exceptions_must_be_known_for_package_declarations():
+    assert not is_spdx_expression("AGPL-2.0-only")
+    assert not is_spdx_expression("MIT WITH Made-up-exception")
+
+
+@pytest.mark.parametrize("declared", [False, True])
+def test_github_hash_hit_checks_npm_versions(tmp_path, declared):
+    from test_scripts import POLYFILL, ROUTES, hash_hit, named, scan_tree
+
+    path, hit = hash_hit(POLYFILL, "org/Next", "v15.0.2")
+    files = {"static/js/polyfill.js": POLYFILL}
+    if declared:
+        files["package-lock.json"] = json.dumps({"lockfileVersion": 3, "packages": {
+            "node_modules/next": {"version": "15.3.0"}}}).encode()
+    result, _ = scan_tree(tmp_path, files, {**ROUTES, path: {**hit, "type": "gh"}})
+    if declared:
+        assert named(result) == {("next", "15.3.0")}
+        assert len(result["components"][0]["locations"]) == 2
+    else:
+        assert not named(result)
+        assert result["scripts_without_version"][0]["same_file_in"] == ["15.0.1", "15.0.2", "15.0.3"]
+
+
+def test_github_hash_hit_with_matching_banner_keeps_the_stated_version(tmp_path):
+    from test_scripts import JQUERY, hash_hit, named, release, scan_tree
+
+    path, hit = hash_hit(JQUERY, "org/jquery", "v3.6.0")
+    routes = {path: {**hit, "type": "gh"}, "/packages/npm/jquery@3.6.0?": release(JQUERY)}
+    result, _ = scan_tree(tmp_path, {"static/js/jquery.js": JQUERY}, routes)
+    assert named(result) == {("jquery", "3.6.0")}
+    assert result["components"][0]["confidence"] == "exact"

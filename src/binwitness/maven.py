@@ -58,8 +58,7 @@ def lookup_hash(net: Net, sha1: str, filename: str, db=None, declared: tuple[str
     candidates, source = _deps_dev(net, sha1), "deps.dev"
     if not candidates:
         query = urllib.parse.quote(f'1:"{sha1}"')
-        docs = (net.get_json(f"{CENTRAL_SEARCH}?q={query}&rows=20&wt=json", stable=True) or {}).get(
-            "response", {}).get("docs", [])
+        docs = _search(net, query, LIST_LIMIT)
         candidates = [(d["g"], d["a"], d["v"], None) for d in docs if d.get("g") and d.get("a") and d.get("v")]
         source = "search.maven.org"
     if not candidates:
@@ -192,9 +191,36 @@ def _behind_republication(db, fitting: list, package) -> tuple[tuple[str, str, s
 
 def _deps_dev(net: Net, sha1: str) -> list[tuple]:
     value = urllib.parse.quote(base64.b64encode(bytes.fromhex(sha1)).decode(), safe="")
-    found = net.get_json(f"{DEPS_DEV}/query?hash.type=SHA1&hash.value={value}", stable=True) or {}
-    hits = [r["version"] for r in found.get("results", []) if r["version"]["versionKey"]["system"] == "MAVEN"]
-    return [(*h["versionKey"]["name"].split(":", 1), h["versionKey"]["version"], h.get("licenses", [])) for h in hits]
+    found = net.get_json(f"{DEPS_DEV}/query?hash.type=SHA1&hash.value={value}", stable=True)
+    if found is None:
+        return []
+    results = found.get("results", []) if isinstance(found, dict) else None
+    if not isinstance(results, list):
+        raise NetError("deps.dev: the answer is not a list of results")
+    hits = []
+    for result in results:
+        version = result.get("version") if isinstance(result, dict) else None
+        key = version.get("versionKey") if isinstance(version, dict) else None
+        if not isinstance(key, dict) or not isinstance(key.get("system"), str):
+            raise NetError("deps.dev: a result has no readable version key")
+        if key["system"] != "MAVEN":
+            continue
+        name, number = key.get("name"), key.get("version")
+        if not isinstance(name, str) or not re.fullmatch(r"[^:]+:[^:]+", name) or not isinstance(number, str):
+            raise NetError("deps.dev: a result has no readable Maven coordinate")
+        hits.append((*name.split(":"), number, version.get("licenses", [])))
+    return hits
+
+
+def _search(net: Net, query: str, rows: int) -> list[dict]:
+    answer = net.get_json(f"{CENTRAL_SEARCH}?q={query}&rows={rows}&wt=json", stable=True)
+    if answer is None:
+        return []
+    response = answer.get("response") if isinstance(answer, dict) else None
+    docs = response.get("docs") if isinstance(response, dict) else None
+    if not isinstance(docs, list) or not all(isinstance(doc, dict) for doc in docs):
+        raise NetError("search.maven.org: the answer is not a list of results")
+    return docs
 
 
 def _published_url(coordinate: tuple[str, str, str], filename: str, repository: str = CENTRAL) -> str:
@@ -228,8 +254,10 @@ def published_status(net: Net, coordinate: tuple[str, str, str], filename: str, 
         text = net.get(f"{_published_url(coordinate, filename, repository)}.sha1", stable=True)
         if text is None:
             continue
-        published = text.decode("ascii", "replace").split()
-        if published and published[0].lower() == sha1:
+        published = re.search(rb"\b[0-9a-fA-F]{40}\b", text)
+        if not published:
+            continue
+        if published.group().decode("ascii").lower() == sha1.lower():
             return "identical", repository
         differing = differing or repository
     return ("differs", differing) if differing else ("not-on-central", None)
@@ -304,8 +332,7 @@ def find_by_class(net: Net, class_name: str, versions: list[str]) -> list[tuple[
     """
     alternatives = " OR ".join(f'"{v}"' for v in versions)
     query = urllib.parse.quote(f"fc:{class_name} AND v:({alternatives})")
-    docs = (net.get_json(f"{CENTRAL_SEARCH}?q={query}&rows=20&wt=json", stable=True) or {}).get(
-        "response", {}).get("docs", [])
+    docs = _search(net, query, LIST_LIMIT)
     found = [(d["g"], d["a"], d["v"]) for d in docs if d.get("g") and d.get("a") and d.get("v")]
     # The project that owns the package is the likeliest; jars that shade it come after.
     return sorted(found, key=lambda c: not class_name.startswith(c[0] + "."))
@@ -314,8 +341,7 @@ def find_by_class(net: Net, class_name: str, versions: list[str]) -> list[tuple[
 def group_artifacts(net: Net, group: str) -> list[str]:
     """The artifactIds Maven Central lists under a groupId (one search result per artifact)."""
     query = urllib.parse.quote(f'g:"{group}"')
-    docs = (net.get_json(f"{CENTRAL_SEARCH}?q={query}&rows={GROUP_LIMIT}&wt=json", stable=True) or {}).get(
-        "response", {}).get("docs", [])
+    docs = _search(net, query, GROUP_LIMIT)
     return sorted({d["a"] for d in docs if d.get("g") == group and d.get("a")})
 
 
@@ -325,8 +351,7 @@ def find_artifacts_by_class(net: Net, class_name: str) -> list[tuple[str, str]]:
     For releases published elsewhere only (milestones on a vendor's repository): Central's index still knows
     the artifact from its other releases."""
     query = urllib.parse.quote(f"fc:{class_name}")
-    docs = (net.get_json(f"{CENTRAL_SEARCH}?q={query}&rows={LIST_LIMIT}&wt=json", stable=True) or {}).get(
-        "response", {}).get("docs", [])
+    docs = _search(net, query, LIST_LIMIT)
     found = list(dict.fromkeys((d["g"], d["a"]) for d in docs if d.get("g") and d.get("a")))
     return sorted(found, key=lambda c: not class_name.startswith(c[0] + "."))
 

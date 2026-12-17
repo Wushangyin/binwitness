@@ -48,14 +48,20 @@ _VERSIONS = {"Apache": ("1.0", "1.1", "2.0"), "EPL": ("1.0", "2.0"), "EDL": ("1.
 _BSD_CLAUSES = [("BSD-3-Clause", r"bsd[- ]3[- ]clause|3-clause|three-clause|(new|revised|modified) bsd|"
                                  r"neither the name"),
                 ("BSD-2-Clause", r"bsd[- ]2[- ]clause|2-clause|two-clause|simplified bsd|freebsd")]
-# The names :func:`detect` gives that are SPDX license ids, as CycloneDX 1.5 lists them (some are deprecated
-# there, kept because the text does not say which variant it is: GPL-2.0 does not tell "only" from "or later").
+# Keep deprecated ids when the text does not say which variant it is: GPL-2.0 does not tell "only" from "or later".
 SPDX_IDS = {"Apache-1.0", "Apache-1.1", "Apache-2.0", "MIT", "0BSD", "ISC", "Zlib", "BSL-1.0", "Python-2.0",
             "BlueOak-1.0.0", "Unlicense", "WTFPL", "SSPL-1.0", "BUSL-1.1", "Elastic-2.0", "Artistic-2.0", "OFL-1.1",
             "AGPL-3.0", "GPL-2.0", "GPL-3.0", "GPL-2.0-with-classpath-exception", "LGPL-2.0", "LGPL-2.1",
             "LGPL-3.0", "EPL-1.0", "EPL-2.0", "MPL-1.0", "MPL-1.1", "MPL-2.0", "CDDL-1.0", "CDDL-1.1",
             "BSD-2-Clause", "BSD-3-Clause", "CC0-1.0", "CC-BY-3.0", "CC-BY-4.0", "CC-BY-SA-3.0", "CC-BY-SA-4.0",
             "MulanPSL-1.0", "MulanPSL-2.0"}
+SPDX_IDS.update(f"{license_id}-{variant}"
+                for license_id in ("GPL-1.0", "GPL-2.0", "GPL-3.0", "LGPL-2.0", "LGPL-2.1", "LGPL-3.0",
+                                   "AGPL-1.0", "AGPL-3.0")
+                for variant in ("only", "or-later"))
+SPDX_EXCEPTIONS = {"Autoconf-exception-2.0", "Autoconf-exception-3.0", "Bison-exception-2.2",
+                   "Classpath-exception-2.0", "Font-exception-2.0", "GCC-exception-2.0", "GCC-exception-3.1",
+                   "LLVM-exception", "Linux-syscall-note", "OpenJDK-assembly-exception-1.0"}
 # The Eclipse Distribution License 1.0 is the BSD 3-clause text, which is how SPDX lists it.
 _SPDX_ALIAS = {"EDL-1.0": "BSD-3-Clause", "EDL": "BSD-3-Clause"}
 
@@ -186,23 +192,31 @@ def expression_family(expression: str) -> str:
         return None if None in ranks else min(ranks)
 
     def atom():
-        token = take() if peek() else ""
+        token = take()
         if token == "(":
             value = either()
-            if peek() == ")":
-                take()
+            if take() != ")":
+                raise ValueError
             return value
+        if token == ")":
+            raise ValueError
         if peek() and peek().upper() == "WITH":
             take()
-            token = f"{token} with {take() if peek() else ''}"
+            exception = take()
+            if exception in ("(", ")"):
+                raise ValueError
+            token = f"{token} with {exception}"
         names = detect(token)
         known = [r for r in map(rank, names) if r is not None]
         return min(known) if known else None
 
     try:
         value = either()
-    except IndexError:
-        value = None
+        if position != len(tokens):
+            raise ValueError
+    except (IndexError, ValueError, RecursionError):
+        # Without a complete expression there is no evidence that the licenses are alternatives.
+        return family(detect(expression), conjunctive=True)
     return UNKNOWN if value is None else FAMILIES[value]
 
 
@@ -223,11 +237,16 @@ def is_spdx_expression(expression: str, any_id: bool = False) -> bool:
         position += 1
         return tokens[position - 1]
 
-    def identifier():
+    def identifier(exception=False):
         token = take()
         # A LicenseRef is looked for among the document's own declarations.
         if token in ("(", ")", "AND", "OR", "WITH") or not _ID_SHAPE.match(token) \
-                or token.startswith(("LicenseRef-", "DocumentRef-")) or not (any_id or token.rstrip("+") in SPDX_IDS):
+                or token.startswith(("LicenseRef-", "DocumentRef-")):
+            raise ValueError
+        if exception:
+            if token.endswith("+") or not (any_id or token in SPDX_EXCEPTIONS):
+                raise ValueError
+        elif not (any_id or token.rstrip("+") in SPDX_IDS):
             raise ValueError
 
     def term():
@@ -239,9 +258,7 @@ def is_spdx_expression(expression: str, any_id: bool = False) -> bool:
         identifier()
         if position < len(tokens) and tokens[position] == "WITH":
             take("WITH")
-            exception = take()
-            if not (any_id and _ID_SHAPE.match(exception)):
-                raise ValueError
+            identifier(exception=True)
 
     def either():
         term()
@@ -251,7 +268,7 @@ def is_spdx_expression(expression: str, any_id: bool = False) -> bool:
 
     try:
         either()
-    except ValueError:
+    except (ValueError, RecursionError):
         return False
     return position == len(tokens) and bool(tokens)
 

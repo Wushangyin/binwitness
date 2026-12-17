@@ -73,8 +73,11 @@ def cyclonedx(result: dict) -> dict:
         if license_.get("expressions"):
             # CycloneDX takes one expression; several are alternatives, as in the SPDX document.
             stated = list(dict.fromkeys(license_["expressions"]))
-            entry["licenses"] = [{"expression": stated[0] if len(stated) == 1 else " OR ".join(
-                f"({e})" if re.search(r" (AND|OR) ", e) else e for e in stated)}]
+            if all(is_spdx_expression(text, any_id=license_.get("source") == "deps.dev") for text in stated):
+                entry["licenses"] = [{"expression": stated[0] if len(stated) == 1 else " OR ".join(
+                    f"({e})" if re.search(r" (AND|OR) ", e) else e for e in stated)}]
+            else:
+                entry["licenses"] = [{"license": {"name": text}} for text in stated]
         elif license_.get("names"):
             entry["licenses"] = _license_entries(license_["names"])
         entry["evidence"] = {
@@ -477,9 +480,9 @@ def candidates_csv(result: dict, path: Path):
         writer = _Sheet(handle)
         writer.writerow(CANDIDATE_COLUMNS)
         if not summary.get("checked"):
-            pad = CANDIDATE_COLUMNS.index("description") - 1
-            writer.writerow(["not checked", *[""] * pad, summary.get("not_checked") or "candidates were not looked for",
-                             "", dates])
+            row = {"id": "not checked", "description": summary.get("not_checked") or "candidates were not looked for",
+                   "data as of": dates}
+            writer.writerow([row.get(column, "") for column in CANDIDATE_COLUMNS])
             return
         rows = []
         for c in (result.get("candidates") or {}).values():
@@ -681,6 +684,7 @@ INCOMPLETE = {
     "licenses_not_looked_up": "licenses not looked up for {n} components",
     "kev_catalog_unavailable": "CISA KEV catalog unavailable",
     "upgrade_versions_not_checked": "upgrade targets not checked for {n} components",
+    "upgrade_advisories_not_read": "upgrade advisories not read for {n} components marked for removal",
     "dependencies_not_read": "dependencies not read for {n} jars",
 }
 _VERDICT_LABEL = {"remove-malicious": "remove (malicious)", "upgrade": "upgrade on the same line",

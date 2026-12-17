@@ -58,7 +58,8 @@ NOT_ARCHIVES = frozenset("""
     pptx doc xls ppt odt ods odp epub apk ipa xpi crx vsix nupkg whl egg jmod deb rpm dmg iso msi cab
 """.split())
 # Files outside a jar that may name the classes a framework makes (Walker.code), and the folders they are in.
-CODE_RESOURCES = (".xml", ".properties", ".yml", ".yaml", ".factories", ".imports")
+CODE_RESOURCES = (".xml", ".properties", ".yml", ".yaml", ".factories", ".imports", ".ini", ".tld", ".conf",
+                  ".cfg", ".handlers", ".schemas", ".mf")
 CODE_FOLDERS = {"WEB-INF", "META-INF", "BOOT-INF", "classes"}
 CODE_MAX_SIZE = 1 << 20
 # A class file is read whatever its size up to this: the largest a compiler makes are a few megabytes.
@@ -67,6 +68,7 @@ CLASS_MAX_SIZE = 16 << 20
 JS_MIN_SIZE = 1024
 JS_MAX_SIZE = 16 * 1024 * 1024
 MANIFEST_MAX_SIZE = 256 * 1024 ** 2
+IMAGE_METADATA_MAX_SIZE = 16 * 1024 ** 2
 ENTRY_MAX_SIZE = 4 * 1024 ** 3
 # Entries larger than this are copied to a temporary file and read from there, so that memory does not grow
 # with the size of what is delivered (a nested fat jar, a tarball inside a zip).
@@ -166,10 +168,11 @@ class Walker:
             if follow_links:
                 # A link back up the tree, or two links to one directory: walk it once.
                 status = here.stat()
-                if (status.st_dev, status.st_ino) in visited:
+                identity = (status.st_dev, status.st_ino) if status.st_ino else here.resolve()
+                if identity in visited:
                     dirs[:] = []
                     continue
-                visited.add((status.st_dev, status.st_ino))
+                visited.add(identity)
             kept = []
             for name in sorted(dirs):
                 if name in SKIP_DIRS or self._pruned(f"{prefix}{relative}{name}"):
@@ -301,6 +304,9 @@ class Walker:
                     yield from self._external(source, location, depth + 1)
         except (zipfile.BadZipFile, tarfile.TarError, OSError, EOFError, ValueError, RuntimeError,
                 NotImplementedError, zlib.error, lzma.LZMAError, _Unsupported) as error:
+            if kind == "sniff-resource":
+                self.skipped_resources.append((location, f"cannot be read ({error.__class__.__name__}: {error})"))
+                return
             self.warnings.append(f"{location}: cannot open ({error.__class__.__name__}: {error})")
 
     def _kind(self, inner_name: str, lower: str, homes: tuple[str, ...] = ()) -> str | None:
@@ -373,13 +379,13 @@ class Walker:
 
     def _zip(self, source: bytes | Path, location: str, depth: int, inside_jar: bool = False) -> Iterator[Item]:
         with zipfile.ZipFile(source if isinstance(source, Path) else io.BytesIO(source)) as archive:
-            infos = [info for info in listed_once(archive) if not info.is_dir()]
+            infos = [(name, info) for name, info in listed_once(archive) if not name.endswith("/")]
             # A jar's own lockfiles or package.json (webjars) describe the jar, which is identified itself.
             if inside_jar:
-                infos = [info for info in infos if info.filename.lower().endswith(JAR_SUFFIXES + (".js",))]
-            homes = () if inside_jar else _java_homes(info.filename for info in infos)
-            for info in infos:
-                yield from self._file(f"{location}!/{info.filename}", info.filename,
+                infos = [(name, info) for name, info in infos if name.lower().endswith(JAR_SUFFIXES + (".js",))]
+            homes = () if inside_jar else _java_homes(name for name, _ in infos)
+            for name, info in infos:
+                yield from self._file(f"{location}!/{name}", name,
                                       _Entry(info.file_size, lambda info=info: archive.open(info),
                                              compressed=info.compress_size), depth, homes)
 
@@ -395,14 +401,23 @@ class Walker:
                                      f"skipped as a likely decompression bomb")
                 return
 
+            unreadable = set()
+
+            def has(name: str) -> bool:
+                return name not in unreadable and (name in files or (name in named and named[name].issym()))
+
             def read(name: str) -> bytes | None:
-                member = named.get(name)
-                return _read_member(archive, member) if member is not None else None
+                try:
+                    return _read_member(archive, named[name])
+                except (tarfile.TarError, OSError, EOFError, ValueError, RuntimeError, zlib.error,
+                        lzma.LZMAError, _Unsupported) as error:
+                    unreadable.add(name)
+                    self.warnings.append(f"{location}!/{name}: cannot read image metadata ({error})")
+                    return None
 
             # Older ``docker save`` output links a layer that two images share instead of storing it twice.
-            images = self._image_list(read, lambda name: name in files or (name in named and named[name].issym()),
-                                      location)
-            if images is not None:
+            images = self._image_list(read, has, location)
+            if images is not None and (images or not unreadable):
                 for tag, layers in images:
                     label = f"{location}!/<{tag}>"
                     if not any(fnmatch(label, pattern) for pattern in self.exclude):
@@ -413,7 +428,7 @@ class Walker:
             for member in members:
                 name = _clean(member.name)
                 # A name stored twice unpacks to its last member.
-                if named[name] is member and (member.isfile() or member.islnk()):
+                if name not in unreadable and named[name] is member and (member.isfile() or member.islnk()):
                     yield from self._file(f"{location}!/{name}", name, _tar_entry(archive, member), depth, homes)
 
     # ---- container images -----------------------------------------------------------------------------
@@ -437,7 +452,8 @@ class Walker:
         except ValueError:
             index = None
         if not isinstance(index, dict):
-            self.warnings.append(f"{location}: OCI index.json cannot be read")
+            if has("index.json"):
+                self.warnings.append(f"{location}: OCI index.json cannot be read")
             return images
 
         def visit(descriptor, name: str | None, platform: str, nesting: int):
@@ -501,6 +517,7 @@ class Walker:
                         elif base.startswith(".wh."):
                             gone.add(posixpath.join(head, base[4:]))
                         elif member.isfile() or member.islnk():
+                            gone.add(path)
                             added[path] = index
                         elif not member.isdir():
                             gone.add(path)
@@ -537,7 +554,7 @@ class Walker:
                 archive_path.write_bytes(source)
             out = Path(work) / "out"
             out.mkdir()
-            name = Path(tool).name
+            name = Path(tool).name.lower().removesuffix(".exe")
             # Absolute, so that no file name can be read as an option.
             packed = os.path.abspath(archive_path)
             if name.startswith("unrar"):
@@ -559,16 +576,18 @@ class Walker:
             yield from self._directory(out, location + "!/", depth, follow_links=False)
 
 
-def listed_once(archive: zipfile.ZipFile) -> list[zipfile.ZipInfo]:
+def listed_once(archive: zipfile.ZipFile) -> list[tuple[str, zipfile.ZipInfo]]:
     """The archive's entries, an entry listed twice over the same data once. Some published jars list an entry
     twice (spring-boot-jarmode-layertools 2.4.1, its LICENSE.txt and NOTICE.txt); Python 3.12's zip-bomb check
     takes the second listing for data that overlaps the first's, and reading the name reads the second."""
     seen = set()
     out = []
     for info in archive.infolist():
-        if (info.filename, info.header_offset) not in seen:
-            seen.add((info.filename, info.header_offset))
-            out.append(info)
+        # zipfile only normalises Windows separators on Windows. Opening the entry still needs its original info.
+        name = info.filename.replace("\\", "/")
+        if (name, info.header_offset) not in seen:
+            seen.add((name, info.header_offset))
+            out.append((name, info))
     return out
 
 
@@ -640,7 +659,7 @@ def _holds_classes(source: bytes | Path) -> bool:
     """A zip with classes of its own is a jar, whatever it is called; a war keeps them under WEB-INF/."""
     with zipfile.ZipFile(source if isinstance(source, Path) else io.BytesIO(source)) as archive:
         return any(name.endswith(".class") and not name.startswith(("WEB-INF/", "BOOT-INF/"))
-                   for name in archive.namelist())
+                   for name, _ in listed_once(archive))
 
 
 def _open_tar(source: bytes | Path) -> tarfile.TarFile:
@@ -656,14 +675,20 @@ def _clean(name: str) -> str:
 
 
 def _read_member(archive: tarfile.TarFile, member: tarfile.TarInfo) -> bytes:
-    handle = archive.extractfile(member)
-    return handle.read() if handle else b""
+    handle = _extracted(archive, member)
+    if handle is None:
+        raise _Unsupported("not a file")
+    with handle:
+        data = handle.read(IMAGE_METADATA_MAX_SIZE + 1)
+    if len(data) > IMAGE_METADATA_MAX_SIZE:
+        raise _Unsupported(f"larger than {IMAGE_METADATA_MAX_SIZE} bytes")
+    return data
 
 
 def _read_small(path: Path) -> bytes | None:
     """Image metadata (index, manifests, configs) is small; anything large is not metadata."""
     try:
-        return path.read_bytes() if path.stat().st_size <= 16 * 1024 ** 2 else None
+        return path.read_bytes() if path.stat().st_size <= IMAGE_METADATA_MAX_SIZE else None
     except OSError:
         return None
 

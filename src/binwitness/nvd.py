@@ -19,7 +19,7 @@ from collections import Counter
 from collections.abc import Callable, Iterable, Iterator
 from dataclasses import asdict, dataclass, replace
 
-from binwitness import cna, fixes
+from binwitness import cna, fixes, vulns
 from binwitness.net import NetError, map_parallel
 from binwitness.versions import compare
 from binwitness.vulns import SEVERITIES
@@ -198,7 +198,10 @@ def matches(cve: dict) -> list[Match]:
         for node in configuration.get("nodes") or []:
             if node.get("negate"):
                 continue
-            for entry in node.get("cpeMatch") or []:
+            entries = node.get("cpeMatch") or []
+            conditional = joined or ((node.get("operator") or "OR").upper() == "AND"
+                                     and any(not entry.get("vulnerable") for entry in entries))
+            for entry in entries:
                 if not entry.get("vulnerable"):
                     continue
                 fields = split_cpe(entry.get("criteria", ""))
@@ -206,7 +209,7 @@ def matches(cve: dict) -> list[Match]:
                     continue
                 match = Match(fields[3].lower(), fields[4].lower(), fields[5], fields[6], fields[10],
                               entry.get("versionStartIncluding"), entry.get("versionStartExcluding"),
-                              entry.get("versionEndIncluding"), entry.get("versionEndExcluding"), joined)
+                              entry.get("versionEndIncluding"), entry.get("versionEndExcluding"), conditional)
                 out[match] = None
     return list(out)
 
@@ -287,7 +290,8 @@ def family(ecosystem: str, name: str) -> str:
     return project(ecosystem, name)
 
 
-def osv_affected(records: list[dict], name: str, cve: str) -> tuple[list[tuple[str, str | None, bool]], set[str]]:
+def osv_affected(records: list[dict], ecosystem: str, name: str,
+                 cve: str) -> tuple[list[tuple[str, str | None, bool]], set[str]]:
     """What the OSV records of one CVE say of one package: version intervals (introduced, end or None, end
     included) and the versions they list."""
     intervals, listed = [], set()
@@ -295,36 +299,19 @@ def osv_affected(records: list[dict], name: str, cve: str) -> tuple[list[tuple[s
         if cve not in cve_ids(record):
             continue
         for affected in record.get("affected") or []:
-            if (affected.get("package") or {}).get("name") != name:
+            package = affected.get("package") or {}
+            if package.get("ecosystem") != vulns.OSV_ECOSYSTEM[ecosystem] or package.get("name") != name:
                 continue
             listed |= set(affected.get("versions") or [])
             for found in affected.get("ranges") or []:
                 if found.get("type") not in ("ECOSYSTEM", "SEMVER"):
                     continue
-                start = None
-                for event in found.get("events") or []:
-                    if "introduced" in event:
-                        start = event["introduced"]
-                    elif start is not None and ("fixed" in event or "last_affected" in event):
-                        intervals.append((start, event.get("fixed") or event["last_affected"], "fixed" not in event))
-                        start = None
-                if start is not None:
-                    intervals.append((start, None, False))
+                intervals.extend(vulns.intervals(ecosystem, found.get("events") or []))
     return intervals, listed
 
 
 def _osv_covers(ecosystem: str, intervals, listed, version: str) -> bool:
-    if version in listed:
-        return True
-    for start, end, included in intervals:
-        if start not in ("0", "") and compare(ecosystem, version, start) < 0:
-            continue
-        if end is None:
-            return True
-        order = compare(ecosystem, version, end)
-        if order < 0 or (included and order == 0):
-            return True
-    return False
+    return version in listed or vulns.covers_version(ecosystem, intervals, version)
 
 
 def _release(version: str | None) -> tuple:
@@ -474,7 +461,7 @@ class Linker:
             carrying = sorted((c for c in cpes if cpe in cpes[c]), key=_cve_order)
             if records is None:
                 records = self.db.osv_records(ecosystem, name)
-            meet = Counter(ranges_meet(ecosystem, *osv_affected(records, name, c),
+            meet = Counter(ranges_meet(ecosystem, *osv_affected(records, ecosystem, name, c),
                                        [m for m in map(match_of, (self.record(c) or {}).get("matches", []))
                                         if m.cpe == cpe]) for c in carrying)
             if meet[False] > meet[True]:
@@ -814,8 +801,9 @@ def attach(db, items: list[dict], vulnerabilities: dict, kev_dates: dict, datase
         return facts.placed(*entries(item)) if facts.classes else ([], [])
 
     def hit_of(ident: str, cpe: str, ecosystem: str, version: str) -> Match | None:
-        return next((m for m in map(match_of, (linker.record(ident) or {}).get("matches", []))
-                     if m.cpe == cpe and m.covers(ecosystem, version)), None)
+        covering = (m for m in map(match_of, (linker.record(ident) or {}).get("matches", []))
+                    if m.cpe == cpe and m.covers(ecosystem, version))
+        return min(covering, key=lambda match: (match.conditional, not match.start), default=None)
 
     def add(ident: str, item: dict, cpe: str, hit: Match, basis: str, single: bool):
         entry = table.get(ident) or table.setdefault(ident, _candidate(linker.record(ident), kev_dates))
@@ -904,7 +892,7 @@ def attach(db, items: list[dict], vulnerabilities: dict, kev_dates: dict, datase
             for record in db.osv_records("maven", name):
                 for cve in cve_ids(record):
                     by_cve.setdefault(cve, []).append(record)
-            sibling_affected[name] = {cve: osv_affected(found, name, cve) for cve, found in by_cve.items()}
+            sibling_affected[name] = {cve: osv_affected(found, "maven", name, cve) for cve, found in by_cve.items()}
         return sibling_affected[name].get(ident) or ([], set())
 
     def siblings(ident: str, item: dict, attributed: set) -> list[str]:

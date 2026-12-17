@@ -9,6 +9,7 @@ _MAVEN_QUALIFIERS = {"alpha": 1, "a": 1, "beta": 2, "b": 2, "milestone": 3, "m":
 # Stages Maven has no rank for and orders after the release, which projects nonetheless publish ahead of it:
 # 2.0.0-preview, 21-ea, 4.0.0-dev-123. They change what counts as a release to move to, not the order.
 _EARLY = {"pre", "preview", "dev", "ea", "eap", "next", "nightly", "canary", "experimental"}
+_VARIANT = re.compile(r"(?:[.-](?:jre|jdk)\d*|[-_][a-z]+)$", re.I)
 
 
 # Upgrade advice compares every published version of a package with every bound of its advisories.
@@ -17,21 +18,25 @@ def maven_key(version: str) -> tuple:
     """Approximation of Maven's ComparableVersion: numbers compare numerically, known qualifiers by rank,
     unknown qualifiers after releases (as Maven does) and lexically among themselves."""
     # A tag's "v" is no qualifier: v1.2.3 is 1.2.3.
-    tokens = re.findall(r"\d+|[a-zA-Z]+", re.sub(r"^v(?=\d)", "", version.lower()))
+    version = re.sub(r"^v(?=\d)", "", version.lower())
     key = []
-    for token in tokens:
+    for match in re.finditer(r"\d+|[a-z]+", version):
+        token = match.group()
         if token.isdigit():
             key.append((2, int(token), ""))
+            continue
+        # A release marker before another number must preserve its place: 1.0.Final.1 == 1.0.1.
+        if token in ("final", "ga", "release"):
             continue
         # Zeros before a qualifier are padding as much as trailing ones: 1.0.0-rc1 == 1-rc1.
         while key and key[-1] == (2, 0, ""):
             key.pop()
-        if token in _MAVEN_QUALIFIERS:
+        short_stage = token in ("a", "b", "m")
+        if token in _MAVEN_QUALIFIERS and (not short_stage or version[match.end():match.end() + 1].isdigit()):
             key.append((1, _MAVEN_QUALIFIERS[token], ""))
         else:
             key.append((1, 8, token))
-    # Trailing zeros and release markers do not change the version: 1.0 == 1.0.0 == 1.0.Final.
-    while key and key[-1] in ((2, 0, ""), (1, 6, "")):
+    while key and key[-1] == (2, 0, ""):
         key.pop()
     return tuple(key)
 
@@ -105,12 +110,12 @@ def variant(ecosystem: str, version: str) -> str | None:
     """The suffix of a Maven version that names a build rather than a release stage: ``jre`` / ``android``
     for Guava, ``noneautotype`` for fastjson 1.2.83_noneautotype. Variants are parallel builds of one
     release, so 32.0.0-android is no upgrade for a 31.1-jre."""
-    match = re.search(r"[-_]([A-Za-z]+)$", version)
+    match = _VARIANT.search(version)
     if ecosystem.lower() == "npm" or not match:
         return None
-    suffix = match.group(1).lower()
+    suffix = match.group()[1:].lower()
     return None if suffix in _MAVEN_QUALIFIERS or suffix in _EARLY else suffix
 
 
 def without_variant(version: str) -> str:
-    return re.sub(r"[-_][A-Za-z]+$", "", version)
+    return _VARIANT.sub("", version)

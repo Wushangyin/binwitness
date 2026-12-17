@@ -16,6 +16,7 @@ import shutil
 import subprocess
 import threading
 import urllib.parse
+import warnings
 from collections import Counter
 
 from binwitness import maven, vulns
@@ -27,12 +28,13 @@ CLASSES = {
     "confirmed": "GitHub lists this package and version as affected (OSV returned nothing)",
     "bundled-module": "affects a module bundled inside this all-in-one or shaded artifact",
     "version-not-affected": "GitHub lists this package, but this version is outside the affected range",
+    "range-unreadable": "GitHub lists this package, but none of its version ranges could be read",
     "same-project-other-module": "advisory names another module of the same project, not this one",
     "other-package": "advisory names a different package or ecosystem",
     "unattributed": "upstream advisory names no package (GitHub unreviewed); needs manual review",
     "no-github-record": "no GitHub advisory for this CVE",
     "tool-specific-id": "identifier not issued by CVE or GitHub; cannot be checked against public data",
-    "lookup-failed": "GitHub lookup failed",
+    "lookup-failed": "advisory lookup failed",
 }
 
 
@@ -46,6 +48,9 @@ def load_other(path: str) -> dict[tuple[str, str, str], set[str]]:
         document = json.loads(text)
         by_ref = {}
         for component in _flatten(document.get("components", [])):
+            if not isinstance(component.get("purl", ""), str):
+                warnings.warn("cannot check a CycloneDX component whose purl is not text")
+                continue
             key = _from_purl(component.get("purl", ""))
             if key:
                 by_ref[component.get("bom-ref", component["purl"])] = key
@@ -71,8 +76,12 @@ def load_other(path: str) -> dict[tuple[str, str, str], set[str]]:
 def _ids(text: str) -> set[str]:
     # Tools often pair a public identifier with their own ("CVE-2023-1|XVE-2023-9", "XVE-9(CVE-2023-1)");
     # the public one is what can be checked. A cell with none is kept whole as a tool-specific id.
-    public = {m.upper() for m in re.findall(r"\b(?:CVE-\d{4}-\d{4,}|GHSA(?:-[0-9a-z]{4}){3})\b", text, re.I)}
-    return public or {text.strip().upper()}
+    public = set(re.findall(r"\b(?:CVE-\d{4}-\d{4,}|GHSA(?:-[0-9a-z]{4}){3})\b", text, re.I))
+    return public or {text.strip()}
+
+
+def _canonical_id(value: str) -> str:
+    return "GHSA-" + value[5:].lower() if value[:5].upper() == "GHSA-" else value.upper()
 
 
 def _flatten(components):
@@ -125,6 +134,7 @@ def classify(net: Net, ecosystem: str, name: str, version: str, vuln_id: str, bu
     them names this component. ``group_advisories``: groupId -> OSV records of its modules, shared by the
     findings of one crosscheck."""
     group_advisories = group_advisories or (lambda group: _group_advisories(net, group))
+    vuln_id = _canonical_id(vuln_id)
     if not re.match(r"^(CVE-\d{4}-\d+|GHSA-[\w-]+)$", vuln_id):
         return "tool-specific-id", ""
     try:
@@ -147,12 +157,19 @@ def classify(net: Net, ecosystem: str, name: str, version: str, vuln_id: str, bu
                           entry.get("vulnerable_version_range") or ""))
     if not named:
         return "unattributed", records[0].get("ghsa_id", "")
+    own_ranges = []
+    outside = False
     for own_name, own_version in [(name, version), *same_file]:
         mine = [r for e, n, r in named if e == ecosystem and n == own_name]
-        if mine:
-            if any(in_range(ecosystem, own_version, r) for r in mine):
+        own_ranges.extend(mine)
+        for expression in mine:
+            covered = in_range(ecosystem, own_version, expression)
+            if covered:
                 return "confirmed", "; ".join(mine)
-            return "version-not-affected", "; ".join(mine)
+            if covered is False:
+                outside = True
+    if own_ranges:
+        return ("version-not-affected" if outside else "range-unreadable"), "; ".join(own_ranges)
     for module, module_version in bundled:
         ranges = [r for e, n, r in named if e == ecosystem and n == module]
         if any(in_range(ecosystem, module_version, r) for r in ranges):
@@ -178,12 +195,14 @@ def _cited_in_project(group_advisories, ecosystem: str, name: str, version: str,
     group = name.split(":")[0]
     try:
         records = group_advisories(group)
-    except NetError:
-        return None
+    except NetError as error:
+        return "lookup-failed", str(error)
     cited = [r for r in records if cve in (r.get("aliases") or []) + (r.get("related") or [])]
     for record in cited:
         if vulns.affects(record, ecosystem, name, version):
             return "confirmed", f"{record['id']} (OSV lists it as related to {cve})"
+    if any(vulns.unreadable_affected(record, ecosystem, name) for record in cited):
+        return "lookup-failed", "OSV: the affected versions cannot be read"
     modules = sorted({a["package"]["name"] for r in cited for a in r.get("affected", [])
                       if (a.get("package") or {}).get("ecosystem") == "Maven"
                       and a["package"].get("name", "").startswith(group + ":") and a["package"]["name"] != name})
@@ -215,12 +234,11 @@ def _ghsa(net: Net, ghsa: str, token: str | None):
 
 def crosscheck(result: dict, other: dict[tuple[str, str, str], set[str]], net: Net, workers: int = 4) -> dict:
     table = result["vulnerabilities"]
-    ours, ids_of = {}, {}
+    ours = {}
     bundled: dict[str, list[tuple[str, str]]] = {}
     for c in result["components"]:
         key = (c["ecosystem"], c["name"], c["version"])
         ours[key] = set(c["vulnerabilities"])
-        ids_of[key] = {alias for k in c["vulnerabilities"] for alias in [k, *table[k]["aliases"]]}
         for parent in c["contained_in"]:
             bundled.setdefault(parent, []).append((c["name"], c["version"]))
     purls = {(c["ecosystem"], c["name"], c["version"]): c["purl"] for c in result["components"]}
@@ -242,17 +260,18 @@ def crosscheck(result: dict, other: dict[tuple[str, str, str], set[str]], net: N
     both, only_ours, pending = [], [], []
     for key in common:
         label = f"{key[1]}@{key[2]}"
-        theirs = other[key]
-        matched = {t for t in theirs if t in ids_of[key]}
+        theirs = {_canonical_id(value): value for value in sorted(other[key])}
+        matched = set()
         for vuln in sorted(ours[key]):
-            aliases = {vuln, *table[vuln]["aliases"]}
-            if aliases & theirs:
+            aliases = {_canonical_id(value) for value in [vuln, *table[vuln]["aliases"]]}
+            if aliases & theirs.keys():
+                matched.update(aliases)
                 both.append({"component": label, "id": vuln, "severity": table[vuln]["severity"]})
             else:
                 only_ours.append({"component": label, "id": vuln, "severity": table[vuln]["severity"],
                                   "published": table[vuln]["published"]})
-        for vuln in sorted(theirs - matched):
-            pending.append((key, vuln, bundled.get(purls[key], [])))
+        for vuln in sorted(theirs.keys() - matched):
+            pending.append((key, theirs[vuln], bundled.get(purls[key], [])))
 
     held, lock = {}, threading.Lock()
 
@@ -292,9 +311,9 @@ def crosscheck(result: dict, other: dict[tuple[str, str, str], set[str]], net: N
             "only_theirs_among_candidates": dict(Counter(x["class"] for x in only_theirs
                                                          if x["candidate_cpe"]).most_common()),
             "candidates_checked": bool(((result.get("summary") or {}).get("candidates") or {}).get("checked")),
-            "distinct_ids": {"ours": len({x["id"] for x in both + only_ours}),
-                             "theirs": len({v for k in common for v in other[k]}),
-                             "only_theirs": len({x["id"] for x in only_theirs})},
+            "distinct_ids": {"ours": len({_canonical_id(x["id"]) for x in both + only_ours}),
+                             "theirs": len({_canonical_id(v) for k in common for v in other[k]}),
+                             "only_theirs": len({_canonical_id(x["id"]) for x in only_theirs})},
             "github_token": bool(token),
         },
         "classes": CLASSES,

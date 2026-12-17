@@ -12,6 +12,7 @@ finding the version carries counts, whatever its annotation says.
 from __future__ import annotations
 
 import functools
+import itertools
 import re
 import urllib.parse
 from dataclasses import dataclass, field
@@ -58,8 +59,7 @@ CAVEATS = {
                         "they are counted as remaining in every candidate",
     "local-version-list": "versions as of the local hash index ({as_of}); later releases are not in it",
     "relocated": "{moved_by} relocates the artifact to {package}: later releases are published there",
-    "relocation-unchecked": "whether the artifact moved to new coordinates, where later releases may fix more, "
-                            "was not checked: {reason}",
+    "relocation-unchecked": "could not verify upgrade options at new coordinates: {reason}",
     "advisories-unread": "{reason}; the advice rests on the scan's own findings",
     "license-changes": "the target is licensed differently: {changes}; read the new terms before upgrading",
     "family-ends": "some members are not published at later versions ({members}; the latest of the others is "
@@ -95,7 +95,8 @@ def is_published(ecosystem: str, fixed: str, versions: list[str]) -> bool:
     """Advisories name a release by its number alone: "9.4.56" is published as 9.4.56.v20240826, "33.7.2" as
     33.7.2-jre and 33.7.2-android, "4.1.44" as 4.1.44.Final."""
     return any(compare(ecosystem, fixed, v) == 0
-               or (v.startswith(fixed) and re.match(r"[.-][A-Za-z]", v[len(fixed):])) for v in versions)
+               or (v.startswith(fixed) and re.match(r"[.-][A-Za-z]", v[len(fixed):])
+                   and not prerelease(ecosystem, v)) for v in versions)
 
 
 def _weight(keys, severity_of: dict) -> tuple:
@@ -152,11 +153,28 @@ def _choose(ecosystem: str, version: str, pool: list[str], hits, severity_of) ->
     now = _weight(hits(version), severity_of)
     if same_line and not any(same_line[1]):
         return "upgrade", same_line[0], same_line
-    if anywhere and anywhere[1] < (same_line[1] if same_line else now):
+    if anywhere and anywhere[1] < (min(same_line[1], now) if same_line else now):
         return "upgrade-across-major", anywhere[0], same_line
     if same_line and same_line[1] < now:
         return "partial", same_line[0], same_line
     return "no-published-fix", None, same_line
+
+
+def _same_flavor(ecosystem: str, own_variant: str | None, candidate: str) -> bool:
+    return own_variant is None or variant(ecosystem, candidate) in (None, own_variant)
+
+
+def _note_flavor(block: dict, ecosystem: str, own_variant: str | None, pool: list[str], hits) -> None:
+    target = block["target"]
+    if not target or variant(ecosystem, target) == own_variant:
+        return
+    if own_variant is None:
+        alternatives = [v for v in pool if v != target and without_variant(v) == without_variant(target)
+                        and variant(ecosystem, v) and hits(v) == hits(target)]
+        block["alternatives"] = alternatives
+        block["caveats"].append(caveat("flavor-choice", variants=", ".join([target, *alternatives])))
+    else:
+        block["caveats"].append(caveat("flavor-dropped", variant=own_variant))
 
 
 def advise(ecosystem: str, name: str, version: str, records: list[dict], listing: Listing,
@@ -189,12 +207,9 @@ def advise(ecosystem: str, name: str, version: str, records: list[dict], listing
     newer = sorted({v for v in listing.versions if compare(ecosystem, v, version) > 0} - listing.deprecated, key=order)
     own_variant = variant(ecosystem, version)
 
-    def fits(candidate):
-        other = variant(ecosystem, candidate)
-        return other is None or own_variant is None or other == own_variant
-
+    newer = [v for v in newer if _same_flavor(ecosystem, own_variant, v)]
     on_prerelease = prerelease(ecosystem, version)
-    pool = [v for v in newer if fits(v) and (on_prerelease or not prerelease(ecosystem, v))]
+    pool = [v for v in newer if on_prerelease or not prerelease(ecosystem, v)]
     verdict, target, same_line = _choose(ecosystem, version, pool, hits, severity_of)
     now = _weight(current, severity_of)
 
@@ -210,17 +225,10 @@ def advise(ecosystem: str, name: str, version: str, records: list[dict], listing
         block["caveats"].append(caveat("compatibility-not-assessed"))
         if same_line and same_line[1] < now:
             block["same_line"] = {"target": same_line[0], **outcome(same_line[0])}
-    if target and variant(ecosystem, target) != own_variant:
-        if own_variant is None:
-            alternatives = [v for v in pool if v != target and without_variant(v) == without_variant(target)
-                            and variant(ecosystem, v) and hits(v) == hits(target)]
-            block["alternatives"] = alternatives
-            block["caveats"].append(caveat("flavor-choice", variants=", ".join([target, *alternatives])))
-        else:
-            block["caveats"].append(caveat("flavor-dropped", variant=own_variant))
+    _note_flavor(block, ecosystem, own_variant, pool, hits)
     if verdict != "upgrade" and not on_prerelease:
         leftover = _weight(hits(target), severity_of) if target else now
-        early = _best([v for v in newer if fits(v) and prerelease(ecosystem, v)], hits, severity_of)
+        early = _best([v for v in newer if prerelease(ecosystem, v)], hits, severity_of)
         if early and early[1] < leftover:
             block["caveats"].append(caveat("prerelease-only", version=early[0]))
     if verdict == "no-published-fix":
@@ -251,17 +259,21 @@ def relocated(ecosystem: str, version: str, block: dict, old: _Advisories, new_n
         return None
     new = _Advisories(ecosystem, new_name, version, records)
     current = old.hits(version)
-    severity_of = {**new.severity_of, **old.severity_of}
+    severity_of = old.severity_of.copy()
+    for key, severity in new.severity_of.items():
+        severity_of[key] = min(severity, severity_of.get(key, "UNKNOWN"), key=vulns.SEVERITIES.index)
 
     def hits(candidate):
         carried = {k for k in current if (k in new.matched(candidate) if k in new.by_key else k in old.hits(candidate))}
         return frozenset(carried) | (new.matched(candidate) - current)
 
     order = functools.cmp_to_key(lambda a, b: compare(ecosystem, a, b))
+    own_variant = variant(ecosystem, version)
     pool = sorted((v for v in set(listing.versions) - listing.deprecated
-                   if compare(ecosystem, v, version) > 0 and not prerelease(ecosystem, v)), key=order)
+                   if compare(ecosystem, v, version) > 0 and not prerelease(ecosystem, v)
+                   and _same_flavor(ecosystem, own_variant, v)), key=order)
     found = _best(pool, hits, severity_of)
-    staying = _weight(block["remaining"] if block.get("target") else current, severity_of)
+    staying = _weight(block["remaining"] + block["introduced"] if block.get("target") else current, severity_of)
     if not found or not found[1] < staying:
         return None
     target = found[0]
@@ -272,11 +284,13 @@ def relocated(ecosystem: str, version: str, block: dict, old: _Advisories, new_n
     caveats.append(caveat("relocated", package=new_name, moved_by=moved_by))
     if line_of(ecosystem, target) != line_of(ecosystem, version):
         caveats.append(caveat("compatibility-not-assessed"))
-    return {**{k: v for k, v in block.items() if k not in ("same_line", "alternatives", "osv_fixed")},
-            "verdict": "relocated", "target": target, "target_package": new_name,
-            "clears": ordered(current - at), "remaining": ordered(current & at), "introduced": ordered(at - current),
-            "caveats": caveats, "versions_source": listing.source,
-            "same_coordinates": {k: block.get(k) for k in ("verdict", "target", "clears", "remaining", "introduced")}}
+    moved = {k: v for k, v in block.items() if k not in ("same_line", "alternatives", "osv_fixed")}
+    moved.update(verdict="relocated", target=target, target_package=new_name, clears=ordered(current - at),
+                 remaining=ordered(current & at), introduced=ordered(at - current),
+                 caveats=caveats, versions_source=listing.source)
+    moved["same_coordinates"] = {k: block.get(k) for k in ("verdict", "target", "clears", "remaining", "introduced")}
+    _note_flavor(moved, ecosystem, own_variant, pool, hits)
+    return moved
 
 
 def family_advice(ecosystem: str, group: str, version: str, members: list[tuple[str, _Advisories, Listing]],
@@ -297,7 +311,7 @@ def family_advice(ecosystem: str, group: str, version: str, members: list[tuple[
 
     current = hits(version)
     block["remaining"] = ordered(current)
-    missing = [purl for purl, _, listing in members if listing.versions is None]
+    missing = [purl for purl, _, listing in members if not listing.versions]
     if missing:
         return block | {"verdict": "unverified",
                         "reason": "no version list for " + ", ".join(missing)}
@@ -373,14 +387,13 @@ def package_records(net: Net, db, ecosystem: str, name: str) -> list:
         records = db.osv_records(ecosystem, name)
     else:
         body = {"package": {"name": name, "ecosystem": vulns.OSV_ECOSYSTEM[ecosystem]}}
-        records, token = [], None
-        while True:
-            page = net.post_json(f"{vulns.OSV}/query", body | ({"page_token": token} if token else {}))
-            listed = page.get("vulns", []) if isinstance(page, dict) else None
+        first = net.post_json(f"{vulns.OSV}/query", body)
+        if not isinstance(first, dict):
+            return [None]
+        records = []
+        for page in itertools.chain([first], vulns.later_pages(net, body, first)):
+            listed = page.get("vulns", [])
             records += listed if isinstance(listed, list) else [None]
-            token = page.get("next_page_token") if isinstance(page, dict) else None
-            if not token:
-                break
     return [r for r in records if not (isinstance(r, dict) and r.get("withdrawn"))]
 
 
@@ -411,8 +424,10 @@ def published_versions(net: Net, db, ecosystem: str, name: str, repositories: tu
             return Listing(None, error=f"npm registry: {error}")
         if document is None:
             return Listing(None, error="not in the npm registry")
-        entries = document.get("versions") or {}
-        return Listing(list(entries), frozenset(v for v, meta in entries.items() if (meta or {}).get("deprecated")),
+        entries = document.get("versions") if isinstance(document, dict) else None
+        if not isinstance(entries, dict) or not all(isinstance(meta, dict) for meta in entries.values()):
+            return Listing(None, error="npm registry: the answer is not a version list")
+        return Listing(list(entries), frozenset(v for v, meta in entries.items() if meta.get("deprecated")),
                        {"source": "npm registry"})
     group, artifact = name.split(":", 1)
     local = None
@@ -655,12 +670,13 @@ def attach(net: Net, db, items: list[dict], table: dict, repositories: tuple[str
 
     for item, found in zip(stuck, map_parallel(moved, stuck, max(workers, 4))):
         if isinstance(found, str):
-            item["upgrade"]["caveats"].append(caveat("relocation-unchecked", reason=found))
+            item["upgrade"]["caveats"].append(
+                caveat("relocation-unchecked", reason=f"could not determine whether the artifact moved: {found}"))
             continue
         if not found:
             continue
         (new_name, moved_by), (records, listing) = found
-        if records is None:
+        if records is None or listing.versions is None:
             item["upgrade"]["caveats"].append(
                 caveat("relocation-unchecked", reason=f"{new_name}, where it moved: {listing.error}"))
             continue

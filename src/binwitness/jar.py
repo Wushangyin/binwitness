@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import io
+import lzma
 import posixpath
 import re
 import zipfile
@@ -20,6 +21,7 @@ MANIFEST_KEYS = ("Implementation-Title", "Implementation-Version", "Implementati
 NETTY_VERSIONS = "META-INF/io.netty.versions.properties"
 # Extensions a Maven artifact that is a zip of classes is published with.
 ARTIFACT_EXTENSION = re.compile(r"\.(jar|hpi|jpi|aar|nar|kar|rar)$", re.I)
+_ENTRY_ERRORS = (zipfile.BadZipFile, zlib.error, lzma.LZMAError, EOFError, OSError, RuntimeError, ValueError)
 
 
 @dataclass
@@ -44,7 +46,7 @@ class JarFacts:
     listing: bytes | None = None
     # False when the coordinate is the only pom.properties in a jar whose name does not mention it: either the
     # jar was renamed, or the properties belong to a library shaded into it (guice carries only cglib's).
-    named_by_file: bool = True
+    named_by_file: bool = False
 
 
 def entries(facts: JarFacts) -> dict[str, tuple[int, int]] | None:
@@ -87,8 +89,10 @@ def jar_facts(filename: str, source: bytes | Path, digests: tuple[str, str, int]
     facts = JarFacts(filename, *(digests or file_digests(source)))
     try:
         archive = zipfile.ZipFile(source if isinstance(source, Path) else io.BytesIO(source))
-    except (zipfile.BadZipFile, ValueError, OSError):
+    except _ENTRY_ERRORS as error:
         facts.readable = False
+        if collect is not None:
+            collect.not_read(None, f"jar cannot be opened ({error.__class__.__name__}: {error})")
         return facts
     with archive:
         _read_facts(facts, archive, collect)
@@ -97,15 +101,17 @@ def jar_facts(filename: str, source: bytes | Path, digests: tuple[str, str, int]
 
 def _read_facts(facts: JarFacts, archive: zipfile.ZipFile, collect=None):
     # A name listed twice over different data reads its last listing, as zipfile does.
-    by_name = {info.filename: info for info in listed_once(archive)}
+    listing = listed_once(archive)
+    by_name = dict(listing)
     names = list(by_name)
+    failed = {}
 
     def read(name: str) -> bytes:
         # A jar with one corrupt or encrypted entry is still a jar: report the entry, keep the rest.
         try:
             return archive.read(by_name[name])
-        except (zipfile.BadZipFile, zlib.error, EOFError, NotImplementedError, RuntimeError) as error:
-            facts.damaged.append(f"{name}: {error}")
+        except _ENTRY_ERRORS as error:
+            failed[by_name[name]] = error
             return b""
 
     gavs = []
@@ -115,12 +121,11 @@ def _read_facts(facts: JarFacts, archive: zipfile.ZipFile, collect=None):
             g, a, v = (properties.get(k, "").strip() for k in ("groupId", "artifactId", "version"))
             if g and a and v:
                 gavs.append((g, a, v, name.rsplit("/", 1)[0]))
-    stem = split_name(facts.filename)[0]
-    pick = [x for x in gavs if stem == f"{x[1]}-{x[2]}"] or [x for x in gavs if stem.startswith(x[1] + "-")]
-    if not pick and len(gavs) == 1:
-        pick, facts.named_by_file = gavs, False
+    pick = max(gavs, key=lambda entry: filename_match(facts.filename, entry[:3]), default=None)
     if pick:
-        g, a, v, base = pick[0]
+        facts.named_by_file = bool(filename_match(facts.filename, pick[:3]))
+    if pick and (facts.named_by_file or len(gavs) == 1):
+        g, a, v, base = pick
         facts.coordinate = (g, a, v)
         facts.embedded = sorted({x[:3] for x in gavs if x[:3] != (g, a, v)})
         if f"{base}/pom.xml" in names:
@@ -150,7 +155,6 @@ def _read_facts(facts: JarFacts, archive: zipfile.ZipFile, collect=None):
                 if found:
                     facts.licenses, facts.license_source = found, f"jar: {name}"
                     break
-    _record_listing(facts, archive, collect)
     if NETTY_VERSIONS in names:
         modules = {}
         for key, value in _properties(read(NETTY_VERSIONS)).items():
@@ -161,6 +165,17 @@ def _read_facts(facts: JarFacts, archive: zipfile.ZipFile, collect=None):
         if len(modules) > 1:
             facts.merged = sorted(("io.netty", artifact, version) for artifact, version in modules.items()
                                   if artifact != own and version)
+    _record_listing(facts, archive, listing, failed, collect)
+
+
+def filename_match(filename: str, coordinate: tuple[str, str, str]) -> tuple[int, ...]:
+    """Prefer the longest artifactId, then the full version over a shorter one with a classifier."""
+    _, artifact, version = coordinate
+    stem = split_name(filename)[0]
+    base = f"{artifact}-{version}"
+    if stem == base or (stem.startswith(base + "-") and len(stem) > len(base) + 1):
+        return len(artifact), len(version)
+    return ()
 
 
 def version_hints(facts: JarFacts) -> list[str]:
@@ -200,33 +215,36 @@ def representative_class(names) -> str | None:
     return pick.replace("/", ".")
 
 
-def _record_listing(facts: JarFacts, archive: zipfile.ZipFile, collect=None):
-    if facts.damaged:
-        return
+def _record_listing(facts: JarFacts, archive: zipfile.ZipFile, listing, failed, collect=None):
     lines = []
-    for info in listed_once(archive):
-        if info.is_dir():
+    for name, info in listing:
+        wanted = collect is not None and collect.wants(name, info.file_size)
+        if name.endswith("/"):
             continue
         data = None
-        try:
-            # The CRC a zip states is only a claim. A class edited in place with its old CRC left standing
-            # still loads (the JVM does not check), so every entry is read and checked before it is trusted.
-            with archive.open(info) as stream:
-                if collect is not None and collect.wants(info.filename, info.file_size):
-                    data = stream.read()
-                while stream.read(1 << 20):
-                    pass
-        except (zipfile.BadZipFile, zlib.error, EOFError, NotImplementedError, RuntimeError) as error:
-            facts.damaged.append(f"{info.filename}: {error}")
-            if collect is not None:
-                collect.not_read(info.filename, f"cannot be read ({error.__class__.__name__}: {error}); nor were "
-                                                f"the jar's entries after it")
-            return
-        # Read apart from the check: what the reachability reader makes of an entry has no say in the jar's facts.
+        failure = failed.get(info)
+        if failure is None:
+            try:
+                # The CRC a zip states is only a claim. A class edited in place with its old CRC left standing
+                # still loads (the JVM does not check), so every entry is read and checked before it is trusted.
+                with archive.open(info) as stream:
+                    if wanted:
+                        data = stream.read()
+                    while stream.read(1 << 20):
+                        pass
+            except _ENTRY_ERRORS as error:
+                failure = error
+        if failure is not None:
+            facts.damaged.append(f"{name}: {failure}")
+            if wanted:
+                collect.not_read(name, f"cannot be read ({failure.__class__.__name__}: {failure})")
+            continue
         if data is not None:
-            collect.take(info.filename, data)
-        lines.append(f"{info.CRC:08x} {info.file_size} {info.filename}")
-    facts.listing = zlib.compress("\0".join(lines).encode("utf-8"))
+            collect.take(name, data)
+        lines.append(f"{info.CRC:08x} {info.file_size} {name}")
+    # Comparing a partial listing would treat an unreadable entry as a missing one.
+    if not facts.damaged:
+        facts.listing = zlib.compress("\0".join(lines).encode("utf-8"))
 
 
 def _properties(raw: bytes) -> dict[str, str]:

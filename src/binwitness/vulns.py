@@ -4,6 +4,7 @@ from __future__ import annotations
 import functools
 import math
 import re
+from collections.abc import Iterator
 
 from binwitness.net import Net, NetError, map_parallel
 from binwitness.versions import compare
@@ -46,15 +47,10 @@ def query(net: Net, packages: list[tuple[str, str, str]], workers: int = 16) -> 
                 wanted[package] = []
                 continue
             hits, unnamed = _listed(result)
-            token = result.get("next_page_token")
             try:
-                while token:
-                    page = net.post_json(f"{OSV}/query", body | {"page_token": token})
-                    if not isinstance(page, dict):
-                        raise NetError("the page is not there")
+                for page in later_pages(net, body, result):
                     more, more_unnamed = _listed(page)
                     hits, unnamed = hits + more, unnamed + more_unnamed
-                    token = page.get("next_page_token")
             except NetError as error:
                 failures.append(f"OSV {package[1]}@{package[2]} (later pages): {error}")
                 incomplete.add(package)
@@ -94,6 +90,18 @@ def query(net: Net, packages: list[tuple[str, str, str]], workers: int = 16) -> 
     results = {package: [records[i] for i, _ in hits if i in records and not records[i].get("withdrawn")]
                for package, hits in wanted.items()}
     return results, failures, incomplete
+
+
+def later_pages(net: Net, body: dict, page: dict) -> Iterator[dict]:
+    seen = set()
+    while token := page.get("next_page_token"):
+        if not isinstance(token, str) or token in seen:
+            raise NetError("invalid or repeated page token")
+        seen.add(token)
+        page = net.post_json(f"{OSV}/query", body | {"page_token": token})
+        if not isinstance(page, dict):
+            raise NetError("the page is not there")
+        yield page
 
 
 def query_local(db, packages: list[tuple[str, str, str]]) -> tuple[dict, set]:
@@ -181,28 +189,50 @@ def affects(record: dict, ecosystem: str, name: str, version: str) -> bool:
     return False
 
 
+def _event_order(ecosystem: str, left: str, right: str) -> int:
+    if left == right:
+        return 0
+    # "0" stands for "before the first version", whatever the ecosystem's version syntax.
+    return -1 if left == "0" else 1 if right == "0" else compare(ecosystem, left, right)
+
+
+def intervals(ecosystem: str, events: list[dict]) -> Iterator[tuple[str, str | None, bool]]:
+    """Each introduced version and its upper bound (inclusive only for last_affected)."""
+    key = functools.cmp_to_key(functools.partial(_event_order, ecosystem))
+    # A version must lie below at least one limit. A wildcard leaves the range uncapped.
+    limits = [event["limit"] for event in events if "limit" in event]
+    limit = None if "*" in limits else max(limits, key=key, default=None)
+    # A fix can close one interval where another starts, including a single affected version.
+    kinds = ("fixed", "introduced", "last_affected")
+    bounds = [(kind, event[kind]) for event in events for kind in kinds if kind in event]
+    starts = []
+    for kind, bound in sorted(bounds, key=lambda pair: (key(pair[1]), kinds.index(pair[0]))):
+        if limit is not None and _event_order(ecosystem, bound, limit) >= 0:
+            break
+        if kind == "introduced":
+            starts.append(bound)
+        else:
+            for start in starts:
+                yield start, bound, kind == "last_affected"
+            starts.clear()
+    for start in starts:
+        yield start, limit, False
+
+
 def _within(ecosystem: str, version: str, events: list[dict]) -> bool:
-    limits = [e["limit"] for e in events if "limit" in e]
-    if limits and not any(x == "*" or compare(ecosystem, version, x) < 0 for x in limits):
-        return False
+    return covers_version(ecosystem, intervals(ecosystem, events), version)
 
-    def order(a: str, b: str) -> int:
-        if a == b:
-            return 0
-        # "0" stands for "before the first version", whatever the ecosystem's version syntax.
-        return -1 if a == "0" else 1 if b == "0" else compare(ecosystem, a, b)
 
-    bounds = [(kind, event[kind]) for event in events for kind in ("introduced", "fixed", "last_affected")
-              if kind in event]
-    inside = False
-    for kind, bound in sorted(bounds, key=lambda pair: functools.cmp_to_key(order)(pair[1])):
-        if kind == "introduced" and order(version, bound) >= 0:
-            inside = True
-        elif kind == "fixed" and order(version, bound) >= 0:
-            inside = False
-        elif kind == "last_affected" and order(version, bound) > 0:
-            inside = False
-    return inside
+def covers_version(ecosystem: str, ranges, version: str) -> bool:
+    for start, end, included in ranges:
+        if start and _event_order(ecosystem, version, start) < 0:
+            continue
+        if end is None:
+            return True
+        order = _event_order(ecosystem, version, end)
+        if order < 0 or (included and order == 0):
+            return True
+    return False
 
 
 def _listed(answer: dict) -> tuple[list[tuple[str, str]], int]:

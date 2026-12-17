@@ -1627,3 +1627,27 @@ def test_coordinates_a_jar_makes_up_are_asked_for_as_they_are_or_not_at_all(tmp_
         path = url[len(maven.CENTRAL):]
         assert url.startswith(maven.CENTRAL + "/") and "/../" not in path and "/./" not in path
         assert not set(path) & set(" \n?#\x7f") and path.isascii()
+
+
+@pytest.mark.parametrize("span", ["bytes */2", "bytes */8", "bytes 0-2/3", "", "bytes */3"])
+def test_resume_requires_matching_total_on_416(tmp_path, span):
+    target = tmp_path / "feed.gz"
+    target.write_bytes(b"old")
+    note = tmp_path / "feed.gz.validator"
+    note.write_text('"old"', "utf-8")
+    requests = []
+
+    def opener(url, headers):
+        requests.append(headers)
+        if len(requests) == 1:
+            return 416, {"content-range": span} if span else {}, io.BytesIO()
+        assert not target.exists() and not note.exists()
+        return 200, {"ETag": '"new"'}, io.BytesIO(b"new data")
+
+    Fetcher(opener=opener, retries=1).download("https://example.test/feed.gz", target)
+    resumed = {"Range": "bytes=3-", "If-Range": '"old"'}
+    if span == "bytes */3":
+        assert requests == [resumed] and target.read_bytes() == b"old"
+    else:
+        assert requests == [resumed, {}] and target.read_bytes() == b"new data"
+        assert note.read_text("utf-8") == '"new"'

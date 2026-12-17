@@ -10,6 +10,7 @@ import base64
 import hashlib
 import http.client
 import json
+import math
 import os
 import random
 import socket
@@ -97,7 +98,7 @@ def resolve(host: str, port: int, timeout: float = REQUEST_TIMEOUT, lookup=socke
 def _connect(address, timeout=REQUEST_TIMEOUT, source_address=None, *args, **kwargs):
     host, port = address
     failure = None
-    for *_, target in resolve(host, port):
+    for *_, target in resolve(host, port, timeout):
         try:
             connection = socket.create_connection(target[:2], min(timeout, CONNECT_TIMEOUT), source_address)
         except OSError as error:
@@ -248,7 +249,7 @@ class Net:
         max_age = STABLE_MAX_AGE if lasting else self.max_age_hours * 3600
         if cached and (self.offline or cached_only or (not refresh and time.time() - cached["fetched"] <= max_age)):
             self._note(url, cached["fetched"])
-            return cached["status"], base64.b64decode(cached["body"])
+            return cached["status"], cached["body"]
         if cached_only and not self.offline:
             raise OfflineMiss(url)
         if self.offline:
@@ -318,8 +319,15 @@ class Net:
 
     def _load(self, path: Path):
         try:
-            return json.loads(path.read_text("utf-8"))
-        except (OSError, ValueError):
+            record = json.loads(path.read_text("utf-8"))
+            if not isinstance(record, dict) or type(record.get("status")) is not int \
+                    or type(record.get("fetched")) not in (int, float) or not isinstance(record.get("body"), str):
+                return None
+            # Even an offline hit needs a timestamp that provenance can report.
+            datetime.fromtimestamp(record["fetched"], timezone.utc)
+            record["body"] = base64.b64decode(record["body"], validate=True)
+            return record
+        except (OSError, ValueError, OverflowError, RecursionError):
             return None
 
     def _store(self, path: Path, record: dict):
@@ -354,6 +362,7 @@ class Net:
 def _retry_after(headers: dict) -> float | None:
     value = next((v for k, v in headers.items() if k.lower() == "retry-after"), None)
     try:
-        return min(float(value), 60.0) if value is not None else None
-    except ValueError:
+        seconds = float(value)
+    except (TypeError, ValueError, OverflowError):
         return None
+    return min(seconds, 60.0) if math.isfinite(seconds) and seconds >= 0 else None

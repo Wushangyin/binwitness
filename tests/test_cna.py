@@ -703,3 +703,50 @@ def test_a_range_whose_status_changes_on_the_way_is_read_up_to_the_change():
     assert [cna.status_of(kept, version) for version in ("0.7", "1.0", "1.2.2", "1.2.3", "4.0")] == [
         "affected", "affected", "affected", "unaffected", "unaffected"]
     assert all("changes" not in version for version in kept["versions"])
+
+
+def test_text_start_preserves_inclusive_end():
+    ant = entry(v("Apache Ant 1.9.x", lessThanOrEqual="1.9.15"), default="unaffected")
+    assert cna.status_of(ant, "1.9.15") == "affected"
+    assert cna.status_of(ant, "1.9.16") == "unaffected"
+
+
+def test_product_links_count_only_shared_cves():
+    attributed = {"CVE-2026-9001": {"org.acme:widget-core"}, "CVE-2026-9002": {"org.acme:widget-core"},
+                  "CVE-2026-9003": {"org.acme:helper-xyz", "org.acme:widget-api"}}
+    keys = {ident: [("acme|widget", entry(v("0", lessThan="0.5")))] for ident in attributed}
+    assert cna.learn(attributed, keys, lambda name: []) == {
+        "acme|widget": {"org.acme:widget-core": 2, "org.acme:widget-api": 1}}
+
+
+def test_overlapping_status_precedence():
+    unknown = v("0", "unknown", lessThan="2")
+    affected = v("1", lessThan="1.5")
+    for overlap in ((unknown, affected), (affected, unknown)):
+        assert cna.status_of(entry(*overlap), "1.2") == "affected"
+        assert cna.status_of(entry(*overlap, v("1.2", "unaffected")), "1.2") == "unaffected"
+
+
+@pytest.mark.parametrize("expression", ["< 1.2.3", "<= 1.2.3", ">= 1, < 1.2.3"])
+def test_operator_upper_bound_limits_default(expression):
+    assert cna.status_of(entry(v(expression), default="affected"), "2") is None
+
+
+def test_explicit_line_overrides_open_start():
+    ranges = [Range("", "3.4.41", True), Range("3.3.0", "3.3.15", True)]
+    assert not cna.below_listed_lines(ranges, "3.3.13")
+    assert cna.below_listed_lines(ranges, "3.2.13")
+
+
+@pytest.mark.parametrize("events,point,expected", [
+    ([{"introduced": "1"}, {"introduced": "2"}, {"fixed": "2.1"}], "1.5", True),
+    ([{"last_affected": "2"}, {"introduced": "1"}], "3", False),
+    ([{"introduced": "1"}, {"limit": "2"}], "2", False)])
+def test_cna_overlap_uses_all_osv_bounds(events, point, expected):
+    records = [osv_ranges("CVE-2026-0001", "org.acme:web", *events)]
+    assert cna._meet(records, "org.acme:web", "CVE-2026-0001", [entry(v(point))]) is expected
+
+
+def test_explicit_operator_line_overrides_open_start():
+    ranges = [Range("", "3.4.41", True), Range("3.5", "3.5.9", True), ">= 3.3.0, <= 3.3.15"]
+    assert not cna.below_listed_lines(ranges, "3.3.13")

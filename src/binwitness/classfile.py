@@ -103,7 +103,7 @@ class ClassInfo:
     # the methods it calls through virtual or interface dispatch, where a subtype's override may run:
     # (class, name and descriptor, as "work(I)V")
     virtual: tuple[tuple[str, str], ...] = ()
-    # the instance methods it declares that a call through dispatch may run (not static, private or a
+    # the instance methods it declares that a call through dispatch may run (not abstract, static, private or a
     # constructor), by name and descriptor
     declared: tuple[str, ...] = ()
     # superclasses besides super_name: a multi-release jar's other versions of the class may extend another
@@ -453,7 +453,7 @@ def _read(data: bytes) -> ClassInfo:
                     all_initializer_methods = False
                 if access & ACC_STATIC and access & ACC_PUBLIC and (method, descriptor) == _MAIN:
                     marks.add("main")
-                if not method.startswith("<") and not access & (ACC_STATIC | ACC_PRIVATE):
+                if not method.startswith("<") and not access & (ACC_STATIC | ACC_PRIVATE | ACC_ABSTRACT):
                     declared.add(method + descriptor)
     position, _ = attributes(position, "class")
     if position != len(data):

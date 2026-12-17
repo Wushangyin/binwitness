@@ -176,9 +176,8 @@ def test_lookups_may_only_be_narrowed_and_class_search_needs_the_servers_consent
                                 first_party_groups=["com.acme"])
     command, kwargs = launch.calls[0]
     assert command[1:4] == ["-m", "binwitness", "scan"] and command[4] == str(result_dir.resolve())
-    joined = " ".join(command)
-    assert "--lookup local" in joined and f"--cache-dir {tmp_path / 'c'}" in joined
-    assert "--maven-repo https://repo.example.org/m2" in joined and "--first-party-group com.acme" in joined
+    assert "--lookup=local" in command and f"--cache-dir={tmp_path / 'c'}" in command
+    assert "--maven-repo=https://repo.example.org/m2" in command and "--first-party-group=com.acme" in command
     assert "--no-upgrades" in command and "--class-search" not in command and "--no-vulns" not in command
     # The protocol runs over the server's stdin and stdout.
     assert kwargs["stdin"] == subprocess.DEVNULL and kwargs["stdout"].name.endswith("summary.txt")
@@ -497,3 +496,95 @@ def test_the_overview_names_the_malicious_package_of_a_finding_another_package_s
     (result_dir / "binwitness.json").write_text(json.dumps(result))
     worst = service(tmp_path).open_result(str(result_dir))["worst_findings"][0]
     assert (worst["id"], worst["component"], worst["malicious"]) == ("CVE-2026-9999", lib["purl"], True)
+
+
+def test_malicious_package_advisory_failure_marks_coverage_incomplete(tmp_path):
+    jar = tmp_path / "lib-1.0.jar"
+    jar.write_bytes(make_jar("org.example", "lib", "1.0"))
+    package = {"ecosystem": "Maven", "name": "org.example:lib"}
+    record = {"id": "MAL-2026-0001", "affected": [{"package": package, "versions": ["1.0"]}]}
+    transport = ScriptedTransport(routes(querybatch={"results": [{"vulns": [{"id": record["id"]}]}]},
+                                         **{"/v1/vulns/": record, "/v1/query": (503, b"")}))
+    result, _ = run(tmp_path, jar, transport)
+    component, = result["components"]
+    assert component["vulnerabilities_checked"] and component["upgrade"]["verdict"] == "remove-malicious"
+    assert any("HTTP 503" in warning for warning in result["warnings"])
+    write_all(result, tmp_path / "out")
+    served = service(tmp_path)
+    coverage = served.open_result(str(tmp_path / "out"))["coverage"]
+    assert not coverage["lookups_complete"]
+    assert result["summary"]["incomplete"] == {"upgrade_advisories_not_read": 1}
+    assert coverage["not_checked"]["upgrade_advisories_not_read"]["count"] == 1
+    assert not served.list_scans()["scans"][0]["lookups_complete"]
+
+
+def test_unidentified_jar_evidence_survives_listing(tmp_path, result_dir):
+    path = result_dir / "binwitness.json"
+    result = json.loads(path.read_text("utf-8"))
+    evidence = {"hint": "Mystery 1.0", "embedded_coordinates": ["org.example:lib:1.0"],
+                "same_content_as": ["org.other:lib:1.0"]}
+    result["unidentified"][0].update(evidence)
+    path.write_text(json.dumps(result), "utf-8")
+    served = service(tmp_path)
+    scan_id = served.open_result(str(result_dir))["scan_id"]
+    jar, = served.list_unidentified(scan_id)["jars"]
+    assert jar["declared"] == evidence["hint"]
+    assert {key: jar[key] for key in evidence} == evidence
+
+
+@pytest.mark.parametrize("content", [b"{truncated", b"[]", b"\xff"])
+def test_corrupt_job_does_not_hide_other_scans(tmp_path, content):
+    served = Service(Config(results=tmp_path / "results", roots=(tmp_path,)), launch=Launcher())
+    running = served.start_scan([str(tmp_path)])["scan_id"]
+    broken = "20260101-000000-abcd"
+    directory = served.results / broken
+    directory.mkdir()
+    (directory / "job.json").write_bytes(content)
+    listed = {entry["scan_id"]: entry for entry in served.list_scans()["scans"]}
+    assert listed[running]["state"] == "running"
+    for entry in (listed[broken], served.scan_status(broken)):
+        assert entry["state"] == "unreadable" and "job.json" in entry["error"]
+
+
+def test_atomic_job_writes_on_start_and_finish(tmp_path, monkeypatch):
+    writes = []
+    replace = os.replace
+
+    def observe(source, target):
+        assert source != target and source.parent == target.parent
+        writes.append(json.loads(source.read_text("utf-8")))
+        replace(source, target)
+
+    monkeypatch.setattr(os, "replace", observe)
+    served = Service(Config(results=tmp_path / "results", roots=(tmp_path,)), launch=Launcher(code=2))
+    scan_id = served.start_scan([str(tmp_path)])["scan_id"]
+    assert served.scan_status(scan_id)["state"] == "failed"
+    assert [record.get("exit_code") for record in writes] == [None, 2]
+
+
+def test_overview_preserves_candidate_summary_fields(tmp_path, result_dir):
+    path = result_dir / "binwitness.json"
+    result = json.loads(path.read_text("utf-8"))
+    counts = {"checked": True, "total": 1, "components": {"with_link": 1, "without_link": 0, "not_checked": 0}}
+    details = {"corroborated": 1, "pairs_corroborated": 1, "pairs_corroborated_by": {"fixed_classes": 1},
+               "pairs_by_basis": {"learned": 1}, "records_from_cna": 0, "fix_commits": {"found": 1}}
+    result["summary"]["candidates"] = {**counts, **details}
+    path.write_text(json.dumps(result), "utf-8")
+    assert service(tmp_path).open_result(str(result_dir))["candidates"] == {**counts, **details}
+    result["summary"]["candidates"] = {**counts, "fix_commits": None}
+    assert Service._candidate_state(result) == counts
+
+
+def test_start_scan_accepts_dash_prefixed_values(tmp_path):
+    jar = tmp_path / "lib.jar"
+    jar.write_bytes(make_jar("org.example", "lib", "1.0"))
+    launch = Launcher()
+    served = Service(Config(results=tmp_path / "results", roots=(tmp_path,), lookup="local",
+                            cache_dir=tmp_path / "cache", db_dir=tmp_path / "db"), launch=launch)
+    started = served.start_scan([str(jar)], exclude=["-generated/*"], first_party_npm=["--no-js"])
+    command, _ = launch.calls[0]
+    assert main(command[3:]) == 0
+    path = served.results / started["scan_id"] / "binwitness.json"
+    options = json.loads(path.read_text("utf-8"))["options"]
+    assert options["exclude"] == ["-generated/*"] and options["first_party_npm"] == ["--no-js"]
+    assert options["scan_js"]

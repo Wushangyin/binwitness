@@ -167,10 +167,11 @@ def containers(location: str):
 
 
 def input_of(location: str, names: list[str]) -> int | None:
-    """Index of the input ``location`` was found in; inputs are named by their file or directory name."""
-    for number, name in enumerate(names):
-        if location == name or location.startswith((f"{name}!/", f"{name}/")):
-            return number
-    # "." is named by the directory it resolves to; what is found in it is not.
-    return 0 if len(names) == 1 else None
+    """Prefer the most specific input when a distinguishing path starts with another input's name."""
+    # Older results used a different label for the contents of ".".
+    if len(names) == 1:
+        return 0
+    matches = (number for number, name in enumerate(names)
+               if location == name or location.startswith((f"{name}!/", f"{name}/")))
+    return max(matches, key=lambda number: len(names[number]), default=None)
 

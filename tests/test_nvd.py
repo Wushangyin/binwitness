@@ -1182,11 +1182,10 @@ def test_fix_commits_sync_from_github_and_go_on_where_they_stopped(fix_world, tm
     assert fix_world.sync(["fixes"], fetcher=fetcher(again), log=lambda m: None) == {
         "fixes": f"up to date: 5 commits cited by 5 records{ALONE}"}
     assert commits_asked(again) == []
-    # What an older reader read is read again (before 1.3.0 a path git quotes was read wrong), but not what it
-    # could not read; a page that is not a diff is not kept as a commit that changes nothing.
+    # Before reader 3 a quoted path could have been read short, even in an otherwise valid digest.
     stored = json.loads(fix_world.path("fixes").read_text("utf-8"))
     for key, read in stored["commits"].items():
-        stored["commits"][key] = read | {"reader": fixes.READER - 1}
+        stored["commits"][key] = read | {"reader": 2}
     fix_world.path("fixes").write_text(json.dumps(stored), "utf-8")
     fix_world._fixes = None
     older = ScriptedTransport({**DIFF_ROUTES, f"/acme/web/commit/{A}.diff": b"<html>Too many requests</html>"})
@@ -1197,7 +1196,7 @@ def test_fix_commits_sync_from_github_and_go_on_where_they_stopped(fix_world, tm
         f"{sha}.diff" for sha in (A, B, C, D, E) if DIFFS.get(sha) is not None)
     held = json.loads(fix_world.path("fixes").read_text("utf-8"))["commits"]
     assert sorted(held) == sorted(f"acme/web@{sha}" for sha in (B, C, D, E))
-    assert all(read["reader"] == (fixes.READER - 1 if read.get("unread") else fixes.READER) for read in held.values())
+    assert all(read["reader"] == (2 if read.get("unread") else fixes.READER) for read in held.values())
     # When GitHub keeps refusing, the sync stops asking, and is not a failure: the next one goes on.
     fix_world.remove(["fixes"])
     monkeypatch.setattr(localdb, "FIX_FAILURES_TO_STOP", 2)
@@ -1703,3 +1702,115 @@ def test_corroborated_pairs_are_marked_and_counted_in_the_files(tmp_path, monkey
     assert rows[("CVE-2025-1305", core)] == ""
     text = "\n".join(output._candidate_lines(summary))
     assert ("1 of them corroborated on 1 component pairs" in text) == corroborated
+
+
+@pytest.mark.parametrize("events,version,expected", [
+    ([{"last_affected": "1.2.3"}, {"introduced": "1.2.3"}], "1.2.4", False),
+    ([{"introduced": "0"}, {"introduced": "2"}, {"fixed": "2"}, {"fixed": "3"}], "2", True)])
+def test_osv_tied_events_are_order_independent(events, version, expected):
+    from binwitness import vulns
+    for sequence in (events, events[::-1]):
+        assert vulns._within("maven", version, sequence) is expected
+
+
+def test_osv_intervals_respect_ecosystem_and_events():
+    ident = "CVE-2026-1234"
+    advisory = osv("GHSA-test", ident, "yaml", "PyPI")
+    advisory["affected"][0]["versions"] = ["5.3"]
+    events = [[{"introduced": "1"}, {"introduced": "2"}, {"fixed": "2.1"}],
+              [{"fixed": "3.1"}, {"introduced": "3"}], [{"introduced": "4"}, {"limit": "4.5"}],
+              [{"last_affected": "6"}, {"introduced": "6"}],
+              [{"introduced": "7"}, {"introduced": "8"}, {"fixed": "8"}, {"limit": "*"}]]
+    advisory["affected"].append({"package": {"name": "yaml", "ecosystem": "npm"}, "versions": ["2.2"],
+                                 "ranges": [{"type": "SEMVER", "events": group} for group in events]})
+    intervals, listed = nvd.osv_affected([advisory], "npm", "yaml", ident)
+    assert listed == {"2.2"}
+    assert intervals == [("1", "2.1", False), ("2", "2.1", False), ("3", "3.1", False), ("4", "4.5", False),
+                         ("6", "6", True), ("7", "8", False), ("8", None, False)]
+    assert nvd.ranges_meet("npm", intervals, listed, [Match("v", "yaml", "1.5", "*", "*")])
+    assert not nvd.ranges_meet("npm", intervals, listed, [Match("v", "yaml", "4.5", "*", "*")])
+
+
+def test_node_platform_condition_is_local():
+    nodes = [{"operator": "AND", "cpeMatch": [cpe("v", "app"), cpe("v", "os", part="o", vulnerable=False)]},
+             {"operator": "AND", "cpeMatch": [cpe("v", "lib")]}]
+    found = matches({"configurations": [{"nodes": nodes}]})
+    assert [(m.cpe, m.conditional) for m in found] == [("v:app", True), ("v:lib", False)]
+
+
+@pytest.mark.parametrize("conditional,start", [(True, "0.5"), (False, None)])
+def test_nvd_prefers_unconditional_explicit_start(world, monkeypatch, conditional, start):
+    original = world.nvd_record
+
+    def overlapping(ident):
+        found = original(ident)
+        if ident == "CVE-2025-0004":
+            first = Match("example", "lib", "*", "*", "*", start_including=start, conditional=conditional)
+            second = Match("example", "lib", "*", "*", "*", start_including="1", end_excluding="2")
+            return found | {"matches": [first.as_dict(), second.as_dict()]}
+        return found
+
+    monkeypatch.setattr(world, "nvd_record", overlapping)
+    component = item("org.example:lib")
+    table, _, _ = nvd.attach(world, [component], {}, {}, {"maven": "osv-maven"}, None)
+    pair = table["CVE-2025-0004"]["affects"][component["purl"]]
+    assert not pair["conditional"] and pair["versions"] == ">= 1, < 2"
+
+
+def test_diff_path_with_internal_separator():
+    path = b"src/main/java/dir b/Foo.java"
+    assert fixes._old_path(b"a/" + path + b" b/" + path) == path.decode()
+    assert fixes._old_path(b"a/before b/after") == "before"
+
+
+@pytest.mark.parametrize("header", [b"a/x b/", b"a/ b/x", b'"a/x" "b/"', b'"a/" b/x'])
+def test_diff_rejects_empty_paths(header):
+    assert fixes.read_diff([b"diff --git " + header]) == {"unread": fixes.UNPARSED_PATH}
+
+
+@pytest.mark.parametrize("reader,directories,stale", [
+    (2, ["java"], True), (3, ["resources"], True), (3, ["java", "webapp"], True),
+    (3, ["java"], False), (3, [], False), (3, ["java17", "jdk1.4", "kotlin", "groovy", "scala"], False),
+    (4, ["resources"], False), (5, ["resources"], False),
+])
+def test_digest_age_depends_on_reader_and_source_directories(reader, directories, stale):
+    main = [["modified", directory, "org.example.Demo"] for directory in directories]
+    assert fixes.stale({"reader": reader, "main": main}) is stale
+
+
+def test_sync_only_refetches_reader_three_commits_with_excluded_directories(fix_world):
+    fix_world.sync(["fixes"], fetcher=fetcher(ScriptedTransport(DIFF_ROUTES)), log=lambda message: None)
+    path = fix_world.path("fixes")
+    stored = json.loads(path.read_text("utf-8"))
+    for digest in stored["commits"].values():
+        digest["reader"] = 3
+    stored["commits"][f"acme/web@{B}"]["main"].append(["modified", "resources", "template.Demo"])
+    path.write_text(json.dumps(stored), encoding="utf-8")
+    transport = ScriptedTransport(DIFF_ROUTES)
+    fix_world.sync(["fixes"], fetcher=fetcher(transport), log=lambda message: None)
+    assert commits_asked(transport) == [f"{WEB}/commit/{B}.diff"]
+    held = json.loads(path.read_text("utf-8"))["commits"]
+    assert held[f"acme/web@{B}"]["reader"] == 4
+    assert held[f"acme/web@{A}"]["reader"] == 3
+
+
+def test_main_source_excludes_templates():
+    for directory in ("resources", "webapp", "templates"):
+        assert fixes.main_source(f"src/main/{directory}/Demo.java") is None
+    for directory in ("java", "java17", "groovy", "kotlin", "scala", "jdk1.4"):
+        assert fixes.main_source(f"src/main/{directory}/Demo.java") == (directory, "Demo")
+
+
+@pytest.mark.parametrize("malformed", [{"main": [None]}, {"main": [["modified", "java", 42]]}, {"main": None},
+                                        {"java_elsewhere": "1"}, {"other": True}, {"unread": 0},
+                                        {"unread": "too large", "reader": "3"}, {"unread": "missing", "main": {}}])
+def test_malformed_digest_is_stale(malformed):
+    assert fixes.stale({"reader": fixes.READER, "main": [], **malformed})
+    assert not fixes.stale({"reader": fixes.READER, "main": []})
+    assert not fixes.stale({"unread": "too large"})
+
+
+def test_zero_precedes_numbered_osv_events():
+    from binwitness import vulns
+    assert vulns._within("maven", "0", [{"introduced": "0"}, {"fixed": "0.0"}])
+    assert not vulns._within("maven", "0", [{"introduced": "0.0"}])

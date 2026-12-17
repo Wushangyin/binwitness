@@ -73,18 +73,23 @@ def identify(net: Net, digest: bytes, head: bytes, declared: dict | None = None)
     """``digest`` is the file's SHA-256, ``head`` its first bytes (where banners live), ``declared`` the npm
     versions that lockfiles or package.json files in the same scan name, by package."""
     hit = net.get_json(f"{JSDELIVR}/lookup/hash/{digest.hex()}", stable=True)
-    candidates = []
+    sha256_b64 = base64.b64encode(digest).decode()
     if hit and hit.get("type") == "npm":
-        return pin(net, hit, base64.b64encode(digest).decode(), (declared or {}).get(hit["name"], ()))
+        return pin(net, hit, sha256_b64, (declared or {}).get(hit["name"], ()))
+    candidates = banners(head)
     if hit and hit.get("type") == "gh" and re.match(r"v?\d", hit.get("version") or ""):
-        candidates.append((hit["name"].rsplit("/", 1)[-1].lower(), hit["version"].lstrip("v")))
-    candidates += banners(head)
+        name, version = hit["name"].rsplit("/", 1)[-1].lower(), hit["version"].lstrip("v")
+        if (name, version) not in candidates:
+            file = file_in_release(net, name, version, sha256_b64)
+            if file:
+                return pin(net, {"name": name, "version": version, "file": file}, sha256_b64,
+                           (declared or {}).get(name, ()))
     for name, version in dict.fromkeys(candidates):
-        file = file_in_release(net, name, version, base64.b64encode(digest).decode())
+        file = file_in_release(net, name, version, sha256_b64)
         if file:
             return {"name": name, "version": version, "file": file,
                     "method": "byte-identical to a file of the npm release (jsDelivr)", "confidence": "exact"}
-    for name, version in banners(head)[:1]:
+    for name, version in candidates[:1]:
         if release_exists(net, name, version):
             return {"name": name, "version": version, "file": "",
                     "method": "banner comment names an npm release; file differs from the release",

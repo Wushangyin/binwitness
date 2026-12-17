@@ -19,10 +19,10 @@ GITHUB = re.compile(r"https?://github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)")
 NOT_OWNERS = {"advisories", "orgs", "users", "topics", "marketplace", "sponsors", "settings", "features", "about"}
 # Maven and Gradle keep main code in src/main/<directory>: java, or a build variant's own (jdk1.4 at Bouncy Castle).
 # Ant builds keep it where the build file says: Tomcat's is java/ at the top of the repository.
-MAIN_SOURCE = re.compile(r"(?:^|/)src/main/([^/]+)/(.+)\.java$|^(java)/(.+)\.java$")
-# What read_diff gives changed with 2 (0.4.5, the java/ directory): commits read before with Java files outside
-# main code are read again.
-READER = 3
+SOURCE_DIRECTORY = re.compile(r"java\d*|jdk\d+(?:\.\d+)*|kotlin|groovy|scala")
+MAIN_SOURCE = re.compile(rf"(?:^|/)src/main/({SOURCE_DIRECTORY.pattern})/(.+)\.java$|^(java)/(.+)\.java$")
+# Reader 3 kept each class's directory, so narrowing the list in reader 4 need not invalidate every digest.
+READER = 4
 # Vendors that publish the commit of each fix on a security page of their own, where CVE records cite none.
 VENDOR_PAGES = [f"https://tomcat.apache.org/security-{line}.html" for line in (8, 9, 10, 11)]
 _PAGE_ENTRY = re.compile(r"<p>\s*<strong>", re.I)
@@ -95,14 +95,24 @@ NOT_CORROBORATED = "not_corroborated"
 
 
 def stale(read) -> bool:
-    """Whether a commit was read by an older reader, which may have read it short: before 1.2.x knew a layout its
-    Java files may be in, or before 1.3.0 read a path git quotes (one holding a non-ASCII byte), whose file's lines
-    it took for the file before's. What it did not read (not found, too large) it read as this one does. One not of
-    a digest's form is read again too."""
+    """Before reader 3, quoted paths could be lost. Reader 3's directory names reveal which classes
+    reader 4 would exclude, so only those digests need refetching. Malformed digests cannot be trusted,
+    but a valid unread reason remains valid across reader versions."""
     if not isinstance(read, dict):
         return True
+    if any(type(read[key]) is not int for key in ("reader", "java_elsewhere", "other") if key in read):
+        return True
+    if "unread" in read and not isinstance(read["unread"], str):
+        return True
+    # An unread reason is still useful for display, but cannot vouch for a damaged class list at sync time.
+    if "main" in read and not _valid_main(read["main"]):
+        return True
+    if read.get("unread"):
+        return False
     reader = read.get("reader", 1)
-    return not read.get("unread") and not (isinstance(reader, int) and reader >= READER)
+    if reader < 3 or "main" not in read:
+        return True
+    return reader == 3 and any(not SOURCE_DIRECTORY.fullmatch(directory) for _, directory, _ in read["main"])
 
 
 def page_commits(html: str) -> dict[str, list[str]]:
@@ -171,6 +181,11 @@ def _old_path(header: bytes) -> str | None:
             return None
         path, rest = found
     else:
+        # Only the middle separator can give identical paths when a directory name itself contains " b/".
+        middle = len(header) // 2
+        if (header.startswith(b"a/") and header[middle:middle + 3] == b" b/"
+                and header[2:middle] == header[middle + 3:] and middle > 2 and b'"' not in header):
+            return header[2:middle].decode("utf-8", "replace")
         # A path git leaves unquoted holds no '"', so one after it starts the other path, quoted.
         path, separator, after = header.partition(b' "b/' if b' "b/' in header else b" b/")
         if not separator:
@@ -178,11 +193,11 @@ def _old_path(header: bytes) -> str | None:
         rest = separator + after
     if rest.startswith(b' "'):
         other = _unquoted(rest[1:])
-        if other is None or other[1] or not other[0].startswith(b"b/"):
+        if other is None or other[1] or not other[0].startswith(b"b/") or len(other[0]) <= 2:
             return None
-    elif not rest.startswith(b" b/") or b'"' in rest:
+    elif not rest.startswith(b" b/") or len(rest) <= 3 or b'"' in rest:
         return None
-    return path[2:].decode("utf-8", "replace") if path.startswith(b"a/") else None
+    return path[2:].decode("utf-8", "replace") if path.startswith(b"a/") and len(path) > 2 else None
 
 
 def _unquoted(text: bytes) -> tuple[bytes, bytes] | None:
@@ -213,7 +228,10 @@ def readable_digest(found) -> bool:
         return False
     if found.get("unread"):
         return isinstance(found["unread"], str)
-    main = found.get("main")
+    return _valid_main(found.get("main"))
+
+
+def _valid_main(main) -> bool:
     return isinstance(main, list) and all(
         isinstance(m, list) and len(m) == 3 and all(isinstance(part, str) for part in m) for m in main)
 

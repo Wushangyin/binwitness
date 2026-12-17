@@ -123,10 +123,13 @@ A Java EE resource adapter (`.rar`) is a zip and needs none of them.
 binwitness scan INPUT... -o OUTDIR [options]
 ```
 
+Input names and locations use the shortest distinguishing path suffix, such as `a/app.war` and
+`b/app.war`. The name of the current directory stands for `.`. ZIP entry paths use `/` on every platform.
+
 | Option | Purpose |
 |---|---|
-| `--first-party-group com.acme` | Maven groupId prefix of your own code. Repeatable. Not looked up, listed separately. |
-| `--first-party-jar acme-` | jar file-name prefix of your own code. Repeatable. |
+| `--first-party-group com.acme` | Maven groupId prefix of your own code, matched on whole dot-separated segments. Both `io.net` and `io.net.` match `io.net` and `io.net.app`, excluding `io.netty`. Repeatable. Not looked up, listed separately. |
+| `--first-party-jar acme-` | jar file-name prefix of your own code. Repeatable. Any name of the same jar can match. |
 | `--first-party-npm @acme/` | npm name prefix of your own packages. Repeatable. |
 | `--exclude GLOB` | skip locations, e.g. `*!/<registry/unrelated:*>` for one image of a multi-image tarball. A directory every file under which the pattern skips (`*/target/*`) is not walked at all |
 | `--class-search` | identify rebuilt jars that carry no coordinates (see below). Sends one class name per such jar to Maven Central, and asks for the coordinates its name suggests |
@@ -142,11 +145,17 @@ binwitness scan INPUT... -o OUTDIR [options]
 | `--workers N` | parallel lookups (default 16). Maven Central search gets at most two at a time |
 | `--cache-dir DIR` / `--db-dir DIR` | response cache (default `~/.cache/binwitness`, or `$BINWITNESS_CACHE`) / local datasets (see [Local datasets](#local-datasets)) |
 
+When choosing among `pom.properties` files, binwitness checks every name of the same jar for
+`artifactId-version` or `artifactId-version-classifier` before the extension. The longest matching
+artifactId wins, with ties resolved by the longest version. In a jar selected by `--first-party-jar`,
+a sole declaration matching neither the file names nor a first-party group identifies a shaded
+component. The jar's own coordinate stays empty.
+
 What is examined:
 
 | Found in the delivery | How it is identified |
 |---|---|
-| any `.jar`, and plugins and libraries packed the same way (`.hpi`, `.jpi`, `.aar`, `.nar`, `.kar`, resource adapter `.rar`), at top level or nested in fat jars, wars, ears, zips, tars, images | SHA-1 lookup in the local hash index when installed; for a file it does not list, on deps.dev, then on Maven Central search. Otherwise the jar's own `META-INF/maven/**/pom.properties`, compared with the file published under those coordinates on Maven Central, then on the `--maven-repo` repositories: a matching published checksum makes the identification `exact`, matching entries make it `content`. |
+| any `.jar`, and plugins and libraries packed the same way (`.hpi`, `.jpi`, `.aar`, `.nar`, `.kar`, resource adapter `.rar`), at top level or nested in fat jars, wars, ears, zips, tars, images | SHA-1 lookup in the local hash index when installed; for a file it does not list, on deps.dev, then on Maven Central search. Otherwise the jar's own `META-INF/maven/**/pom.properties`, compared with the file published under those coordinates on Maven Central, then on the `--maven-repo` repositories: a matching published checksum makes the identification `exact`, matching entries make it `content`. A `.sha1` response counts only if it contains a 40-digit hexadecimal digest, including one in BSD format. |
 | a jar with several `pom.properties`, none named after the file (renamed, and shading other libraries) | each declared artifact is compared with the jar entry by entry, the one named in the manifest first; the one whose published entries all match is the jar (`content`), the others are contained in it |
 | renamed or re-zipped copies of a jar identified in the same delivery | every entry but the manifest, index, signatures and Maven build metadata has the CRC-32 and size of the identified jar: `content`, with no request. This also holds for a copy whose only `pom.properties` is not borne out by its file name and could not be compared with a published artifact (a library shaded into it, read offline), unless the identified jar is another release of the artifact it declares. A copy whose entries match jars identified as different components (releases that changed only the version) stays unidentified and lists them in `same_content_as` |
 | jars with none of the above (Gradle builds, renamed and re-zipped), with `--class-search` | candidates come from three places, tried in turn: a class from the jar's main package looked up on Maven Central search, narrowed to the version the manifest or file name suggests; the artifact names the file name and manifest suggest, under the groupIds of that package and of identified jars of the same family (`spring-jcl` beside `spring-core`); and, with `--maven-repo`, the artifacts Central search lists for the class, at the suggested version. A candidate is accepted only if its published entries match the jar's (`content`); the hints themselves are never trusted. |
@@ -154,7 +163,7 @@ What is examined:
 | `netty-all` style artifacts | the module list in `META-INF/io.netty.versions.properties` |
 | `package-lock.json` (v1-v3), `yarn.lock` (classic and berry), `pnpm-lock.yaml` | listed packages, with dev/runtime scope where the lockfile records it. An alias (`name@npm:other@1.0.0`) is named by the package it installs. Inside `node_modules`, only npm's own `node_modules/.package-lock.json` counts: the lockfiles that packages publish were never installed |
 | `node_modules/**/package.json` | installed packages |
-| vendored `.js` files outside `node_modules` | byte-identical match with a file of an npm release (jsDelivr). The hash index names one release even when many hold the same file, so the version is kept only when the releases before and after it hold a different file, or when a lockfile or `package.json` in the delivery declares a version whose release holds the file. Otherwise the file is listed in `scripts_without_version` with the releases found to hold it, and no component or vulnerability is made of it. A banner comment that names a release without a matching file gives a `declared` identification. Build configuration (`*.config.js`, `.eslintrc.js`) and plain sources under `src/`, `scripts/` or `tests/` (outside asset and library directories, with no license notice, UMD wrapper or minification) are the project's own and are not looked up (`project_scripts`). Of the files nothing matches, bundler output (webpack, Vite, Parcel chunks) is listed in `bundled_scripts`, the rest in `unmatched_scripts`. |
+| vendored `.js` files outside `node_modules` | byte-identical match with a file of an npm release (jsDelivr). A hash hit can name an npm release or a GitHub tag. For a tag, binwitness first verifies the file against the corresponding npm release. The index names one release even when many hold the same file, so the version is kept only when the releases before and after it hold a different file, or when a lockfile or `package.json` in the delivery declares a version whose release holds the file. Otherwise the file is listed in `scripts_without_version` with the releases found to hold it, and no component or vulnerability is made of it. A banner comment that names a release without a matching file gives a `declared` identification. Build configuration (`*.config.js`, `.eslintrc.js`) and plain sources under `src/`, `scripts/` or `tests/` (outside asset and library directories, with no license notice, UMD wrapper or minification) are the project's own and are not looked up (`project_scripts`). Of the files nothing matches, bundler output (webpack, Vite, Parcel chunks) is listed in `bundled_scripts`, the rest in `unmatched_scripts`. |
 | a file whose extension says nothing (`app.bin`, `plugin.dat`) | its first bytes: a zip with classes of its own is examined as a jar; other zips, tars (also gzip or xz compressed), rar and 7z archives are opened |
 
 Container images: `docker save` tarballs and OCI image layouts, packed as a tar or unpacked into a
@@ -200,8 +209,8 @@ coordinate they name.
 | File | Content |
 |---|---|
 | `binwitness.json` | everything: components with evidence, locations, file hashes, published-artifact comparison, other coordinates of the same file, licenses, vulnerabilities with the [reachability](#reachability) of each affected component, upgrade advice; first-party and unidentified files; warnings; data sources with fetch times |
-| `sbom.cdx.json` | CycloneDX 1.5 SBOM with vulnerabilities, identity evidence, occurrences and the [dependency graph](#dependency-graph). A component found in several different files has one entry per file, each with its hashes; first-party and unidentified jars are `file` components with their hashes. Licenses with an SPDX id are given as `license.id`. `metadata.component` describes what was scanned. A vulnerability's reachability is a `binwitness:reachability` property, not a VEX `analysis`: "no path found" is not "not affected" |
-| `sbom.spdx.json` | SPDX 2.3 SBOM with the same packages, one per input and per file, each with its checksums, purl and declared license. `CONTAINS` follows where each was found (a jar in a war, a library shaded into the jar it is in), `DEPENDS_ON` the dependency graph. Vulnerabilities are `SECURITY` references to OSV on the packages they affect. A license name without an SPDX id is declared as a `LicenseRef-` that carries the name |
+| `sbom.cdx.json` | CycloneDX 1.5 SBOM with vulnerabilities, identity evidence, occurrences and the [dependency graph](#dependency-graph). A component found in several different files has one entry per file, each with its hashes; first-party and unidentified jars are `file` components with their hashes. Recognized SPDX expressions go in `expression`. Other declarations retain their text in `license.name`. Licenses identified by name use `license.id` when available. `metadata.component` describes what was scanned. A vulnerability's reachability is a `binwitness:reachability` property, not a VEX `analysis`: "no path found" is not "not affected" |
+| `sbom.spdx.json` | SPDX 2.3 SBOM with the same packages, one per input and per file, each with its checksums, purl and declared license. `CONTAINS` follows where each was found (a jar in a war, a library shaded into the jar it is in), `DEPENDS_ON` the dependency graph. Vulnerabilities are `SECURITY` references to OSV on the packages they affect. Declarations keep explicit GPL, LGPL and AGPL `-only` and `-or-later` identifiers and recognized `WITH` exceptions. Unrecognized declarations use a `LicenseRef-` that carries the original text |
 | `components.csv`, `vulnerabilities.csv` | the same in spreadsheet form, UTF-8 with a byte order mark so that Excel reads non-ASCII paths correctly. The last two columns of `components.csv` are the upgrade advice and the release family; for a family member the advice is the family's, with its own in parentheses. The last column of `vulnerabilities.csv` is the reachability of each affected component, in one line. A cell that a spreadsheet would run as a formula (a file named `=cmd…jar`) is written with a leading apostrophe |
 | `candidates.csv` | the [NVD candidates](#nvd-candidates), one row per record and component. When candidates were not looked for, a single row says why |
 
@@ -212,7 +221,8 @@ vulnerabilities there means "not checked", not "none". So does a record of the l
 as affecting the version in use but lists the versions it affects in a form that cannot be read (a version
 that is not text, a range without its events or without an `introduced` event, an entry of the package with
 neither versions nor a version range): it cannot be read as leaving that version out, so the package is not
-checked.
+checked. If OSV repeats a page token, the scan keeps findings already read and marks the lookup
+incomplete. Upgrade advice needs all pages of the package's advisories.
 
 Severity comes from the advisory where it states one (GitHub's rating). Otherwise it is computed from the
 CVSS v3 vector. Records from the OpenSSF malicious-packages feed count as critical. Findings are merged by
@@ -275,10 +285,10 @@ A CPE is linked with a package when all of these hold:
    projects;
 3. it is on at least a quarter of the project's CVEs that NVD gives a CPE;
 4. of the package's CVEs that carry it and give versions on both sides, on at least half NVD's versions
-   for the CPE meet OSV's for the package: the same fix, or a version either side names (a bound, a listed
-   version) that both cover. A product that bundles the package numbers its own releases (a suite at 10.x
-   shipping a library at 2.x), and no version of the package falls in them. The summary counts the links
-   refused this way.
+   for the CPE meet OSV's for the same package and ecosystem. They share a fix or a version either side
+   names (a bound or a listed version) that both cover. A product that bundles the package numbers its
+   own releases (a suite at 10.x shipping a library at 2.x), and no version of the package falls in them.
+   The summary counts the links refused this way.
 
 Package names are never compared with product names. A package with no such history gets no candidates,
 and the summary counts it as not checked. A link learned from a single CVE is marked as resting on one
@@ -299,7 +309,9 @@ A record is left out when NVD rejected it, when an advisory in any installed OSV
 CVE to a package (withdrawn advisories included; for another module of the component's project, see
 below), when the scan already reports it, under its own id or an alias, or when its CPE is for another
 language runtime (`target_sw` such as `node.js` on a Maven package). Records NVD marks as disputed are kept
-and flagged. A CPE that NVD lists only together with another product (a platform) is marked as conditional.
+and flagged. A CPE that NVD lists only together with another product (a platform) is marked as conditional,
+including when one node requires both. When several matches cover a version, an unconditional match
+takes priority, then one with an explicit start.
 
 OSV often attributes a CVE to another coordinate of the project only: the release as a whole, a POM or a
 distribution without a jar (`org.apache.tomcat:tomcat`), or the module the flaw is in, while the delivery
@@ -392,9 +404,10 @@ left out. Five more things are flagged, never acted on:
   missing. A two-word name counts as a class only when some jar of the scan has a class by that name, and
   counts as missing only when the record names a member of it (`HTTP2Flusher.terminated`) or the fix changed it:
   `BigInteger` is the JDK's. A library shaded into another jar (netty-codec-mqtt inside netty-all) holds
-  the classes whose folders include every word of its artifactId and end in one of them
-  (`io/netty/handler/codec/mqtt`); a class no single library of the jar owns that way may be any one's,
-  and is not missing for any of them. A class can also be missing because the record names one of another
+  classes in the package whose folders include every word of its artifactId
+  (`io/netty/handler/codec/mqtt`) and its subpackages. The deepest matching package wins. A class
+  with no unique match may belong to any shaded library and counts as missing for none. A class can
+  also be missing because the record names one of another
   library (a gadget in a deserialization flaw), or one that came in a later version than the one in use;
   then the flaw is not in this version either;
 - the vendor's advisory names another module: with the `spring` dataset installed, Spring's own advisory
@@ -406,9 +419,10 @@ left out. Five more things are flagged, never acted on:
 - none of the classes its fix changed in this jar: with the `fixes` dataset installed, the GitHub commits
   the record cites in the project's own repository are read for the main-code classes they modified,
   deleted or renamed (by their names before the fix; from the commits NVD tagged as the patch when it
-  tagged any), and the jar holds none of them. Main code is `src/main/java`, or `java/` in an Ant build
-  such as Tomcat's. For a record NVD has not analysed, the commits its CNA's record cites count in the
-  repositories that the CVEs OSV attributes, under the same product name, cite; for Apache Tomcat, the
+  tagged any), and the jar holds none of them. Java files count under `src/main/` in `java`, numbered Java or JDK
+  directories (such as `java17` or `jdk1.4`), `kotlin`, `groovy` and `scala`, and under top-level `java/` in
+  Ant builds such as Tomcat's. Templates in `resources` or `webapp` are excluded. For a record NVD has not
+  analysed, the commits its CNA's record cites count in the repositories that the CVEs OSV attributes, under the same product name, cite; for Apache Tomcat, the
   commits its security pages list for the CVE count as well. For a CVE OSV attributes to a module of a
   project it knows other modules of (one that reaches another module's jar, above), the commits its OSV
   advisory and NVD record cite count when NVD tagged them as the patch or another advisory of the project
@@ -467,7 +481,7 @@ pair:
 |---|---|
 | `cna_package` | by the package it names: `groupId:artifactId`, or a Maven repository URL whose path is the coordinates of a package OSV or the hash index knows. Other builds of the module are reached as for a record that names coordinates |
 | `cna_cpe` | by a CPE it carries that is linked with the package, as above |
-| `cna_learned` | by its product name, linked with the package the way a CPE is: by the four conditions above, from the CVEs OSV attributes and whose CNA records name one product. Names are compared in words, so "The Eclipse Foundation / Eclipse Jetty" and "eclipse / jetty.project" are the same product. A link learned from a single CVE must also read as the package: a word of the product name, other than words such as java, server or apache, is a word of the artifactId |
+| `cna_learned` | by its product name, linked with the package the way a CPE is: by the four conditions above, from the CVEs OSV attributes and whose CNA records name one product. Names are compared in words, so "The Eclipse Foundation / Eclipse Jetty" and "eclipse / jetty.project" are the same product. When the package and product share only one CVE, the product name must also read as the package: a word of the product name, other than words such as java, server or apache, is a word of the artifactId |
 | `advisory_direct` | with the `spring` dataset installed, Spring's advisory of the CVE names the module and gives the affected versions |
 
 A CPE or a product name stands for a package only while NVD has not analysed the record, and not for a
@@ -482,16 +496,16 @@ versions decided (`nvd`, `cna` or `advisory`), and `record_from` whether NVD has
 (`nvd`) or only the CNA's is there (`cna`). Every candidate gives the CNA's short name and the dates of its
 record (`cna`, `cna_published`, `cna_updated`).
 
-Versions are read in the terms of CVE JSON 5. A range that covers the version gives its status, an
-unaffected one first. Outside every range, the record's default status decides: `affected` makes the
-version affected, except beside ranges with an upper bound, where a later version is as likely one the
-vendor did not look at as one it found affected; `unaffected` makes it not affected; `unknown`, or no
-default, does not tell. **A version the default calls unaffected is one the vendor did not list, not one
+Versions are read in the terms of CVE JSON 5. When ranges overlap, `unaffected` takes priority,
+then `affected`, then `unknown`. Outside every range, the default status applies. A default of `affected`
+is inconclusive alongside affected ranges with an upper bound (including `<` or `<=`), since the vendor
+may never have checked later versions. A default of `unknown` or a missing default is also inconclusive.
+**A version the default calls unaffected is one the vendor did not list, not one
 it found safe**: a CNA usually lists the release lines it supports, and older lines may have the flaw
 unremarked. A record that does not tell is not given, and the summary counts the pair as left out. Git
 commit ranges are not read. A range typed `semver` whose versions are Maven's (Tomcat's `9.0.0.M1`) is
 compared as Maven versions, and a range that starts at a product named in words ("Apache Ant 1.9.x" up to
-1.9.15) starts at the release line the words give.
+1.9.15) starts at the release line the words give. A `lessThanOrEqual` end includes 1.9.15.
 
 The flags of NVD's records apply as well, read from the CNA's description and the program files it names,
 and one more:
@@ -522,7 +536,7 @@ block of the component in `binwitness.json`, the `upgrade` column of `components
 | `partial` | the best release on this line still falls inside some advisories, and no other line does better |
 | `relocated` | the artifact moved to new coordinates (its POM says so), and a release there leaves out more advisories than any release of the old ones: `target_package` names them, `same_coordinates` keeps the advice for the old ones |
 | `no-published-fix` | no published version of this coordinate leaves out more advisories (log4j 1.x): replace or remove it |
-| `remove-malicious` | a malicious package: remove it; no version of it is an upgrade. Said even when some of its advisories cannot be read, with a caveat (`advisories-unread`) |
+| `remove-malicious` | a malicious package: remove it; no version of it is an upgrade. If the package advisory lookup fails, the advice still stands with an `advisories-unread` caveat. The component counts toward `summary.incomplete.upgrade_advisories_not_read` and MCP reports `lookups_complete: false` |
 | `unverified` | the version list or the advisories could not be read (one of them not a record, or listing the versions it affects in a form that cannot be read); the advisories' own fixed versions, where they were read, are listed, unchecked |
 
 How the target is chosen:
@@ -535,12 +549,14 @@ How the target is chosen:
   fewest remaining findings, weighted by severity (one critical outweighs any number of highs; an unrated one counts as medium); among
   equals, the lowest version.
 - A line is the first number of the version (`2.x`); calendar versions (`20231013`) form one line, and
-  each npm `0.y` is a line of its own. When only a later line does better, the verdict is
-  `upgrade-across-major`, and the best release on the current line is given as well.
+  each npm `0.y` is a line of its own. The verdict is `upgrade-across-major` only when a later line
+  improves on both the version in use and the best candidate on its line, if any. A candidate on the
+  current line is also given when it improves on the version in use.
 - A fixed version that an advisory names but that was never published (a branch that stopped receiving
   releases, or a fix filed under the package's old name after it moved) is listed in
   `fix_versions_not_published` and never proposed.
-- Variant builds keep their variant: `33.0.0-jre` is proposed for a `-jre` guava, not `-android`. When the
+- Variant builds keep their variant even after a move to new coordinates. Guava `-jre` stays on `-jre`
+  and a driver built for `.jre11` stays on `.jre11`. A target without the suffix gets `flavor-dropped`. When the
   version in use has no variant and the best target is one (`1.2.83_noneautotype`), a caveat says so and
   names the alternatives. Variant builds that do equally well are all named (`33.7.2-android or 33.7.2-jre`).
 - Maven artifacts of one group at one version (`spring-core`, `spring-web` and `spring-webmvc` 5.3.4) are
@@ -558,13 +574,15 @@ How the target is chosen:
 
 Version lists come from `maven-metadata.xml` on Maven Central (through `--maven-mirror` when given) and
 the `--maven-repo` repositories, and from the npm registry. With the local hash index installed, `auto`
-uses the index when it contains every fixed version the advisories name; the advice then says the list
-is as of the index's date. In `local` mode the index is the only list, so a fix it does not contain makes
-the verdict `unverified`, not `no-published-fix`; npm advice needs the registry or a cached answer.
+uses the index when it contains every fixed version the advisories name. A pre-release such as
+`2.0.0-RC1` does not establish that `2.0.0` was published. The advice gives the date of the index.
+In `local` mode the index is the only list, so a missing fix gives the verdict `unverified`. npm advice
+needs the registry or a cached answer.
 Whether a Maven artifact left at `partial`, `no-published-fix` or `upgrade-across-major` moved to new
-coordinates is read from the POM of its latest version, from the cache in an offline scan; when that list,
-that POM or the advisories at the new coordinates could not be read, a caveat says so (`relocation-unchecked`), since the verdict alone would read as
-if the new coordinates had been looked at.
+coordinates is read from the POM of its latest version, from the cache in an offline scan.
+`relocation-unchecked` explains whether the move itself could not be established or the destination is
+known but its version list or advisories could not be read. The comparison counts both remaining and
+new findings at each target and uses the higher severity when the two coordinates disagree.
 
 ### Reachability
 
@@ -605,20 +623,20 @@ or run.
   jar's copy is kept, since the parent may load it first. When copies of a class remain that differ, which
   is loaded is not known: a step only some of them make is of `name_rule` grade and says which copy makes
   it. The versions of a class a jar holds under `META-INF/versions/` are copies too, since which one is
-  loaded depends on the Java the application runs on.
+  loaded depends on the Java the application runs on. Service providers from versioned
+  `META-INF/services` files are included alongside those from the base files.
 - **Entry points** are the application's own classes, each with its kind (Spring request mapping, JAX-RS
   resource, servlet, web service, RPC service, `main` method, application class): the classes outside any
   jar (`WEB-INF/classes`, `BOOT-INF/classes`), a packed application's classes folder (`BOOT-INF/classes`,
-  `WEB-INF/classes`; the archive's root classes, such as a Spring Boot launcher, are not entry points of
-  their own, though the launcher its manifest names is one by inference, as any class an application file
-  names is),
+  `WEB-INF/classes`, excluding a Spring Boot loader at the root even if the manifest names it),
   and non-packed jars that are no published library's (first-party, unidentified and not packed in a
   library, or declaring coordinates no release repository has, including `SNAPSHOT` versions), less the
   libraries shaded into them. Others are entry points by inference, as a step inferred from a name is:
   the servlets, filters and listeners the application's `web.xml` declares; a class another application
   file names (a bean in a Spring XML, a context class in `web.xml`); and, in a war, the servlets, filters and
   listeners a library's `web-fragment.xml` declares or its servlet annotations mark, and its
-  `ServletContainerInitializer`s. A class named only in a comment is not counted.
+  `ServletContainerInitializer`s. Resources and the manifest can name entry points even when the
+  application's classes folder is empty. A class named only in a comment is not counted.
 - **Targets** are the classes the fix changed and the classes the advisory's text names (a nested class
   too, as `Parser$Inner`). Both count: Log4Shell's fix changed `JndiManager`, its advisory names
   `JndiLookup`. The fix is read from the diffs of the GitHub commits and pull requests the finding's records
@@ -628,7 +646,8 @@ or run.
   commits. The `fixes` dataset takes a cited commit to be another project's (of a
   product bundling the component, say) when its repository is not one the package's attributed records
   cite (any, when they cite none). That is a guess, as those records may cite only some of the project's
-  repositories: such a commit is not taken on NVD's patch tag (`targets_from` names the tag left out) or a
+  repositories: such a commit is not taken on NVD's patch tag (`targets_from` names the tag left out, or
+  `fix.note` when no commit or pull request remains) or a
   citation, but is when an OSV record types it as the fix. A commit the dataset set apart because nothing
   corroborated it as the project's (NVD had not tagged it and no other record cited that repository) is
   taken once NVD tags it or an OSV record types it as the fix, but not on a citation alone; a dataset synced before 1.3.0 does not say why it set a commit apart,
@@ -652,8 +671,8 @@ or run.
 | Evidence | The step is taken when |
 |---|---|
 | `bytecode` | the class calls a method of the next one, uses a field of it, creates it, extends or implements it, or makes a lambda or method reference of a method of it (which runs when the function object made is called) |
-| `name_rule` | a string constant or a class literal (`Foo.class`) of the class names the next one, a `META-INF/services` file registers the next one as its implementation, a resource the class reads by name lists it (when a single constant lists several names separated by commas, semicolons or whitespace, each is tried), or the class loads a method handle of a method of it as a constant, with no call of the handle seen. Reflection can create and call a class so named. A step only some of the differing copies of a class make, and a chain that starts at an entry point inferred from a file or a framework's rule, are of this grade too |
-| `type_hierarchy` | the class calls an instance method through dispatch (`invokevirtual`, `invokeinterface`) on a type, and the next class is a subtype of that type that declares an instance method of the name and descriptor called, of which, or of a subclass that inherits the method with no class between declaring it again, an instance can be made, but that no code the search reached creates (class hierarchy analysis). Such a step never makes a potential path; it is used only for `if_created`, whose `assumes` names the classes that would have to be created |
+| `name_rule` | a string constant or a class literal (`Foo.class`) of the class names the next one, a `META-INF/services` file registers the next one as its implementation, a resource the class reads by name lists it (when a single constant lists several names separated by commas, semicolons or whitespace, each is tried), or the class loads a method handle of a method of it as a constant, with no call of the handle seen. Reading `META-INF/MANIFEST.MF` by name adds no step to the classes it lists. Reflection can create and call a class so named. A step only some of the differing copies of a class make, and a chain that starts at an entry point inferred from a file or a framework's rule, are of this grade too |
+| `type_hierarchy` | the class calls an instance method through dispatch (`invokevirtual`, `invokeinterface`) on a type, and the next class is a subtype of that type that declares a non-abstract instance method of the name and descriptor called, of which, or of a subclass that inherits the method with no class between declaring it again, an instance can be made, but that no code the search reached creates (class hierarchy analysis). Such a step never makes a potential path; it is used only for `if_created`, whose `assumes` names the classes that would have to be created |
 
 Only what a class's code does counts: an instruction that calls, reads, creates or loads, and the
 bootstrap methods of the `invokedynamic`s it runs; a reference that sits in the constant pool unused draws
@@ -704,7 +723,8 @@ A "no path found" holds only within what the analysis sees. It does not follow:
 `binwitness.json` states all of this once, in its top-level `reachability`: the statement, each
 application with the classes read and reached, the entry classes by kind, the class files that could not
 be read with their reasons, the files that may name classes (a `web.xml`, a service file) that could not be
-read (`unreadable_resources`: a gap in the analysis, not a warning), and what is not covered. The summary's
+read (`unreadable_resources`), and what is not covered. A damaged entry leaves the others searchable.
+A jar that cannot be opened counts as one gap in `unreadable_classes`, since the class count is unknown. The summary's
 `reachable` line counts the answers, gives the share not analysed with its reasons, how many pairs rest on
 fix commits that could not be read (`fix_partly_unread` in the JSON summary), how many had targets not
 searched (`targets_partly_searched`) and how many had an application holding the component not searched
@@ -748,10 +768,10 @@ so an update fetches only the records changed since the previous one. If more th
 changed, or the last full download is a month old, the archive is downloaded again instead; that also
 drops records deleted upstream. The KEV catalog and the Spring advisories are small and fetched whole;
 spring.io amends advisories without dating the change, so the Spring copy is replaced whenever its
-content differs. A commit does not change once made, so each one is fetched once; a later sync fetches
-only the commits cited by records new since. 1.3.0 reads paths git quotes, which earlier versions read
-wrong, so its first sync of `fixes` fetches again every commit they read (until then `db status` shows the
-counts of the last sync, which take them as read). The commits the CNAs' records cite are read only when
+content differs. A `fixes` sync fetches a commit again if what it kept of it is malformed, or if a version before 1.3.0
+read it (those read paths git quotes wrong). Of the commits 1.3.0 to 1.3.2 read, 1.3.3 fetches again only
+those where it counted a file as main code under a `src/main` directory it no longer counts, such as
+`resources` or `webapp`. A commit that could not be read (not found, too large) is not fetched again. The commits the CNAs' records cite are read only when
 `cvelist` is installed: sync it before `fixes` (`all` does). A sync that brings new records of `osv-maven`,
 `nvd` or `cvelist` without syncing `fixes` says how many commits they cite that `fixes` has not read. GitHub limits what one address may fetch: the commits are
 read a few at a time, and when GitHub stops answering, the sync keeps what it has and the next one goes
@@ -795,7 +815,9 @@ a slow one then holds up a piece, not the file. Once no piece is left to start, 
 the rest of a piece going at under half the typical speed a second time, and the piece is taken from
 whichever fetch finishes first; the bytes fetched twice stay within one piece. A dropped connection resumes
 where it stopped, and a sync
-that gives up resumes on the next run, unless the file has changed in between. If a sync fails, the copy already installed is kept. Only one `db sync` or `db remove` runs on a directory at a
+that gives up resumes on the next run, unless the file has changed in between. After HTTP 416 on a resumed
+download, binwitness starts over unless the total size in `Content-Range` matches the local file size.
+If a sync fails, the copy already installed is kept. Only one `db sync` or `db remove` runs on a directory at a
 time; a second one is refused rather than left waiting behind a download that can take an hour on a slow
 line.
 
@@ -845,13 +867,18 @@ columns `component,version,vulnerability`. In the CSV, `component` is `group:art
 purl. A blank vulnerability means the tool identified the component and found nothing.
 
 Only components that both tools identified at the same version are compared. Identification differences
-are listed separately. Each finding binwitness did not reproduce receives one class:
+are listed separately. CVE and GHSA identifiers and aliases are matched regardless of case and keep
+their original spelling in the report. A CycloneDX component with a null `purl` is skipped with a warning.
+A matching range under any coordinate of the same file confirms the finding. Each finding binwitness
+did not reproduce receives one class:
 
 | Class | Meaning |
 |---|---|
 | `confirmed` | GitHub lists this package and version as affected |
 | `bundled-module` | the advisory names a module bundled inside this artifact (netty-all, shaded jars) |
-| `version-not-affected` | right package, but this version is outside the affected range |
+| `version-not-affected` | at least one range for the package was readable and none covered the version |
+| `range-unreadable` | GitHub lists the package but none of its version ranges could be read |
+| `lookup-failed` | the advisory lookup failed or returned an unreadable record |
 | `same-project-other-module` | the advisory names a sibling module (`netty-codec-http` reported on `netty-handler`) |
 | `other-package` | the advisory names a different package or ecosystem |
 | `unattributed` | the upstream advisory names no package (GitHub "unreviewed"); needs a human |
@@ -910,12 +937,12 @@ Claude Desktop, Cursor and other clients configured with an `mcpServers` JSON fi
 | Tool | What it does | Sends |
 |---|---|---|
 | `start_scan` | scans files under a root in a separate `binwitness scan` process and returns a scan id at once; one scan at a time | what `scan` sends at the lookup level chosen |
-| `scan_status` | running (elapsed time, last progress line), finished, or failed (the end of the log) | nothing |
+| `scan_status` | running (elapsed time, last progress line), finished, failed (the end of the log), or `unreadable` with the `job.json` error | nothing |
 | `open_result` | registers a `binwitness.json` made earlier and gives its overview | nothing |
-| `list_scans` | scans in the results directory and results opened in this session | nothing |
-| `overview` | counts, the worst findings with advice, upgrade verdicts, license families | nothing |
+| `list_scans` | scans in the results directory and results opened in this session. A damaged `job.json` marks only its own scan `unreadable` | nothing |
+| `overview` | counts, the worst findings with advice, upgrade verdicts, license families and candidate counts by evidence and corroboration | nothing |
 | `list_components` | one line per component, filtered by text, severity, ecosystem, license family or verdict; 20 per page, at most 100 | nothing |
-| `list_unidentified` | jars the scan could not name, with the reason | nothing |
+| `list_unidentified` | unidentified jars with the reason, manifest `hint` (also in `declared`), `embedded_coordinates` and any `same_content_as` matches | nothing |
 | `get_component` | one component by purl or by its full name: evidence, files, findings with fixed versions and advice, upgrade advice; locations on request. A part of a name gets the names that contain it, never one of them as the answer | nothing |
 | `get_vulnerability` | one finding with its OSV record: details, ranges, references | the advisory id to OSV, when the local datasets lack the record and lookups are allowed |
 | `upgrade_plan` | steps, worst first: remove, upgrade, replace, or change the host of bundled components; each says what it clears, what remains and its caveats. A release family is one step; its `per_member` lists the members with a target of their own or findings left | nothing |
@@ -988,7 +1015,10 @@ These limits are deliberate, so read them before relying on a result:
 
 - **Local matching uses binwitness's version ordering.** Advisory ranges in a local dataset are
   evaluated by binwitness's implementation of Maven and semver ordering, the online API by OSV's own.
-  They agree on ordinary versions; unusual version strings can compare differently.
+  For events at the same version, binwitness applies `fixed`, then `introduced`, then `last_affected`.
+  A finite `limit` is exclusive. In Maven versions, `Final`, `GA` and `RELEASE` are padding, and `a`, `b`
+  and `m` denote pre-release stages only immediately before a digit. Unusual version strings can compare
+  differently online.
 - **Advisory coverage is that of OSV.** An advisory that names no package (GitHub "unreviewed",
   NVD-only CPE records) cannot be matched to a component, and is at most a
   [candidate](#nvd-candidates) for a component whose CPE or product name could be learned. Vendor-private
@@ -999,10 +1029,8 @@ These limits are deliberate, so read them before relying on a result:
   the package name or repository a CNA's record gives, and a language written in lower case counts only in
   a list of bindings. Names written like classes that are not Java classes (TLS messages, native
   functions) are taken for classes the jar lacks: in the delivery of about 1,100 jars above, 8 pairs of two
-  records on builds of netty-tcnative are flagged so, although the records name that package. A library
-  shaded into another jar does not hold the classes in folders that do not spell its artifactId
-  (netty-handler's `io/netty/handler/ssl`), so they are never missing for it, and its pairs are flagged
-  less. A class the fix changed may have had another name in an older version, so a pair on an old
+  records on builds of netty-tcnative are flagged so, although the records name that package. A class
+  the fix changed may have had another name in an older version, so a pair on an old
   version can be flagged although the flaw is there; a fix that changed no Java code flags nothing; and a
   commit that merges many changes is read whole as the fix. The other way round, a pair on an old version
   is not flagged when its classes are there but the code the fix changed is not yet (hutool's `StrSplitter`
@@ -1031,13 +1059,11 @@ These limits are deliberate, so read them before relying on a result:
   [Reachability](#reachability). A finding whose fix changed no class the jar holds, and whose advisory
   names none, is not analysed. Only Java is analysed. A search of methods, which would narrow the paths,
   is a direction for later versions.
-- **Reachability has known gaps, to be closed in a later version.** A `META-INF/services` file or a
-  `spring.factories` that fails its check when the archive is first probed (a bad CRC-32) gives a warning,
-  but is not counted in `unreadable_resources`, so `completeness` does not show it. When two components
+- **Reachability has known gaps, to be closed in a later version.** When two components
   hold a class of the same name that is a target, a step to it is credited to the component of the
-  finding at hand, and which copy is loaded is not judged. A class a jar holds only under
-  `META-INF/versions/`, in a jar whose manifest does not declare `Multi-Release: true`, is not loaded by
-  Java, but is read as if it were. A line of a service file naming a class whose name holds a combining mark
+  finding at hand, and which copy is loaded is not judged. Classes and service files under
+  `META-INF/versions/` are included even when the manifest lacks `Multi-Release: true` or the runtime
+  would ignore those entries. A line of a service file naming a class whose name holds a combining mark
   or a currency sign other than `$` names no class here, where Java would load it. A record of an `nvd`
   dataset synced before 1.3.0 may lack the pull requests NVD tags as the patch until a sync by 1.3.0 or later
   writes it again (when NVD changes it); `binwitness db sync nvd --full` downloads the dataset again
@@ -1057,8 +1083,9 @@ These limits are deliberate, so read them before relying on a result:
   artifactId. Jars loose in a scanned directory are delivered together, so a directory holding several
   applications is linked across them. With `--lookup local` or `--offline`, published POMs are read only
   from the cache. npm packages have no edges.
-- **Unusual licenses need a human.** Non-standard licenses and contradictory declarations end up as
-  `unknown`. Dual licenses listed without an SPDX expression are read as alternatives.
+- **Unusual licenses need a human.** Separate license entries are alternatives. If a single declaration
+  has leftover text or unmatched parentheses, binwitness uses the most restrictive license it recognizes
+  in the full text, or `unknown` if it recognizes none.
 - **Scanning speed depends on the network.** A cold-cache scan is almost entirely waiting for lookups: a
   war with 190 jars takes about three minutes, a delivery with a thousand jars roughly a quarter of an hour.
   A connection not made within 10 seconds, or a request that stalls for 30, name lookup included, is

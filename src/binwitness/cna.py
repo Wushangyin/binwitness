@@ -295,21 +295,24 @@ def _ranges(entry: dict) -> list[tuple[str, Range | str]]:
         start = line.group(1) if line else start
         if below or upto:
             end = _plain(below or upto)
-            line = WHOLE_LINE.match(end)
-            if line and below:
+            end_line = WHOLE_LINE.match(end)
+            if end_line and below:
                 # "below 1.9.x" may or may not count the 1.9 line in.
                 continue
-            if line:
-                end, upto = _line_after(line.group(1)), None
+            if end_line:
+                end = _line_after(end_line.group(1))
             if not (end == "*" or VERSIONISH.match(end)):
                 continue
             if start.lower() in PLACEHOLDERS or start == "0":
                 start = ""
             elif not VERSIONISH.match(start):
                 # "Apache Ant 1.9.x" up to 1.9.15 is the 1.9 line; "Apache Ant" below 1.9.0 is from the first.
-                line = LINE_IN_TEXT.search(start)
-                start = line.group(0) if line and (end == "*" or compare("maven", line.group(0), end) <= 0) else ""
-            out.append((status, Range(start, None if end == "*" else end, bool(upto and not below and not line))))
+                start_line = LINE_IN_TEXT.search(start)
+                start = start_line.group() if start_line else ""
+                if start and end != "*" and compare("maven", start, end) > 0:
+                    start = ""
+            inclusive = bool(upto and not below and not end_line)
+            out.append((status, Range(start, None if end == "*" else end, inclusive)))
         elif VERSIONISH.match(start) or OPERATOR.match(start):
             out.append((status, start))
     return out
@@ -343,11 +346,13 @@ def status_of(entry: dict, version: str, ecosystem: str = "maven") -> str | None
         if _covers(item, ecosystem, version):
             if status == "unaffected":
                 return "unaffected"
-            found = found or status
+            if found is None or status == "affected":
+                found = status
     if found:
         return "affected" if found == "affected" else None
     if entry["default"] == "affected":
-        bounded = any(status == "affected" and isinstance(item, Range) and item.end for status, item in readable)
+        bounded = any(item.end if isinstance(item, Range) else re.search(r"(?:^|,)\s*<", item)
+                      for status, item in readable if status == "affected")
         return None if bounded else "affected"
     if entry["default"] == "unaffected" and (readable or not entry["versions"]):
         return "unaffected"
@@ -434,8 +439,18 @@ def below_listed_lines(ranges: list[Range | str], version: str, ecosystem: str =
     ends = [r.end for r in ranges if isinstance(r, Range) and r.end and VERSIONISH.match(r.end)]
     if len({_line(e) for e in ends}) < 2:
         return False
-    return any(isinstance(r, Range) and not r.start and r.end and VERSIONISH.match(r.end)
-               and _covers(r, ecosystem, version) and _line(version) < _line(r.end) for r in ranges)
+    below = False
+    for item in ranges:
+        if not _covers(item, ecosystem, version):
+            continue
+        if isinstance(item, str):
+            if VERSIONISH.match(item) or re.search(r"(?:^|,)\s*[>=]", item):
+                return False
+        elif item.start:
+            return False
+        elif item.end and VERSIONISH.match(item.end) and _line(version) < _line(item.end):
+            below = True
+    return below
 
 
 # ---- learning which product names a package --------------------------------------------------------------
@@ -487,7 +502,7 @@ def learn(attributed: dict[str, set[str]], keys: dict[str, list[tuple[str, dict]
             project = in_project(name)
             if project[key] < nvd.PROJECT_SHARE * sum(project.values()):
                 continue
-            if len(key_cves[key]) < 2 and not stem_match(key, name):
+            if shared < 2 and not stem_match(key, name):
                 continue
             if records is None:
                 records = osv_records(name)
@@ -495,14 +510,14 @@ def learn(attributed: dict[str, set[str]], keys: dict[str, list[tuple[str, dict]
                            for c in cves if named.get(c) == key)
             if meet[False] > meet[True]:
                 continue
-            links[key][name] = len(key_cves[key])
+            links[key][name] = shared
     return dict(links)
 
 
 def _meet(records: list[dict], name: str, cve: str, entries: list[dict]) -> bool | None:
     """Whether OSV's versions of a package and the CNA's for one CVE have one in common, by the bounds of
     either; None when either states none."""
-    intervals, listed = nvd.osv_affected(records, name, cve)
+    intervals, listed = nvd.osv_affected(records, "maven", name, cve)
     ranges = affected_ranges(entries)
     bounds = {b for item in ranges for b in
               ([item.start, item.end] if isinstance(item, Range) else re.findall(r"\d[\w.+-]*", item)) if b}

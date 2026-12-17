@@ -287,7 +287,10 @@ class Fetcher:
             with closing(stream):
                 _refuse_if_limited(url, status, answer)
                 if status == 416 and have:
-                    return 200, None
+                    span = (_header(answer, "Content-Range") or "").strip()
+                    match = re.fullmatch(r"bytes +\*/([0-9]+)", span, re.I)
+                    if match and match[1].lstrip("0") == str(have):
+                        return 200, None
                 if status not in (200, 206):
                     return status, None
                 if status == 200 or "etag" not in validator:
@@ -317,6 +320,13 @@ class Fetcher:
             return moved
 
         status, _ = self._retry(url, attempt, progressed)
+        if status == 416 and size():
+            # The server did not confirm the local length, so even the saved prefix is suspect.
+            target.unlink()
+            note.unlink(missing_ok=True)
+            validator.clear()
+            reached[0] = 0
+            status, _ = self._retry(url, attempt, progressed)
         if status != 200:
             raise HttpStatusError(url, status)
         self._check_digest(url, target, sha256)

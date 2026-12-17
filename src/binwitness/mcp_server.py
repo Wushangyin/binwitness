@@ -165,6 +165,16 @@ def _now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
+def _write_job(path: Path, record: dict):
+    # A status request may read the job while another request records its exit code.
+    temporary = path.with_suffix(f".{secrets.token_hex(8)}.tmp")
+    try:
+        temporary.write_text(json.dumps(record, indent=1), "utf-8")
+        os.replace(temporary, path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
 def _page(items: list, offset: int, limit: int) -> tuple[list, dict]:
     if offset < 0 or limit < 1:
         raise Refused("offset must be 0 or more and limit 1 or more")
@@ -228,25 +238,24 @@ class Service:
             scan_id = f"{datetime.now(timezone.utc):%Y%m%d-%H%M%S}-{secrets.token_hex(2)}"
             directory = self.results / scan_id
             directory.mkdir(parents=True)
-            command = [sys.executable, "-m", "binwitness", "scan", *inputs, "-o", str(directory),
-                       "--lookup", lookup, "--workers", str(self.config.workers),
-                       "--max-age", str(self.config.max_age)]
+            command = [sys.executable, "-m", "binwitness", "scan", *inputs, f"--out={directory}",
+                       f"--lookup={lookup}", f"--workers={self.config.workers}", f"--max-age={self.config.max_age}"]
             for flag, value in (("--cache-dir", self.config.cache_dir), ("--db-dir", self.config.db_dir),
                                 ("--maven-mirror", self.config.maven_mirror)):
                 if value:
-                    command += [flag, str(value)]
+                    command.append(f"{flag}={value}")
             for flag, values in (("--maven-repo", self.config.maven_repos),
                                  ("--first-party-group", first_party_groups), ("--first-party-jar", first_party_jars),
                                  ("--first-party-npm", first_party_npm), ("--exclude", exclude)):
                 for value in values or ():
-                    command += [flag, value]
+                    command.append(f"{flag}={value}")
             command += [flag for flag, off in (("--no-vulns", not vulnerabilities), ("--no-licenses", not licenses),
                                                 ("--no-upgrades", not upgrade_advice), ("--no-js", not javascript),
                                                 ("--no-reachability", not reachability_analysis),
                                                 ("--class-search", class_search)) if off]
             job = {"id": scan_id, "inputs": inputs, "lookup": lookup, "class_search": class_search,
                    "started": _now(), "served_by": __version__}
-            (directory / "job.json").write_text(json.dumps(job, indent=1), "utf-8")
+            _write_job(directory / "job.json", job)
             # The protocol runs over this server's stdin and stdout, so the scan must not touch either.
             with open(directory / "summary.txt", "wb") as out, open(directory / "scan.log", "wb") as err:
                 process = self._launch(command, stdin=subprocess.DEVNULL, stdout=out, stderr=err,
@@ -258,7 +267,7 @@ class Service:
 
     def scan_status(self, scan_id: str) -> dict:
         directory = self._directory(scan_id)
-        state, detail = self._state(scan_id, directory)
+        state, detail, _ = self._state(scan_id, directory)
         answer = {"scan_id": scan_id, "state": state, **detail}
         if state == "failed":
             answer["log_tail"] = self._tail(directory / "scan.log", 20)
@@ -363,7 +372,10 @@ class Service:
         shown, paging = _page(result["unidentified"], offset, limit)
         return {"coverage": self._coverage(result, path), **paging,
                 "jars": [{"filename": u["filename"], "sha1": u.get("sha1"), "reason": u["reason"],
-                          "declared": u.get("declared"), "locations": len(u.get("locations") or [])}
+                          "declared": u.get("hint"), "hint": u.get("hint"),
+                          "embedded_coordinates": u.get("embedded_coordinates", []),
+                          **({"same_content_as": u["same_content_as"]} if "same_content_as" in u else {}),
+                          "locations": len(u.get("locations") or [])}
                          for u in shown],
                 "unmatched_scripts": len(result["unmatched_scripts"]),
                 "note": "these are not covered by the findings; an unidentified jar may be first-party code, a "
@@ -659,31 +671,37 @@ class Service:
             raise Refused(f"no scan {scan_id!r}; list_scans shows the known ones")
         return self.results / scan_id
 
-    def _state(self, scan_id: str, directory: Path) -> tuple[str, dict]:
+    def _state(self, scan_id: str, directory: Path) -> tuple[str, dict, dict]:
         job = self._jobs.get(scan_id)
         record_path = directory / "job.json"
-        record = json.loads(record_path.read_text("utf-8")) if record_path.exists() else {}
+        try:
+            record = {} if scan_id in self._opened else json.loads(record_path.read_text("utf-8"))
+            if not isinstance(record, dict):
+                raise ValueError("expected a JSON object")
+        except (OSError, ValueError, RecursionError) as error:
+            return "unreadable", {"error": f"cannot read {record_path}: {error}"}, {}
         if job is not None:
             code = job.process.poll()
             elapsed = round(time.monotonic() - job.started)
             if code is None:
-                return "running", {"elapsed_seconds": elapsed, "progress": self._tail(directory / "scan.log", 1)}
+                progress = self._tail(directory / "scan.log", 1)
+                return "running", {"elapsed_seconds": elapsed, "progress": progress}, record
             if "exit_code" not in record:
                 record.update(exit_code=code, finished=_now(), elapsed_seconds=elapsed)
-                record_path.write_text(json.dumps(record, indent=1), "utf-8")
+                _write_job(record_path, record)
         if (directory / "binwitness.json").exists():
-            return "finished", {"elapsed_seconds": record.get("elapsed_seconds"), "finished": record.get("finished")}
+            return "finished", {key: record.get(key) for key in ("elapsed_seconds", "finished")}, record
         if "exit_code" in record:
-            return "failed", {"exit_code": record["exit_code"]}
-        return "unknown", {"note": "started by an earlier server process that has since stopped; no result yet"}
+            return "failed", {"exit_code": record["exit_code"]}, record
+        note = "started by an earlier server process that has since stopped; no result yet"
+        return "unknown", {"note": note}, record
 
     def _listing(self, scan_id: str, directory: Path, path: Path | None = None) -> dict:
-        record = {}
-        if (directory / "job.json").exists() and path is None:
-            record = json.loads((directory / "job.json").read_text("utf-8"))
-        state = self._state(scan_id, directory)[0] if path is None else "opened"
+        state, detail, record = self._state(scan_id, directory) if path is None else ("opened", {}, {})
         entry = {"scan_id": scan_id, "state": state, "inputs": record.get("inputs"),
                  "started": record.get("started")}
+        if state == "unreadable":
+            return {**entry, **detail}
         result_path = path or directory / "binwitness.json"
         if result_path.exists():
             try:
@@ -816,8 +834,9 @@ class Service:
         keep = ("total", "pairs", "by_severity", "disputed", "known_exploited", "only_from_single_cve_links",
                 "pairs_flagged", "pairs_reached_by_name", "pairs_left_out", "links_refused",
                 "links_shared_by_relocation", "relocations_not_read", "siblings_not_read", "components",
-                "components_not_checked_because", "nvd_records_without_cpe", "data_as_of")
-        return {"checked": True, **{k: summary.get(k) for k in keep}}
+                "components_not_checked_because", "nvd_records_without_cpe", "data_as_of", "corroborated",
+                "pairs_corroborated", "pairs_corroborated_by", "pairs_by_basis", "records_from_cna", "fix_commits")
+        return {"checked": True, **{k: summary[k] for k in keep if summary.get(k) is not None}}
 
     @staticmethod
     def _link_meaning(component: dict, link: dict) -> str:
@@ -1052,7 +1071,8 @@ def build_server(service: Service):
 
     @server.tool(title="Scan status", structured_output=True, annotations=reading,
                  description="State of a scan started with start_scan: running (with elapsed time and the last "
-                             "progress line), finished, or failed (with the end of its log). Sends nothing.")
+                             "progress line), finished, failed (with the end of its log), or unreadable "
+                             "(with the job.json error). Sends nothing.")
     async def scan_status(scan_id: ScanId) -> dict[str, Any]:
         return await call(service.scan_status, scan_id)
 
@@ -1065,7 +1085,7 @@ def build_server(service: Service):
 
     @server.tool(title="List scans", structured_output=True, annotations=reading,
                  description="Scans in the server's results directory and results opened in this session, newest "
-                             "first. Sends nothing.")
+                             "first. A damaged job.json marks that scan unreadable. Sends nothing.")
     async def list_scans() -> dict[str, Any]:
         return await call(service.list_scans)
 
@@ -1092,8 +1112,9 @@ def build_server(service: Service):
                           verdict, offset, limit)
 
     @server.tool(title="List unidentified jars", structured_output=True, annotations=reading,
-                 description="Jars the scan could not name, with the reason, paged; these are outside the findings. "
-                             "Sends nothing.")
+                 description="Jars the scan could not name, with the reason, paged. The manifest hint (also in "
+                             "declared), embedded_coordinates and any same_content_as matches are clues only. "
+                             "These jars are outside the findings. Sends nothing.")
     async def list_unidentified(scan_id: ScanId, offset: Offset = 0, limit: Limit = PAGE) -> dict[str, Any]:
         return await call(service.list_unidentified, scan_id, offset, limit)
 

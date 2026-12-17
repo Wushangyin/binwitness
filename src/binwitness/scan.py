@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+import os
 import posixpath
 import re
 import sys
@@ -15,8 +16,8 @@ from pathlib import Path
 from binwitness import __version__, dependencies, maven, nvd, reachability, staticjs, upgrades, vulns
 from binwitness.archive import Walker
 from binwitness.dependencies import containers, declared as declared_dependencies
-from binwitness.jar import (JarFacts, entries, file_digests, jar_facts, name_hints, representative_class,
-                           split_name, version_hints)
+from binwitness.jar import (JarFacts, entries, file_digests, filename_match, jar_facts, name_hints,
+                           representative_class, split_name, version_hints)
 from binwitness.licenses import FAMILIES, UNKNOWN, expression_family, family
 from binwitness.localdb import OSV_DATASET
 from binwitness.net import Net, NetError, OfflineMiss, map_parallel
@@ -69,6 +70,7 @@ class _Jar:
     facts: JarFacts
     locations: list[str] = field(default_factory=list)
     code: reachability.Unit | None = None
+    filenames: set[str] = field(default_factory=set)
 
 
 def purl(ecosystem: str, name: str, version: str) -> str:
@@ -91,9 +93,11 @@ class _Components:
 
     def __init__(self):
         self.items: dict[str, dict] = {}
+        # A label in contained_in can name unrelated jars in different applications.
+        self.hosts: dict[str, set[str]] = {}
 
     def add(self, ecosystem, name, version, *, method, confidence, location, scope="unknown", file=None,
-            contained_in=None, license_=None):
+            contained_in=None, license_=None, host_sha1=None):
         key = purl(ecosystem, name, version)
         item = self.items.setdefault(key, {
             "purl": key, "ecosystem": ecosystem, "name": name, "version": version, "scope": None,
@@ -108,6 +112,8 @@ class _Components:
             item["locations"].append(location)
         if file and not any(f["sha1"] == file["sha1"] for f in item["files"]):
             item["files"].append(file)
+        if host_sha1:
+            self.hosts.setdefault(key, set()).add(host_sha1)
         if contained_in and contained_in not in item["contained_in"]:
             item["contained_in"].append(contained_in)
         # Shipped if any sighting says so; dev only when every sighting agrees. A sighting without a scope
@@ -121,6 +127,25 @@ class _Components:
         if license_ and not item["declared_license"]:
             item["declared_license"] = license_
         return item
+
+
+def _input_labels(inputs: list[Path]) -> list[str]:
+    """Shortest distinguishing suffixes, without the drive or root, even for '.'."""
+    paths = [Path(os.path.abspath(path)).parts[1:] or ("root",) for path in inputs]
+    counts = Counter(paths)
+    suffixes = Counter(parts[index:] for parts in counts for index in range(len(parts)))
+    labels = []
+    for number, parts in enumerate(paths, 1):
+        if counts[parts] > 1:
+            # A repeated input or identical tails on two different drives have no distinguishing parent.
+            prefix = f"input-{number}"
+            while (prefix, parts[-1]) in suffixes:
+                prefix += "-"
+            labels.append(f"{prefix}/{parts[-1]}")
+            continue
+        suffix = next((parts[-size:] for size in range(1, len(parts) + 1) if suffixes[parts[-size:]] == 1), parts)
+        labels.append("/".join(suffix))
+    return labels
 
 
 def scan(inputs: list[Path], net: Net, options: Options, log=None, db=None, candidates_db=None) -> dict:
@@ -144,22 +169,32 @@ def scan(inputs: list[Path], net: Net, options: Options, log=None, db=None, cand
     npm_sightings = []
     scripts: dict[str, dict] = {}
     damaged = []
-    # Two inputs of one name (a/app.war b/app.war) would give every location in them the same beginning.
-    names = Counter(Path(path).name for path in inputs)
-    for path in inputs:
-        label = Path(path).as_posix() if names[Path(path).name] > 1 else None
+    labels = _input_labels(inputs)
+    for path, label in zip(inputs, labels):
         with closing(walker.walk(path, label)) as items:
             for item in items:
                 if item.kind == "jar":
                     digests = file_digests(item.source)
                     sha1 = digests[0]
+                    filename = posixpath.basename(item.location)
                     if sha1 not in jars:
-                        code = reachability.Unit(posixpath.basename(item.location)) if reach else None
-                        facts = jar_facts(posixpath.basename(item.location), item.source, digests, code)
+                        code = reachability.Unit(filename) if reach else None
+                        facts = jar_facts(filename, item.source, digests, code)
                         jars[sha1] = _Jar(facts, code=code)
                         if facts.damaged:
                             damaged.append(f"{item.location}: unreadable entries: {'; '.join(facts.damaged[:3])}")
-                    jars[sha1].locations.append(item.location)
+                    jar = jars[sha1]
+                    if jar.filenames and filename not in jar.filenames:
+                        facts = jar.facts
+                        candidates = facts.embedded + ([facts.coordinate] if facts.coordinate else [])
+                        score = filename_match(facts.filename, facts.coordinate) if facts.coordinate else ()
+                        if any(filename_match(filename, candidate) > score for candidate in candidates):
+                            # The matching pom.xml also determines the jar's own license and dependencies.
+                            jar.facts = jar_facts(filename, item.source, digests)
+                            if jar.code:
+                                jar.code.label = filename
+                    jar.filenames.add(filename)
+                    jar.locations.append(item.location)
                 elif item.kind in ("lockfile", "npm-package"):
                     data = item.read()
                     packages = parse_npm(posixpath.basename(item.location), data)
@@ -186,14 +221,21 @@ def scan(inputs: list[Path], net: Net, options: Options, log=None, db=None, cand
     components = _Components()
     first_party, unidentified = [], []
 
+    prefixes = tuple(prefix.rstrip(".") for prefix in options.first_party_groups)
+
+    def first_party_group(group: str) -> bool:
+        return any(prefix and (group == prefix or group.startswith(prefix + ".")) for prefix in prefixes)
+
     def is_first_party_jar(facts: JarFacts, coordinate=None) -> bool:
         group = (coordinate or facts.coordinate or ("",))[0]
-        return (group.startswith(options.first_party_groups) if options.first_party_groups and group else False) \
-            or (facts.filename.startswith(options.first_party_jars) if options.first_party_jars else False)
+        return first_party_group(group) or any(name.startswith(options.first_party_jars)
+                                               for name in jars[facts.sha1].filenames)
 
     def identify(jar: _Jar):
         facts = jar.facts
         if is_first_party_jar(facts):
+            if facts.coordinate and not facts.named_by_file and not first_party_group(facts.coordinate[0]):
+                return {"first_party": True, "demoted": facts.coordinate}
             return {"first_party": True}
         try:
             hit = maven.lookup_hash(net, facts.sha1, facts.filename, db, facts.coordinate,
@@ -316,8 +358,7 @@ def scan(inputs: list[Path], net: Net, options: Options, log=None, db=None, cand
         local = entries(facts)
         class_name = representative_class(local or {})
         versions = version_hints(facts)
-        if not class_name or not versions or (options.first_party_groups
-                                              and class_name.startswith(options.first_party_groups)):
+        if not class_name or not versions or first_party_group(class_name):
             return None
         tried = []
 
@@ -454,7 +495,6 @@ def scan(inputs: list[Path], net: Net, options: Options, log=None, db=None, cand
 
     jar_hints = {}
     also_published = {}
-    hosts: dict[str, list[str]] = {}
     resources_of_third_party = 0
     for sha1, jar in jars.items():
         facts, verdict = jar.facts, verdicts[sha1]
@@ -472,8 +512,9 @@ def scan(inputs: list[Path], net: Net, options: Options, log=None, db=None, cand
             resources_of_third_party += 1
             continue
         if verdict.get("first_party") or (coordinate and is_first_party_jar(facts, coordinate)):
+            own_coordinate = coordinate or (None if demoted else facts.coordinate)
             first_party.append({"filename": facts.filename, "sha1": sha1, "sha256": facts.sha256,
-                                "coordinate": ":".join(coordinate or facts.coordinate or ()) or None,
+                                "coordinate": ":".join(own_coordinate) if own_coordinate else None,
                                 "locations": jar.locations})
             if own_dependencies:
                 first_party[-1]["dependencies"] = own_dependencies
@@ -526,19 +567,18 @@ def scan(inputs: list[Path], net: Net, options: Options, log=None, db=None, cand
             if own_dependencies:
                 unidentified[-1]["dependencies"] = own_dependencies
             parent_label = facts.filename
-        hosts.setdefault(parent_label, []).append(sha1)
         for group, artifact, version in embedded:
-            if options.first_party_groups and group.startswith(options.first_party_groups):
+            if first_party_group(group):
                 continue
             for location in jar.locations:
                 components.add("maven", f"{group}:{artifact}", version, location=location, scope="runtime",
                                method="pom.properties of a library shaded into another jar",
-                               confidence="declared", contained_in=parent_label)
+                               confidence="declared", contained_in=parent_label, host_sha1=sha1)
         for group, artifact, version in facts.merged:
             for location in jar.locations:
                 components.add("maven", f"{group}:{artifact}", version, location=location, scope="runtime",
                                method="module list of an all-in-one artifact (io.netty.versions.properties)",
-                               confidence="declared", contained_in=parent_label)
+                               confidence="declared", contained_in=parent_label, host_sha1=sha1)
 
     for package, location in npm_sightings:
         if options.first_party_npm and package.name.startswith(options.first_party_npm):
@@ -615,14 +655,14 @@ def scan(inputs: list[Path], net: Net, options: Options, log=None, db=None, cand
         vulnerabilities, kev_dates, kev_available = _attach_vulnerabilities(net, db, items, also_published,
                                                                             options.workers, warnings, log,
                                                                             advisories if reach else None)
-    listings = _Listings(jars, hosts, items)
+    listings = _Listings(jars, components.hosts, items)
     delivery, every_copy = None, listings
     if reach and vulnerabilities:
         # A library may be both a jar of its own and shaded into another: both copies are its.
-        every_copy = _Listings(jars, hosts, items, every_shaded=True)
-        delivery = _delivery(jars, loose, verdicts, hosts, every_copy, is_first_party_jar, inside_third_party)
+        every_copy = _Listings(jars, components.hosts, items, every_shaded=True)
+        delivery = _delivery(jars, loose, verdicts, every_copy, is_first_party_jar, inside_third_party)
     reach_summary = reachability.annotate(
-        delivery, vulnerabilities, items, lambda item: _classes_of(item, jars, hosts, every_copy), advisories,
+        delivery, vulnerabilities, items, lambda item: _classes_of(item, jars, every_copy), advisories,
         reachability.FixReader(net, db, log) if reach else None, log) if options.vulnerabilities else None
     store = candidates_db or db
     candidates, candidate_links, candidate_summary = nvd.attach(
@@ -665,7 +705,7 @@ def scan(inputs: list[Path], net: Net, options: Options, log=None, db=None, cand
         "tool": {"name": "binwitness", "version": __version__},
         "started": started.isoformat(timespec="seconds"),
         "finished": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-        "inputs": [_describe_input(Path(p)) for p in inputs],
+        "inputs": [_describe_input(Path(path), label) for path, label in zip(inputs, labels)],
         "options": {"first_party_groups": list(options.first_party_groups),
                     "first_party_jars": list(options.first_party_jars),
                     "first_party_npm": list(options.first_party_npm), "exclude": list(options.exclude),
@@ -721,6 +761,10 @@ def scan(inputs: list[Path], net: Net, options: Options, log=None, db=None, cand
         "licenses_not_looked_up": licenses_not_looked_up,
         "kev_catalog_unavailable": options.vulnerabilities and not kev_available,
         "upgrade_versions_not_checked": upgrades_not_checked,
+        # Removal still stands when a malicious package's advisories could not be read.
+        "upgrade_advisories_not_read": sum(
+            any(caveat["code"] == "advisories-unread" for caveat in (item.get("upgrade") or {}).get("caveats", []))
+            for item in items),
         "dependencies_not_read": dependencies_not_read,
     }
     result["summary"]["incomplete"] = {k: v for k, v in incomplete.items() if v}
@@ -758,18 +802,19 @@ def _candidates_unavailable(options: Options, store) -> str | None:
 class _Listings:
     """The class entries of the jars at hand, for the classes an NVD record names."""
 
-    def __init__(self, jars: dict, hosts: dict[str, list[str]] | None = None, items: list[dict] | None = None,
+    def __init__(self, jars: dict, hosts: dict[str, set[str]] | None = None, items: list[dict] | None = None,
                  every_shaded: bool = False):
         """``every_shaded``: a library found in a host jar is given its share of the host's classes even when it
         has a jar of its own as well."""
         self.jars = jars
-        self.hosts = hosts or {}  # what a library shaded into a jar names it by (contained_in) -> its SHA-1s
+        self.hosts = hosts or {}
+        self.every_shaded = every_shaded
         self._simple: set[str] | None = None
         self._shaded: dict[str, list[dict]] = {}
         for item in items or []:
             if every_shaded or not item["files"]:
-                for host in item["contained_in"]:
-                    self._shaded.setdefault(host, []).append(item)
+                for sha1 in self.hosts.get(item["purl"], ()):
+                    self._shaded.setdefault(sha1, []).append(item)
         self._shares: dict[str, dict | None] = {}
 
     def _classes(self, sha1: str) -> list[str] | None:
@@ -780,7 +825,7 @@ class _Listings:
         """The class entries of an item's own jar files; of a library shaded into another jar, those of its host
         found to be its own (see _share). None when unknown."""
         if not item["files"]:
-            shares = [self._share(host) for host in item["contained_in"]]
+            shares = [self._share(host) for host in self.hosts.get(item["purl"], ())]
             if not shares or None in shares:
                 return None
             return set().union(*(share["owned"].get(item["purl"], ()) for share in shares))
@@ -796,17 +841,18 @@ class _Listings:
         that no one library it holds is found for."""
         if item["files"]:
             return set()
-        return set().union(*(share["unowned"] for share in map(self._share, item["contained_in"]) if share))
+        shares = map(self._share, self.hosts.get(item["purl"], ()))
+        return set().union(*(share["unowned"] for share in shares if share))
 
     def _share(self, host: str) -> dict | None:
-        """Which of a host jar's classes are which shaded library's, by package: a class is the library's whose
-        artifactId's words are all folders of its path, the last one of them its own folder
-        (io/netty/handler/codec/mqtt/MqttEncoder is netty-codec-mqtt's). One in a folder below (codec/socksx/v4)
-        is no one's: the shallower library (netty-codec) need not hold it. Neither is one that two libraries are
-        found for. None when the host's entries are unknown."""
+        """The deepest package matching a library's artifactId also owns its subpackages. A tie at
+        that depth leaves the library unknown, but the class still belongs to a shaded library."""
         if host not in self._shares:
-            listings = [self._classes(sha1) for sha1 in self.hosts.get(host, [])]
-            if not listings or None in listings:
+            classes = self._classes(host)
+            if classes is None and self.every_shaded and host in self.jars and self.jars[host].code:
+                # Damage elsewhere invalidates the listing for comparison, not a class we read successfully.
+                classes = list(self.jars[host].code.by_path)
+            if classes is None:
                 self._shares[host] = None
                 return None
             by_word: dict[str, list[tuple[str, set[str]]]] = {}
@@ -816,26 +862,35 @@ class _Listings:
                     by_word.setdefault(word, []).append((item["purl"], words))
             owned: dict[str, set[str]] = {}
             unowned: set[str] = set()
-            for entry in set().union(*listings):
-                folders = entry.lower().split("/")[:-1]
-                owners = {ref for ref, words in by_word.get(folders[-1], []) if words <= set(folders)} \
-                    if folders else set()
+            shaded: set[str] = set()
+            for entry in classes:
+                seen = set()
+                owners = set()
+                for folder in entry.lower().split("/")[:-1]:
+                    seen.add(folder)
+                    matches = {ref for ref, words in by_word.get(folder, ()) if words <= seen}
+                    if matches:
+                        owners = matches
+                if owners:
+                    shaded.add(entry)
                 if len(owners) == 1:
                     owned.setdefault(owners.pop(), set()).add(entry)
                 else:
                     unowned.add(entry)
-            self._shares[host] = {"owned": owned, "unowned": unowned}
+            self._shares[host] = {"owned": owned, "unowned": unowned, "shaded": shaded}
         return self._shares[host]
 
     def share_of(self, item: dict, host: str) -> set[str]:
         """The class entries of a host jar found to be a library's shaded into it."""
-        share = self._share(host) if host in self._shaded else None
+        if item["files"] and not self.every_shaded:
+            return set()
+        share = self._share(host)
         return share["owned"].get(item["purl"], set()) if share else set()
 
-    def shaded_into(self, host: str | None) -> set[str]:
+    def shaded_into(self, host: str) -> set[str]:
         """The class entries of a host jar found to be those of a library shaded into it."""
         share = self._share(host) if host in self._shaded else None
-        return set().union(*share["owned"].values()) if share else set()
+        return share["shaded"] if share else set()
 
     def has_class(self, name: str) -> bool:
         if self._simple is None:
@@ -845,7 +900,7 @@ class _Listings:
 
 
 def _delivery(jars: dict[str, _Jar], loose: dict[str | None, reachability.Unit], verdicts: dict,
-              hosts: dict[str, list[str]], listings: _Listings, is_first_party_jar,
+              listings: _Listings, is_first_party_jar,
               inside_third_party) -> reachability.Delivery:
     """The delivery's classes by application (see reachability.Delivery), with the application's own told apart:
     the classes outside any jar, a packed application's classes directory (BOOT-INF/classes, WEB-INF/classes;
@@ -864,7 +919,6 @@ def _delivery(jars: dict[str, _Jar], loose: dict[str | None, reachability.Unit],
                      for loc in [*unit.by_path, *unit.unreadable, *unit.unreadable_resources]):
         scope, kind = reachability.scope_of(location)
         packed.setdefault(scope, kind)
-    host_of = {sha1: label for label, held in hosts.items() for sha1 in held}
     for sha1, jar in jars.items():
         if jar.code is None:
             continue
@@ -880,9 +934,9 @@ def _delivery(jars: dict[str, _Jar], loose: dict[str | None, reachability.Unit],
                 packed.setdefault(scope, kind)
         if jar.code.packed:
             # The root of a packed archive holds its launcher, a library, not the application.
-            own = {name for path, name in jar.code.by_path.items() if reachability.in_classes_dir(path)}
-            if own or any(reachability.in_classes_dir(path) for path in jar.code.unreadable):
-                applications[sha1] = own
+            shaded = listings.shaded_into(sha1)
+            applications[sha1] = {name for path, name in jar.code.by_path.items()
+                                  if reachability.in_classes_dir(path) and path not in shaded}
         else:
             verdict = verdicts[sha1]
             coordinate = verdict.get("coordinate")
@@ -891,7 +945,7 @@ def _delivery(jars: dict[str, _Jar], loose: dict[str | None, reachability.Unit],
                      or (coordinate and verdict.get("published") in ("not-on-central", "snapshot")))
             if whole:
                 # Not the libraries shaded into it: they are found, and judged, as components of their own.
-                shaded = listings.shaded_into(host_of.get(sha1))
+                shaded = listings.shaded_into(sha1)
                 applications[sha1] = {name for path, name in jar.code.by_path.items() if path not in shaded} \
                     if shaded else None
     programs = []
@@ -909,8 +963,7 @@ def _delivery(jars: dict[str, _Jar], loose: dict[str | None, reachability.Unit],
     return reachability.Delivery(programs, scopes)
 
 
-def _classes_of(item: dict, jars: dict[str, _Jar], hosts: dict[str, list[str]],
-                listings: _Listings) -> dict[str, set[str]]:
+def _classes_of(item: dict, jars: dict[str, _Jar], listings: _Listings) -> dict[str, set[str]]:
     """The classes (internal names) of a component by the unit they are read in: those of its own jars, and the
     share of a host jar found to be its own when it is shaded into one or bundled in an all-in-one artifact."""
     found: dict[str, set[str]] = {}
@@ -918,13 +971,12 @@ def _classes_of(item: dict, jars: dict[str, _Jar], hosts: dict[str, list[str]],
         code = jars[sha1].code if sha1 in jars else None
         if code is not None and code.classes:
             found[sha1] = set(code.classes)
-    for host in item["contained_in"]:
-        owned = listings.share_of(item, host)
-        for sha1 in hosts.get(host, []) if owned else ():
-            code = jars[sha1].code if sha1 in jars else None
-            names = {code.by_path[path] for path in owned if path in code.by_path} if code is not None else set()
-            if names:
-                found.setdefault(sha1, set()).update(names)
+    for sha1 in listings.hosts.get(item["purl"], ()):
+        owned = listings.share_of(item, sha1)
+        code = jars[sha1].code if sha1 in jars else None
+        names = {code.by_path[path] for path in owned if path in code.by_path} if code is not None else set()
+        if names:
+            found.setdefault(sha1, set()).update(names)
     return found
 
 
@@ -1251,12 +1303,11 @@ def summarize(result: dict, distinct_jars: int, skipped_runtime: int, kev_dates:
     }
 
 
-def _describe_input(path: Path) -> dict:
+def _describe_input(path: Path, label: str) -> dict:
     if path.is_dir():
-        # "." has no name of its own.
-        return {"name": path.name or path.resolve().name or str(path), "type": "directory"}
+        return {"name": label, "type": "directory"}
     digest = hashlib.sha256()
     with path.open("rb") as handle:
         for block in iter(lambda: handle.read(1 << 20), b""):
             digest.update(block)
-    return {"name": path.name, "type": "file", "size": path.stat().st_size, "sha256": digest.hexdigest()}
+    return {"name": label, "type": "file", "size": path.stat().st_size, "sha256": digest.hexdigest()}

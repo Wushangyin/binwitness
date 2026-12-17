@@ -901,14 +901,13 @@ def test_every_explicit_fix_is_read_together_and_from_the_dataset_when_it_has_re
     FixReader(net, Dataset([{"url": COMMIT, "patch_tag": True}], read={key: {"main": [None], "reader": fixes.READER}})).fix(
         untyped)
     assert asked == [COMMIT + ".diff"]
-    # One an older reader read may have been read short (a path git quotes was not read before 1.3.0): fetched again,
-    # or, offline, not read, until db sync fixes reads it again. What it could not read it read as this one does.
-    for reader, fetched in ((fixes.READER - 1, True), (None, True), (fixes.READER, False)):
+    # Reader 3 already understood quoted paths and kept the source directory for each class.
+    for reader, fetched in ((2, True), (None, True), (3, False), (fixes.READER, False)):
         asked.clear()
-        digest = {"main": [["added", "src/main/java", "org.lib.FlawedParser"]]} | ({"reader": reader} if reader else {})
+        digest = {"main": [["added", "java", "org.lib.FlawedParser"]]} | ({"reader": reader} if reader else {})
         FixReader(net, Dataset([{"url": COMMIT, "patch_tag": True}], read={key: digest})).fix(untyped)
         assert asked == ([COMMIT + ".diff"] if fetched else [])
-    assert fixes.stale({"main": [], "reader": fixes.READER - 1}) and fixes.stale({"main": []})
+    assert fixes.stale({"main": [], "reader": 2}) and fixes.stale({"main": []})
     assert not fixes.stale({"unread": "too large", "reader": fixes.READER - 1})
     assert not fixes.stale({"main": [], "reader": fixes.READER})
     assert fixes.stale(None) and fixes.stale({"main": [], "reader": str(fixes.READER)})
@@ -1183,18 +1182,18 @@ def test_a_library_both_in_a_jar_of_its_own_and_shaded_into_another_is_searched_
     host.take("org/example/all/Main.class", make_class("org/example/all/Main"))
     jars = {sha1: types.SimpleNamespace(facts={path: (0, 0) for path in held.by_path}, code=held)
             for sha1, held in (("aa", own), ("bb", host))}
-    hosts = {"all-1.0.jar": ["bb"]}
     lib = {"purl": "pkg:maven/org.example/lib@1.0", "name": "org.example:lib", "files": [{"sha1": "aa"}],
            "contained_in": ["all-1.0.jar"]}
     everything = {"purl": "pkg:maven/org.example/all@1.0", "name": "org.example:all", "files": [{"sha1": "bb"}],
                   "contained_in": []}
+    hosts = {lib["purl"]: {"bb"}}
     listings = scanning._Listings(jars, hosts, [everything, lib], every_shaded=True)
-    assert scanning._classes_of(lib, jars, hosts, listings) == {"aa": {"org/example/lib/FlawedReader"},
-                                                                "bb": {"org/example/lib/FlawedReader"}}
+    assert scanning._classes_of(lib, jars, listings) == {"aa": {"org/example/lib/FlawedReader"},
+                                                         "bb": {"org/example/lib/FlawedReader"}}
     # Nor is the library's share of the host taken for the host's own code.
-    assert listings.shaded_into("all-1.0.jar") == {"org/example/lib/FlawedReader.class"}
+    assert listings.shaded_into("bb") == {"org/example/lib/FlawedReader.class"}
     # The listing the NVD checks use leaves a library with a jar of its own to that jar.
-    assert scanning._classes_of(lib, jars, hosts, scanning._Listings(jars, hosts, [everything, lib])) == {
+    assert scanning._classes_of(lib, jars, scanning._Listings(jars, hosts, [everything, lib])) == {
         "aa": {"org/example/lib/FlawedReader"}}
 
 
@@ -1399,7 +1398,7 @@ def test_a_file_naming_classes_that_cannot_be_read_is_a_gap_in_the_analysis_and_
         assert coverage["completeness"]["gaps"]["unreadable_resources"] == 1
 
 
-def test_a_library_entry_that_fails_its_check_is_unreadable_with_the_entries_after_it(tmp_path):
+def test_a_bad_class_does_not_prevent_reading_the_next_one(tmp_path):
     from binwitness.jar import jar_facts
     from binwitness.scan import file_digests
     flawed = LIBRARY_CLASSES["org/example/FlawedReader.class"]
@@ -1412,7 +1411,8 @@ def test_a_library_entry_that_fails_its_check_is_unreadable_with_the_entries_aft
     facts = jar_facts("lib-1.0.jar", path, file_digests(path), collect)
     assert facts.damaged and collect.unreadable == {
         "org/example/FlawedReader.class": "cannot be read (BadZipFile: Bad CRC-32 for file "
-                                          "'org/example/FlawedReader.class'); nor were the jar's entries after it"}
+                                          "'org/example/FlawedReader.class')"}
+    assert "org/example/Other" in collect.classes
 
 
 def test_a_target_shadowed_everywhere_is_said_so_at_every_level(tmp_path):
@@ -1842,3 +1842,118 @@ def test_a_fix_touching_a_constants_only_and_a_normal_class_searches_only_the_no
     assert found["targets"] == ["org.example.FlawedReader"]
     assert (found["targets_total"], found["targets_searched"]) == (1, 1)
     assert found["constants_only_targets"] == ["org.example.Constants"]
+
+
+@pytest.mark.parametrize("other", [None, b"damaged", make_jar(extra={"org/example/log/core/Other.class":
+                                                                     make_class("org/example/log/core/Other")})])
+def test_shaded_subpackages_are_not_entry_points_in_same_named_hosts(tmp_path, other):
+    lookup = "org/example/log/core/lookup/Lookup"
+    host = make_jar("org.example", "log-core", "1", {
+        "META-INF/maven/org.example/second/pom.properties": "groupId=org.example\nartifactId=second\nversion=1",
+        "app/Main.class": make_class("app/Main"), lookup + ".class": make_class(lookup, new=("org/example/Parser",))})
+    path = tmp_path / "delivery.zip"
+    packed = {"a/app.jar": host, "lib-1.0.jar": LIBRARY}
+    if other:
+        packed["b/app.jar"] = other
+    path.write_bytes(make_zip(packed))
+    result = scanned(tmp_path, path, ScriptedTransport(application_routes()), first_party_jars=("app.",))
+    found = result["vulnerabilities"]["CVE-2023-0001"]["affects"]["pkg:maven/org.example/lib@1.0"]["reachability"]
+    assert found["finding"] == "no_path_found"
+    assert result["reachability"]["entry_classes"] == (2 if other and other != b"damaged" else 1)
+
+
+@pytest.mark.parametrize("name", ["META-INF/MANIFEST.MF", "LICENSE", "META-INF/maven/g/a/pom.properties",
+                                  "opaque.bin", "META-INF/services/org.Api"])
+def test_bad_metadata_does_not_hide_readable_classes(name):
+    from binwitness.jar import jar_facts
+    held = Unit("app.jar")
+    data = make_zip({name: "broken-content", "app/Main.class": make_class("app/Main")})
+    facts = jar_facts("app.jar", data.replace(b"broken-content", b"spoilt-content"), collect=held)
+    assert len(facts.damaged) == 1 and facts.listing is None
+    assert set(held.classes) == {"app/Main"} and not held.unreadable
+    assert list(held.unreadable_resources) == ([] if name in ("LICENSE", "opaque.bin") else [name])
+
+
+def test_a_broken_application_jar_is_a_gap_in_coverage(tmp_path):
+    path = tmp_path / "delivery.zip"
+    path.write_bytes(make_zip({"app.jar": b"broken", "lib-1.0.jar": LIBRARY}))
+    result = scanned(tmp_path, path, ScriptedTransport(application_routes()), first_party_jars=("app.",))
+    found = result["vulnerabilities"]["CVE-2023-0001"]["affects"]["pkg:maven/org.example/lib@1.0"]["reachability"]
+    assert found["reason_code"] == "application_unreadable"
+    assert result["reachability"]["unreadable_classes"] == 1
+    assert result["reachability"]["unreadable_examples"] == ["app.jar"]
+
+
+@pytest.mark.parametrize("resource", [None, "BOOT-INF/classes/context.xml", "META-INF/MANIFEST.MF"])
+def test_boot_scope_and_resource_entries_without_application_classes(tmp_path, resource):
+    loader = "org/springframework/boot/loader/JarLauncher"
+    manifest = "META-INF/MANIFEST.MF"
+    contents = {loader + ".class": make_class(loader, main=True), "BOOT-INF/classpath.idx": "index",
+                manifest: "Main-Class: org.springframework.boot.loader.JarLauncher\n",
+                "BOOT-INF/lib/lib-1.0.jar": LIBRARY}
+    if resource == manifest:
+        contents[manifest] += "Start-Class: org.example.Parser\n"
+    elif resource:
+        contents[resource] = "org.example.Parser"
+    path = tmp_path / "app.jar"
+    path.write_bytes(make_jar(extra=contents))
+    result = scanned(tmp_path, path, ScriptedTransport(application_routes()))
+    account = result["reachability"]
+    assert [app["application"] for app in account["applications"]] == ["app.jar"]
+    assert account["entry_classes"] == int(bool(resource))
+    if resource:
+        found = result["vulnerabilities"]["CVE-2023-0001"]["affects"]["pkg:maven/org.example/lib@1.0"]["reachability"]
+        assert found["finding"] == "potential_path" and found["entry"]["class"] == "org.example.Parser"
+
+
+def test_abstract_redeclarations_in_a_diamond_do_not_create_dispatch_steps():
+    app = unit("app", [make_class("app/Main", interface_calls=(("lib/Root", "runTask"), ("lib/Root", "read")))])
+    library = unit("lib", [
+        make_class("lib/Root", interface=True, declares=("abstract runTask", "abstract read")),
+        make_class("lib/Left", interface=True, interfaces=("lib/Root",), declares=("abstract runTask",)),
+        make_class("lib/Right", interface=True, interfaces=("lib/Root",), declares=("read",)),
+        make_class("lib/Base", declares=("runTask",)),
+        make_class("lib/Impl", super_name="lib/Base", interfaces=("lib/Left", "lib/Right"))])
+    graph = program(app, library)
+    graph.search_assuming()
+    assert "lib/Left" not in graph.assumed and library.classes["lib/Left"].declared == ()
+    assert "lib/Right" in graph.assumed and graph.makers("lib/Right", "read()V") == ["lib/Impl"]
+
+
+def test_classpath_resources_keep_names_from_both_locations():
+    held = unit("app", resources={"META-INF/spring.factories": "org.lib.One",
+                                  "BOOT-INF/classes/META-INF/spring.factories": "org.lib.Two"})
+    assert held.resources["META-INF/spring.factories"] == ("org.lib.One", "org.lib.Two")
+
+
+def test_versioned_services_are_providers():
+    library = unit("lib", [make_class("org/lib/Provider")], {
+        "META-INF/versions/11/META-INF/services/org.Api": "org.lib.Provider"})
+    graph = program(unit("app"), library)
+    assert graph.services["org/Api"][0][0] == "org/lib/Provider"
+
+
+def test_classes_directory_shadows_a_library_even_after_a_root_copy():
+    outer = unit("app", [make_class("org/lib/Parser")])
+    outer.take("BOOT-INF/classes/org/lib/Parser.class", make_class("org/lib/Parser"))
+    graph = program(outer, unit("lib", [make_class("org/lib/Parser")]), scope="app.jar")
+    assert graph.shadowed == {"org/lib/Parser": ["lib0"]}
+
+
+def test_the_only_marked_patch_left_out_is_explained_without_a_target():
+    other = Dataset(nvd=[[commit(7), True]], fixes=True, elsewhere=[commit(7)], reason=fixes.OTHER_REPOSITORY)
+    found, _ = annotated(library_graph(), {"cves": ["CVE-1"]}, reader=FixReader(None, other))
+    assert found["reason_code"] == "no_target"
+    assert found["fix"]["note"] == f"left out as another repository's though marked as the patch: org-lib/lib@{7:040x}"
+
+
+def test_reading_the_manifest_does_not_launch_the_classes_it_names():
+    manifest = "META-INF/MANIFEST.MF"
+    app = unit("app", [make_class("app/Reader", strings=("classpath:/" + manifest,))],
+               {manifest: "Main-Class: app.Main\nStart-Class: app.Start\n"})
+    library = unit("library", [make_class(name) for name in ("app/Main", "app/Start", "lib/Activator", "lib/Agent")],
+                   {manifest: "Bundle-Activator: lib.Activator\nPremain-Class: lib.Agent\n"})
+    graph = program(app, library)
+    graph.search()
+    assert set(graph.entries) == {"app/Reader", "app/Main", "app/Start"}
+    assert set(graph.best) == set(graph.entries)

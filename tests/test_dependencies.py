@@ -356,7 +356,7 @@ def test_a_license_name_without_an_spdx_id_is_carried_as_a_license_ref():
     ("(MIT", False, False),
     ("Not-A-License", False, False),
     ("Not-A-License", True, True),
-    ("GPL-2.0-only WITH Classpath-exception-2.0", False, False),
+    ("GPL-2.0-only WITH Classpath-exception-2.0", False, True),
     ("GPL-2.0-only WITH Classpath-exception-2.0", True, True),
     ("LicenseRef-vendor", True, False),
 ])

@@ -408,3 +408,72 @@ def test_an_external_extractor_is_given_no_terminal_to_wait_on_and_a_limit(tmp_p
     assert options["stdin"] == subprocess.DEVNULL and options["timeout"]
     assert "-p-" in command and all(Path(a).is_absolute() for a in command if a.endswith(".rar"))
     assert any("did not finish" in w for w in walker.warnings)
+
+
+@pytest.mark.parametrize("name", ["manifest.json", "index.json", "blobs/sha256/abc"])
+def test_dangling_image_metadata_does_not_hide_other_tar_members(tmp_path, name):
+    entries = {"oci-layout": b"{}", "index.json": b'{"manifests":[{"digest":"sha256:abc"}]}',
+               "lib.jar": make_jar(), name: ("symbolic", "absent")}
+    if name == "manifest.json":
+        del entries["oci-layout"]
+    walker, items = walk(tmp_path, "app.tar", tar_of(*entries.items()))
+    assert items == [("jar", "app.tar!/lib.jar")]
+    assert len(walker.warnings) == 1 and name in walker.warnings[0]
+
+
+def test_tar_metadata_limit_applies_to_the_target_of_a_link(tmp_path, monkeypatch):
+    monkeypatch.setattr(archive, "IMAGE_METADATA_MAX_SIZE", 8, raising=False)
+    data = tar_of(("metadata.txt", b'[{"Layers":["layer.tar"]}]'), ("manifest.json", ("symbolic", "metadata.txt")),
+                  ("layer.tar", make_tar({})), ("lib.jar", make_jar()))
+    walker, items = walk(tmp_path, "app.tar", data)
+    assert items == [("jar", "app.tar!/lib.jar")]
+    assert any("manifest.json" in warning for warning in walker.warnings)
+
+
+@pytest.mark.parametrize("name", ["META-INF/services/org.Api", "META-INF/spring.factories"])
+def test_a_bad_resource_probe_counts_as_unreadable(tmp_path, name):
+    data = make_zip({name: "org.lib.Provider"}).replace(b"org.lib.Provider", b"org.lib.Brovider")
+    walker, items = walk(tmp_path, "app.war", data, code=True)
+    assert not items and walker.skipped_resources[0][0] == f"app.war!/{name}"
+
+
+def test_configuration_extensions_in_a_war(tmp_path):
+    wanted = ["WEB-INF/shiro.ini", "WEB-INF/a.tld", "WEB-INF/classes/application.conf", "WEB-INF/x.cfg",
+              "META-INF/spring.handlers", "META-INF/spring.schemas", "META-INF/MANIFEST.MF"]
+    ignored = ["WEB-INF/a." + extension for extension in ("json", "txt", "list", "dat")]
+    _, items = walk(tmp_path, "site.war", make_zip(dict.fromkeys(wanted + ignored, "org.app.Bean")), code=True)
+    assert items == [("resource", f"site.war!/{name}") for name in wanted]
+
+
+@pytest.mark.parametrize("tool, flag", [("7Z.EXE", "-bd"), ("UNRAR.EXE", "-p-")])
+def test_windows_unpackers_get_their_own_flags(tmp_path, monkeypatch, tool, flag):
+    commands = []
+
+    def run(command, **options):
+        commands.append(command)
+        return archive.subprocess.CompletedProcess(command, 0)
+
+    monkeypatch.setattr(archive.subprocess, "run", run)
+    walk(tmp_path, "delivery.7z", b"", unpacker=tool)
+    assert commands[0][0] == tool and flag in commands[0]
+
+
+def test_a_file_replacing_a_layer_directory_hides_its_contents(tmp_path):
+    image = make_image([{"app/lib/old.jar": make_jar(), "app/lib2/live.jar": make_jar()}, {"app/lib": "file"}])
+    _, items = walk(tmp_path, "app.tar", image)
+    assert [name.split(">/")[-1] for _, name in items] == ["app/lib2/live.jar"]
+
+
+def test_zero_inode_directories_are_distinguished_by_real_path(tmp_path, monkeypatch):
+    import os
+    for folder in ("one", "two"):
+        (tmp_path / folder).mkdir()
+        (tmp_path / folder / "lib.jar").write_bytes(make_jar())
+    original = Path.stat
+
+    def without_inode(path, **options):
+        status = original(path, **options)
+        return os.stat_result((status.st_mode, 0, *status[2:]))
+
+    monkeypatch.setattr(Path, "stat", without_inode)
+    assert [item.location for item in Walker().walk(tmp_path, "app")] == ["app/one/lib.jar", "app/two/lib.jar"]
