@@ -26,8 +26,9 @@ from binwitness.crosscheck import CLASSES, crosscheck, load_other
 from binwitness.localdb import LocalDb
 from binwitness.maven import CENTRAL
 from binwitness.net import Net, NetError, default_cache_dir
-from binwitness.output import (INCOMPLETE, families_of, finding_advice, reach_across, shown_component,
+from binwitness.output import (INCOMPLETE, brought_in, families_of, finding_advice, reach_across, shown_component,
                                upgrade_text, worst_findings)
+from binwitness.scan import dev_only, scopes_of
 from binwitness.vulns import SEVERITIES
 
 # In the order of what leaves the machine: nothing, what the local datasets lack, everything.
@@ -137,6 +138,8 @@ PLAN_NOTES = {
               "artifact would need alone.",
     "transitive-npm": "An npm package may be a dependency of a dependency: upgrade the package that requires it, "
                       "or pin it with overrides (npm) or resolutions (yarn).",
+    "transitive-pypi": "A Python package may be a dependency of a dependency: check that the packages requiring it "
+                       "accept the target version (uv lock --upgrade-package, poetry update, pip check).",
 }
 SENDS_SCAN = ("Network use follows the lookup level: local sends nothing; auto asks public services only what the "
               "local datasets (binwitness db sync) lack; online asks them everything. What is sent: SHA-1 hashes of "
@@ -345,12 +348,13 @@ class Service:
         s = result["summary"]
         named = {c["purl"]: c for c in result["components"]}
         families = families_of(result)
-        worst = []
+        worst, scopes = [], scopes_of(result)
         for entry in worst_findings(result)[:10]:
             ref, affected = shown_component(entry)
             component = named.get(ref)
             worst.append({"id": entry["id"], "severity": entry["severity"], "summary": entry["summary"],
                           "known_exploited_since": entry["kev_date_added"], "malicious": entry["malicious"],
+                          "only_in_development_dependencies": dev_only(entry, scopes),
                           "component": ref, "other_components": len(entry["affects"]) - 1,
                           "advice": finding_advice(component, entry["id"], affected,
                                                    families.get(component.get("upgrade_family"))).removeprefix(", ")
@@ -481,6 +485,12 @@ class Service:
         if include_locations:
             out["locations"] = locations[:LOCATIONS_SHOWN]
             out["locations_not_shown"] = max(0, len(locations) - LOCATIONS_SHOWN)
+        if component.get("introduced_by"):
+            out["introduced_by"] = [
+                {**{k: v for k, v in entry.items() if k != "lockfile" or include_locations},
+                 "required_by": entry["required_by"][:PAGE], "required_by_total": len(entry["required_by"])}
+                for entry in component["introduced_by"][:LOCATIONS_SHOWN]]
+            out["introduced_by_not_shown"] = max(0, len(component["introduced_by"]) - LOCATIONS_SHOWN)
         out["files"] = [{k: (v if k != "locations" or include_locations else len(v)) for k, v in f.items()}
                         for f in component["files"]]
         findings = []
@@ -540,7 +550,8 @@ class Service:
         entry = table[key]
         named = {c["purl"]: c for c in result["components"]}
         families = families_of(result)
-        affects = [{"component": ref, "fixed": x["fixed"], "via": x.get("via"),
+        affects = [{"component": ref, "scope": (named.get(ref) or {}).get("scope"), "fixed": x["fixed"],
+                    "via": x.get("via"),
                     "advice": finding_advice(named[ref], key, x, families.get(named[ref].get("upgrade_family")))
                     .removeprefix(", ") if ref in named else "",
                     "reachability": _prepare_reachability(x.get("reachability"), masker=masker, withhold=withhold)}
@@ -697,6 +708,11 @@ class Service:
                           "fix_versions_not_published"):
                 if block.get(extra):
                     step[extra] = block[extra]
+            if (found := brought_in(c))["paths"]:
+                # A path of one is the project's own requirement, which "direct" says.
+                ways = [way for way in found["paths"] if len(way) > 1]
+                step["brought_in_by"] = {"direct": found["direct"], "paths": [" > ".join(way) for way in ways[:3]],
+                                         "total": found["total"] - len(found["paths"]) + len(ways)}
             if c["contained_in"] and not c["files"]:
                 for host in c["contained_in"]:
                     hosts.setdefault(host, []).append(step)
@@ -716,7 +732,7 @@ class Service:
         shown, paging = _page(steps, offset, limit)
         ecosystems = {c["ecosystem"] for c in result["components"] if c.get("upgrade")}
         notes = [PLAN_NOTES["compatibility"]] + [PLAN_NOTES[k] for k, e in (("bom-managed", "maven"),
-                                                                             ("transitive-npm", "npm"))
+                                                                             ("transitive-npm", "npm"), ("transitive-pypi", "pypi"))
                                                  if e in ecosystems] + ([PLAN_NOTES["family"]] if families else [])
         payload = {"coverage": self._coverage(result, path), **paging, "plan": shown, "notes": notes,
                    "not_checked": {"total": len(not_checked), "first": not_checked[:PAGE]},
@@ -2036,7 +2052,7 @@ def build_server(service: Service):
             scan_id: ScanId,
             text: Annotated[str | None, Field(description="part of the purl, any case")] = None,
             min_severity: Severity = None,
-            ecosystem: Annotated[Literal["maven", "npm"] | None, Field(description="only this ecosystem")] = None,
+            ecosystem: Annotated[Literal["maven", "npm", "pypi"] | None, Field(description="only this ecosystem")] = None,
             license_family: Annotated[str | None, Field(description="e.g. permissive, weak-copyleft, "
                                                                     "strong-copyleft, unknown")] = None,
             verdict: Annotated[Literal[upgrades.VERDICTS] | None,  # type: ignore[valid-type]

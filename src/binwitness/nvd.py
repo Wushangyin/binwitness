@@ -704,6 +704,9 @@ def _files_of(name: str, index: dict[str, list[str]]) -> set[str]:
     return set(index.get(name.lower(), ()))
 
 
+NOT_LOOKED_FOR = "candidates are looked for in Java and npm packages, not in Python ones"
+
+
 # ---- candidates -----------------------------------------------------------------------------------------
 
 def attach(db, items: list[dict], vulnerabilities: dict, kev_dates: dict, datasets: dict[str, str],
@@ -910,7 +913,7 @@ def attach(db, items: list[dict], vulnerabilities: dict, kev_dates: dict, datase
     shared_links: dict[str, dict[str, tuple[str, str]]] = {}
     for item in items:
         ecosystem = item["ecosystem"]
-        problem = db.cve_index_missing(datasets.get(ecosystem))
+        problem = NOT_LOOKED_FOR if ecosystem == "pypi" else db.cve_index_missing(datasets.get(ecosystem))
         if problem:
             not_checked[problem] += 1
             continue

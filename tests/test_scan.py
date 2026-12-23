@@ -830,7 +830,8 @@ def test_upgrade_advice_names_the_nearest_release_outside_the_advisories(tmp_pat
     out = tmp_path / "out"
     write_all(result, out)
     rows = {r.split(",")[1]: r for r in (out / "components.csv").read_text("utf-8-sig").splitlines()}
-    assert rows["name"].endswith(",upgrade,upgrade family") and rows["org.example:lib"].endswith(",upgrade 1.1,")
+    assert rows["name"].endswith(",upgrade,upgrade family,brought in by")
+    assert rows["org.example:lib"].endswith(",upgrade 1.1,,")
     assert {"name": "binwitness:upgrade", "value": "upgrade 1.1"} in next(
         c for c in cyclonedx(result)["components"] if c["name"] == "lib")["properties"]
     # A member of a release family: the family's advice leads, so the column alone does not split the family.
@@ -841,7 +842,7 @@ def test_upgrade_advice_names_the_nearest_release_outside_the_advisories(tmp_pat
     write_all(result, out)
     rows = {r.split(",")[1]: r for r in (out / "components.csv").read_text("utf-8-sig").splitlines()}
     assert rows["org.example:lib"].endswith(",upgrade 1.2 (1 remain) with its family (alone: upgrade 1.1),"
-                                            "org.example@1.0 (2 artifacts): upgrade 1.2 (1 remain)")
+                                            "org.example@1.0 (2 artifacts): upgrade 1.2 (1 remain),")
 
 
 def test_without_upgrade_advice_no_version_list_or_package_query_is_fetched(tmp_path, delivery):
@@ -1046,6 +1047,8 @@ def offline_inventory(tmp_path, paths, **options):
 @pytest.mark.parametrize("installed, scope", [
     ("web/node_modules/ws/package.json", "dev"),                    # what the lock file above it says
     ("web/packages/site/node_modules/ws/package.json", "dev"),      # a workspace of its project
+    ("web/examples/shop/node_modules/ws/package.json", "unknown"),  # a project of its own below it
+    ("web/packages/old/node_modules/ws/package.json", "unknown"),   # left out of the workspaces
     ("server/node_modules/ws/package.json", "unknown"),             # another project's, which may ship it
     ("website/node_modules/ws/package.json", "unknown"),
 ])
@@ -1053,7 +1056,33 @@ def test_an_installed_package_is_for_development_only_if_a_lock_file_above_it_sa
     lock = {"lockfileVersion": 3, "packages": {"node_modules/ws": {"version": "8.0.0", "dev": True}}}
     path = tmp_path / "delivery.zip"
     path.write_bytes(make_zip({"web/package-lock.json": json.dumps(lock),
+                               "web/package.json": '{"workspaces": ["./packages/*", "!packages/old"]}',
                                installed: '{"name": "ws", "version": "8.0.0"}'}))
+    component, = offline_inventory(tmp_path, [path])["components"]
+    assert component["scope"] == scope and len(component["locations"]) == 2
+
+
+def test_a_lock_file_given_by_itself_says_nothing_of_what_another_input_installed(tmp_path):
+    lock = tmp_path / "package-lock.json"
+    lock.write_text(json.dumps({"lockfileVersion": 3, "packages": {"node_modules/ws": {"version": "8.0.0", "dev": True}}}))
+    image = tmp_path / "production.zip"
+    image.write_bytes(make_zip({"srv/node_modules/ws/package.json": '{"name": "ws", "version": "8.0.0"}'}))
+    component, = offline_inventory(tmp_path, [lock, image])["components"]
+    assert component["scope"] == "unknown" and len(component["locations"]) == 2
+    component, = offline_inventory(tmp_path, [lock])["components"]
+    assert component["scope"] == "dev"
+
+
+@pytest.mark.parametrize("site, scope", [
+    ("app/.venv/lib/python3.12/site-packages", "dev"), ("app/lib/python3.12/site-packages", "dev"),
+    ("app/venv/Lib/site-packages", "dev"), ("app/worker/.venv/lib/python3.12/site-packages", "unknown"),
+    ("usr/local/lib/python3.12/site-packages", "unknown")])
+def test_an_installed_python_package_is_for_development_only_beside_its_lock_file(tmp_path, site, scope):
+    lock = {"default": {}, "develop": {"demo": {"version": "==1.0"}}}
+    path = tmp_path / "delivery.zip"
+    path.write_bytes(make_zip({"app/Pipfile.lock": json.dumps(lock),
+                               f"{site}/demo-1.0.dist-info/METADATA": "Name: demo\nVersion: 1.0\n",
+                               f"{site}/demo-1.0.dist-info/INSTALLER": "pip\n"}))
     component, = offline_inventory(tmp_path, [path])["components"]
     assert component["scope"] == scope and len(component["locations"]) == 2
 

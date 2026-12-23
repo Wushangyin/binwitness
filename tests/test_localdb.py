@@ -903,7 +903,7 @@ def test_central_additions_extend_the_base(tmp_path):
     quiet = ScriptedTransport({**central_routes({}, listed=[13, 12]), "": never})
     assert reopened.sync(["maven-hashes"], fetcher=fetcher(quiet), log=lambda m: None)["maven-hashes"].endswith(
         "no new additions on Central")
-    assert reopened.status()[3]["bytes"] > (tmp_path / "db" / "maven-hashes.db").stat().st_size
+    assert next(s for s in reopened.status() if s["name"] == "maven-hashes")["bytes"] > (tmp_path / "db" / "maven-hashes.db").stat().st_size
 
 
 def test_copy_installed_before_additions_existed_catches_up(tmp_path):

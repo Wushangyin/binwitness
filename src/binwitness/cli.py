@@ -1,4 +1,4 @@
-"""Command line: binwitness scan, binwitness crosscheck, binwitness db and binwitness mcp."""
+"""Command line: binwitness scan, compare, crosscheck, db and mcp."""
 from __future__ import annotations
 
 import argparse
@@ -9,7 +9,7 @@ import threading
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from binwitness import __version__, codestore
+from binwitness import __version__, codestore, comparison
 from binwitness.crosscheck import CLASSES, crosscheck, load_other
 from binwitness.localdb import (DATASETS, GROUPS, HASHES_REFRESH_DAYS, STALE_DAYS, LocalDb, SyncError,
                                 default_db_dir, expand)
@@ -22,7 +22,7 @@ from binwitness.vulns import SEVERITIES
 DESCRIPTION = ("Evidence-backed software composition analysis for delivered binaries: jars, wars, container images "
                "and front-end builds.")
 # What a --fail-on gate cannot vouch for: components it could not name, or could not look up.
-UNCHECKED = ("jars_not_looked_up", "scripts_not_looked_up", "vulnerabilities_not_checked")
+UNCHECKED = ("jars_not_looked_up", "scripts_not_looked_up", "lockfiles_not_read", "vulnerabilities_not_checked")
 
 
 def _at_least_one(text: str) -> int:
@@ -247,6 +247,9 @@ def _main(argv: list[str] | None) -> int:
                      help="exit with status 3 if any vulnerability at or above this severity is found, or 4 if "
                           "none is but the scan could not check everything (failed or offline lookups) or "
                           "found nothing to check")
+    run.add_argument("--fail-on-ignore-dev", action="store_true",
+                     help="--fail-on does not count findings that only development dependencies have (they stay in "
+                          "the result); malicious packages always count")
     _network_arguments(run)
     _lookup_arguments(run)
 
@@ -256,6 +259,11 @@ def _main(argv: list[str] | None) -> int:
                                      "or CycloneDX JSON")
     check.add_argument("-o", "--out", type=Path, required=True, help="output JSON file")
     _network_arguments(check)
+
+    retest = commands.add_parser("compare", help="compare two scans: which findings a new delivery fixed, left and brought")
+    retest.add_argument("old", type=Path, help="the earlier scan: binwitness.json or its directory")
+    retest.add_argument("new", type=Path, help="the later scan: binwitness.json or its directory")
+    retest.add_argument("-o", "--out", type=Path, help="also write comparison.json and comparison.csv to this directory")
 
     database = commands.add_parser("db", help="local copies of public datasets: sync, status, remove")
     actions = database.add_subparsers(dest="action", required=True)
@@ -304,12 +312,25 @@ def _main(argv: list[str] | None) -> int:
         return _database(args)
     if args.command == "mcp":
         return _serve(parser, args)
+    if args.command == "compare":
+        if args.out:
+            _output_directory(parser, args.out)
+        try:
+            compared = comparison.compare_results(comparison.load(args.old), comparison.load(args.new))
+        except ValueError as error:
+            parser.error(str(error))
+        for path in comparison.write(compared, args.out) if args.out else ():
+            print(f"wrote {path}", file=sys.stderr)
+        print(comparison.render(compared))
+        return 0
     if args.command == "scan":
         missing = [str(p) for p in args.inputs if not p.exists()]
         if missing:
             parser.error(f"not found: {', '.join(missing)}")
         if args.fail_on and args.no_vulns:
             parser.error("--fail-on needs the vulnerability lookup that --no-vulns turns off")
+        if args.fail_on_ignore_dev and not args.fail_on:
+            parser.error("--fail-on-ignore-dev needs --fail-on")
         if args.keep_code and args.no_reachability:
             parser.error("--keep-code needs the reachability analysis that --no-reachability turns off")
         repositories = _repositories(parser, args.maven_repo)
@@ -333,13 +354,19 @@ def _main(argv: list[str] | None) -> int:
         print(render_summary(result))
         if args.fail_on:
             threshold = SEVERITIES.index(args.fail_on.upper())
-            if any(SEVERITIES.index(v["severity"]) <= threshold for v in result["vulnerabilities"].values()):
+            reached = [v for v in result["vulnerabilities"].values() if SEVERITIES.index(v["severity"]) <= threshold]
+            ignored = [v for v in reached if v["dev_only"] and not v["malicious"]] if args.fail_on_ignore_dev else []
+            if ignored:
+                print(f"binwitness: --fail-on-ignore-dev: {len(ignored)} finding{'' if len(ignored) == 1 else 's'} at "
+                      f"that severity {'is' if len(ignored) == 1 else 'are'} only in development dependencies and "
+                      f"{'was' if len(ignored) == 1 else 'were'} not counted", file=sys.stderr)
+            if len(reached) > len(ignored):
                 return 3
             summary = result["summary"]
             unchecked = any(summary["incomplete"].get(k) for k in UNCHECKED)
             if unchecked or not (summary["components"]["total"] or summary["jars"]["distinct_files"]):
-                print("binwitness: --fail-on: nothing at that severity was found, but the scan "
-                      + ("could not check everything" if unchecked else "found nothing to check"), file=sys.stderr)
+                print(f"binwitness: --fail-on: nothing {'else ' if ignored else ''}at that severity was found, but "
+                      "the scan " + ("could not check everything" if unchecked else "found nothing to check"), file=sys.stderr)
                 return 4
         return 0
 

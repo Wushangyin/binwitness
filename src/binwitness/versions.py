@@ -1,4 +1,4 @@
-"""Version ordering for Maven and npm, enough to evaluate advisory ranges such as ``>= 2.0, < 2.9.10.1``."""
+"""Version ordering for Maven, npm and Python, enough to evaluate advisory ranges such as ``>= 2.0, < 2.9.10.1``."""
 from __future__ import annotations
 
 import functools
@@ -71,9 +71,115 @@ def npm_key(version: str):
     return (int(major), int(minor or 0), int(patch or 0), (1,) if pre_key is None else (0, pre_key))
 
 
+_NPM_PART = r"[v=\s]*(\d+|[xX*])(?:\.(\d+|[xX*])(?:\.(\d+|[xX*])(?:-?([0-9A-Za-z][0-9A-Za-z.-]*|-[0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?)?)?"
+_NPM_HYPHEN = re.compile(rf"\s*{_NPM_PART}\s+-\s+{_NPM_PART}\s*")
+_NPM_COMPARATOR = re.compile(rf"\s*(~>|[<>]=?|[~^=]?)\s*{_NPM_PART}(?=\s|$)")
+
+
+def npm_accepts(wanted: str | None, version: str) -> bool | None:
+    """Whether npm takes ``version`` for a dependency declared as ``wanted``; None when that is not a range of
+    versions (a tag, a URL, a folder) or not one read here."""
+    key = npm_key(version)
+    if not isinstance(wanted, str) or key is None:
+        return None
+    if wanted.startswith("npm:"):
+        # "npm:other@^1.0": another package under this name; yarn also writes a plain range as "npm:^1.0".
+        wanted = wanted[4:]
+        if "@" in wanted[1:]:
+            wanted = wanted[1:].partition("@")[2]
+    alternatives = [_npm_bounds(part) for part in wanted.split("||")]
+    if None in alternatives:
+        return None
+    return any(_npm_within(key, bounds) for bounds in alternatives)
+
+
+def _npm_within(key: tuple, bounds: list[tuple[str, tuple]]) -> bool:
+    tests = {">=": key.__ge__, ">": key.__gt__, "<": key.__lt__, "<=": key.__le__, "=": key.__eq__}
+    if not all(tests[operator](bound) for operator, bound in bounds):
+        return False
+    # A pre-release is taken only where the range itself names one of the same version.
+    return key[3][0] == 1 or any(bound[3][0] == 0 and bound[:3] == key[:3] for _, bound in bounds)
+
+
+@functools.lru_cache(maxsize=1 << 14)
+def _npm_bounds(part: str) -> list[tuple[str, tuple]] | None:
+    """The comparisons a range without "||" stands for, as npm's semver reads it."""
+    if hyphen := _NPM_HYPHEN.fullmatch(part):
+        return _npm_comparison(">=", hyphen.groups()[:4]) + _npm_comparison("<=", hyphen.groups()[4:])
+    bounds, at, part = [], 0, part.strip()
+    while at < len(part):
+        found = _NPM_COMPARATOR.match(part, at)
+        if not found:
+            return None
+        bounds += _npm_comparison(found.group(1), found.groups()[1:])
+        at = found.end()
+    return bounds
+
+
+def _npm_comparison(operator: str, stated: tuple) -> list[tuple[str, tuple]]:
+    numbers = []
+    for number in stated[:3]:
+        if number is None or number in "xX*":
+            break
+        numbers.append(int(number))
+    known = len(numbers)
+    low = (*numbers, *[0] * (3 - known), npm_key(f"0.0.0-{stated[3]}")[3] if known == 3 and stated[3] else (1,))
+
+    def before(position: int) -> tuple:
+        """The first version past those that share the numbers up to ``position``, its pre-releases included."""
+        return (*numbers[:position], numbers[position] + 1, *[0] * (2 - position), (0, ((0, 0, ""),)))
+
+    nothing = [("<", (0, 0, 0, (0, ((0, 0, ""),))))]
+    if operator in ("^", "~", "~>"):
+        if not known:
+            return []
+        last = min(1, known - 1) if operator != "^" else next((i for i, n in enumerate(numbers) if n), known - 1)
+        return [(">=", low), ("<", before(last))]
+    if operator in ("", "="):
+        return [("=", low)] if known == 3 else [(">=", low), ("<", before(known - 1))] if known else []
+    if not known:
+        return nothing if operator in ("<", ">") else []
+    if known < 3 and operator == ">":
+        return [(">=", (*before(known - 1)[:3], (1,)))]
+    if known < 3 and operator == "<=":
+        return [("<", before(known - 1))]
+    if known < 3 and operator == "<":
+        return [("<", (*low[:3], (0, ((0, 0, ""),))))]
+    return [(operator, low)]
+
+
+_PEP440 = re.compile(r"""^\s*v?(?:(\d+)!)?(\d+(?:\.\d+)*)
+    (?:[-_.]?(alpha|a|beta|b|preview|pre|c|rc)[-_.]?(\d+)?)?
+    (?:-(\d+)|[-_.]?(post|rev|r)[-_.]?(\d+)?)?
+    (?:[-_.]?(dev)[-_.]?(\d+)?)?(?:\+[a-z0-9]+(?:[-_.][a-z0-9]+)*)?\s*$""", re.I | re.X)
+
+
+@functools.lru_cache(maxsize=1 << 16)
+def pypi_key(version: str) -> tuple | None:
+    """PEP 440's order; None for a version from before it. The local label (2.0.1+cu118: a build of 2.0.1) does not
+    count: advisories and the registry name public versions, which PEP 440 matches whatever the label."""
+    match = _PEP440.match(version)
+    if not match:
+        return None
+    epoch, release, stage, stage_number, implicit, post, post_number, dev, dev_number = match.groups()
+    numbers = [int(n) for n in release.split(".")]
+    while len(numbers) > 1 and numbers[-1] == 0:
+        numbers.pop()
+    after = int(implicit or post_number or 0) if implicit or post else -1
+    if stage:
+        rank = (0, {"a": 0, "alpha": 0, "b": 1, "beta": 1}.get(stage.lower(), 2), int(stage_number or 0))
+    else:
+        # A development release of the version itself (1.0.dev1) comes before its alphas.
+        rank = (-1,) if dev and after < 0 else (1,)
+    return int(epoch or 0), tuple(numbers), rank, after, (0, int(dev_number or 0)) if dev else (1,)
+
+
+_KEYS = {"npm": npm_key, "pypi": pypi_key}
+
+
 def compare(ecosystem: str, left: str, right: str) -> int:
-    if ecosystem.lower() == "npm":
-        a, b = npm_key(left), npm_key(right)
+    if key := _KEYS.get(ecosystem.lower()):
+        a, b = key(left), key(right)
         if a is not None and b is not None:
             return (a > b) - (a < b)
     return _compare_maven(left, right)
@@ -98,11 +204,15 @@ def in_range(ecosystem: str, version: str, expression: str) -> bool | None:
 
 def prerelease(ecosystem: str, version: str) -> bool:
     """alpha, beta, milestone, release candidate, snapshot, or a preview by another name; npm: any
-    prerelease tag."""
+    prerelease tag; Python: a, b, rc or dev."""
     if ecosystem.lower() == "npm":
         key = npm_key(version)
         if key is not None:
             return key[3][0] == 0
+    if ecosystem.lower() == "pypi":
+        key = pypi_key(version)
+        if key is not None:
+            return key[2] != (1,) or key[4] != (1,)
     return any(kind == 1 and (1 <= rank <= 5 or word in _EARLY) for kind, rank, word in maven_key(version))
 
 
@@ -111,7 +221,7 @@ def variant(ecosystem: str, version: str) -> str | None:
     for Guava, ``noneautotype`` for fastjson 1.2.83_noneautotype. Variants are parallel builds of one
     release, so 32.0.0-android is no upgrade for a 31.1-jre."""
     match = _VARIANT.search(version)
-    if ecosystem.lower() == "npm" or not match:
+    if ecosystem.lower() != "maven" or not match:
         return None
     suffix = match.group()[1:].lower()
     return None if suffix in _MAVEN_QUALIFIERS or suffix in _EARLY else suffix

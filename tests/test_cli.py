@@ -92,6 +92,37 @@ def test_the_summary_says_nothing_of_development_dependencies_without_findings_i
     assert "development" not in capsys.readouterr().out
 
 
+def test_fail_on_can_leave_out_what_only_development_dependencies_have(tmp_path, capsys):
+    arguments = npm_scan(tmp_path, {"GHSA-a-dev": ("CRITICAL", ["bundler"]), "GHSA-c-ships": ("MEDIUM", ["server"])},
+                         {"bundler": True, "server": False})
+    assert cli.main([*arguments, "--fail-on", "high"]) == 3
+    capsys.readouterr()
+    assert cli.main([*arguments, "--fail-on", "high", "--fail-on-ignore-dev"]) == 0
+    # Left out of the gate, not of the result, and the gate says so.
+    told = capsys.readouterr()
+    assert "1 finding at that severity is only in development dependencies" in told.err
+    assert "GHSA-a-dev" in told.out
+    assert cli.main([*arguments, "--fail-on", "medium", "--fail-on-ignore-dev"]) == 3
+
+
+def test_a_malicious_development_dependency_always_fails_the_gate(tmp_path):
+    # It runs on the machine that builds the product.
+    arguments = npm_scan(tmp_path, {"MAL-2026-1": ("CRITICAL", ["bundler"])}, {"bundler": True})
+    assert cli.main([*arguments, "--fail-on", "high", "--fail-on-ignore-dev"]) == 3
+
+
+def test_findings_say_whether_only_development_dependencies_have_them(tmp_path):
+    assert cli.main(npm_scan(tmp_path, {"GHSA-a-dev": ("HIGH", ["bundler"]), "GHSA-b-both": ("HIGH", ["bundler", "server"])},
+                             {"bundler": True, "server": False})) == 0
+    result = json.loads((tmp_path / "out" / "binwitness.json").read_text("utf-8"))
+    assert {k: v["dev_only"] for k, v in result["vulnerabilities"].items()} == {"GHSA-a-dev": True, "GHSA-b-both": False}
+    assert result["summary"]["vulnerabilities"]["development_only"] == 1
+    with (tmp_path / "out" / "vulnerabilities.csv").open(encoding="utf-8-sig", newline="") as handle:
+        rows = {row["id"]: row for row in csv.DictReader(handle)}
+    assert rows["GHSA-a-dev"]["only in development dependencies"] == "yes"
+    assert rows["GHSA-b-both"]["only in development dependencies"] == ""
+
+
 def test_fail_on_exits_4_for_an_input_with_nothing_to_check(tmp_path, capsys):
     (tmp_path / "empty").mkdir()
     assert cli.main(offline(tmp_path, tmp_path / "empty", "-o", str(tmp_path / "out"), "--fail-on", "low")) == 4
@@ -100,6 +131,7 @@ def test_fail_on_exits_4_for_an_input_with_nothing_to_check(tmp_path, capsys):
 
 @pytest.mark.parametrize("extra, message", [
     (["--fail-on", "high", "--no-vulns"], "--fail-on needs the vulnerability lookup"),
+    (["--fail-on-ignore-dev"], "--fail-on-ignore-dev needs --fail-on"),
     (["--maven-repo", "ftp://repo.example/maven"], "--maven-repo takes an http(s) URL"),
 ])
 def test_contradictory_options_are_refused_before_scanning(tmp_path, jar, monkeypatch, capsys, extra, message):

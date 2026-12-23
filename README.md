@@ -3,12 +3,13 @@
 **English** · [简体中文](https://github.com/Wushangyin/binwitness/blob/main/README.zh-CN.md)
 
 Software composition analysis for **what was actually delivered**: jars, wars, `docker save` images, zip
-bundles and front-end builds, nested to any depth. Every component in the result carries the evidence it
+bundles, front-end builds and Python environments, nested to any depth. Every component in the result carries the evidence it
 was identified by, so each line of a report can be defended. For each vulnerable component it names the
 nearest published release outside the package's advisories. CVEs that no advisory attributes to a package
-are listed apart, as [candidates](#nvd-candidates) for review. binwitness also checks another scanner's
-findings against public advisory data and classifies each disagreement, and an [MCP server](#mcp-server)
-lets an AI assistant run scans and read their results.
+are listed apart, as [candidates](#nvd-candidates) for review. binwitness also [compares two
+scans](#comparing-two-scans) of a delivery for a retest, checks another scanner's findings against public
+advisory data and classifies each disagreement, and an [MCP server](#mcp-server) lets an AI assistant run
+scans and read their results.
 
 ```
 $ binwitness scan release.zip -o out
@@ -46,7 +47,7 @@ the 27 modules bundled in netty-all, plus ognl and javassist, which are shaded i
 advisories filed against `netty-all` itself affects 4.1.54; its modules carry 71. The summary names the worst
 findings first (malicious, known exploited, critical, high); `vulnerabilities.csv` has all of them. A finding
 that affects development dependencies alone is marked `[dev only]` and comes after the others of its severity;
-it is counted like any other, and `--fail-on` heeds it. Each
+it is counted like any other, and `--fail-on` heeds it unless `--fail-on-ignore-dev` is given. Each
 comes with the nearest published release outside every advisory of its package: jackson-databind 2.18.11, not
 the 2.9.10.1 that fixes the first of its findings, since dozens of later advisories cover 2.9.10.1 too (see
 [Upgrade advice](#upgrade-advice)). The jars are libraries only: there is no application code to search
@@ -141,6 +142,7 @@ Input names and locations use the shortest distinguishing path suffix, such as `
 | `--no-reachability` | do not search the findings' [reachability](#reachability): every Java pair is annotated `not_analysed` (`turned_off`), class files are not parsed and no fix commit is fetched |
 | `--keep-code` | keep a local code store (`<out>/code/`) alongside the scan result for MCP code inspection (classes, application configuration resources, index and deterministic masking map; cannot be combined with `--no-reachability`) |
 | `--fail-on high` | exit with status 3 if anything at or above that severity is found, and with 4 if nothing is but the scan could not check everything (failed or offline lookups) or found nothing to check (for CI) |
+| `--fail-on-ignore-dev` | with `--fail-on`: do not count findings that affect development dependencies alone. They stay in every output, marked. A malicious package counts wherever it is: it runs when it is installed. A dependency whose scope is not known counts |
 | `--unpacker PROGRAM` | the rar/7z extractor to use (`unrar`, `7z` or `bsdtar`); by default the first one on `PATH` |
 | `--lookup auto\|local\|online` | where lookups are answered; see [Local datasets](#local-datasets). Default `auto` |
 | `--maven-mirror URL` | fetch Maven Central files (checksums, POMs, jar directories) from a mirror of Maven Central, for machines far from it. Hash search and deps.dev still go to their own hosts. The mirror must serve Central's files unchanged and honour `Range`, or whole jars are downloaded. The result names the mirror (`options.mirrors`, `data_sources.online`) |
@@ -165,7 +167,10 @@ What is examined:
 | shaded jars | extra `pom.properties` inside the jar become components contained in the jar (`contained_in`). So does a jar's only `pom.properties` when the jar's name does not mention it and either most of that artifact's published entries are missing (guice carries only cglib's) or the jar holds more entries of its own than the artifact has (a driver that bundles a compression library whole) |
 | `netty-all` style artifacts | the module list in `META-INF/io.netty.versions.properties` |
 | `package-lock.json` (v1-v3), `yarn.lock` (classic and berry), `pnpm-lock.yaml` | listed packages, with dev/runtime scope where the lockfile records it (npm, pnpm; yarn's does not). pnpm 9 and later state no scope per package: it is what the importers' dependencies lead to, and what pnpm installs to run itself counts as dev. An alias (`name@npm:other@1.0.0`) is named by the package it installs. Inside `node_modules`, only npm's own `node_modules/.package-lock.json` counts: the lockfiles that packages publish were never installed |
-| `node_modules/**/package.json` | installed packages. A lockfile above one tells its scope; without one that lists it, the scope is unknown |
+| `node_modules/**/package.json` | installed packages. The lockfile of the project one is installed for tells its scope: one beside that `node_modules`, or above it when the root `package.json` names the folder as a workspace. Without one that lists it, the scope is unknown |
+| `requirements*.txt`, `*requirements.txt` and `requirements/*.txt` | the requirements with an exact version (`==`), scope unknown. Those without one are counted in a warning and listed in `unpinned_requirements`: which version is installed is not known, so no component is made of them. A file taken in with `-r` or `-c` that is not among the inputs, or whose name is none of these, is named in a warning |
+| `poetry.lock`, `uv.lock`, `pdm.lock`, `Pipfile.lock`, `pylock.toml` (also `pylock.<name>.toml`) | listed packages, with dev/runtime scope where the file tells (Pipenv's `default` and `develop`, pdm's `dev` group; for Poetry, every group but `main` is dev, as Poetry defines groups, one named `prod` included; for uv, what the project's dependencies and extras lead to is runtime, what only its dependency groups lead to is dev). A package from a repository, a folder or a URL is left out: the registry's package of that name is another one. All but `Pipfile.lock` are TOML, which needs Python 3.11 or later, or the `tomli` package; without either a warning says the file was not read |
+| `*.dist-info/METADATA`, `*.egg-info` in `site-packages` or `dist-packages`, and `.whl` files | installed Python packages, in a directory or an image, with the scope told by a lockfile beside or in their environment (`app/poetry.lock` for `app/.venv`), else unknown. Python's own `ensurepip` holds wheels of pip and setuptools, which are listed too: only a newer Python replaces them. Those a Linux distribution installed under `/usr/lib` are not reported, and a warning counts them: the distribution patches them without changing the version that advisories go by |
 | vendored `.js` files outside `node_modules` | byte-identical match with a file of an npm release (jsDelivr). A hash hit can name an npm release or a GitHub tag. For a tag, binwitness first verifies the file against the corresponding npm release. The index names one release even when many hold the same file, so the version is kept only when the releases before and after it hold a different file, or when a lockfile or `package.json` in the delivery declares a version whose release holds the file. Otherwise the file is listed in `scripts_without_version` with the releases found to hold it, and no component or vulnerability is made of it. A banner comment that names a release without a matching file gives a `declared` identification. Build configuration (`*.config.js`, `.eslintrc.js`) and plain sources under `src/`, `scripts/` or `tests/` (outside asset and library directories, with no license notice, UMD wrapper or minification) are the project's own and are not looked up (`project_scripts`). Of the files nothing matches, bundler output (webpack, Vite, Parcel chunks) is listed in `bundled_scripts`, the rest in `unmatched_scripts`. |
 | a file whose extension says nothing (`app.bin`, `plugin.dat`) | its first bytes: a zip with classes of its own is examined as a jar; other zips, tars (also gzip or xz compressed), rar and 7z archives are opened |
 
@@ -180,9 +185,10 @@ and one that expands more than a hundredfold is skipped as a decompression bomb.
 broken link, an archive that cannot be read, a bomb, a link inside an archive) is listed in the warnings.
 Build caches are skipped and listed in `skipped_build_caches`: directories tagged with `CACHEDIR.TAG`
 (Cargo's `target/`), `.next/cache`, `node_modules/.cache`, `.angular/cache`, `.parcel-cache` and the
-like. Dependency files of ecosystems binwitness does not read (`requirements.txt`, `pyproject.toml`,
-`go.mod`, `Cargo.toml`, `Gemfile`, `composer.json` and others) are named in a warning and in
-`not_covered`, so that a result without their dependencies is not taken for a clean one.
+like. Dependency files that binwitness does not read (`go.mod`, `Cargo.toml`, `Gemfile`, `composer.json`
+and others, and a `pyproject.toml`, `setup.py` or `Pipfile` with no lock or requirements file beside it) are
+named in a warning and in `not_covered`, so that a result without their dependencies is not taken for a
+clean one.
 
 The same file is sometimes published under several coordinates: a project that moved its groupId
 (`com.oracle.ojdbc` and `com.oracle.database.jdbc`), a copy republished by someone else, a release that
@@ -214,18 +220,19 @@ coordinate they name.
 | `binwitness.json` | everything: components with evidence, locations, file hashes, published-artifact comparison, other coordinates of the same file, licenses, vulnerabilities with the [reachability](#reachability) of each affected component, upgrade advice; first-party and unidentified files; warnings; data sources with fetch times |
 | `sbom.cdx.json` | CycloneDX 1.5 SBOM with vulnerabilities, identity evidence, occurrences and the [dependency graph](#dependency-graph). A component found in several different files has one entry per file, each with its hashes; first-party and unidentified jars are `file` components with their hashes. Recognized SPDX expressions go in `expression`. Other declarations retain their text in `license.name`. Licenses identified by name use `license.id` when available. `metadata.component` describes what was scanned. A vulnerability's reachability is a `binwitness:reachability` property, not a VEX `analysis`: "no path found" is not "not affected" |
 | `sbom.spdx.json` | SPDX 2.3 SBOM with the same packages, one per input and per file, each with its checksums, purl and declared license. `CONTAINS` follows where each was found (a jar in a war, a library shaded into the jar it is in), `DEPENDS_ON` the dependency graph. Vulnerabilities are `SECURITY` references to OSV on the packages they affect. Declarations keep explicit GPL, LGPL and AGPL `-only` and `-or-later` identifiers and recognized `WITH` exceptions. Unrecognized declarations use a `LicenseRef-` that carries the original text |
-| `components.csv`, `vulnerabilities.csv` | the same in spreadsheet form, UTF-8 with a byte order mark so that Excel reads non-ASCII paths correctly. The last two columns of `components.csv` are the upgrade advice and the release family; for a family member the advice is the family's, with its own in parentheses. The last column of `vulnerabilities.csv` is the reachability of each affected component, in one line. A cell that a spreadsheet would run as a formula (a file named `=cmd…jar`) is written with a leading apostrophe |
+| `components.csv`, `vulnerabilities.csv` | the same in spreadsheet form, UTF-8 with a byte order mark so that Excel reads non-ASCII paths correctly. The last three columns of `components.csv` are the upgrade advice, the release family and [what brings an npm package in](#what-brings-an-npm-package-in); for a family member the advice is the family's, with its own in parentheses. The last two columns of `vulnerabilities.csv` are the reachability of each affected component, in one line, and whether the finding affects development dependencies alone. A cell that a spreadsheet would run as a formula (a file named `=cmd…jar`) is written with a leading apostrophe |
 | `candidates.csv` | the [NVD candidates](#nvd-candidates), one row per record and component. When candidates were not looked for, a single row says why |
 
-When a lookup fails (a service is down, or `--offline` finds nothing cached), the summary has an
-`INCOMPLETE` line saying what was not checked, `summary.incomplete` in `binwitness.json` counts it, and
-each component whose vulnerabilities were not looked up has `vulnerabilities_checked: false`. No
-vulnerabilities there means "not checked", not "none". So does a record of the local OSV copy that is not read
-as affecting the version in use but lists the versions it affects in a form that cannot be read (a version
-that is not text, a range without its events or without an `introduced` event, an entry of the package with
-neither versions nor a version range): it cannot be read as leaving that version out, so the package is not
-checked. If OSV repeats a page token, the scan keeps findings already read and marks the lookup
-incomplete. Upgrade advice needs all pages of the package's advisories.
+When a lookup fails (a service is down, or `--offline` finds nothing cached) or a lock file cannot be
+read, the summary has an `INCOMPLETE` line saying what was not checked, `summary.incomplete` in
+`binwitness.json` counts it, and each component whose vulnerabilities were not looked up has
+`vulnerabilities_checked: false`. No vulnerabilities there means "not checked", not "none". So does a
+record of the local OSV copy that is not read as affecting the version in use but lists the versions it
+affects in a form that cannot be read (a version that is not text, a range without its events or without
+an `introduced` event, an entry of the package with neither versions nor a version range): it cannot be
+read as leaving that version out, so the package is not checked. If OSV repeats a page token, the scan
+keeps findings already read and marks the lookup incomplete. Upgrade advice needs all pages of the
+package's advisories.
 
 Severity comes from the advisory where it states one (GitHub's rating). Otherwise it is computed from the
 CVSS v3 vector. Records from the OpenSSF malicious-packages feed count as critical. Findings are merged by
@@ -261,6 +268,35 @@ delivered, `null` that they are not known. `summary.dependencies` counts where t
 SBOMs carry the same graph: `dependencies` in CycloneDX, `DEPENDS_ON` in SPDX. A jar whose dependencies
 are not known has no entry there, and each input depends on the jars in it that no other jar there
 depends on.
+
+### What brings an npm package in
+
+Most vulnerable npm packages are not dependencies of the project but of its dependencies, so the version to
+change is somebody else's. For each npm package with findings, binwitness reads from the lock file who
+requires it, in which range, and by which way the project's own dependencies lead to it:
+
+```
+  high     CVE-2022-24999       qs 6.7.0, upgrade to 6.16.1, brought in by express@4.17.1
+```
+
+`introduced_by` on the component in `binwitness.json` has one entry per lock file: `direct` (whether the
+project requires the package itself; `null` when the files do not tell), `required_by` (each package that
+requires it and the range it declares, `package: null` for the project), and `paths`, a shortest way from
+each of the project's dependencies that leads to it, those of runtime dependencies first: ten at most, with
+their number in `paths_total`. The upgrade advice says what follows for its target:
+
+| Caveat | Meaning |
+|---|---|
+| `within-ranges` | everything that requires the package takes the target, and every copy found comes from a lock file: updating the lock file is enough (`npm update qs`) |
+| `held-by-range` | something declares a range that leaves the target out, and the caveat names it: upgrade that, or pin the target with `overrides` or `resolutions`. When the project's own `overrides` or `resolutions` hold the package back, the caveat names those |
+| `embedded-in-host` | the copy came inside another package's archive (`npm` itself ships its dependencies so): only a release of that package changes it |
+
+npm lock files of version 2 and 3, pnpm's and those of yarn 2 and later state what the project requires;
+for npm's version 1 and yarn 1 it is read from the `package.json` beside them and in the workspaces it
+names. Without one, `required_by` is still given. What the project sets a package to in `overrides` (npm)
+or `resolutions` (yarn) is in the root `package.json` alone, and in `overrides` of the entry. pnpm does
+not record the ranges its packages declare, so for a package behind another one neither range caveat is
+given. Whether a later release of the package in between takes the target is not looked up.
 
 ### NVD candidates
 
@@ -545,14 +581,14 @@ block of the component in `binwitness.json`, the `upgrade` column of `components
 How the target is chosen:
 
 - The candidates are the published versions later than the one in use. Pre-releases are left out unless
-  the version in use is one, and so are deprecated npm versions. When only a pre-release would leave out
+  the version in use is one, and so are deprecated npm versions and withdrawn (yanked) Python ones. When only a pre-release would leave out
   more, a caveat names it.
 - Each candidate is checked against all of the package's advisories, including those that do not affect
   the version in use, so the target is not a version that a later advisory covers. The winner has the
   fewest remaining findings, weighted by severity (one critical outweighs any number of highs; an unrated one counts as medium); among
   equals, the lowest version.
 - A line is the first number of the version (`2.x`); calendar versions (`20231013`) form one line, and
-  each npm `0.y` is a line of its own. The verdict is `upgrade-across-major` only when a later line
+  each npm or Python `0.y` is a line of its own. The verdict is `upgrade-across-major` only when a later line
   improves on both the version in use and the best candidate on its line, if any. A candidate on the
   current line is also given when it improves on the version in use.
 - A fixed version that an advisory names but that was never published (a branch that stopped receiving
@@ -570,17 +606,18 @@ How the target is chosen:
 - Caveats state what the advice does not know: a component bundled inside another artifact has to change
   with its host, a modified jar may carry local changes, declared coordinates are unverified, a finding
   that came through another coordinate of the same file has its fixed versions listed separately, a
-  development dependency may not ship, and a target whose license is more restrictive than the version
+  development dependency may not ship, what requires an npm package may not take the target (see [What
+  brings an npm package in](#what-brings-an-npm-package-in)), and a target whose license is more restrictive than the version
   in use, or not one binwitness classifies, is named with both (`license-changes`: Elasticsearch 7.11 went
   from Apache-2.0 to Elastic-2.0 or SSPL-1.0). Both sides are read from the registry, only when licenses
   are looked up.
 
 Version lists come from `maven-metadata.xml` on Maven Central (through `--maven-mirror` when given) and
-the `--maven-repo` repositories, and from the npm registry. With the local hash index installed, `auto`
+the `--maven-repo` repositories, from the npm registry and from PyPI. With the local hash index installed, `auto`
 uses the index when it contains every fixed version the advisories name. A pre-release such as
 `2.0.0-RC1` does not establish that `2.0.0` was published. The advice gives the date of the index.
-In `local` mode the index is the only list, so a missing fix gives the verdict `unverified`. npm advice
-needs the registry or a cached answer.
+In `local` mode the index is the only list, so a missing fix gives the verdict `unverified`. npm and Python
+advice needs the registry or a cached answer.
 Whether a Maven artifact left at `partial`, `no-published-fix` or `upgrade-across-major` moved to new
 coordinates is read from the POM of its latest version, from the cache in an offline scan.
 `relocation-unchecked` explains whether the move itself could not be established or the destination is
@@ -768,6 +805,7 @@ binwitness db remove osv-npm
 |---|---|---|
 | `osv-maven` | OSV advisories for Maven packages | 10 MB download, 13 MB on disk |
 | `osv-npm` | OSV advisories for npm packages, including malicious-package reports | 210 MB download, 250 MB on disk |
+| `osv-pypi` | OSV advisories for Python packages, including malicious-package reports | 40 MB download, 48 MB on disk |
 | `kev` | CISA Known Exploited Vulnerabilities catalog | 2 MB |
 | `maven-hashes` | SHA-1 of every jar on Maven Central ([Trivy java-db](https://github.com/aquasecurity/trivy-java-db), then the additions to Central's own index) | 1 GB download, 1.5 GB on disk; then 10-50 MB every week or two |
 | `nvd` | NVD CVE records that name an application (CPE), for [candidates](#nvd-candidates) | 235 MB download, 225 MB on disk; then 15 MB a day |
@@ -775,7 +813,7 @@ binwitness db remove osv-npm
 | `spring` | The Spring projects' security advisories ([spring.io](https://spring.io/security)), for the modules and versions each names, for [candidates](#nvd-candidates) | 260 kB download, 140 kB on disk |
 | `fixes` | The classes changed by the GitHub commits that CVE records cite as their fix, or that Apache Tomcat's security pages list, for [candidates](#nvd-candidates); needs `nvd` and `osv-maven`, and `cvelist` for the commits the CNAs' records cite | about 4,500 commits from github.com, half an hour or more the first time: 50-90 MB download, 2.2 MB on disk |
 
-Groups: `vulns` (both OSV datasets and `kev`), `java` (`osv-maven`, `kev`, `maven-hashes`), `all` (these,
+Groups: `vulns` (the three OSV datasets and `kev`), `java` (`osv-maven`, `kev`, `maven-hashes`), `all` (these,
 `nvd`, `cvelist`, `spring` and `fixes`).
 Datasets live in `~/.cache/binwitness/datasets` (`--db-dir`, or `$BINWITNESS_DB`).
 
@@ -874,6 +912,31 @@ the Spring advisories from spring.io, the fix commits from github.com and Tomcat
 tomcat.apache.org. binwitness uses
 NVD data but is not endorsed or certified by the NVD.
 
+## Comparing two scans
+
+```
+binwitness compare first/ second/ -o comparison
+```
+
+For a retest: what a new delivery did about the findings of the one before. Both arguments are a
+`binwitness.json` or the directory holding it, written by any 1.x release. The summary goes to the terminal,
+and with `-o` everything goes to `comparison.json` and `comparison.csv`. Nothing is looked up. A finding is
+matched by its CVE and package, whatever the version, and each gets one status with its reason:
+
+| Status | Meaning |
+|---|---|
+| `fixed` | the component is at another version that the finding does not affect, or is no longer delivered |
+| `remaining` | still found, at the same version or at the new one |
+| `new` | not in the old scan: a component or version that was not there, an advisory published since, or something the old scan had not checked |
+| `unconfirmed` | not found, but the new scan does not show why: its lookup failed, or the component is gone while its file (or the jar that held it) is there unidentified, a requirement or script names it without a version, some files were not read or not looked up, or the new scan was told to leave out more |
+| `no-longer-reported` | the same version is still delivered: the advisories changed, not the delivery |
+
+Options of the two scans that decide what is found (`--exclude`, first-party prefixes, `--class-search` and
+so on) are compared as well, and a difference is named, since it can make a finding come or go. When a
+component went but its vulnerability is still there in another package (new coordinates, for one), the row of
+the old package lists it in `same_vulnerability_in`, and the summary counts such rows.
+[NVD candidates](#nvd-candidates) are not compared.
+
 ## Cross-checking another scanner
 
 ```
@@ -881,8 +944,8 @@ binwitness crosscheck out/binwitness.json other-tool.csv -o crosscheck.json
 ```
 
 The other tool's result can be CycloneDX JSON with a `vulnerabilities` section, or a CSV with the
-columns `component,version,vulnerability`. In the CSV, `component` is `group:artifact`, `npm:name` or a
-purl. A blank vulnerability means the tool identified the component and found nothing.
+columns `component,version,vulnerability`. In the CSV, `component` is `group:artifact`, `npm:name`,
+`pypi:name` or a purl. A blank vulnerability means the tool identified the component and found nothing.
 
 Only components that both tools identified at the same version are compared. Identification differences
 are listed separately. CVE and GHSA identifiers and aliases are matched regardless of case and keep
@@ -962,9 +1025,9 @@ Claude Desktop, Cursor and other clients configured with an `mcpServers` JSON fi
 | `overview` | counts, the worst findings with advice, upgrade verdicts, license families and candidate counts by evidence and corroboration | nothing |
 | `list_components` | one line per component, filtered by text, severity, ecosystem, license family or verdict; 20 per page, at most 100 | nothing |
 | `list_unidentified` | unidentified jars with the reason, manifest `hint` (also in `declared`), `embedded_coordinates` and any `same_content_as` matches | nothing |
-| `get_component` | one component by purl or by its full name: evidence, files, findings with fixed versions and advice, upgrade advice; locations on request. A part of a name gets the names that contain it, never one of them as the answer | nothing |
+| `get_component` | one component by purl or by its full name: evidence, files, findings with fixed versions and advice, upgrade advice, what brings an npm package in; locations on request. A part of a name gets the names that contain it, never one of them as the answer | nothing |
 | `get_vulnerability` | one finding with its OSV record: details, ranges, references, plus any recorded `reviews` | the advisory id to OSV, when the local datasets lack the record and lookups are allowed |
-| `upgrade_plan` | steps, worst first: remove, upgrade, replace, or change the host of bundled components; each says what it clears, what remains and its caveats. A release family is one step; its `per_member` lists the members with a target of their own or findings left | nothing |
+| `upgrade_plan` | steps, worst first: remove, upgrade, replace, or change the host of bundled components; each says what it clears, what remains, its caveats and, for an npm package, what brings it in. A release family is one step; its `per_member` lists the members with a target of their own or findings left | nothing |
 | `list_candidates` | the scan's [NVD candidates](#nvd-candidates), those with an unflagged component first, then worst first, filtered by text (component, CPE or the product a CNA's record names), severity, or without the disputed ones | nothing |
 | `get_candidate` | one candidate: the NVD record as of the last sync, or the CNA's where NVD has given no CPE (status, description, CVSS, CWE, references, the CNA and its dates), the components it reaches with the version range and whose it is, each one's flags, how each CPE was learned, and what to check before taking it as a finding | nothing |
 | `crosscheck` | classifies another scanner's export against a scan and saves the full report | what `crosscheck` sends; not offered with `--lookup local` |
@@ -1018,7 +1081,7 @@ binwitness sends the following to public services:
 - component coordinates and versions
 - CVE identifiers
 - for upgrade advice, the names of vulnerable packages: to OSV for all of their advisories, and to Maven
-  Central, the `--maven-repo` repositories or the npm registry for their published versions
+  Central, the `--maven-repo` repositories, the npm registry or PyPI for their published versions
 - for [reachability](#reachability), the GitHub commits and pull requests that the findings' advisories
   cite, to read which classes each fix changed, unless the local `fixes` dataset holds them as this
   version reads them. These are public
@@ -1041,6 +1104,7 @@ scan a machine with no internet access, copy the dataset directory and, optional
 | repositories given with `--maven-repo` | checksums, jar directories, POM licenses and dependencies, and version lists of releases Central does not have |
 | [OSV.dev](https://osv.dev) | vulnerabilities (GitHub Security Advisories and others); all advisories of a vulnerable package, for upgrade advice |
 | [npm registry](https://www.npmjs.com) | published versions of vulnerable npm packages, for upgrade advice, and of packages a JavaScript file matched |
+| [PyPI](https://pypi.org) | published versions of vulnerable Python packages, for upgrade advice |
 | [jsDelivr](https://www.jsdelivr.com) | JavaScript file hashes; file lists of the releases next to a match |
 | [CISA KEV](https://www.cisa.gov/known-exploited-vulnerabilities-catalog) | known exploited flag |
 | [OSV data bucket](https://google.github.io/osv.dev/data/) | `db sync` of the OSV datasets |
@@ -1118,15 +1182,21 @@ These limits are deliberate, so read them before relying on a result:
   hash. Ship the lockfile, or the `node_modules` the build used, alongside the bundle. Banner comments
   give only partial coverage. Recognised bundles are counted apart (`bundled_scripts`) so that they are not
   taken for unknown libraries.
-- **Ecosystems: Java (Maven) and JavaScript (npm).** OS packages, Python, Go, .NET and native libraries
-  are out of scope; use Trivy or Syft for an image's OS layer. Their dependency files are named in a
+- **Ecosystems: Java (Maven), JavaScript (npm) and Python (PyPI).** OS packages, Go, .NET and native
+  libraries are out of scope; use Trivy or Syft for an image's OS layer. Their dependency files are named in a
   warning. JDK/JRE runtime jars are skipped.
+- **Python support covers packages, not files.** A package is what a lock file, a requirements file or its
+  installed metadata says it is (`declared`): installed files are not compared with the published ones, and
+  code copied into a project is not recognised. NVD candidates are not looked for in Python packages, and
+  their findings' reachability is not analysed. There is no option for your own packages: a private one
+  listed like any other is looked up by name and version.
 - **The dependency graph is what the POMs declare.** Dependencies a parent POM or a profile adds are not
   followed, nor what a build resolved beyond its POM (Gradle module metadata, shading). A groupId left to a
   property the POM does not define is matched by artifactId only when one jar delivered with it has that
   artifactId. Jars loose in a scanned directory are delivered together, so a directory holding several
   applications is linked across them. With `--lookup local` or `--offline`, published POMs are read only
-  from the cache. npm packages have no edges.
+  from the cache. npm and Python packages have no edges; for npm packages with findings, [what brings them
+  in](#what-brings-an-npm-package-in) is told apart from the graph.
 - **Unusual licenses need a human.** Separate license entries are alternatives. If a single declaration
   has leftover text or unmatched parentheses, binwitness uses the most restrictive license it recognizes
   in the full text, or `unknown` if it recognizes none.

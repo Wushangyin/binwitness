@@ -27,10 +27,12 @@ from fnmatch import fnmatch
 from pathlib import Path
 from typing import BinaryIO
 
+from binwitness import pypi
+
 # Zip-based packages that a library or plugin is published as (Jenkins plugins, Android and NiFi archives,
 # Karaf features): each is identified as a whole, as a jar is, and the jars inside it as well.
 JAR_SUFFIXES = (".jar", ".hpi", ".jpi", ".aar", ".nar", ".kar")
-ZIP_SUFFIXES = (".zip", ".war", ".ear", ".sar", ".esa", ".eba")
+ZIP_SUFFIXES = (".zip", ".war", ".ear", ".sar", ".esa", ".eba", ".whl")
 TAR_SUFFIXES = (".tar", ".tgz", ".tar.gz", ".tar.bz2", ".tbz2", ".tar.xz", ".txz")
 LOCKFILES = {"package-lock.json", "npm-shrinkwrap.json", ".package-lock.json", "yarn.lock", "pnpm-lock.yaml"}
 SKIP_DIRS = {".git", ".svn", ".hg", "__MACOSX"}
@@ -40,14 +42,14 @@ CACHEDIR_SIGNATURE = b"Signature: 8a477f597d28d172789f06886806bc55"
 CACHE_DIRS = ((".next", "cache"), (".nuxt", "cache"), (".angular", "cache"), ("node_modules", ".cache"),
               ("node_modules", ".vite"), (".parcel-cache",), (".turbo",))
 # Manifests of ecosystems binwitness does not read: a delivery holding only these would otherwise look empty.
-FOREIGN_MANIFESTS = {"requirements.txt": "Python", "pyproject.toml": "Python", "setup.py": "Python",
-                     "pipfile": "Python", "pipfile.lock": "Python", "poetry.lock": "Python", "uv.lock": "Python",
+# A Python project file states no installed versions: it counts when no lock or requirements file beside it was read.
+FOREIGN_MANIFESTS = {"pyproject.toml": "Python", "setup.py": "Python", "pipfile": "Python",
                      "go.mod": "Go", "cargo.toml": "Rust", "cargo.lock": "Rust", "gemfile": "Ruby",
                      "gemfile.lock": "Ruby", "composer.json": "PHP", "composer.lock": "PHP",
                      "packages.config": ".NET", "pubspec.yaml": "Dart", "package.swift": "Swift",
                      "podfile": "CocoaPods", "mix.exs": "Elixir"}
 # Files with these extensions never hold anything this tool reads, so their content is not sniffed. Office
-# documents, wheels and browser extensions are zips too, but carry no Java or npm components.
+# documents and browser extensions are zips too, but carry no component of an ecosystem read here.
 NOT_ARCHIVES = frozenset("""
     class java kt kts scala groovy gradle py pyc pyo rb go rs c h cc cpp hpp cs php pl pm lua swift ts tsx jsx
     mjs cjs vue svelte json json5 map md markdown rst txt text log csv tsv xml xsd xsl xslt dtd wsdl tld html htm
@@ -55,7 +57,7 @@ NOT_ARCHIVES = frozenset("""
     zsh bat cmd ps1 mf sf rsa dsa ec pem crt cer der key p12 pfx jks keystore truststore csr pub asc sig lock
     gitignore gitattributes npmignore editorconfig license notice png jpg jpeg gif bmp ico svg webp tif tiff psd
     mp3 mp4 wav ogg webm avi mov flv woff woff2 ttf otf eot pdf so dll dylib exe o a lib obj node wasm docx xlsx
-    pptx doc xls ppt odt ods odp epub apk ipa xpi crx vsix nupkg whl egg jmod deb rpm dmg iso msi cab
+    pptx doc xls ppt odt ods odp epub apk ipa xpi crx vsix nupkg egg jmod deb rpm dmg iso msi cab
 """.split())
 # Files outside a jar that may name the classes a framework makes (Walker.code), and the folders they are in.
 CODE_RESOURCES = (".xml", ".properties", ".yml", ".yaml", ".factories", ".imports", ".ini", ".tld", ".conf",
@@ -86,7 +88,9 @@ JAVA_HOME_MARKERS = ("bin/java", "bin/java.exe", "lib/modules", "lib/rt.jar", "j
 
 @dataclass
 class Item:
-    kind: str          # "jar" | "lockfile" | "npm-package" | "js" | "class" | "resource" (see Walker.code)
+    # "jar" | "lockfile" | "npm-package" | "npm-project" | "python-lock" | "python-package" | "python-note" | "js" | "class" |
+    # "resource" (see Walker.code)
+    kind: str
     location: str
     # The content, or for jars the path of a file holding it: a file on disk, or an entry too large to keep
     # in memory, valid until the walk moves on to the next item.
@@ -269,7 +273,7 @@ class Walker:
                         return
                     yield Item(kind, location, data)
                 return
-            if kind in ("lockfile", "npm-package", "js"):
+            if kind in ("lockfile", "npm-package", "npm-project", "js") or kind.startswith("python-"):
                 limit = JS_MAX_SIZE if kind == "js" else MANIFEST_MAX_SIZE
                 if entry.size is not None and entry.size > limit:
                     if kind != "js":
@@ -313,14 +317,21 @@ class Walker:
 
     def _kind(self, inner_name: str, lower: str, homes: tuple[str, ...] = ()) -> str | None:
         parts = inner_name.split("/")
-        foreign = FOREIGN_MANIFESTS.get(lower) or ("Python" if lower.startswith("requirements")
-                                                   and lower.endswith(".txt") else None)
-        if foreign and not {"node_modules", "site-packages", "vendor"} & set(parts[:-1]):
+        foreign = FOREIGN_MANIFESTS.get(lower)
+        installed_here = {"node_modules", "site-packages", "dist-packages", "vendor"} & set(parts[:-1])
+        if foreign and not installed_here:
             return f"foreign:{foreign}"
+        if pypi.is_lock(lower) or pypi.is_requirements(parts):
+            return None if installed_here else "python-lock"
+        if pypi.is_installed(parts):
+            return "python-package"
+        if pypi.is_note(parts):
+            return "python-note"
         if lower in LOCKFILES:
             return "lockfile" if _is_project_lockfile(parts) else None
         if lower == "package.json":
-            return "npm-package" if _is_node_module_manifest(parts) else None
+            return "npm-package" if _is_node_module_manifest(parts) else \
+                "npm-project" if "node_modules" not in parts[:-1] else None
         if lower.endswith(JAR_SUFFIXES):
             return "runtime-jar" if _is_java_runtime(inner_name) or inner_name.startswith(homes) else "jar"
         if lower.endswith(".rar"):
@@ -387,8 +398,10 @@ class Walker:
             if inside_jar:
                 infos = [(name, info) for name, info in infos if name.lower().endswith(JAR_SUFFIXES + (".js",))]
             homes = () if inside_jar else _java_homes(name for name, _ in infos)
+            # A wheel is what pip unpacks into site-packages: a requirements file in it is no more the project's there.
+            folder = "site-packages/" if location.lower().endswith(".whl") else ""
             for name, info in infos:
-                yield from self._file(f"{location}!/{name}", name,
+                yield from self._file(f"{location}!/{name}", folder + name,
                                       _Entry(info.file_size, lambda info=info: archive.open(info),
                                              compressed=info.compress_size), depth, homes)
 

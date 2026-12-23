@@ -289,13 +289,13 @@ def test_an_excluded_directory_is_not_walked(tmp_path, monkeypatch):
 
 def test_manifests_of_other_ecosystems_are_noted_outside_their_installed_packages(tmp_path):
     project = tmp_path / "mixed"
-    for name in ("requirements-dev.txt", "svc/go.mod", "rs/Cargo.toml", "venv/lib/site-packages/x/setup.py",
+    for name in ("setup.py", "svc/go.mod", "rs/Cargo.toml", "venv/lib/site-packages/x/setup.py",
                  "php/vendor/a/composer.json", "Gemfile"):
         (project / name).parent.mkdir(parents=True, exist_ok=True)
         (project / name).write_text("x")
     walker = Walker()
     assert list(walker.walk(project)) == []
-    assert walker.not_covered == {"Python": ["mixed/requirements-dev.txt"], "Go": ["mixed/svc/go.mod"],
+    assert walker.not_covered == {"Python": ["mixed/setup.py"], "Go": ["mixed/svc/go.mod"],
                                   "Rust": ["mixed/rs/Cargo.toml"], "Ruby": ["mixed/Gemfile"]}
 
 

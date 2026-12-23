@@ -22,9 +22,11 @@ from binwitness.licenses import FAMILIES, UNKNOWN
 from binwitness.localdb import OSV_DATASET
 from binwitness.maven import CENTRAL
 from binwitness.net import Net, NetError, OfflineMiss, map_parallel
-from binwitness.versions import compare, prerelease, variant, without_variant
+from binwitness.pypi import normalized
+from binwitness.versions import compare, npm_accepts, prerelease, pypi_key, variant, without_variant
 
 NPM_REGISTRY = "https://registry.npmjs.org"
+PYPI_SIMPLE = "https://pypi.org/simple"
 # The abbreviated document lists versions and deprecations without readmes: kilobytes instead of megabytes.
 NPM_ABBREVIATED = "application/vnd.npm.install-v1+json"
 VERDICTS = ("remove-malicious", "upgrade", "upgrade-across-major", "relocated", "partial", "no-published-fix",
@@ -49,6 +51,11 @@ CAVEATS = {
     "via-alias": "some advisories name another coordinate this file is published under ({via}); their fixed "
                  "versions are listed separately and are not used as the target",
     "prerelease-only": "a pre-release ({version}) leaves out more advisories than any final release",
+    "held-by-range": "{target} is outside the range declared by {requirers}: change the range where it is the project's "
+                     "own, else upgrade what requires it, or pin {target} with overrides (npm, pnpm) or resolutions "
+                     "(yarn)",
+    "within-ranges": "{target} is within the range of everything that requires it: updating the lock file is enough "
+                     "(npm update {package}, yarn up -R {package})",
     "dev-dependency": "marked as a development dependency in the lockfile; it may not ship with the product",
     "flavor-choice": "the target is a variant build ({variants}) and the version in use is not; variants differ in "
                      "platform or features, so check which one fits",
@@ -81,12 +88,17 @@ def caveat(code: str, **values) -> dict:
 
 
 def line_of(ecosystem: str, version: str):
-    """Release line: the major version. Calendar versions (20231013) form one line, and an npm 0.y line
+    """Release line: the major version. Calendar versions (20231013) form one line, and an npm or Python 0.y line
     makes no compatibility promise beyond itself."""
+    if ecosystem == "pypi" and "!" in version:
+        # An epoch starts the numbering anew.
+        epoch, version = version.split("!", 1)
+        if epoch.strip("v0"):
+            return (f"{epoch}!", line_of(ecosystem, version))
     numbers = [int(n) for n in re.findall(r"\d+", version)[:2]] or [0]
     if numbers[0] >= 1000:
         return "calendar"
-    if ecosystem == "npm" and numbers[0] == 0:
+    if ecosystem in ("npm", "pypi") and numbers[0] == 0:
         return (0, numbers[1] if len(numbers) > 1 else 0)
     return (numbers[0],)
 
@@ -360,7 +372,8 @@ def context_caveats(item: dict, table: dict) -> list[dict]:
         out.append(caveat("embedded-in-host", hosts=", ".join(item["contained_in"])))
     if any(f["published"] == "differs" for f in item["files"]):
         out.append(caveat("modified-jar"))
-    if item["confidence"] == "declared" and not embedded:
+    # What a lock file or an installed package names is what was fetched from the registry under that name.
+    if item["confidence"] == "declared" and not embedded and item["ecosystem"] == "maven":
         out.append(caveat("coordinates-unverified"))
     if item.get("scope") == "dev":
         out.append(caveat("dev-dependency"))
@@ -369,6 +382,32 @@ def context_caveats(item: dict, table: dict) -> list[dict]:
     if vias:
         out.append(caveat("via-alias", via=", ".join(vias)))
     return out
+
+
+def note_ranges(item: dict, from_locks: bool):
+    """Says of an npm package's target whether what requires the package takes it, as far as the lock files tell.
+    ``from_locks``: whether every copy of the package is one that a lock file is for."""
+    required_by = [r for entry in item["introduced_by"] for r in entry["required_by"]]
+    hosts = sorted({r["bundled_in"] for r in required_by if "bundled_in" in r})
+    if hosts and item.get("upgrade"):
+        item["upgrade"]["caveats"].append(caveat("embedded-in-host", hosts=", ".join(hosts)))
+    target = (item.get("upgrade") or {}).get("target")
+    # No range decides about a copy that came in another package's archive.
+    requirers = {(r["package"], r["range"]) for r in required_by if "bundled_in" not in r}
+    # What the project sets a package to counts in the place of what the others declare.
+    overrides = {(f"the project's {'resolutions' if entry['lockfile'].lower().endswith('yarn.lock') else 'overrides'}",
+                  value) for entry in item["introduced_by"] for value in entry.get("overrides", ())}
+    if not target or not requirers | overrides:
+        return
+    accepted = {pair: npm_accepts(pair[1], target) for pair in requirers | overrides}
+    refused = {pair for pair, taken in accepted.items() if taken is False}
+    held = sorted(f"{by or 'the project itself'} ({wanted})" for by, wanted in refused & overrides or refused)
+    if held:
+        shown = ", ".join(held[:3]) + (f" and {len(held) - 3} more" if len(held) > 3 else "")
+        item["upgrade"]["caveats"].append(caveat("held-by-range", target=target, requirers=shown))
+    elif from_locks and not hosts and all(accepted.values()) \
+            and all(entry["required_by"] for entry in item["introduced_by"]):
+        item["upgrade"]["caveats"].append(caveat("within-ranges", target=target, package=item["name"]))
 
 
 def alias_findings(item: dict, table: dict) -> list[dict]:
@@ -410,6 +449,46 @@ def _maven_metadata(net: Net, group: str, artifact: str, repositories: tuple[str
     return list(dict.fromkeys(versions)), answered
 
 
+def _file_version(name: str, filename: str) -> str | None:
+    """The version in the name of a wheel or a source archive, the files pip installs; both a project's name and its
+    version may hold a "-" (scikit-learn-1.0.tar.gz, demo-1.0-1.tar.gz)."""
+    stem = re.sub(r"\.(whl|tar\.(gz|bz2|xz|Z)|tgz|zip)$", "", filename)
+    if stem == filename:
+        return None
+    parts = stem.split("-")
+    for index in range(1, len(parts)):
+        if normalized("-".join(parts[:index])) == name:
+            return parts[index] if filename.endswith(".whl") else "-".join(parts[index:])
+    return None
+
+
+def _pypi_versions(net: Net, name: str) -> Listing:
+    """The registry's simple index (PEP 691, 700). A version whose every file was yanked (PEP 592) counts as
+    withdrawn by its publisher; one without a file cannot be installed."""
+    try:
+        document = net.get_json(f"{PYPI_SIMPLE}/{urllib.parse.quote(name, safe='')}/",
+                                headers={"Accept": "application/vnd.pypi.simple.v1+json"})
+    except OfflineMiss:
+        return Listing(None, error="PyPI's version list is not in the cache (offline)")
+    except NetError as error:
+        return Listing(None, error=f"PyPI: {error}")
+    if document is None:
+        return Listing(None, error="not on PyPI")
+    versions, files = (document.get(k) if isinstance(document, dict) else None for k in ("versions", "files"))
+    if not isinstance(versions, list) or not isinstance(files, list):
+        return Listing(None, error="PyPI: the answer is not a version list")
+    kept: dict[tuple | str, bool] = {}
+    for file in files:
+        filename = file.get("filename") if isinstance(file, dict) else None
+        stated = _file_version(name, filename) if isinstance(filename, str) else None
+        if stated:
+            key = pypi_key(stated) or stated
+            kept[key] = kept.get(key, False) or not file.get("yanked")
+    held = {v: pypi_key(v) or v for v in versions if isinstance(v, str)}
+    return Listing([v for v, key in held.items() if key in kept],
+                   frozenset(v for v, key in held.items() if kept.get(key) is False), {"source": "PyPI"})
+
+
 def published_versions(net: Net, db, ecosystem: str, name: str, repositories: tuple[str, ...] = (),
                        expected: tuple[str, ...] = ()) -> Listing:
     """``expected``: versions the advisories call fixed. The local hash index answers when it has them all;
@@ -429,6 +508,8 @@ def published_versions(net: Net, db, ecosystem: str, name: str, repositories: tu
             return Listing(None, error="npm registry: the answer is not a version list")
         return Listing(list(entries), frozenset(v for v, meta in entries.items() if meta.get("deprecated")),
                        {"source": "npm registry"})
+    if ecosystem == "pypi":
+        return _pypi_versions(net, name)
     group, artifact = name.split(":", 1)
     local = None
     if db is not None and db.has("maven-hashes"):

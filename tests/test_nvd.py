@@ -809,6 +809,9 @@ def test_no_candidates_without_the_datasets(world, tmp_path):
     table, links, summary = nvd.attach(world, [item("org.example:lib")], {}, {}, {}, None)
     assert table == {} and summary["checked"] is False
     assert summary["not_checked"] == "the local OSV dataset is not installed (binwitness db sync vulns)"
+    # Not for want of a dataset: none would change it.
+    summary = nvd.attach(world, [{**item("demo"), "ecosystem": "pypi", "purl": "pkg:pypi/demo@1.0"}], {}, {}, {}, None)[2]
+    assert summary["not_checked"] == nvd.NOT_LOOKED_FOR
     assert nvd.attach(world, [], {}, {}, {}, "turned off")[2] == {"checked": False, "not_checked": "turned off"}
 
 

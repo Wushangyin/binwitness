@@ -5,7 +5,7 @@ import json
 import posixpath
 import re
 from collections.abc import Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 
 @dataclass
@@ -93,34 +93,56 @@ def _package_lock(text: str) -> list[NpmPackage]:
     return out
 
 
-def _spec_name(spec: str) -> str:
+def spec_name(spec: str) -> str:
     spec = spec.strip().strip('"')
     at = spec.find("@", 1)
     return spec[:at] if at > 0 else spec
 
 
-def _yarn(text: str) -> list[NpmPackage]:
+@dataclass
+class YarnEntry:
+    specs: list[str]                # "name@range", as the packages requiring it declare it
+    fields: dict[str, str] = field(default_factory=dict)
+    needs: list[tuple[str, str]] = field(default_factory=list)      # (name, range)
+
+    def package(self) -> tuple[str, str] | None:
+        """The registry package it installs; None for berry's entries of a protocol other than npm (workspaces,
+        patches: the patched package has an entry of its own)."""
+        if self.specs == ["__metadata"] or any(re.search(r"@(workspace|link|portal|file|patch):", s) for s in self.specs):
+            return None
+        name = _yarn_name(self.specs, self.fields.get("resolution"))
+        usable = name and _usable(self.fields.get("version")) and not _from_git(self.fields.get("resolved"))
+        return (name, self.fields["version"]) if usable else None
+
+
+def yarn_entries(text: str) -> list[YarnEntry]:
     """yarn classic (v1) and berry (v2+): a line of specs, then the entry's indented fields."""
-    entries: list[tuple[str, dict[str, str]]] = []
+    entries: list[YarnEntry] = []
+    group = None
     for line in text.splitlines():
         if not line.strip() or line.lstrip().startswith("#"):
             continue
         if not line.startswith(" ") and line.rstrip().endswith(":"):
-            entries.append((line.rstrip()[:-1], {}))
+            entries.append(YarnEntry([s.strip().strip('"') for s in line.rstrip()[:-1].split(",")]))
+            group = None
+        elif not entries:
             continue
         # Two spaces exactly: deeper lines belong to the entry's dependency lists.
-        field = re.match(r'^ {2}(\w+):?\s+"?([^"\s]+)"?\s*$', line)
-        if field and entries:
-            entries[-1][1].setdefault(field.group(1), field.group(2))
-    out = []
-    for key, fields in entries:
-        # Berry marks workspace and patch entries with a protocol other than npm.
-        if key.strip().strip('"') == "__metadata" or re.search(r"@(workspace|link|portal|file|patch):", key):
-            continue
-        name = _yarn_name([s.strip().strip('"') for s in key.split(",")], fields.get("resolution"))
-        if name and _usable(fields.get("version")) and not _from_git(fields.get("resolved")):
-            out.append(NpmPackage(name, fields["version"], "unknown", None, "yarn.lock"))
-    return out
+        elif stated := re.match(r'^ {2}(\w+):?\s+"?([^"\s]+)"?\s*$', line):
+            entries[-1].fields.setdefault(*stated.groups())
+        elif re.match(r"^ {2}\S", line):
+            group = line.strip()
+        elif group in _NEEDS and (needed := re.match(r'^ {4}"?([^\s":]+)"?:?\s+"?([^"]+?)"?\s*$', line)):
+            entries[-1].needs.append(needed.groups())
+    return entries
+
+
+_NEEDS = ("dependencies:", "optionalDependencies:")
+
+
+def _yarn(text: str) -> list[NpmPackage]:
+    return [NpmPackage(*package, "unknown", None, "yarn.lock")
+            for entry in yarn_entries(text) if (package := entry.package())]
 
 
 def _yarn_name(specs: list[str], resolution: str | None) -> str | None:
@@ -133,19 +155,36 @@ def _yarn_name(specs: list[str], resolution: str | None) -> str | None:
         target = spec.split("@npm:", 1)[1] if "@npm:" in spec else ""
         # "name@npm:^1.0" is berry's plain form; only "alias@npm:real@^1.0" names another package.
         if target.find("@", 1) > 0:
-            return _spec_name(target)
-    return _spec_name(specs[0])
+            return spec_name(target)
+    return spec_name(specs[0])
 
 
 # What a project installs for its developers, or to run pnpm itself. Any other group of an importer's
 # dependencies is taken to ship, one a later pnpm may add included.
 _PNPM_DEV_GROUPS = {"devDependencies", "configDependencies", "packageManagerDependencies"}
-_NEEDS = {"dependencies", "optionalDependencies"}
+_PNPM_GROUPS = {"dependencies", "optionalDependencies", *_PNPM_DEV_GROUPS}
+
+
+@dataclass
+class PnpmLock:
+    listed: list[tuple[str, NpmPackage]] = field(default_factory=list)      # by their keys under "packages:", in order
+    flagged: dict[int, str] = field(default_factory=dict)       # position in listed -> what "dev:" states (until 6)
+    roots: list[tuple[str, str | None, bool]] = field(default_factory=list)     # (key, declared range, is for development)
+    snapshots: dict[str, list[str]] = field(default_factory=dict)   # key with its peers -> keys it leads to (from 9)
+    needs: dict[str, list[str]] = field(default_factory=dict)       # the same, stated under "packages:" (until 6)
+    unread: set[tuple] = field(default_factory=set)     # what ships, or leads to more, not written as pnpm writes it
 
 
 def _pnpm(text: str) -> list[NpmPackage]:
+    return [package for lock in pnpm_documents(text) for package in _pnpm_scoped(lock)]
+
+
+def pnpm_documents(text: str) -> list[PnpmLock]:
     # pnpm 11 and later write what they install to run themselves as a document before the project's.
-    return [package for document in re.split(r"(?m)^---[ \t]*\r?$", text) for package in _pnpm_document(document)]
+    return [_pnpm_document(document) for document in re.split(r"(?m)^---[ \t]*\r?$", text)]
+
+
+_PNPM_HELD = re.compile(r"""^ +('[^']+'|"[^"]+"|[^\s:]+):\s+(\S.*?)\s*$""")
 
 
 def _pnpm_lines(text: str) -> Iterator[str]:
@@ -160,13 +199,12 @@ def _pnpm_lines(text: str) -> Iterator[str]:
             yield line
 
 
-def _pnpm_document(text: str) -> list[NpmPackage]:
-    listed: list[tuple[str, NpmPackage]] = []
-    flagged: dict[int, str] = {}        # position in listed -> the scope its "dev:" line states (until version 6)
-    roots: dict[str, list[str]] = {"runtime": [], "dev": []}
-    snapshots: dict[str, list[str]] = {}
-    unread: set[tuple] = set()      # what ships, or leads to more, on lines not written as pnpm writes them
-    section = group = name = entry = importer = None
+def _pnpm_document(text: str) -> PnpmLock:
+    lock = PnpmLock()
+    stated = re.search(r"(?m)^lockfileVersion:\s*['\"]?(\d+)", text)
+    major = int(stated.group(1)) if stated else 9
+    specifiers: dict[str, str] = {}
+    section = group = name = entry = wanted = importer = None
     for line in _pnpm_lines(text):
         # pnpm separates entries with blank lines; only a top-level key ends the section.
         if not line.strip() or line.lstrip().startswith("#"):
@@ -174,70 +212,97 @@ def _pnpm_document(text: str) -> list[NpmPackage]:
         indent = len(line) - len(line.lstrip(" "))
         if indent == 0:
             section = line.rstrip()
-            group = name = entry = None
+            group = name = entry = wanted = None
+            if section.rstrip(":") in {*_PNPM_GROUPS, "specifiers"}:
+                # Until version 6 a project alone in its lock file has these at the top level.
+                section, group = "project", section.rstrip(":")
         elif section == "packages:":
             if indent == 2:
-                entry = None
+                entry = name = None
             if key := re.match(r"^  (\S.*?):(?:\s+\{\})?\s*$", line):
-                package = _pnpm_key(key.group(1))
-                entry = len(listed) if package else None
+                package = pnpm_key(key.group(1))
+                entry, group = len(lock.listed) if package else None, None
+                name = _pnpm_unquoted(key.group(1)).lstrip("/")
                 if package:
-                    listed.append((_pnpm_unquoted(key.group(1)),
-                                   NpmPackage(*package, "unknown", None, "pnpm-lock.yaml")))
+                    lock.listed.append((name, NpmPackage(*package, "unknown", None, "pnpm-lock.yaml")))
             elif entry is not None and (flag := re.match(r"^    dev:\s*(true|false)\s*$", line)):
-                flagged[entry] = "dev" if flag.group(1) == "true" else "runtime"
-        elif section == "importers:":
-            if indent == 2:
-                importer, group = line, None
+                lock.flagged[entry] = "dev" if flag.group(1) == "true" else "runtime"
             elif indent == 4:
-                group = line.strip().rstrip(":")
-            elif indent == 6:
-                name = _pnpm_unquoted(line.strip().rstrip(":"))
-                if group in _NEEDS:
-                    unread.add((importer, group, name))
-            elif group and name and (version := re.match(r"^ {8}version:\s+(\S.*?)\s*$", line)):
-                unread.discard((importer, group, name))
-                roots["dev" if group in _PNPM_DEV_GROUPS else "runtime"] += _pnpm_reference(name, version.group(1))
+                group = line.strip()
+            elif name and indent == 6 and group in _NEEDS and (held := _PNPM_HELD.match(line)):
+                lock.needs.setdefault(name, []).extend(_pnpm_reference(*held.groups(), major))
+        elif section == "importers:" and indent <= 4:
+            group = line.strip().rstrip(":") if indent == 4 else None
+            name = None
+            if indent == 2:
+                importer, specifiers = line, {}
+        elif section in ("importers:", "project"):
+            depth = indent - 4 if section == "importers:" else indent
+            held = _PNPM_HELD.match(line)
+            stated = _pnpm_unquoted(held.group(1)) if held else None
+            if depth == 2:
+                name, wanted = _pnpm_unquoted(line.strip().rstrip(":")), None
+                if not held and f"{group}:" in _NEEDS:
+                    lock.unread.add((importer, group, name))
+                if held and group == "specifiers":
+                    specifiers[stated] = _pnpm_unquoted(held.group(2))
+                elif held and group in _PNPM_GROUPS:
+                    lock.roots += [(key, specifiers.get(stated), group in _PNPM_DEV_GROUPS)
+                                   for key in _pnpm_reference(*held.groups(), major)]
+            elif depth == 4 and group and name and stated == "specifier":
+                wanted = _pnpm_unquoted(held.group(2))
+            elif depth == 4 and group and name and stated == "version":
+                lock.unread.discard((importer, group, name))
+                lock.roots += [(key, wanted, group in _PNPM_DEV_GROUPS)
+                               for key in _pnpm_reference(name, held.group(2), major)]
         elif section == "snapshots:":
             if key := re.match(r"^  (\S.*?):(?:\s+\{\})?\s*$", line):
-                entry, group = snapshots.setdefault(_pnpm_unquoted(key.group(1)), []), None
+                entry, group = lock.snapshots.setdefault(_pnpm_unquoted(key.group(1)), []), None
             elif indent == 4:
-                group = line.strip().rstrip(":")
+                group = line.strip()
             elif entry is not None and indent == 6 and group in _NEEDS:
-                if held := re.match(r"""^ {6}('[^']+'|"[^"]+"|[^\s:]+):\s+(\S.*?)\s*$""", line):
-                    entry += _pnpm_reference(_pnpm_unquoted(held.group(1)), held.group(2))
+                if held := _PNPM_HELD.match(line):
+                    entry += _pnpm_reference(*held.groups(), major)
                 else:
-                    unread.add((section, line))
-    if snapshots:
-        shipped, followed = _pnpm_reached(roots["runtime"], snapshots)
-        development, _ = _pnpm_reached(roots["dev"], snapshots)
-        for key, package in listed:
+                    lock.unread.add((section, line))
+    return lock
+
+
+def _pnpm_scoped(lock: PnpmLock) -> list[NpmPackage]:
+    if lock.snapshots:
+        shipped, followed = _pnpm_reached([key for key, _, dev in lock.roots if not dev], lock.snapshots)
+        development, _ = _pnpm_reached([key for key, _, dev in lock.roots if dev], lock.snapshots)
+        for key, package in lock.listed:
             if key in shipped:
                 package.scope = "runtime"
             # Past an entry that is not there or not read, a shipped dependency may lead to this one too.
-            elif key in development and followed and not unread:
+            elif key in development and followed and not lock.unread:
                 package.scope = "dev"
-    elif flagged:
-        for position, (_, package) in enumerate(listed):
+    elif lock.flagged:
+        for position, (_, package) in enumerate(lock.listed):
             # pnpm leaves the line out of a package that both kinds of dependency lead to.
-            package.scope = flagged.get(position, "runtime")
-    return [package for _, package in listed]
+            package.scope = lock.flagged.get(position, "runtime")
+    return [package for _, package in lock.listed]
 
 
 def _pnpm_unquoted(text: str) -> str:
     return text.strip().strip("'\"")
 
 
-def _pnpm_reference(name: str, version: str) -> list[str]:
+def _pnpm_reference(name: str, version: str, major: int) -> list[str]:
     """The snapshot a dependency is installed from, as pnpm's own refToRelative finds it: ``version`` names the
     whole key for an alias (``other@2.0.0(vue@3.5.0)``), else goes after the name. Empty for a workspace link: the
     package it points to is an importer itself."""
-    version = _pnpm_unquoted(version)
+    name, version = _pnpm_unquoted(name), _pnpm_unquoted(version)
     if version.startswith("link:"):
         return []
-    # An "@" past the first ":" or "(" belongs to a URL or a peer, not to a package name.
-    whole = version.startswith("@") or "@" in re.split(r"[:(]", version, maxsplit=1)[0]
-    return [version if whole else f"{name}@{version}"]
+    if major < 9 and version.startswith("file:"):
+        return [version]        # a local folder's key, without a name until version 9
+    # An "@" past the first ":" or "(" belongs to a URL or a peer, not to a package name. Until version 5, where a key is
+    # name/version, a whole one is told by its "/": a peer's name has none (2.0.0_@babel+core@7.0.0).
+    whole = "/" in version if major < 6 else \
+        version.startswith("@") or "@" in re.split(r"[:(]", version, maxsplit=1)[0]
+    return [version.lstrip("/") if whole else f"{name}{'/' if major < 6 else '@'}{version}"]
 
 
 def _pnpm_reached(roots: list[str], snapshots: dict[str, list[str]]) -> tuple[set[str], bool]:
@@ -253,7 +318,7 @@ def _pnpm_reached(roots: list[str], snapshots: dict[str, list[str]]) -> tuple[se
     return {re.sub(r"\(.*$", "", key) for key in seen}, followed
 
 
-def _pnpm_key(key: str) -> tuple[str, str] | None:
+def pnpm_key(key: str) -> tuple[str, str] | None:
     key = key.strip().strip("'\"").lstrip("/")
     key = re.sub(r"\(.*$", "", key)          # v6/v9 peer suffix: name@1.0.0(react@18.0.0)
     # v5: name/1.0.0_peer. Told first: its peer suffix (_react@18.2.0, _@babel+core@7.0.0) holds the "@"

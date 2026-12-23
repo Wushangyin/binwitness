@@ -148,6 +148,9 @@ def test_npm_zero_minor_versions_are_lines_of_their_own():
     assert (one["verdict"], one["target"]) == ("upgrade", "1.2.6")
     assert line_of("npm", "0.0.8") != line_of("npm", "0.2.4")
     assert line_of("maven", "0.9") == line_of("maven", "0.10")
+    # A Python epoch starts the numbering anew.
+    assert line_of("pypi", "2.0") != line_of("pypi", "1!2.0") == line_of("pypi", "1!2.4")
+    assert line_of("pypi", "0!2.0") == line_of("pypi", "2.1")
 
 
 def test_calendar_versions_are_one_line():
@@ -196,7 +199,7 @@ def test_no_version_list_means_unverified_with_the_advisories_numbers():
 
 
 def component(**extra):
-    item = {"purl": "pkg:maven/org.example/lib@1.0", "contained_in": [], "files": [{"published": "identical"}],
+    item = {"purl": "pkg:maven/org.example/lib@1.0", "ecosystem": "maven", "contained_in": [], "files": [{"published": "identical"}],
             "confidence": "exact", "scope": "runtime", "vulnerabilities": ["CVE-1"]}
     return item | extra
 
@@ -210,6 +213,9 @@ def test_where_the_component_was_found_qualifies_the_advice():
     assert [c["code"] for c in embedded] == ["embedded-in-host"] and "host-2.0.jar" in embedded[0]["text"]
     assert [c["code"] for c in context_caveats(component(files=[{"published": "differs"}]), table)] == ["modified-jar"]
     assert [c["code"] for c in context_caveats(component(confidence="declared"), table)] == ["coordinates-unverified"]
+    # A lock file's name for a package is the one the registry was asked for.
+    assert context_caveats(component(confidence="declared", ecosystem="npm"), table) == []
+    assert context_caveats(component(confidence="declared", ecosystem="pypi"), table) == []
     assert [c["code"] for c in context_caveats(component(scope="dev"), table)] == ["dev-dependency"]
     via = context_caveats(component(vulnerabilities=["CVE-1", "CVE-2"]), table)
     assert [c["code"] for c in via] == ["via-alias"] and via[0]["via"] == "pkg:maven/org.other/lib@1.0"

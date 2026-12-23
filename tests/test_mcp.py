@@ -134,7 +134,8 @@ def test_a_vulnerability_by_any_alias_with_its_record_unless_lookups_are_local(t
     scan_id = served.open_result(str(result_dir))["scan_id"]
     answer = served.get_vulnerability(scan_id, "ghsa-aaaa")
     assert answer["vulnerability"]["id"] == "CVE-2023-0001"
-    assert answer["affects"] == [{"component": "pkg:maven/org.example/lib@1.0", "fixed": ["1.1"], "via": None,
+    assert answer["affects"] == [{"component": "pkg:maven/org.example/lib@1.0", "scope": "runtime",
+                                  "fixed": ["1.1"], "via": None,
                                   "advice": "upgrade to 1.1", "reachability": APPLICATION_UNREADABLE}]
     record = answer["advisories"][0]
     assert (record["id"], record["source"], record["summary"]) == ("GHSA-aaaa", "api.osv.dev",
@@ -545,6 +546,22 @@ def test_corrupt_job_does_not_hide_other_scans(tmp_path, content):
     assert listed[running]["state"] == "running"
     for entry in (listed[broken], served.scan_status(broken)):
         assert entry["state"] == "unreadable" and "job.json" in entry["error"]
+
+
+def test_the_overview_and_a_finding_tell_what_only_development_dependencies_have(tmp_path):
+    from binwitness import cli
+    from test_cli import npm_scan
+    assert cli.main(npm_scan(tmp_path, {"GHSA-a-dev": ("CRITICAL", ["bundler"]), "GHSA-c-ships": ("HIGH", ["server"])},
+                             {"bundler": True, "server": False})) == 0
+    running = service(tmp_path, lookup="local")
+    scan_id = running.open_result(str(tmp_path / "out"))["scan_id"]
+    overview = running.overview(scan_id)
+    assert overview["vulnerabilities"]["development_only"] == 1
+    assert {w["id"]: w["only_in_development_dependencies"] for w in overview["worst_findings"]} == {
+        "GHSA-a-dev": True, "GHSA-c-ships": False}
+    found = running.get_vulnerability(scan_id, "GHSA-a-dev")
+    assert found["vulnerability"]["dev_only"] is True
+    assert [a["scope"] for a in found["affects"]] == ["dev"]
 
 
 def test_atomic_job_writes_on_start_and_finish(tmp_path, monkeypatch):

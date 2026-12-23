@@ -1,0 +1,442 @@
+"""Python packages: what each lock file, requirements file and installed package states, and what a scan makes of it."""
+import json
+import sys
+
+import pytest
+
+from binwitness import cli, pypi, upgrades, vulns
+from binwitness.archive import Walker
+from binwitness.crosscheck import crosscheck, load_other
+from binwitness.localdb import LocalDb
+from binwitness.net import Net
+from binwitness.output import cyclonedx
+from binwitness.scan import Options, scan
+from binwitness.versions import compare, prerelease
+
+from helpers import ScriptedTransport, make_image, make_zip
+from test_cli import offline
+from test_localdb import fetcher, osv_zip
+
+
+def packages(filename, text):
+    data = text if isinstance(text, bytes) else text.encode()
+    return {(p.name, p.version): p.scope for p in pypi.parse(filename, data).packages}
+
+
+# ---- versions (PEP 440) ----
+
+def test_versions_are_ordered_as_pep_440_orders_them():
+    ordered = ["1.0.dev1", "1.0a1.dev1", "1.0a1", "1.0a2", "1.0b1", "1.0rc1", "1.0", "1.0.post1.dev1", "1.0.post1",
+               "1.0.1", "1.1", "1.10", "2023.7.22", "1!0.5"]
+    for low, high in zip(ordered, ordered[1:]):
+        assert compare("pypi", low, high) == -1 and compare("pypi", high, low) == 1, (low, high)
+
+
+@pytest.mark.parametrize("one, other", [
+    ("1.0", "1"), ("1.0.0", "1.0"), ("1.0-1", "1.0.post1"), ("1.0alpha1", "1.0a1"), ("1.0-c2", "1.0rc2"),
+    ("v1.0", "1.0"), ("1.0.REV3", "1.0.post3"), ("2.0.1+cu118", "2.0.1"), ("1.0a", "1.0a0")])
+def test_one_version_written_two_ways_is_the_same(one, other):
+    assert compare("pypi", one, other) == 0
+
+
+def test_a_prerelease_is_told_from_a_release_and_a_post_release():
+    assert [prerelease("pypi", v) for v in ("1.0a1", "1.0rc1", "1.0.dev3", "1.0.post1.dev2", "1.0", "1.0.post1")] == [
+        True, True, True, True, False, False]
+
+
+def test_an_advisory_lists_a_version_in_another_spelling():
+    record = {"id": "PYSEC-1", "affected": [{"package": {"ecosystem": "PyPI", "name": "demo"},
+                                             "versions": ["1.0.0-1", "2.0rc1"]}]}
+    assert vulns.affects(record, "pypi", "demo", "1.0.post1") and vulns.affects(record, "pypi", "demo", "2.0.0-rc.1")
+    assert not vulns.affects(record, "pypi", "demo", "1.0")
+
+
+# ---- requirements files ----
+
+def test_requirements_that_pin_a_version_are_read_and_the_others_counted():
+    found = pypi.parse("requirements.txt", b"""
+# a comment
+--index-url https://pypi.org/simple
+-r base.txt
+Django==3.2.1            # trailing comment
+Flask_Cors[async]==4.0.0 ; python_version >= "3.8"
+urllib3==1.26.5 \\
+    --hash=sha256:aaaa \\
+    --hash=sha256:bbbb
+exact===1.0
+requests>=2.0
+celery
+wild==1.2.*
+mixed>=1.0,==1.4
+(paren)
+tool @ https://example.com/tool-1.0.whl
+-e git+https://github.com/example/own.git#egg=own
+./local/package
+""")
+    assert {(p.name, p.version, p.scope) for p in found.packages} == {
+        ("django", "3.2.1", "unknown"), ("flask-cors", "4.0.0", "unknown"), ("urllib3", "1.26.5", "unknown"),
+        ("exact", "1.0", "unknown"), ("mixed", "1.4", "unknown")}
+    assert found.unpinned == ["requests>=2.0", "celery", "wild==1.2.*"]
+    assert found.includes == ["base.txt"]
+
+
+def test_requirements_as_pip_reads_them_where_they_are_written_loosely():
+    # A blank after the backslash, and blanks inside the parentheses.
+    found = pypi.parse("requirements.txt", b"requests==2.31.0\\ \n    --hash=sha256:aaaa\ndjango ( == 3.2.1 )\nold ( >= 3 )\n"
+                                           b"-c constraints.txt\n--constraint=more.txt\n")
+    assert [(p.name, p.version) for p in found.packages] == [("requests", "2.31.0"), ("django", "3.2.1")]
+    assert found.unpinned == ["old ( >= 3 )"]
+    # What a constraints file states is part of what gets installed: it is named when it was not read.
+    assert found.includes == ["constraints.txt", "more.txt"]
+
+
+def test_requirements_written_by_a_windows_shell_are_read():
+    assert packages("requirements.txt", "Django==3.2.1\r\nflask==2.0.0\r\n".encode("utf-16")) == {
+        ("django", "3.2.1"): "unknown", ("flask", "2.0.0"): "unknown"}
+    assert packages("requirements.txt", b"\xef\xbb\xbfDjango==3.2.1\n") == {("django", "3.2.1"): "unknown"}
+
+
+# ---- lock files ----
+
+def test_poetry_lock_scopes_by_category_then_by_group():
+    old = ('[[package]]\nname = "Django"\nversion = "3.2"\ncategory = "main"\n'
+           '[[package]]\nname = "pytest"\nversion = "7.0"\ncategory = "dev"\n')
+    middle = '[[package]]\nname = "django"\nversion = "3.2"\noptional = false\n'
+    new = ('[[package]]\nname = "django"\nversion = "3.2"\ngroups = ["dev", "main"]\n'
+           '[[package]]\nname = "pytest"\nversion = "7.0"\ngroups = ["dev", "test"]\n')
+    assert packages("poetry.lock", old) == {("django", "3.2"): "runtime", ("pytest", "7.0"): "dev"}
+    assert packages("poetry.lock", middle) == {("django", "3.2"): "unknown"}
+    assert packages("poetry.lock", new) == {("django", "3.2"): "runtime", ("pytest", "7.0"): "dev"}
+
+
+def test_packages_from_a_repository_or_a_folder_are_not_the_registrys():
+    text = "".join(f'[[package]]\nname = "{kind}"\nversion = "1.0"\n[package.source]\ntype = "{kind}"\nurl = "x"\n'
+                   for kind in ("git", "directory", "file", "url", "legacy"))
+    assert packages("poetry.lock", text) == {("legacy", "1.0"): "unknown"}
+
+
+UV = """
+version = 1
+[[package]]
+name = "app"
+version = "0.1.0"
+source = { editable = "." }
+dependencies = [
+    { name = "web", extra = ["fast"], marker = "python_version > '3'" },
+]
+[package.optional-dependencies]
+extra = [{ name = "chosen" }]
+[package.dev-dependencies]
+dev = [{ name = "checker" }, { name = "both" }]
+
+[[package]]
+name = "web"
+version = "2.0"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [{ name = "both" }]
+[package.optional-dependencies]
+fast = [{ name = "loop" }]
+slow = [{ name = "never" }]
+
+[[package]]
+name = "checker"
+version = "1.0"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [{ name = "split", version = "1.0", source = { registry = "https://pypi.org/simple" } }]
+[[package]]
+name = "both"
+version = "1.0"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [{ name = "split", version = "2.0", source = { registry = "https://pypi.org/simple" } }]
+[[package]]
+name = "split"
+version = "1.0"
+source = { registry = "https://pypi.org/simple" }
+[[package]]
+name = "split"
+version = "2.0"
+source = { registry = "https://pypi.org/simple" }
+[[package]]
+name = "chosen"
+version = "1.0"
+source = { registry = "https://pypi.org/simple" }
+[[package]]
+name = "loop"
+version = "1.0"
+source = { registry = "https://pypi.org/simple" }
+[[package]]
+name = "never"
+version = "1.0"
+source = { registry = "https://pypi.org/simple" }
+[[package]]
+name = "forked"
+version = "1.0"
+source = { git = "https://github.com/example/forked#abc" }
+"""
+
+
+def test_uv_lock_scopes_follow_the_projects_dependencies():
+    assert packages("uv.lock", UV) == {
+        ("web", "2.0"): "runtime", ("both", "1.0"): "runtime", ("split", "2.0"): "runtime", ("loop", "1.0"): "runtime",
+        ("chosen", "1.0"): "runtime", ("checker", "1.0"): "dev", ("split", "1.0"): "dev", ("never", "1.0"): "unknown"}
+
+
+def test_a_uv_lock_with_an_entry_missing_calls_nothing_a_development_dependency():
+    text = UV.replace('{ name = "both" }]\n[package.optional', '{ name = "gone" }]\n[package.optional')
+    assert text != UV
+    found = packages("uv.lock", text)
+    assert found[("web", "2.0")] == "runtime" and found[("checker", "1.0")] == "unknown"
+
+
+def test_pipfile_lock_pdm_lock_and_pylock():
+    assert packages("Pipfile.lock", json.dumps({
+        "_meta": {}, "default": {"Django": {"version": "==3.2"},
+                                 "own": {"git": "https://example.com/own.git", "ref": "a"}},
+        "develop": {"pytest": {"version": "==7.0"}, "django": {"version": "==3.2"}, "both": {"version": "==1.0"}},
+        "server": {"both": {"version": "==1.0"}}})) == {
+            ("django", "3.2"): "runtime", ("pytest", "7.0"): "dev", ("both", "1.0"): "unknown"}
+    assert packages("pdm.lock", """
+[[package]]
+name = "a"
+version = "1.0"
+groups = ["default", "dev"]
+[[package]]
+name = "b"
+version = "1.0"
+groups = ["dev"]
+[[package]]
+name = "c"
+version = "1.0"
+groups = ["postgres"]
+[[package]]
+name = "d"
+version = "1.0"
+git = "https://example.com/d.git"
+""") == {("a", "1.0"): "runtime", ("b", "1.0"): "dev", ("c", "1.0"): "unknown"}
+    assert packages("pylock.toml", """
+lock-version = "1.0"
+[[packages]]
+name = "attrs"
+version = "25.1.0"
+wheels = [{name = "attrs-25.1.0-py3-none-any.whl", url = "https://example.com/a.whl"}]
+[[packages]]
+name = "own"
+version = "1.0"
+directory = {path = "."}
+[[packages]]
+name = "forked"
+vcs = {type = "git", url = "https://example.com/f.git", commit-id = "a"}
+""") == {("attrs", "25.1.0"): "unknown"}
+
+
+@pytest.mark.parametrize("name", ["uv.lock", "poetry.lock", "pdm.lock", "pylock.toml", "Pipfile.lock"])
+def test_a_lock_that_cannot_be_read_says_so(name):
+    assert "cannot be read" in pypi.parse(name, b"[[package]\nname = ").problem
+    assert pypi.parse(name, b"").packages == []
+
+
+def test_without_a_toml_reader_the_lock_is_named_as_not_read(monkeypatch):
+    monkeypatch.setitem(sys.modules, "tomllib", None)
+    monkeypatch.setitem(sys.modules, "tomli", None)
+    found = pypi.parse("uv.lock", UV.encode())
+    assert found.packages == [] and "Python 3.11" in found.problem
+
+
+# ---- installed packages ----
+
+METADATA = "Metadata-Version: 2.1\nName: {}\nVersion: {}\n{}\nThe text: Name: other\n"
+
+
+def test_an_installed_package_states_its_name_version_and_license():
+    def read(extra):
+        package, = pypi.parse("METADATA", METADATA.format("Flask_Cors", "4.0.0", extra + "\n").encode()).packages
+        return package
+    assert (read("").name, read("").version, read("").scope, read("").license) == ("flask-cors", "4.0.0", None, None)
+    assert read("License-Expression: MIT\nLicense: other").license == {
+        "expressions": ["MIT"], "source": "package METADATA"}
+    assert read("License: BSD\nClassifier: License :: OSI Approved :: MIT License").license == {
+        "names": ["MIT"], "source": "package METADATA"}
+    assert read("License: BSD 3-Clause").license == {"names": ["BSD-3-Clause"], "source": "package METADATA"}
+    # As the other ecosystems' declarations are named; one the tool has no name for stays as stated.
+    assert read("Classifier: License :: OSI Approved :: GNU General Public License v3 or later (GPLv3+)\n"
+                "Classifier: License :: OSI Approved :: Zope Public License").license["names"] == [
+                    "GPL-3.0", "Zope Public License"]
+    # A license's whole text is no name.
+    assert read("License: Copyright (c) 2020 Example\n        Permission is hereby granted").license is None
+
+
+def walked(path, label="d", **options):
+    walker = Walker(**options)
+    return {(i.kind, i.location) for i in walker.walk(path, label)}
+
+
+def test_the_walk_yields_python_files_and_opens_wheels(tmp_path):
+    root = tmp_path / "d"
+    site = root / "venv" / "site-packages"
+    for name in ("demo-1.0.dist-info/METADATA", "demo-1.0.dist-info/INSTALLER", "demo-1.0.dist-info/RECORD",
+                 "old-1.0-py3.9.egg-info/PKG-INFO", "demo/requirements.txt", "flat-1.0.egg-info"):
+        (site / name).parent.mkdir(parents=True, exist_ok=True)
+        (site / name).write_text("x")
+    for name in ("requirements.txt", "requirements-dev.txt", "dev_requirements.txt", "Requirements/prod.txt", "uv.lock",
+                 "pylock.web.toml", "notes.txt", "own.egg-info/PKG-INFO"):
+        (root / name).parent.mkdir(parents=True, exist_ok=True)
+        (root / name).write_text("x")
+    (root / "demo-2.0-py3-none-any.whl").write_bytes(make_zip({"demo-2.0.dist-info/METADATA": "x",
+                                                               "demo/lib/inner.jar": make_zip({}),
+                                                               # The author's own, as in site-packages: not installed.
+                                                               "demo/docs/requirements.txt": "x",
+                                                               "demo/template/poetry.lock": "x",
+                                                               "demo/template/go.mod": "x"}))
+    assert walked(root) == {
+        ("python-package", "d/venv/site-packages/demo-1.0.dist-info/METADATA"),
+        ("python-note", "d/venv/site-packages/demo-1.0.dist-info/INSTALLER"),
+        ("python-package", "d/venv/site-packages/old-1.0-py3.9.egg-info/PKG-INFO"),
+        ("python-package", "d/venv/site-packages/flat-1.0.egg-info"),
+        ("python-lock", "d/requirements.txt"), ("python-lock", "d/requirements-dev.txt"),
+        ("python-lock", "d/dev_requirements.txt"), ("python-lock", "d/Requirements/prod.txt"),
+        ("python-lock", "d/uv.lock"), ("python-lock", "d/pylock.web.toml"),
+        ("python-package", "d/demo-2.0-py3-none-any.whl!/demo-2.0.dist-info/METADATA"),
+        ("jar", "d/demo-2.0-py3-none-any.whl!/demo/lib/inner.jar")}
+
+
+# ---- a scan ----
+
+def advisory(id_, name, versions=(), **more):
+    return {"id": id_, "modified": "2026-01-01T00:00:00Z", "aliases": [], "summary": f"flaw in {name}",
+            "database_specific": {"severity": "HIGH"},
+            "affected": [{"package": {"ecosystem": "PyPI", "name": name}, "versions": list(versions), **more}]}
+
+
+def scanned(tmp_path, files, *advisories, args=()):
+    if advisories:
+        LocalDb(tmp_path / "db").sync(
+            ["osv-pypi"], fetcher=fetcher(ScriptedTransport({"/PyPI/all.zip": osv_zip(*advisories)})), log=lambda m: None)
+    app = tmp_path / "app"
+    for name, content in files.items():
+        (app / name).parent.mkdir(parents=True, exist_ok=True)
+        (app / name).write_bytes(content if isinstance(content, bytes) else content.encode())
+    assert cli.main(offline(tmp_path, app, "-o", str(tmp_path / "out"), *args)) == 0
+    return json.loads((tmp_path / "out" / "binwitness.json").read_text("utf-8"))
+
+
+def test_a_scan_finds_the_vulnerabilities_of_python_packages(tmp_path):
+    fixed = [{"type": "ECOSYSTEM", "events": [{"introduced": "3.2a1"}, {"fixed": "3.2.2"}]}]
+    result = scanned(tmp_path, {"requirements.txt": "Django==3.2.1\nrequests>=2\n"},
+                     advisory("PYSEC-1", "django", ranges=fixed), advisory("GHSA-other", "requests", ["2.0"]))
+    component, = result["components"]
+    assert (component["purl"], component["ecosystem"], component["scope"]) == (
+        "pkg:pypi/django@3.2.1", "pypi", "unknown")
+    assert component["evidence"] == [{"method": "pinned in requirements.txt", "confidence": "declared"}]
+    assert component["vulnerabilities"] == ["PYSEC-1"] and component["vulnerabilities_checked"]
+    assert result["vulnerabilities"]["PYSEC-1"]["affects"]["pkg:pypi/django@3.2.1"]["fixed"] == ["3.2.2"]
+    assert result["unpinned_requirements"] == [{"file": "app/requirements.txt", "requirements": ["requests>=2"]}]
+    assert any("1 requirement states no exact version" in w for w in result["warnings"])
+    assert "nothing to identify" not in " ".join(result["warnings"])
+    assert "Python" not in result["not_covered"]
+    assert cyclonedx(result)["components"][0]["purl"] == "pkg:pypi/django@3.2.1"
+
+
+def test_a_project_file_without_versions_is_named_unless_what_locks_it_was_read(tmp_path):
+    result = scanned(tmp_path, {"one/pyproject.toml": "[project]", "one/uv.lock": UV, "two/setup.py": "",
+                                "three/pyproject.toml": ""})
+    assert result["not_covered"] == {"Python": ["app/three/pyproject.toml", "app/two/setup.py"]}
+    assert any("app/three/pyproject.toml" in w and "no installed versions" in w for w in result["warnings"])
+
+
+def test_an_included_file_that_was_not_read_is_named(tmp_path):
+    result = scanned(tmp_path, {"requirements.txt": "-r base.txt\n-r requirements-more.txt\na==1.0\n",
+                                "requirements-more.txt": "b==1.0\n", "base.txt": "c==1.0\n"})
+    warned = [w for w in result["warnings"] if "base.txt" in w]
+    assert len(warned) == 1 and "requirements-more.txt" not in warned[0]
+
+
+def test_the_packages_of_an_image_and_not_those_of_its_distribution(tmp_path):
+    def installed(folder, name, version, installer=None, **notes):
+        base = f"{folder}/{name}-{version}.dist-info"
+        return {f"{base}/METADATA": METADATA.format(name, version, "\n"),
+                **({f"{base}/INSTALLER": installer + "\n"} if installer else {}),
+                **{f"{base}/{k}.json": json.dumps(v) for k, v in notes.items()}}
+    local = "usr/local/lib/python3.12/site-packages"
+    image = make_image([{
+        **installed(local, "requests", "2.31.0", "pip"),
+        **installed("usr/lib/python3/dist-packages", "cryptography", "41.0.7"),
+        **installed("usr/lib64/python3.9/site-packages", "rpm-owned", "1.0", "rpm"),
+        **installed("usr/lib/python3.12/site-packages", "alpine-pip", "1.0", "pip"),
+        # pip's older way with a source package leaves a list of its files and no INSTALLER.
+        "usr/lib/python3.12/site-packages/from_sdist-1.0-py3.12.egg-info/PKG-INFO": METADATA.format("from-sdist", "1.0", "\n"),
+        "usr/lib/python3.12/site-packages/from_sdist-1.0-py3.12.egg-info/installed-files.txt": "../from_sdist.py\n",
+        "usr/lib/python3.12/site-packages/apk_owned-1.0-py3.12.egg-info/PKG-INFO": METADATA.format("apk-owned", "1.0", "\n"),
+        **installed("opt/conda/lib/python3.12/site-packages", "numpy", "1.26.0", "conda"),
+        **installed(local, "own-code", "1.0", "pip", direct_url={"url": "file:///src", "dir_info": {}}),
+        **installed(local, "from-wheel", "1.0", "pip", direct_url={"url": "file:///wheels/x.whl", "archive_info": {}}),
+    }])
+    result = scanned(tmp_path, {"image.tar": image})
+    assert {c["name"] for c in result["components"]} == {"requests", "alpine-pip", "numpy", "from-wheel", "from-sdist"}
+    requests, = [c for c in result["components"] if c["name"] == "requests"]
+    assert requests["evidence"][0]["method"] == "installed package (dist-info METADATA)"
+    assert any("3 Python packages" in w and "distribution" in w for w in result["warnings"])
+
+
+def test_versions_on_the_registry_leave_out_what_was_withdrawn(tmp_path):
+    def file(name, yanked=False):
+        return {"filename": name, "yanked": yanked}
+    document = {"versions": ["1.0", "1.1", "2.0", "3.0"],
+                "files": [file("demo_lib-1.0.tar.gz"), file("demo_lib-1.1-py3-none-any.whl", "broken"),
+                          file("demo_lib-1.1.tar.gz"), file("demo_lib-2.0-py3-none-any.whl", True)]}
+    net = Net(tmp_path / "cache", transport=ScriptedTransport({"/simple/demo-lib/": json.dumps(document).encode()}))
+    listing = upgrades.published_versions(net, None, "pypi", "demo-lib")
+    # 1.1 still has a file to install; 2.0 has only a yanked one; 3.0 has none.
+    assert (sorted(listing.versions), listing.deprecated) == (["1.0", "1.1", "2.0"], frozenset({"2.0"}))
+
+
+def test_licenses_come_from_the_installed_copy_then_from_the_registry_by_the_public_version(tmp_path):
+    transport = ScriptedTransport({"/systems/pypi/packages/torch/versions/2.0.1": {"licenses": ["BSD-3-Clause"]},
+                                   "querybatch": lambda m, u, b: {"results": [{} for _ in json.loads(b)["queries"]]},
+                                   "/simple/": None})
+    app = tmp_path / "app"
+    folder = app / "site-packages" / "demo-1.0.dist-info"
+    folder.mkdir(parents=True)
+    (folder / "METADATA").write_text(METADATA.format("demo", "1.0", "License-Expression: GPL-3.0-only\n"))
+    (app / "requirements.txt").write_text("torch==2.0.1+cu118\n")
+    result = scan([app], Net(tmp_path / "cache", transport=transport, sleep=lambda s: None), Options())
+    licenses = {c["name"]: c["license"] for c in result["components"]}
+    assert (licenses["torch"]["expressions"], licenses["torch"]["family"]) == (["BSD-3-Clause"], "permissive")
+    assert licenses["demo"]["expressions"] == ["GPL-3.0-only"]
+    assert licenses["demo"]["source"] == "package METADATA" and licenses["demo"]["family"] == "strong-copyleft"
+    asked, = [json.loads(body)["queries"] for _, url, body in transport.calls if "querybatch" in url]
+    assert {(q["package"]["ecosystem"], q["package"]["name"], q["version"]) for q in asked} == {
+        ("PyPI", "torch", "2.0.1"), ("PyPI", "demo", "1.0")}
+
+
+def test_crosscheck_reads_python_packages_under_any_spelling_and_githubs_pip(tmp_path, monkeypatch):
+    monkeypatch.setenv("GITHUB_TOKEN", "")
+    result = scanned(tmp_path, {"requirements.txt": "Demo_Lib==1.0\n"}, advisory("PYSEC-1", "demo-lib", ["1.0"]))
+    other = tmp_path / "other.csv"
+    other.write_text("component,version,vulnerability\npypi:Demo.Lib,1.0,PYSEC-1\npypi:demo-lib,1.0,CVE-2026-1\n")
+    github = {"/advisories?cve_id=CVE-2026-1&type=reviewed": [
+        {"ghsa_id": "GHSA-aaaa-bbbb-cccc", "vulnerabilities": [
+            {"package": {"ecosystem": "pip", "name": "Demo_Lib"}, "vulnerable_version_range": "< 1.0.post1"}]}]}
+    report = crosscheck(result, load_other(str(other)), Net(tmp_path / "cc", transport=ScriptedTransport(github)))
+    assert [entry["id"] for entry in report["both"]] == ["PYSEC-1"]
+    entry, = report["only_theirs"]
+    assert (entry["id"], entry["class"]) == ("CVE-2026-1", "confirmed")
+
+
+def test_a_gate_does_not_pass_over_a_lock_file_it_could_not_read(tmp_path, capsys):
+    app = tmp_path / "app"
+    app.mkdir()
+    (app / "requirements.txt").write_text("demo==1.0\n")
+    LocalDb(tmp_path / "db").sync(["osv-pypi"], fetcher=fetcher(ScriptedTransport({
+        "/PyPI/all.zip": osv_zip(advisory("PYSEC-1", "other", ["1.0"]))})), log=lambda m: None)
+    gate = offline(tmp_path, app, "-o", str(tmp_path / "out"), "--fail-on", "high", "--no-licenses")
+    assert cli.main(gate) == 0
+    (app / "poetry.lock").write_text("not [ toml")
+    assert cli.main(gate) == 4
+    assert "1 lock file(s) not read" in capsys.readouterr().out
+    result = json.loads((tmp_path / "out" / "binwitness.json").read_text("utf-8"))
+    assert result["summary"]["incomplete"]["lockfiles_not_read"] == 1
+
+
+def test_an_empty_license_expression_does_not_hide_the_classifier():
+    package, = pypi.parse("METADATA", METADATA.format("demo", "1.0", "License-Expression:\nClassifier: License :: OSI Approved :: MIT License\n").encode()).packages
+    assert "MIT" in json.dumps(package.license) and "expressions" not in package.license

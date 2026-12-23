@@ -20,6 +20,7 @@ import warnings
 from collections import Counter
 
 from binwitness import maven, vulns
+from binwitness.pypi import normalized
 from binwitness.net import Net, NetError, map_parallel
 from binwitness.versions import in_range
 
@@ -40,7 +41,7 @@ CLASSES = {
 
 def load_other(path: str) -> dict[tuple[str, str, str], set[str]]:
     """(ecosystem, name, version) -> vulnerability ids. CSV columns ``component,version,vulnerability``
-    (component as ``group:artifact``, ``npm:name`` or a purl; blank vulnerability = identified, none found),
+    (component as ``group:artifact``, ``npm:name``, ``pypi:name`` or a purl; blank vulnerability = identified, none found),
     or a CycloneDX JSON document with a vulnerabilities section."""
     text = open(path, encoding="utf-8-sig").read()
     found: dict[tuple[str, str, str], set[str]] = {}
@@ -91,12 +92,12 @@ def _flatten(components):
 
 
 def _from_purl(value: str):
-    match = re.match(r"^pkg:(maven|npm)/(.+)@([^?#]+)", value)
+    match = re.match(r"^pkg:(maven|npm|pypi)/(.+)@([^?#]+)", value)
     if not match:
         return None
     ecosystem, path, version = match.groups()
     path = urllib.parse.unquote(path)
-    name = path.replace("/", ":", 1) if ecosystem == "maven" else path
+    name = path.replace("/", ":", 1) if ecosystem == "maven" else normalized(path) if ecosystem == "pypi" else path
     return ecosystem, name, urllib.parse.unquote(version)
 
 
@@ -105,6 +106,8 @@ def _from_name(component: str, version: str):
         return None
     if component.startswith("npm:"):
         return "npm", component[4:], version
+    if component.startswith("pypi:"):
+        return "pypi", normalized(component[5:]), version
     if component.count(":") == 1:
         return "maven", component, version
     return None
@@ -153,7 +156,9 @@ def classify(net: Net, ecosystem: str, name: str, version: str, vuln_id: str, bu
     for record in records:
         for entry in record.get("vulnerabilities") or []:
             package = entry.get("package") or {}
-            named.append((package.get("ecosystem", ""), package.get("name", ""),
+            # GitHub calls the Python registry by its installer's name.
+            home = "pypi" if package.get("ecosystem") == "pip" else package.get("ecosystem", "")
+            named.append((home, normalized(package.get("name", "")) if home == "pypi" else package.get("name", ""),
                           entry.get("vulnerable_version_range") or ""))
     if not named:
         return "unattributed", records[0].get("ghsa_id", "")

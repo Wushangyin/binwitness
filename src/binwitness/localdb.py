@@ -147,6 +147,8 @@ DATASETS = {
     "osv-maven": Dataset("OSV advisories for Maven packages", "10 MB download", "osv-maven.sqlite"),
     "osv-npm": Dataset("OSV advisories for npm packages, malicious-package reports included", "210 MB download",
                        "osv-npm.sqlite"),
+    "osv-pypi": Dataset("OSV advisories for Python packages, malicious-package reports included", "40 MB download",
+                        "osv-pypi.sqlite"),
     "kev": Dataset("CISA Known Exploited Vulnerabilities catalog", "2 MB download", "kev.json"),
     "maven-hashes": Dataset("SHA-1 of every jar on Maven Central (Trivy java-db, then Central's weekly additions)",
                             "1 GB download, then 10-50 MB every week or two", "maven-hashes.db"),
@@ -163,10 +165,13 @@ DATASETS = {
                      "then those of new records",
                      "fixes.json"),
 }
-GROUPS = {"vulns": ("osv-maven", "osv-npm", "kev"), "java": ("osv-maven", "kev", "maven-hashes"),
+GROUPS = {"vulns": ("osv-maven", "osv-npm", "osv-pypi", "kev"), "java": ("osv-maven", "kev", "maven-hashes"),
           "all": tuple(DATASETS)}
-OSV_DATASET = {"maven": "osv-maven", "npm": "osv-npm"}
-OSV_FOLDER = {"osv-maven": OSV_ECOSYSTEM["maven"], "osv-npm": OSV_ECOSYSTEM["npm"]}
+OSV_DATASET = {"maven": "osv-maven", "npm": "osv-npm", "pypi": "osv-pypi"}
+# The ecosystems NVD candidates are looked for in, and whose attributions keep a CVE from being one: a CVE OSV has for
+# the Python package of a product (tensorflow) says nothing of its Java one.
+CANDIDATE_DATASETS = {ecosystem: OSV_DATASET[ecosystem] for ecosystem in ("maven", "npm")}
+OSV_FOLDER = {dataset: OSV_ECOSYSTEM[ecosystem] for ecosystem, dataset in OSV_DATASET.items()}
 ECOSYSTEM_OF = {dataset: ecosystem for ecosystem, dataset in OSV_DATASET.items()}
 SCHEMA = """
 CREATE TABLE records(id TEXT PRIMARY KEY, modified TEXT, withdrawn INTEGER, body BLOB);
@@ -729,11 +734,11 @@ class LocalDb:
         return sorted({g for (g,) in rows})
 
     def osv_attribution(self, cves) -> dict[str, set[tuple[str, str]]]:
-        """CVE id -> the packages (ecosystem, name) any installed OSV dataset attributes it to, withdrawn
+        """CVE id -> the packages (ecosystem, name) any installed OSV dataset (Maven, npm) attributes it to, withdrawn
         advisories included: a withdrawal is a judgement on that package, not a lead for another."""
         out: dict[str, set] = {}
         for name in self.installed():
-            if name not in ECOSYSTEM_OF or self.cve_index_missing(name):
+            if name not in CANDIDATE_DATASETS.values() or self.cve_index_missing(name):
                 continue
             for batch in _batches(sorted(set(cves))):
                 for cve, package in self._rows(name, "SELECT c.cve, a.name FROM cves c JOIN affected a "

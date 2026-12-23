@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "binwitness"
 dynamic = ["version"]
-description = "Evidence-backed software composition analysis for delivered binaries: jars, wars, container images and front-end builds."
+description = "Evidence-backed software composition analysis for delivered binaries: jars, wars, container images, front-end builds and Python packages."
 readme = "README.md"
 license = "Apache-2.0"
 requires-python = ">=3.10"

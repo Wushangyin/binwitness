@@ -2,7 +2,7 @@
 
 [English](README.md) · **简体中文**
 
-面向**实际交付物**的软件成分分析：jar、war、`docker save` 镜像、zip 包和前端构建产物，不论嵌套多少层都会逐层拆开。结果中的每个组件都附带识别它的证据，报告的每一行都经得起追问。对每个有漏洞的组件，它会指出离开该包全部公告的最近已发布版本。没有任何公告归到具体包名下的 CVE 单独列出，作为待复核的[候选](#nvd-候选)。binwitness 还能用公开漏洞数据逐条核对其他扫描工具的结论，并为每一处分歧归类；[MCP 服务](#mcp-服务)让 AI 助手可以发起扫描、阅读结果。
+面向**实际交付物**的软件成分分析：jar、war、`docker save` 镜像、zip 包、前端构建产物和 Python 环境，不论嵌套多少层都会逐层拆开。结果中的每个组件都附带识别它的证据，报告的每一行都经得起追问。对每个有漏洞的组件，它会指出离开该包全部公告的最近已发布版本。没有任何公告归到具体包名下的 CVE 单独列出，作为待复核的[候选](#nvd-候选)。binwitness 还能为复测[对比同一交付物的两次扫描](#对比两次扫描)，用公开漏洞数据逐条核对其他扫描工具的结论，并为每一处分歧归类；[MCP 服务](#mcp-服务)让 AI 助手可以发起扫描、阅读结果。
 
 ```
 $ binwitness scan release.zip -o out
@@ -34,7 +34,7 @@ candidates   2 NVD records not attributed to a package in the local OSV data, no
 licenses     permissive 34
 ```
 
-示例中的 `release.zip` 装有从 Maven Central 下载的五个 jar：log4j-core 2.14.1、jackson-databind 2.9.10、commons-collections 3.2.1、mybatis 3.4.6 和 netty-all 4.1.54.Final。扫描从中识别出 34 个组件：netty-all 内含的 27 个模块，以及 shade 进 mybatis 的 ognl 和 javassist。`netty-all` 本身名下的公告都不影响 4.1.54，它的模块名下有 71 条。摘要先列最严重的发现（恶意包、已知被利用、严重、高危），全部发现见 `vulnerabilities.csv`。只影响开发依赖的发现标 `[dev only]`，排在同等级的其他发现之后；它照常计数，`--fail-on` 也照常算上它。每条都附上离开该包全部公告的最近已发布版本：jackson-databind 给的是 2.18.11，而不是修复其第一条发现的 2.9.10.1，因为此后几十条公告同样覆盖 2.9.10.1（见[升级建议](#升级建议)）。这五个 jar 都是库，没有可作为起点的应用代码，所以每条发现的[可达性](#可达性)都没有分析，摘要会写明这一点。两条候选是没有任何公告归到具体包名下的 NVD 记录；它们需要本地的 `nvd` 数据集，没装时摘要会写明候选未检查（见 [NVD 候选](#nvd-候选)）。（数字基于 2026 年 10 月的数据，会随新公告的发布而增长。）
+示例中的 `release.zip` 装有从 Maven Central 下载的五个 jar：log4j-core 2.14.1、jackson-databind 2.9.10、commons-collections 3.2.1、mybatis 3.4.6 和 netty-all 4.1.54.Final。扫描从中识别出 34 个组件：netty-all 内含的 27 个模块，以及 shade 进 mybatis 的 ognl 和 javassist。`netty-all` 本身名下的公告都不影响 4.1.54，它的模块名下有 71 条。摘要先列最严重的发现（恶意包、已知被利用、严重、高危），全部发现见 `vulnerabilities.csv`。只影响开发依赖的发现标 `[dev only]`，排在同等级的其他发现之后；它照常计数，`--fail-on` 也照常算上它，除非加了 `--fail-on-ignore-dev`。每条都附上离开该包全部公告的最近已发布版本：jackson-databind 给的是 2.18.11，而不是修复其第一条发现的 2.9.10.1，因为此后几十条公告同样覆盖 2.9.10.1（见[升级建议](#升级建议)）。这五个 jar 都是库，没有可作为起点的应用代码，所以每条发现的[可达性](#可达性)都没有分析，摘要会写明这一点。两条候选是没有任何公告归到具体包名下的 NVD 记录；它们需要本地的 `nvd` 数据集，没装时摘要会写明候选未检查（见 [NVD 候选](#nvd-候选)）。（数字基于 2026 年 10 月的数据，会随新公告的发布而增长。）
 
 ## 为什么还要一个 SCA 工具
 
@@ -86,6 +86,7 @@ binwitness scan INPUT... -o OUTDIR [options]
 | `--no-reachability` | 不搜索发现的[可达性](#可达性)：每一对 Java 的都标 `not_analysed`（`turned_off`），不解析类文件，不取修复提交 |
 | `--keep-code` | 在扫描结果旁写出本地代码库（`<out>/code/`），保存类文件、应用配置资源、索引和确定性脱敏映射（`names.json`），供 MCP 后续查代码（不能与 `--no-reachability` 同用） |
 | `--fail-on high` | 发现该等级及以上的问题时以状态码 3 退出；没有发现、但扫描未能查全（查询失败或离线查不到）或什么都没找到时以状态码 4 退出（用于 CI） |
+| `--fail-on-ignore-dev` | 配合 `--fail-on`：只影响开发依赖的发现不计入。它们仍留在所有输出里，并标明。恶意包不论在哪都计入，因为它在安装时就会运行。范围不明的依赖照常计入 |
 | `--unpacker PROGRAM` | 指定 rar/7z 解压程序（`unrar`、`7z` 或 `bsdtar`），默认用 `PATH` 中找到的第一个 |
 | `--lookup auto\|local\|online` | 由谁回答查询，见[本地数据集](#本地数据集)。默认 `auto` |
 | `--maven-mirror URL` | 从 Maven Central 的镜像获取中央仓文件（校验和、POM、jar 目录），适合离 Maven Central 较远的机器。哈希搜索和 deps.dev 仍访问各自的主机。镜像必须原样提供中央仓的文件并支持 `Range`，否则会下载整个 jar。结果会注明所用镜像（`options.mirrors`、`data_sources.online`） |
@@ -106,13 +107,16 @@ binwitness scan INPUT... -o OUTDIR [options]
 | shade 过的 jar | jar 里多出的 `pom.properties` 成为包含在该 jar 中的组件（`contained_in`）。jar 唯一的 `pom.properties` 在以下情况下也这样处理：jar 的名字没有提到它，并且该构件的发布条目大半缺失（guice 只带有 cglib 的），或 jar 自有的条目比该构件还多（把整个压缩库打进去的数据库驱动） |
 | `netty-all` 这类合集构件 | `META-INF/io.netty.versions.properties` 中的模块清单 |
 | `package-lock.json`（v1-v3）、`yarn.lock`（classic 和 berry）、`pnpm-lock.yaml` | 锁文件列出的包；锁文件记录了 dev/runtime 范围的，一并保留（npm、pnpm 有，yarn 没有）。pnpm 9 起不再逐包写明范围，改为从各 importer 的依赖一路推出；pnpm 为运行自身而安装的包算 dev。别名（`name@npm:other@1.0.0`）按实际安装的包命名。`node_modules` 里只认 npm 自己的 `node_modules/.package-lock.json`：各个包随发布带的锁文件从未被安装 |
-| `node_modules/**/package.json` | 已安装的包。范围由它上层目录里的锁文件说明；没有列出它的锁文件时，范围不明 |
+| `node_modules/**/package.json` | 已安装的包。范围由它所属项目的锁文件说明：与那个 `node_modules` 同目录的，或者在上层、且根 `package.json` 把该目录列为工作区的。没有列出它的锁文件时，范围不明 |
+| `requirements*.txt`、`*requirements.txt` 和 `requirements/*.txt` | 写死版本（`==`）的依赖，范围不明。没写死版本的，在警告里计数，并列入 `unpinned_requirements`：装的是哪个版本无从得知，所以不当作组件。用 `-r` 或 `-c` 引入、但不在输入里或文件名不符合以上写法的文件，在警告里点名 |
+| `poetry.lock`、`uv.lock`、`pdm.lock`、`Pipfile.lock`、`pylock.toml`（含 `pylock.<名字>.toml`） | 列出的包；文件能说明 dev/runtime 范围的，一并保留（Pipenv 的 `default` 和 `develop`、pdm 的 `dev` 组；Poetry 除 `main` 外的组都算 dev，这是 Poetry 对依赖组的定义，名叫 `prod` 的组也不例外；uv 则看项目的依赖和 extras 通向哪些包，算 runtime，只有依赖组通向的算 dev）。来自代码仓库、文件夹或 URL 的包不列：包仓库里同名的是另一个包。除 `Pipfile.lock` 外都是 TOML，需要 Python 3.11 以上或装了 `tomli`；两样都没有时，警告里写明该文件没读 |
+| `*.dist-info/METADATA`、`site-packages` 或 `dist-packages` 里的 `*.egg-info`，以及 `.whl` 文件 | 目录或镜像里已安装的 Python 包，范围由与其环境同目录或在环境内的锁文件说明（`app/.venv` 看 `app/poetry.lock`），没有则不明。Python 自带的 `ensurepip` 里有 pip 和 setuptools 的 wheel，也会列出：只有换新版 Python 才会变。Linux 发行版装在 `/usr/lib` 下的不报告，只在警告里计数：发行版给它们打补丁时不改版本号，而公告是按版本号判断的 |
 | `node_modules` 以外随项目拷入的 `.js` 文件 | 与某个 npm 发布版中的文件逐字节相同（jsDelivr）。哈希索引可能返回 npm 发布版或 GitHub 标签。遇到标签时，先核对对应 npm 发布版中的文件。同一个文件出现在多个版本里时，哈希索引也只报其中一个版本，所以只有前后相邻的版本里没有这个文件，或者交付物里的锁文件、`package.json` 声明的版本恰好含有这个文件时，才采用这个版本。否则把文件和查到含有它的版本列入 `scripts_without_version`，不生成组件，也不挂漏洞。文件头注释写明了发布版本、但找不到相同文件的，判 `declared`。构建配置（`*.config.js`、`.eslintrc.js`）以及 `src/`、`scripts/`、`tests/` 下的普通源码（不在资源或库目录里，没有许可证注释、UMD 包装，也未压缩）属于项目自己，不查询（`project_scripts`）。查不到的文件中，打包工具产物（webpack、Vite、Parcel 的 chunk）列入 `bundled_scripts`，其余列入 `unmatched_scripts`。 |
 | 扩展名看不出格式的文件（`app.bin`、`plugin.dat`） | 看文件头：自带类文件的 zip 按 jar 检查；其他 zip、tar（含 gzip 或 xz 压缩的）、rar 和 7z 压缩包会被打开 |
 
 容器镜像：支持 `docker save` 的 tar 包和 OCI 镜像布局（打成 tar 或解开成目录均可），多平台镜像的每个平台分别检查。按顺序叠加各层，包括 whiteout 删除标记，所以只检查最终镜像中存在的文件。属于 JDK/JRE 安装目录（`bin/java` 或 `lib/modules` 旁边有 `release` 文件的目录）的 jar 会跳过并计数。
 
-目录输入会跟随其中的符号链接；指回已遍历目录的链接不会重复进入。大于 16 MB 的条目先写入临时文件再读取，不整个放进内存；解压后膨胀一百倍以上的条目视为解压炸弹跳过。所有被跳过的内容（失效的链接、读不了的压缩包、解压炸弹、压缩包内的链接）都会列在警告中。构建缓存会跳过，并列入 `skipped_build_caches`：带 `CACHEDIR.TAG` 标记的目录（Cargo 的 `target/`）、`.next/cache`、`node_modules/.cache`、`.angular/cache`、`.parcel-cache` 等。binwitness 不读取的生态的依赖文件（`requirements.txt`、`pyproject.toml`、`go.mod`、`Cargo.toml`、`Gemfile`、`composer.json` 等）会在警告和 `not_covered` 中点名，免得把不含这些依赖的结果当成没有问题。
+目录输入会跟随其中的符号链接；指回已遍历目录的链接不会重复进入。大于 16 MB 的条目先写入临时文件再读取，不整个放进内存；解压后膨胀一百倍以上的条目视为解压炸弹跳过。所有被跳过的内容（失效的链接、读不了的压缩包、解压炸弹、压缩包内的链接）都会列在警告中。构建缓存会跳过，并列入 `skipped_build_caches`：带 `CACHEDIR.TAG` 标记的目录（Cargo 的 `target/`）、`.next/cache`、`node_modules/.cache`、`.angular/cache`、`.parcel-cache` 等。binwitness 不读取的依赖文件（`go.mod`、`Cargo.toml`、`Gemfile`、`composer.json` 等，以及旁边没有锁文件或 requirements 文件的 `pyproject.toml`、`setup.py`、`Pipfile`）会在警告和 `not_covered` 中点名，免得把不含这些依赖的结果当成没有问题。
 
 同一个文件有时以多个坐标发布：项目改过 groupId（`com.oracle.ojdbc` 与 `com.oracle.database.jdbc`）、别人重新发布的副本、某个 jar 没有变化的新版本。组件名按以下次序取第一个：jar 自带 `pom.properties` 中的坐标，与文件名相符的坐标，jar 内的包位于其 groupId 之下的坐标，哈希索引里版本更多的构件（即一直在发版的那条线；仅在装了索引时），最后按字母序。哈希索引每个文件只记一个坐标，记的常常是重新发布的副本（NetBeans 模块里的 commons-io、旧 `bouncycastle` groupId 下的 Bouncy Castle 1.38），原件的那个版本下就没有文件。这时由 jar 的 `pom.properties` 指出原件，除非它写的就是索引中的那个构件、只是版本不同（`7.4.1` 对 `7.4.1.jre8`，或快照版本）。没有的话，由文件名（`bcprov-jdk14-1.38.jar`）指出，条件是索引认识这个构件、其下没有该版本的文件，且该版本的编号方式与这个构件的已发布版本相同；发布这个构件的 groupId 有多个时，依次取 jar 内的包位于其下的、该版本前后都有发布版本的、索引所记的、发布版本更多的。索引所记的坐标同样与文件名相符时（`one.gfw:activation` 下的 `activation-1.1.1.jar`），只有它是包名之外的一次性转发才让位：索引所记的 groupId 下这个构件没有别的版本、jar 内的包也不在它之下，而包所在的 groupId（`javax.activation`）发布过更早的版本、其下又没有这个版本的文件。改了 groupId 的项目会在新 groupId 下继续发版，所以不让位；包所在的 groupId 起步更晚的也不让位（`dom4j:dom4j` 1.6.1，而不是 `org.dom4j`）。内容同时对上同一版本几个副本的 jar，取打包差异最少的那个命名：是原件，而不是 `org.lucee` 重新发布的 `commons-collections`。其余坐标随文件列出（`also_published_as`），登记在其中任何一个坐标下的漏洞公告都计入该组件，并注明公告针对的是哪个坐标。
 
@@ -123,10 +127,10 @@ binwitness scan INPUT... -o OUTDIR [options]
 | `binwitness.json` | 全部信息：组件及其证据、位置、文件哈希、与发布件的比对、同一文件的其他坐标、许可证、漏洞及每个受影响组件的[可达性](#可达性)、升级建议；自有文件和未识别文件；警告；各数据源及获取时间 |
 | `sbom.cdx.json` | CycloneDX 1.5 SBOM，含漏洞、识别证据、出现位置和[依赖关系图](#依赖关系图)。同一组件出现在几个不同文件里的，每个文件一条，各带哈希；自有 jar 和未识别 jar 作为 `file` 组件列出，带哈希。可识别的 SPDX 表达式写入 `expression`，其他声明的原文保存在 `license.name` 中。按名称识别出的许可证有 SPDX 编号时，写入 `license.id`。`metadata.component` 描述被扫描的对象。漏洞的可达性写成 `binwitness:reachability` 属性，而不是 VEX 的 `analysis`：「未发现路径」不等于「不受影响」 |
 | `sbom.spdx.json` | SPDX 2.3 SBOM，包与 CycloneDX 相同：每个输入、每个文件一个，各带校验和、purl 和声明的许可证。`CONTAINS` 按各自的发现位置给出（war 里的 jar、shade 进某个 jar 的库），`DEPENDS_ON` 即依赖关系图。漏洞写成受影响包上指向 OSV 的 `SECURITY` 引用。保留声明中明确写出的 GPL、LGPL 和 AGPL 的 `-only`、`-or-later` 编号及可识别的 `WITH` 例外。无法识别的声明用 `LicenseRef-` 保留原文 |
-| `components.csv`、`vulnerabilities.csv` | 同样的内容，表格形式，UTF-8 带字节顺序标记，Excel 打开非 ASCII 路径不会乱码。`components.csv` 的最后两列是升级建议和发布族；发布族成员的升级建议写族的目标，自己单独升级的目标放在括号里。`vulnerabilities.csv` 的最后一列是每个受影响组件的可达性，一行写完。会被表格软件当成公式执行的单元格（如文件名以 `=` 开头）前面加一个撇号 |
+| `components.csv`、`vulnerabilities.csv` | 同样的内容，表格形式，UTF-8 带字节顺序标记，Excel 打开非 ASCII 路径不会乱码。`components.csv` 的最后三列是升级建议、发布族和 [npm 包由谁带入](#npm-包由谁带入)；发布族成员的升级建议写族的目标，自己单独升级的目标放在括号里。`vulnerabilities.csv` 的最后两列是每个受影响组件的可达性（一行写完），以及该发现是否只影响开发依赖。会被表格软件当成公式执行的单元格（如文件名以 `=` 开头）前面加一个撇号 |
 | `candidates.csv` | [NVD 候选](#nvd-候选)，每条记录、每个组件一行。没有查候选时，只有一行写明原因 |
 
-查询失败时（服务宕机，或 `--offline` 时缓存里没有），摘要中会有一行 `INCOMPLETE` 说明哪些没查，`binwitness.json` 的 `summary.incomplete` 给出计数，没查漏洞的组件标有 `vulnerabilities_checked: false`。这些组件漏洞为零的意思是「没查」，不是「没有」。本地 OSV 副本里有记录没读出影响在用的版本、却把受影响版本写成读不了的形式（版本不是文本、范围缺少事件或缺少 `introduced` 事件、该包的条目既没列版本也没给版本范围）时也一样：读不出它不影响这个版本，该包算作没查。OSV 重复返回翻页令牌时，扫描保留已读到的发现，并标记查询不完整。升级建议需要读全该包公告的所有页面。
+查询失败时（服务宕机，或 `--offline` 时缓存里没有），或锁文件读不出来时，摘要中会有一行 `INCOMPLETE` 说明哪些没查，`binwitness.json` 的 `summary.incomplete` 给出计数，没查漏洞的组件标有 `vulnerabilities_checked: false`。这些组件漏洞为零的意思是「没查」，不是「没有」。本地 OSV 副本里有记录没读出影响在用的版本、却把受影响版本写成读不了的形式（版本不是文本、范围缺少事件或缺少 `introduced` 事件、该包的条目既没列版本也没给版本范围）时也一样：读不出它不影响这个版本，该包算作没查。OSV 重复返回翻页令牌时，扫描保留已读到的发现，并标记查询不完整。升级建议需要读全该包公告的所有页面。
 
 严重等级优先取公告自己给出的等级（GitHub 的评级），没有时按 CVSS v3 向量计算。来自 OpenSSF 恶意包数据源的记录按严重（critical）计。发现按 CVE 合并，同一漏洞的 GHSA 与 CVE 只计一次。合并进来的记录只要有一条来自恶意包数据源，发现的 `malicious` 就为真；`affects` 下每个组件另有自己的 `malicious`，升级建议和摘要按它判断，只是与恶意包共用同一 CVE 的包不会被当作恶意包。每条发现都列出各组件的修复版本；已列入 CISA 已知被利用漏洞目录（KEV）的，注明列入日期。
 
@@ -137,6 +141,24 @@ binwitness scan INPUT... -o OUTDIR [options]
 每个 jar 的依赖取自它自带的 POM（`META-INF/maven/.../pom.xml`）所声明的依赖。不带 POM 的 jar（如 Gradle 构建的），只要文件与已发布的一致，就取随它发布的 POM。声明的依赖连到与声明方一起交付的 jar：同在最内层的归档里（war、发行版 zip）、同在一个容器镜像或同一个被扫描的目录里，或者装在声明方内部（Spring Boot jar 的 `BOOT-INF/lib`）。按 groupId 和 artifactId 匹配，不比较版本，因为交付的版本就是构建选定的版本。test 范围的依赖不算；provided 和 optional 的依赖，交付物里实际带了就算。
 
 `binwitness.json` 中，每个组件、每个自有 jar 和未识别 jar 上的 `depends_on` 列出它依赖的对象，用 purl 表示（没有 purl 的 jar 写作 `file:<sha1>`）。`[]` 表示它的依赖一个都没随交付，`null` 表示不知道它依赖什么。`summary.dependencies` 统计各依赖取自何处。两份 SBOM 带的是同一张图：CycloneDX 的 `dependencies`，SPDX 的 `DEPENDS_ON`。不知道依赖的 jar 在图中没有条目；每个输入依赖于其中没有被其他 jar 依赖的那些 jar。
+
+### npm 包由谁带入
+
+有漏洞的 npm 包多数不是项目自己的依赖，而是依赖的依赖，要改的版本在别人手里。对每个有发现的 npm 包，binwitness 从锁文件里读出谁要求它、要求的范围是什么，以及从项目自己的依赖经过哪条路走到它：
+
+```
+  high     CVE-2022-24999       qs 6.7.0, upgrade to 6.16.1, brought in by express@4.17.1
+```
+
+`binwitness.json` 里组件的 `introduced_by` 每个锁文件一项：`direct`（项目自己是否直接要求它，文件里看不出来时为 `null`）、`required_by`（要求它的每个包及其声明的范围，`package: null` 表示项目自己）、`paths`（从每个能走到它的项目依赖出发的一条最短路径，运行时依赖在前，最多十条，总数见 `paths_total`）。升级建议据此说明目标版本能不能装上：
+
+| 注意事项 | 含义 |
+|---|---|
+| `within-ranges` | 要求它的各方都接受目标版本，而且找到的每一份都来自锁文件：更新锁文件即可（`npm update qs`） |
+| `held-by-range` | 有一方声明的范围不含目标版本，文中写明是谁：升级那一方，或用 `overrides`、`resolutions` 固定目标版本。卡住它的就是项目自己的 `overrides` 或 `resolutions` 时，文中写明 |
+| `embedded-in-host` | 这一份装在另一个包的发布包里（`npm` 自己的依赖就是这样）：只有那个包发新版才会变 |
+
+npm 第 2、3 版锁文件、pnpm 的和 yarn 2 以后的都写明了项目自己要求什么；npm 第 1 版和 yarn 1 的要读旁边的 `package.json` 以及它列出的各工作区的。没有 `package.json` 时仍给出 `required_by`。项目用 `overrides`（npm）或 `resolutions`（yarn）给某个包定的版本只写在根 `package.json` 里，读到时列在该项的 `overrides` 中。pnpm 不记录各包声明的范围，所以隔着别的包的，两条范围注意事项都不给。中间那个包的新版本是否接受目标版本，不去查。
 
 ### NVD 候选
 
@@ -226,15 +248,15 @@ NVD 记录的各项标记照样适用，从 CNA 的描述和它点名的程序�
 
 目标版本的选法：
 
-- 候选是比当前版本更晚的已发布版本。除非当前用的就是预发布版，否则不考虑预发布版，也不考虑已弃用的 npm 版本。只有某个预发布版能离开更多公告时，会在注意事项中点名。
+- 候选是比当前版本更晚的已发布版本。除非当前用的就是预发布版，否则不考虑预发布版，也不考虑已弃用的 npm 版本和已撤回（yanked）的 Python 版本。只有某个预发布版能离开更多公告时，会在注意事项中点名。
 - 每个候选都拿该包的全部公告来核对，包括不影响当前版本的那些，所以不会建议一个被更晚公告覆盖的版本。按严重度加权，剩余发现最少者胜出（一条严重压过任意条高危；没有评级的按中危计）；相同时取最低版本。
-- 版本线按版本号的第一个数字划分（`2.x`）；日历式版本（`20231013`）算一条线，npm 的每个 `0.y` 各算一条线。只有更晚的版本线既优于在用版本、又优于当前线上最好的候选（如有），才给出 `upgrade-across-major`。当前线上最好的候选也优于在用版本时，会一并列出。
+- 版本线按版本号的第一个数字划分（`2.x`）；日历式版本（`20231013`）算一条线，npm 和 Python 的每个 `0.y` 各算一条线。只有更晚的版本线既优于在用版本、又优于当前线上最好的候选（如有），才给出 `upgrade-across-major`。当前线上最好的候选也优于在用版本时，会一并列出。
 - 公告写了、但从未发布的修复版本（某个分支已停止发版，或包改名后修复登记在旧名下）列入 `fix_versions_not_published`，从不作为建议。
 - 变体构建在迁移坐标后也保留原变体。Guava 的 `-jre` 构建沿用 `-jre`，驱动的 `.jre11` 构建沿用 `.jre11`。目标版本不再带变体后缀时，标记 `flavor-dropped`。当前版本没有变体、而最佳目标带变体（`1.2.83_noneautotype`）时，注意事项会说明并列出其他选择。几个变体效果相同时全部列出（`33.7.2-android or 33.7.2-jre`）。
 - 同一 group、同一版本的 Maven 构件（`spring-core`、`spring-web`、`spring-webmvc` 5.3.4）是一起发布、一起升级的，因此算作一个发布族，只给一个目标：所有成员都发布过的某个版本，按全体成员的公告来选。发布族列在 `upgrade_families` 中，每个成员在 `upgrade_family` 中写明所属的族，`per_member` 给出各成员单独升级时需要的版本。有成员停止发布时，注意事项会说明。
-- 注意事项写明建议本身不知道的情况：打包在别的构件里的组件要随宿主一起换；被修改过的 jar 可能带有本地改动；声明出来的坐标未经核实；经同一文件的另一个坐标查到的发现，其修复版本单独列出；开发依赖可能并不随产品交付；目标版本的许可证比当前版本更严、或是 binwitness 不认识的许可证时，两边的许可证都会写明（`license-changes`，例如 Elasticsearch 7.11 从 Apache-2.0 改成了 Elastic-2.0 或 SSPL-1.0）。两边都以包仓库登记的为准，查许可证时才核对。
+- 注意事项写明建议本身不知道的情况：打包在别的构件里的组件要随宿主一起换；被修改过的 jar 可能带有本地改动；声明出来的坐标未经核实；经同一文件的另一个坐标查到的发现，其修复版本单独列出；开发依赖可能并不随产品交付；要求某个 npm 包的一方可能不接受目标版本（见 [npm 包由谁带入](#npm-包由谁带入)）；目标版本的许可证比当前版本更严、或是 binwitness 不认识的许可证时，两边的许可证都会写明（`license-changes`，例如 Elasticsearch 7.11 从 Apache-2.0 改成了 Elastic-2.0 或 SSPL-1.0）。两边都以包仓库登记的为准，查许可证时才核对。
 
-版本列表来自 Maven Central 上的 `maven-metadata.xml`（指定 `--maven-mirror` 时经由镜像）和 `--maven-repo` 仓库，以及 npm registry。装了本地哈希索引时，`auto` 模式下只要索引里包含公告提到的全部修复版本，就用索引，建议中会注明列表截至索引的日期。仅有 `2.0.0-RC1` 等预发布版不能证明 `2.0.0` 已发布。`local` 模式下索引是唯一的列表，所以索引中没有的修复版本会让结论成为 `unverified`，而不是 `no-published-fix`；npm 的升级建议需要 registry 或缓存中的回答。结论为 `partial`、`no-published-fix` 或 `upgrade-across-major` 的 Maven 构件，是否迁到了新坐标要读它最新一版的 POM，离线扫描时从缓存里读。`relocation-unchecked` 会说明是无法确定是否迁移，还是已知新坐标但读不到它的版本列表或公告。比较新旧坐标时，每个目标版本保留和新引入的发现都计入，两个坐标对同一编号的评级不一致时取较高者。
+版本列表来自 Maven Central 上的 `maven-metadata.xml`（指定 `--maven-mirror` 时经由镜像）和 `--maven-repo` 仓库、npm registry，以及 PyPI。装了本地哈希索引时，`auto` 模式下只要索引里包含公告提到的全部修复版本，就用索引，建议中会注明列表截至索引的日期。仅有 `2.0.0-RC1` 等预发布版不能证明 `2.0.0` 已发布。`local` 模式下索引是唯一的列表，所以索引中没有的修复版本会让结论成为 `unverified`，而不是 `no-published-fix`；npm 和 Python 的升级建议需要 registry 或缓存中的回答。结论为 `partial`、`no-published-fix` 或 `upgrade-across-major` 的 Maven 构件，是否迁到了新坐标要读它最新一版的 POM，离线扫描时从缓存里读。`relocation-unchecked` 会说明是无法确定是否迁移，还是已知新坐标但读不到它的版本列表或公告。比较新旧坐标时，每个目标版本保留和新引入的发现都计入，两个坐标对同一编号的评级不一致时取较高者。
 
 ### 可达性
 
@@ -308,6 +330,7 @@ binwitness db remove osv-npm
 |---|---|---|
 | `osv-maven` | Maven 包的 OSV 漏洞公告 | 下载 10 MB，占用 13 MB |
 | `osv-npm` | npm 包的 OSV 漏洞公告，含恶意包报告 | 下载 210 MB，占用 250 MB |
+| `osv-pypi` | Python 包的 OSV 漏洞公告，含恶意包报告 | 下载 40 MB，占用 48 MB |
 | `kev` | CISA 已知被利用漏洞目录 | 2 MB |
 | `maven-hashes` | Maven Central 上每个 jar 的 SHA-1（以 [Trivy java-db](https://github.com/aquasecurity/trivy-java-db) 打底，再加上中央仓自身索引的新增部分） | 下载 1 GB，占用 1.5 GB；之后每一两周 10-50 MB |
 | `nvd` | 指名了应用（CPE）的 NVD CVE 记录，用于[候选](#nvd-候选) | 下载 235 MB，占用 225 MB；之后每天 15 MB |
@@ -315,7 +338,7 @@ binwitness db remove osv-npm
 | `spring` | Spring 各项目的安全公告（[spring.io](https://spring.io/security)），取每条点名的模块和版本，用于[候选](#nvd-候选) | 下载 260 kB，占用 140 kB |
 | `fixes` | CVE 记录引用为修复的 GitHub 提交、以及 Apache Tomcat 安全页列出的提交改动了哪些类，用于[候选](#nvd-候选)；需先装 `nvd` 和 `osv-maven`，CNA 记录引用的提交还需 `cvelist` | 从 github.com 取约 4500 个提交，首次需半小时以上：下载 50~90 MB，占用 2.2 MB |
 
-分组：`vulns`（两个 OSV 数据集和 `kev`）、`java`（`osv-maven`、`kev`、`maven-hashes`）、`all`（以上全部再加 `nvd`、`cvelist`、`spring` 和 `fixes`）。数据集保存在 `~/.cache/binwitness/datasets`（可用 `--db-dir` 或 `$BINWITNESS_DB` 指定）。
+分组：`vulns`（三个 OSV 数据集和 `kev`）、`java`（`osv-maven`、`kev`、`maven-hashes`）、`all`（以上全部再加 `nvd`、`cvelist`、`spring` 和 `fixes`）。数据集保存在 `~/.cache/binwitness/datasets`（可用 `--db-dir` 或 `$BINWITNESS_DB` 指定）。
 
 发布方允许的地方都做增量更新。OSV 维护一份按修改时间排列的记录清单，所以每次更新只取上次以来改动过的记录。改动超过 5,000 条，或距上次完整下载已满一个月时，改为重新下载整个压缩包，这样也会去掉上游已删除的记录。KEV 目录和 Spring 公告都很小，每次整份获取；spring.io 修订公告时不注明修订日期，所以按内容比对，有变化就整份替换。同步 `fixes` 时，保存的内容格式损坏的提交，以及 1.3.0 之前的版本读过的提交（它们会读错 git 加了引号的路径），会重新获取。1.3.0 到 1.3.2 读过的提交，1.3.3 只重新获取其中把 `resources`、`webapp` 这类现在不再算主代码的 `src/main` 目录下的文件计为主代码的。路径中有 `src/main/<源码目录>/` 时优先按它认类，只有路径中没有 `src` 目录时才按顶层 `java/` 的 Ant 布局认类。数据集和 diff 缓存中旧规则误认的条目读取时就地纠正，离线也能用，不为此重新下载。读不了的提交（找不到、太大）不重新获取。CNA 记录引用的提交只在装了 `cvelist` 时才读：先同步 `cvelist` 再同步 `fixes`（`all` 就是这个顺序）。同步带来了 `osv-maven`、`nvd` 或 `cvelist` 的新记录、却没有同步 `fixes` 时，会写明这些记录引用了多少个 `fixes` 还没读的提交。GitHub 限制单个地址的获取量：提交每次只并发取几个，GitHub 不再应答时，同步保留已取到的部分，下一次从那里接着取。Tomcat 安全页每次同步整页读取。
 
@@ -345,13 +368,31 @@ Maven Central 限制单个地址能下载的索引量。所以同步最多每周
 
 每个数据集都由你的机器直接从发布方下载，并遵守发布方的条款：OSV 来自 Google 的公共存储桶（每条记录带有其来源数据库的许可证），哈希索引来自 Aqua Security 在 ghcr.io 上的 `trivy-java-db` 镜像和 Maven Central 的索引，KEV 目录来自 CISA，CVE 记录来自 NVD 的数据源和 CVE 项目在 GitHub 上的 cvelistV5 仓库，Spring 公告来自 spring.io，修复提交来自 github.com，Tomcat 安全页来自 tomcat.apache.org。binwitness 使用 NVD 的数据，但未经 NVD 认可或认证。
 
+## 对比两次扫描
+
+```
+binwitness compare first/ second/ -o comparison
+```
+
+用于复测：新一版交付对上一版的发现做了什么。两个参数都是 `binwitness.json` 或它所在的目录，任何 1.x 版本写的都可以。摘要打印在终端，加 `-o` 时全部内容写入 `comparison.json` 和 `comparison.csv`。这个命令不查询任何服务。发现按 CVE 和包对应，不看版本，每条给出一个状态和原因：
+
+| 状态 | 含义 |
+|---|---|
+| `fixed` | 组件换成了不受影响的版本，或不再交付 |
+| `remaining` | 仍然存在，版本没变，或新版本同样受影响 |
+| `new` | 上一次没有：新出现的组件或版本、此后才发布的公告，或上一次没查到的 |
+| `unconfirmed` | 没有出现，但新扫描说明不了原因：查询失败；或组件不见了，而它的文件（或装着它的 jar）还在、只是未识别，依赖声明或脚本提到它却没写版本，有文件没读或没查询，或新扫描被要求排除更多内容 |
+| `no-longer-reported` | 同一版本仍在交付：变的是公告，不是交付物 |
+
+两次扫描中影响结果的选项（`--exclude`、自有代码前缀、`--class-search` 等）也会对比，不一致时点名，因为它们会让发现出现或消失。组件不见了、同一漏洞却还在另一个包里（比如换了坐标），旧包那一行会在 `same_vulnerability_in` 里列出它，摘要给出这类行的数目。[NVD 候选](#nvd-候选)不参与对比。
+
 ## 核对其他扫描工具的结果
 
 ```
 binwitness crosscheck out/binwitness.json other-tool.csv -o crosscheck.json
 ```
 
-另一个工具的结果可以是带 `vulnerabilities` 部分的 CycloneDX JSON，也可以是包含 `component,version,vulnerability` 三列的 CSV。CSV 中的 `component` 写成 `group:artifact`、`npm:name` 或 purl。vulnerability 留空表示该工具识别出了这个组件，但没有发现漏洞。
+另一个工具的结果可以是带 `vulnerabilities` 部分的 CycloneDX JSON，也可以是包含 `component,version,vulnerability` 三列的 CSV。CSV 中的 `component` 写成 `group:artifact`、`npm:name`、`pypi:name` 或 purl。vulnerability 留空表示该工具识别出了这个组件，但没有发现漏洞。
 
 只比较两个工具都识别出、且版本相同的组件，识别上的差异单独列出。CVE 和 GHSA 编号及别名按大小写无关的方式配对，报告保留原写法。CycloneDX 组件的 `purl` 为 null 时会警告并跳过该组件。同一文件的任一发布坐标命中受影响区间，即可确认该发现。binwitness 没有复现的每条发现归入以下一类：
 
@@ -418,9 +459,9 @@ Claude Desktop、Cursor 等用 `mcpServers` JSON 文件配置的客户端填同�
 | `overview` | 计数、带建议的最严重发现、升级结论、许可证分类，以及按证据来源和佐证情况统计的候选数量 | 无 |
 | `list_components` | 每个组件一行，可按文本、严重度、生态、许可证分类或升级结论筛选；每页 20 条，最多 100 条 | 无 |
 | `list_unidentified` | 未能识别的 jar、原因、清单提示 `hint`（同时写入 `declared`）、`embedded_coordinates` 及已有的 `same_content_as` 匹配 | 无 |
-| `get_component` | 按 purl 或完整名称查一个组件：证据、文件、带修复版本和建议的发现、升级建议；出现位置按需给出。只给名称的一部分时，列出包含它的名称，不会把其中某个当作答案 | 无 |
+| `get_component` | 按 purl 或完整名称查一个组件：证据、文件、带修复版本和建议的发现、升级建议、npm 包由谁带入；出现位置按需给出。只给名称的一部分时，列出包含它的名称，不会把其中某个当作答案 | 无 |
 | `get_vulnerability` | 一条发现及其 OSV 记录：详情、受影响范围、参考链接；已有审阅记录时一并附带 `reviews` | 本地数据集没有该记录且允许联网时，向 OSV 发送公告编号 |
-| `upgrade_plan` | 按严重程度排列的步骤：移除、升级、替换，或为内嵌组件更换宿主；每一步写明能消除什么、还剩什么及注意事项。一个发布族是一步，`per_member` 只列有自己的目标或还剩发现的成员 | 无 |
+| `upgrade_plan` | 按严重程度排列的步骤：移除、升级、替换，或为内嵌组件更换宿主；每一步写明能消除什么、还剩什么及注意事项，npm 包还写明由谁带入。一个发布族是一步，`per_member` 只列有自己的目标或还剩发现的成员 | 无 |
 | `list_candidates` | 本次扫描的 [NVD 候选](#nvd-候选)，有未标记组件的排在前面，再按严重程度排列，可按文本（组件、CPE 或 CNA 记录写的产品名）、严重度筛选，或去掉有争议的 | 无 |
 | `get_candidate` | 一条候选：截至上次同步的 NVD 记录，NVD 还没配 CPE 时则是 CNA 的记录（状态、描述、CVSS、CWE、参考链接、CNA 及其日期）、它落到的组件及版本范围和由谁判定、每个组件的标记、每个 CPE 是怎么学到的，以及把它当作发现之前要核对什么 | 无 |
 | `crosscheck` | 拿另一个扫描工具的导出结果与某次扫描核对归类，完整报告存盘 | 与 `crosscheck` 相同；`--lookup local` 时不提供 |
@@ -459,7 +500,7 @@ binwitness 会向公共服务发送以下内容：
 - jar 的 SHA-1 哈希；可能是拷入的库的 JavaScript 文件的 SHA-256 哈希（项目自己的普通源码和构建配置不查询）
 - 组件坐标和版本
 - CVE 编号
-- 计算升级建议时，有漏洞的包的名称：发给 OSV 以取其全部公告，发给 Maven Central、`--maven-repo` 仓库或 npm registry 以取其已发布版本
+- 计算升级建议时，有漏洞的包的名称：发给 OSV 以取其全部公告，发给 Maven Central、`--maven-repo` 仓库、npm registry 或 PyPI 以取其已发布版本
 - 计算[可达性](#可达性)时，发现的公告所引用的 GitHub 提交和拉取请求，用来读出每个修复改动了哪些类，本地 `fixes` 数据集里有本版本读法的除外。这些是取自公告的公开地址，不发送交付物的任何代码。`--no-reachability` 可关闭
 - 仅在开启 `--class-search` 时：为其他方式都认不出的每个 jar 发送一个完整类名，并查询其文件名和 manifest 提示的坐标。`--first-party-group` 前缀下的类从不发送。未识别的 jar 可能是私有代码，其类名可能暴露包名，介意的话不要开启这个选项。
 
@@ -472,6 +513,7 @@ binwitness 会向公共服务发送以下内容：
 | 用 `--maven-repo` 指定的仓库 | 中央仓没有的版本的校验和、jar 目录、POM 中的许可证和依赖、版本列表 |
 | [OSV.dev](https://osv.dev) | 漏洞（GitHub 安全公告及其他来源）；升级建议所需的有漏洞的包的全部公告 |
 | [npm registry](https://www.npmjs.com) | 升级建议所需的有漏洞的 npm 包的已发布版本；JavaScript 文件匹配到的包的已发布版本 |
+| [PyPI](https://pypi.org) | 升级建议所需的有漏洞的 Python 包的已发布版本 |
 | [jsDelivr](https://www.jsdelivr.com) | JavaScript 文件哈希；匹配版本前后相邻版本的文件列表 |
 | [CISA KEV](https://www.cisa.gov/known-exploited-vulnerabilities-catalog) | 已知被利用标记 |
 | [OSV 数据存储桶](https://google.github.io/osv.dev/data/) | OSV 数据集的 `db sync` |
@@ -496,8 +538,9 @@ binwitness 会向公共服务发送以下内容：
 - **可达性搜索的是类，不是方法**。一条链表示链上每个类都引用了下一个类，不表示有缺陷的方法被调用：应用调用了某个库类的一个方法，就到达了这个类的全部，并经它到达它引用的东西。所以路径远比对缺陷代码的调用常见：一个含 24 个 jar 的 Spring Web 应用里，7 个入口类到达了 10,224 个类中的 5,861 个。攻击者的输入能否到达代码、配置和环境是否满足缺陷的条件，完全不做判断；搜索不跟踪的情形列在[可达性](#可达性)里。修复没改 jar 里的任何类、公告也没点名任何类的发现，不做分析。只分析 Java。按方法搜索能收窄路径，是以后版本的方向。
 - **可达性有几处已知缺口，留待以后的版本补上**。两个组件都含有同名的目标类时，到它的一步算在当前这条发现的组件上，不判断加载的是哪一份。即使 manifest 没有声明 `Multi-Release: true`，或运行环境会忽略相应条目，仍会读取 `META-INF/versions/` 下的类和服务文件。服务文件里点名的类，名字含组合用字符或 `$` 以外的货币符号时，这里不算点名，Java 却会加载它。1.3.0 之前同步的 `nvd` 数据集里的记录，在被 1.3.0 及以后版本的同步重新写入（NVD 改动它时）之前，可能缺少 NVD 标为补丁的拉取请求；`binwitness db sync nvd --full` 重新下载整个数据集（约 235 MB）后全部重写。[NVD 候选](#nvd-候选)按 `fixes` 数据集现有的内容取修复改动的类：在 `db sync fixes` 重新读过较早版本读的提交之前，diff 里有加引号路径的，可能还沿用那个版本错误的读法。
 - **前端打包产物是不透明的**。webpack 或 rollup 合并进 chunk 的代码无法按哈希匹配。请把锁文件，或构建时用的 `node_modules`，随打包产物一起交付。文件头注释只能覆盖一部分。认出的打包产物单独计数（`bundled_scripts`），不当作未知的库。
-- **生态：Java（Maven）和 JavaScript（npm）**。操作系统软件包、Python、Go、.NET 和原生库不在范围内；镜像的操作系统层请用 Trivy 或 Syft。这些生态的依赖文件会在警告中点名。JDK/JRE 运行时 jar 会跳过。
-- **依赖关系图只反映 POM 的声明**。父 POM 或 profile 里加的依赖不追，构建在 POM 之外解析出的东西（Gradle 模块元数据、shade）也不追。groupId 交给 POM 自己没定义的属性的，只有在一起交付的 jar 里恰好一个有该 artifactId 时才按 artifactId 连上。散放在被扫描目录里的 jar 算作一起交付，所以一个目录里放了几个应用时，会跨应用连线。使用 `--lookup local` 或 `--offline` 时，已发布的 POM 只从缓存里读。npm 包没有依赖边。
+- **生态：Java（Maven）、JavaScript（npm）和 Python（PyPI）**。操作系统软件包、Go、.NET 和原生库不在范围内；镜像的操作系统层请用 Trivy 或 Syft。这些生态的依赖文件会在警告中点名。JDK/JRE 运行时 jar 会跳过。
+- **Python 只看包，不看文件**。包是什么，以锁文件、requirements 文件或安装时留下的元数据为准（`declared`）：不把已安装的文件与发布的比对，也认不出拷进项目里的代码。Python 包不查 NVD 候选，其发现不分析可达性。没有标明自有包的选项：私有包若和别的包一样列着，也会按名称和版本查询。
+- **依赖关系图只反映 POM 的声明**。父 POM 或 profile 里加的依赖不追，构建在 POM 之外解析出的东西（Gradle 模块元数据、shade）也不追。groupId 交给 POM 自己没定义的属性的，只有在一起交付的 jar 里恰好一个有该 artifactId 时才按 artifactId 连上。散放在被扫描目录里的 jar 算作一起交付，所以一个目录里放了几个应用时，会跨应用连线。使用 `--lookup local` 或 `--offline` 时，已发布的 POM 只从缓存里读。npm 包和 Python 包没有依赖边；有发现的 npm 包由谁带入，在图之外[单独给出](#npm-包由谁带入)。
 - **非常规许可证需要人工判断**。单独列出的多个许可证按任选其一理解。单条声明有未解析的文本或括号不配对时，按全文能识别出的许可证中最严格的一类归类，无法识别时归为 `unknown`。
 - **扫描速度取决于网络**。冷缓存扫描几乎全部时间都在等待查询：含 190 个 jar 的 war 约需三分钟，上千个 jar 的交付物约需一刻钟。10 秒内建不起来的连接、卡住 30 秒的请求（包括域名解析）都会放弃并重试。`--class-search` 依赖的 Maven Central 搜索服务会把部分请求压上最长一分钟才回答，binwitness 对它最多同时发两个请求，8 秒没有回答就重发。用缓存重跑只需几秒，为一个交付物查过的常见库，扫下一个交付物时已在缓存中。
 - **在线服务可能宕机或限流**。查询失败会退避重试约一分钟，之后记为警告，扫描不会因此整体失败。此时结果标为 `INCOMPLETE`，`--fail-on` 以状态码 4 而不是 0 退出。

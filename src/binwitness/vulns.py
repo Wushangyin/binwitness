@@ -7,12 +7,17 @@ import re
 from collections.abc import Iterator
 
 from binwitness.net import Net, NetError, map_parallel
-from binwitness.versions import compare
+from binwitness.versions import compare, pypi_key
 
 OSV = "https://api.osv.dev/v1"
 KEV = "https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json"
 SEVERITIES = ("CRITICAL", "HIGH", "MEDIUM", "LOW", "UNKNOWN")
-OSV_ECOSYSTEM = {"maven": "Maven", "npm": "npm"}
+OSV_ECOSYSTEM = {"maven": "Maven", "npm": "npm", "pypi": "PyPI"}
+
+
+def public(ecosystem: str, version: str) -> str:
+    """The version the registry and advisories know: a Python local label (2.0.1+cu118) names a build of it."""
+    return version.split("+", 1)[0] if ecosystem == "pypi" else version
 
 
 def query(net: Net, packages: list[tuple[str, str, str]], workers: int = 16) -> tuple[dict, list[str], set]:
@@ -26,7 +31,7 @@ def query(net: Net, packages: list[tuple[str, str, str]], workers: int = 16) -> 
     incomplete = set()
     for start in range(0, len(packages), 500):
         chunk = packages[start:start + 500]
-        bodies = [{"package": {"name": n, "ecosystem": OSV_ECOSYSTEM[e]}, "version": v} for e, n, v in chunk]
+        bodies = [{"package": {"name": n, "ecosystem": OSV_ECOSYSTEM[e]}, "version": public(e, v)} for e, n, v in chunk]
         try:
             answer = net.post_json(f"{OSV}/querybatch", {"queries": bodies})
             results = answer.get("results") if isinstance(answer, dict) else None
@@ -182,6 +187,9 @@ def affects(record: dict, ecosystem: str, name: str, version: str) -> bool:
         if package.get("ecosystem") != OSV_ECOSYSTEM[ecosystem] or package.get("name") != name:
             continue
         if version in affected["versions"]:
+            return True
+        # PEP 440 writes one version in many ways, and an advisory lists the one its package was published under.
+        if ecosystem == "pypi" and (key := pypi_key(version)) and any(pypi_key(v) == key for v in affected["versions"]):
             return True
         if any(r.get("type") in ("ECOSYSTEM", "SEMVER") and _within(ecosystem, version, r["events"])
                for r in affected["ranges"]):

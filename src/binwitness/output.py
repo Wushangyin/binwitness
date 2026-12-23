@@ -12,7 +12,8 @@ from pathlib import Path
 
 from binwitness import __version__, dependencies, reachability
 from binwitness.licenses import is_spdx_expression, spdx_id
-from binwitness.scan import HASH_INDEX_MISSING, OFFLINE_UNKNOWN
+from binwitness.npmtree import SCOPE_ORDER
+from binwitness.scan import HASH_INDEX_MISSING, OFFLINE_UNKNOWN, dev_only, scopes_of
 from binwitness.versions import compare
 from binwitness.vulns import SEVERITIES
 
@@ -384,7 +385,7 @@ def components_csv(result: dict, path: Path):
         writer.writerow(["ecosystem", "name", "version", "purl", "scope", "confidence", "identified by",
                          "published artifact", "also published as", "contained in", "license family", "licenses",
                          *[s.lower() for s in SEVERITIES], "vulnerabilities", "occurrences", "first location",
-                         "upgrade", "upgrade family"])
+                         "upgrade", "upgrade family", "brought in by"])
         families = families_of(result)
         for c in result["components"]:
             license_ = c.get("license") or {}
@@ -400,7 +401,36 @@ def components_csv(result: dict, path: Path):
                 " ".join(c["vulnerabilities"] + (["(lookup incomplete)"] if c.get("vulnerabilities_checked") is False
                                                  else [])),
                 len(c["locations"]), c["locations"][0], _upgrade_cell(c, families.get(c.get("upgrade_family"))),
-                family_text(families[c["upgrade_family"]]) if c.get("upgrade_family") in families else ""])
+                family_text(families[c["upgrade_family"]]) if c.get("upgrade_family") in families else "",
+                _brought_in_cell(c)])
+
+
+def brought_in(component: dict) -> dict:
+    """The ways that lead from the project's own npm dependencies to a package, over all its lock files."""
+    entries = component.get("introduced_by") or []
+    kept = sorted((p for entry in entries for p in entry["paths"]), key=lambda p: SCOPE_ORDER.index(p["scope"]))
+    paths = dict.fromkeys(tuple(p["path"]) for p in kept)
+    left_out = sum(entry["paths_total"] - len(entry["paths"]) for entry in entries)
+    return {"direct": any(entry["direct"] for entry in entries), "paths": list(paths), "total": len(paths) + left_out}
+
+
+def _brought_in_cell(component: dict) -> str:
+    found = brought_in(component)
+    ways = [" > ".join(path) for path in found["paths"] if len(path) > 1][:3]
+    more = found["total"] - len(ways) - sum(1 for path in found["paths"] if len(path) == 1)
+    return "; ".join((["the project itself"] if found["direct"] else []) + ways
+                     + ([f"{more} more"] if more > 0 else []))
+
+
+def _brought_in_text(component: dict) -> str:
+    """For a line about one finding: the dependency of the project's own to look at, when it is not the package."""
+    found = brought_in(component)
+    if found["direct"] or not found["paths"]:
+        return ""
+    others = len({path[0] for path in found["paths"]}) - 1
+    # Past the paths kept, how many different dependencies the rest begin with is not known.
+    more = f" and {'at least ' if found['total'] > len(found['paths']) else ''}{others} more" if others else ""
+    return f", brought in by {found['paths'][0][0]}{more}"
 
 
 def _upgrade_cell(component: dict, family: dict | None) -> str:
@@ -422,7 +452,8 @@ def vulnerabilities_csv(result: dict, path: Path):
         writer.writerow(["id", "aliases", "severity", "severity source", "cvss score", "cvss vector",
                          "known exploited (CISA KEV)", "malicious package", "published", "affects", "summary",
                          "reachability (whether application code can call the affected classes; not a verdict on "
-                         "exploitability)"])
+                         "exploitability)", "only in development dependencies"])
+        scopes = scopes_of(result)
         for v in result["vulnerabilities"].values():
             affects = "; ".join(f"{ref} (fixed: {', '.join(x['fixed']) or 'none listed'}"
                                 + (f"; advisory names {x['via']})" if x.get("via") else ")")
@@ -432,7 +463,7 @@ def vulnerabilities_csv(result: dict, path: Path):
                 f"{ref}: {reachability.brief(found)}" for ref, found in reached)
             writer.writerow([v["id"], " ".join(v["aliases"]), v["severity"], v["severity_source"], v["cvss_score"],
                              v["cvss_vector"], v["kev_date_added"] or "", "yes" if v["malicious"] else "",
-                             v["published"], affects, v["summary"], reach])
+                             v["published"], affects, v["summary"], reach, "yes" if dev_only(v, scopes) else ""])
 
 
 CANDIDATE_COLUMNS = ["id", "severity", "cvss score", "cvss vector", "cvss source", "nvd status", "disputed",
@@ -565,7 +596,7 @@ def render_summary(result: dict) -> str:
             [(k.lower(), n) for k, n in v["by_severity"].items()]
             + [("known exploited", v["known_exploited"]), ("MALICIOUS", v["malicious_packages"])])
             if v["total"] else ""))
-        scopes = _scopes(result)
+        scopes = scopes_of(result)
         dev = Counter(x["severity"] for x in result["vulnerabilities"].values() if dev_only(x, scopes))
         if dev:
             lines.append(f"             {dev.total()} of them only in development dependencies: "
@@ -686,6 +717,7 @@ LEFT_OUT = {"names_another_module": "the record names another module",
 INCOMPLETE = {
     "jars_not_looked_up": "{n} jars not looked up",
     "scripts_not_looked_up": "{n} scripts not looked up",
+    "lockfiles_not_read": "{n} lock file(s) not read",
     "jar_files_not_compared": "{n} jars not compared with the published artifact",
     "vulnerabilities_not_checked": "vulnerabilities not checked for {n} components",
     "licenses_not_looked_up": "licenses not looked up for {n} components",
@@ -773,19 +805,10 @@ def _reach_tag(finding: dict) -> str | None:
     return "[not analysed]"
 
 
-def _scopes(result: dict) -> dict[str, str | None]:
-    return {c["purl"]: c.get("scope") for c in result["components"]}
-
-
-def dev_only(finding: dict, scopes: dict[str, str | None]) -> bool:
-    """Whether every component the finding affects is a development dependency: one of unknown scope may ship."""
-    return bool(finding["affects"]) and all(scopes.get(ref) == "dev" for ref in finding["affects"])
-
-
 def worst_findings(result: dict) -> list[dict]:
     """Malicious packages, known-exploited and critical or high findings, worst first; of one severity, those of
     development dependencies alone last."""
-    scopes = _scopes(result)
+    scopes = scopes_of(result)
     worst = [x for x in result["vulnerabilities"].values()
              if x["malicious"] or x["kev_date_added"] or x["severity"] in ("CRITICAL", "HIGH")]
     worst.sort(key=lambda x: (not x["malicious"], not x["kev_date_added"], SEVERITIES.index(x["severity"]),
@@ -805,7 +828,7 @@ def _worst(result: dict) -> list[str]:
     """The worst findings, each with what it affects; how many others there are, so that the counts add up."""
     named = {c["purl"]: c for c in result["components"]}
     families = families_of(result)
-    worst, scopes = worst_findings(result), _scopes(result)
+    worst, scopes = worst_findings(result), scopes_of(result)
     found = (result.get("summary") or {}).get("reachability") or {}
     # When no search was made at all, the reachable line says why once; a tag on every line would only repeat it.
     tagged = bool(found.get("potential_path") or found.get("no_path_found"))
@@ -816,7 +839,7 @@ def _worst(result: dict) -> list[str]:
         label = f"{component['name']} {component['version']}" if component else ref
         more = f" and {len(x['affects']) - 1} more" if len(x["affects"]) > 1 else ""
         fixed = finding_advice(component, x["id"], affected, families.get(component.get("upgrade_family"))) \
-            if component else ""
+            + _brought_in_text(component) if component else ""
         flags = "".join((" MALICIOUS" if x["malicious"] else "", " KEV" if x["kev_date_added"] else "",
                          " [dev only]" if dev_only(x, scopes) else ""))
         reach = _reach_tag(x) if tagged else None
