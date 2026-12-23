@@ -892,6 +892,8 @@ class FixReader:
         self.failures = 0
         # Once set, GitHub is asked no more: an answer from the cache does not show it answers again.
         self.stopped = False
+        # The commits not read that the fixes dataset holds, but as an older reader read them.
+        self.outdated: set[str] = set()
         self._lock = threading.Lock()
 
     def prepare(self, wanted: Iterable[dict]):
@@ -905,7 +907,9 @@ class FixReader:
         for key, answer in zip(keys, map_parallel(self._read, keys, FIX_WORKERS)):
             self.diffs[key] = answer
 
-    def fix(self, advisory: dict) -> Fix:
+    def fix(self, advisory: dict, searched: bool = True) -> Fix:
+        """``searched``: whether an application is searched for the classes it changes. When none is, a commit not
+        read is not missed."""
         chosen, tier = self._chosen(advisory)
         if not chosen:
             return Fix(note=tier)
@@ -919,8 +923,12 @@ class FixReader:
                 if answer is None:
                     answer = self.diffs[key] = self._read(key)
             if isinstance(answer, Exception) or answer.get("unread"):
-                out.not_read.append({"url": url, "reason": str(answer) if isinstance(answer, Exception)
-                                     else answer["unread"]})
+                reason = str(answer) if isinstance(answer, Exception) else answer["unread"]
+                if isinstance(answer, Exception) and self._held(key) is not None:
+                    if searched:
+                        self.outdated.add(key)
+                    reason += f"; the local fixes dataset holds it {OUTDATED_FIXES}"
+                out.not_read.append({"url": url, "reason": reason})
                 continue
             stored += in_dataset
             fetched += not in_dataset
@@ -1002,11 +1010,15 @@ class FixReader:
                 return [f"{repo}@{sha}" for repo, sha in commits] + [f"{repo}#{num}" for repo, num in pulls], named
         return [], omitted(())
 
-    def _stored(self, key: str) -> dict | None:
-        """The fixes dataset's read of a commit, when it has read it."""
+    def _held(self, key: str) -> dict | None:
+        """What the fixes dataset holds of a commit, usable or not."""
         if self.db is None or "#" in key or not self.db.has("fixes"):
             return None
-        found = self.db.fix_commit(key)
+        return self.db.fix_commit(key)
+
+    def _stored(self, key: str) -> dict | None:
+        """The fixes dataset's read of a commit, when it has read it."""
+        found = self._held(key)
         # One an older reader read (db sync fixes reads it again) is fetched, or, offline, not read.
         return fixes.corrected(found) if fixes.readable_digest(found) and not fixes.stale(found) else None
 
@@ -1029,6 +1041,16 @@ class FixReader:
         if not fixes.readable_digest(found):
             return NetError("the cached digest of the diff is not of its form")
         return fixes.corrected(found)
+
+
+OUTDATED_FIXES = "in a form this version no longer uses: run `binwitness db sync fixes`"
+
+
+def outdated_warning(count: int) -> str:
+    one = count == 1
+    return (f"{count} fix commit{' was' if one else 's were'} not read though the local fixes dataset holds "
+            f"{'it' if one else 'them'}, in a form this version no longer uses, so reachability has fewer classes to "
+            "look for; run `binwitness db sync fixes`")
 
 
 DATASET_MARKED = "marked as the patch in the local fixes dataset"
@@ -1153,7 +1175,7 @@ def _judge(delivery: Delivery | None, item: dict, advisory: dict, classes_of, re
     if not held:
         return not_analysed("classes_unknown")
     every = set().union(*held.values())
-    fix = reader.fix(advisory) if reader else Fix()
+    fix = reader.fix(advisory, searched=any(p.entries for p in holding)) if reader else Fix()
     from_fix = match_classes(fix.classes, every)
     # The classes the advisory names are targets beside the fix's: a fix often changes a class other than the
     # flawed one (Log4Shell's restricts JndiManager; its advisory names JndiLookup).

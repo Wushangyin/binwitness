@@ -954,8 +954,8 @@ class LocalDb:
                             if name == "maven-hashes" else {}),
                          **({"without_cpe": entry.get("without_cpe"),
                              "layout_current": entry.get("layout") == nvd.LAYOUT} if name == "nvd" else {}),
-                         **({key: entry.get(key) for key in ("commits", "commits_not_read")}
-                            if name == "fixes" else {}),
+                         **({**{key: entry.get(key) for key in ("commits", "commits_not_read")},
+                             "commits_outdated": self._fixes_outdated() if entry else 0} if name == "fixes" else {}),
                          **({key: entry.get(key) for key in ("tag", "kept", "links", "bodies_not_fetched")}
                             if name == "cvelist" else {})})
         return rows
@@ -1482,6 +1482,14 @@ class LocalDb:
         held = stored.get("commits") or {}
         cited = {key for entry in records.values() for key in entry["commits"]}
         return sum(1 for key in cited if key not in held or fixes.stale(held[key]))
+
+    def _fixes_outdated(self) -> int:
+        """How many of the commits held the next sync reads again: an older reader read them, or they are damaged."""
+        try:
+            held = json.loads(self.path("fixes").read_text("utf-8")).get("commits") or {}
+            return sum(map(fixes.stale, held.values()))
+        except (OSError, ValueError, AttributeError):
+            return 0
 
     def _read_fix(self, fetcher, key: str) -> dict | None:
         """A commit as ``fixes.read_diff`` reads it; ``{"unread": "not found"}`` when GitHub has no such commit,

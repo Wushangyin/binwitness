@@ -1794,6 +1794,24 @@ def test_sync_only_refetches_reader_three_commits_with_excluded_directories(fix_
     assert held[f"acme/web@{A}"]["reader"] == 3
 
 
+def test_status_counts_the_commits_the_next_sync_reads_again(fix_world, capsys):
+    fix_world.sync(["fixes"], fetcher=fetcher(ScriptedTransport(DIFF_ROUTES)), log=lambda message: None)
+    status = ["db", "status", "--db-dir", str(fix_world.directory)]
+    assert main(status) == 0
+    printed = capsys.readouterr().out
+    assert "5 commits read" in printed and "no longer uses" not in printed
+    path = fix_world.path("fixes")
+    stored = json.loads(path.read_text("utf-8"))
+    for key in (A, B):
+        stored["commits"][f"acme/web@{key}"]["reader"] = 2
+    path.write_text(json.dumps(stored), encoding="utf-8")
+    assert main(status) == 0
+    assert ("5 commits read, 2 of them in a form this version no longer uses: the next sync reads those again"
+            in capsys.readouterr().out)
+    path.write_text("{", encoding="utf-8")
+    assert main(status) == 0    # a damaged file is for the sync to report
+
+
 def test_main_source_excludes_templates():
     for directory in ("resources", "webapp", "templates"):
         assert fixes.main_source(f"src/main/{directory}/Demo.java") is None

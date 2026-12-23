@@ -571,7 +571,7 @@ def test_a_fix_that_changed_classes_the_jar_does_not_hold_says_which():
         def prepare(self, wanted):
             pass
 
-        def fix(self, advisory):
+        def fix(self, advisory, **_):
             return reachability.Fix(classes=["org.lib.Elsewhere"], source="fix commits", read=[COMMIT])
     found, _ = annotated(library_graph(), {"text": "A flaw."}, reader=Reader())
     assert found["finding"] == "not_analysed" and found["reason_code"] == "no_target"
@@ -583,7 +583,7 @@ def test_no_path_found_with_fix_commits_not_read_says_the_targets_may_be_incompl
         def prepare(self, wanted):
             pass
 
-        def fix(self, advisory):
+        def fix(self, advisory, **_):
             return reachability.Fix(classes=["org.lib.UnusedCodec"], source="fix commits", read=[COMMIT],
                                     not_read=[{"url": commit(1), "reason": "HTTP 500"}])
     found, summary = annotated(library_graph(), {"text": "A flaw."}, reader=Reader())
@@ -913,6 +913,28 @@ def test_every_explicit_fix_is_read_together_and_from_the_dataset_when_it_has_re
     assert fixes.stale(None) and fixes.stale({"main": [], "reader": str(fixes.READER)})
 
 
+def test_a_commit_only_an_earlier_version_s_dataset_read_is_said_to_need_a_sync(tmp_path):
+    key = "org-lib/lib@0123456789abcdef0123456789abcdef01234567"
+    old = {"main": [["modified", "java", "org.lib.FlawedParser"]], "reader": 2}
+    offline = Net(cache_dir=tmp_path, offline=True, transport=None)
+    cited = [{"url": COMMIT, "patch_tag": True}, {"url": commit(1), "patch_tag": True}]
+    reader = FixReader(offline, Dataset(cited, read={key: old}))
+    assert {r["url"]: r["reason"] for r in reader.fix({"cves": ["CVE-1"]}).not_read} == {
+        COMMIT: "not in the offline cache; the local fixes dataset holds it in a form this version no longer uses: "
+                "run `binwitness db sync fixes`",
+        commit(1): "not in the offline cache"}
+    reader.fix({"cves": ["CVE-1"]})
+    assert reader.outdated == {key}    # counted once, however many findings cite it
+    # A record that is damaged is one to read again too, as `db status` counts it.
+    damaged = FixReader(offline, Dataset(cited, read={key: {}}))
+    damaged.fix({"cves": ["CVE-1"]})
+    assert damaged.outdated == {key}
+    # Fetched again, it is not missed.
+    online = FixReader(types.SimpleNamespace(offline=False, get_digest=lambda url, *a, **k: {"main": []}),
+                       Dataset(cited, read={key: old}))
+    assert online.fix({"cves": ["CVE-1"]}).not_read == [] and online.outdated == set()
+
+
 def test_fix_selection_combines_explicit_sources_and_keeps_pull_requests_beside_commits():
     a, b, c = commit(1), commit(2), commit(3)
     ka, kb, kc = (f"org-lib/lib@{n:040x}" for n in (1, 2, 3))
@@ -1090,6 +1112,38 @@ def test_a_scan_annotates_a_finding_with_the_path_from_the_application_to_the_fi
     assert silent.calls == [] and replayed["options"]["offline"]
     assert replayed["vulnerabilities"]["CVE-2023-0001"]["affects"] == result["vulnerabilities"]["CVE-2023-0001"][
         "affects"]
+
+
+def test_a_scan_that_an_outdated_fixes_dataset_leaves_short_says_so_and_what_to_run(tmp_path, application):
+    from binwitness.output import render_summary
+    # Fills the cache with everything but the diff.
+    scanned(tmp_path, application, ScriptedTransport({**application_routes(), f"/commit/{SHA}.diff": (503, b"")}))
+    key = f"example/lib@{SHA}"
+    old = {"main": [["modified", "java", "org.example.FlawedReader"]], "reader": 2}
+    missed = scanned(tmp_path, application, ScriptedTransport(), offline=True, db=Dataset(read={key: old}))
+    warning = ("1 fix commit was not read though the local fixes dataset holds it, in a form this version no longer "
+               "uses, so reachability has fewer classes to look for; run `binwitness db sync fixes`")
+    assert warning in missed["warnings"]
+    assert "tip          " + warning in render_summary(missed)
+    current = scanned(tmp_path, application, ScriptedTransport(), offline=True,
+                      db=Dataset(read={key: {**old, "reader": fixes.READER}}))
+    assert current["summary"]["reachability"]["potential_path"] == 1
+    assert not any("db sync fixes" in w for w in current["warnings"])
+    assert "db sync fixes" not in render_summary(current)
+
+
+def test_an_outdated_fix_no_application_is_searched_for_is_not_said_to_be_missed(tmp_path):
+    # tools.war holds the library but no code of an application, so reading the fix again would change nothing.
+    path = tmp_path / "delivery.zip"
+    path.write_bytes(make_zip({
+        "shop.war": make_zip({"WEB-INF/classes/com/acme/web/Orders.class": CONTROLLER, "WEB-INF/web.xml": "<web-app/>"}),
+        "tools.war": make_zip({"WEB-INF/lib/lib-1.0.jar": LIBRARY, "WEB-INF/web.xml": "<web-app/>"})}))
+    scanned(tmp_path, path, ScriptedTransport({**application_routes(), f"/commit/{SHA}.diff": (503, b"")}))
+    old = {"main": [["modified", "java", "org.example.FlawedReader"]], "reader": 2}
+    result = scanned(tmp_path, path, ScriptedTransport(), offline=True, db=Dataset(read={f"example/lib@{SHA}": old}))
+    affects = result["vulnerabilities"]["CVE-2023-0001"]["affects"]
+    assert [a["reachability"]["reason_code"] for a in affects.values()] == ["no_target"]
+    assert not any("db sync fixes" in w for w in result["warnings"])
 
 
 def test_the_annotation_changes_no_finding_and_no_count(tmp_path, application):
@@ -1440,7 +1494,7 @@ def test_targets_not_searched_are_counted_apart_and_said_in_the_brief():
     lib = located("lib.jar", {"org/lib/FlawedParser.class": make_class("org/lib/FlawedParser"),
                               "org/lib/UnusedCodec.class": make_class("org/lib/UnusedCodec")})
     war = Program({"loose:a": app, "lib": lib}, {"loose:a": None}, scope="a.war", web=True)
-    reader = types.SimpleNamespace(prepare=lambda advisories: None, fix=lambda advisory: reachability.Fix(
+    reader = types.SimpleNamespace(prepare=lambda advisories: None, fix=lambda advisory, **_: reachability.Fix(
         classes=["org.lib.FlawedParser"], source="fix commits (typed as the fix by the advisory)", read=[COMMIT]))
     found, summary = annotated(war, {"text": "A flaw in UnusedCodec."},
                                held=("org/lib/FlawedParser", "org/lib/UnusedCodec"),

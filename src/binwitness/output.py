@@ -565,6 +565,11 @@ def render_summary(result: dict) -> str:
             [(k.lower(), n) for k, n in v["by_severity"].items()]
             + [("known exploited", v["known_exploited"]), ("MALICIOUS", v["malicious_packages"])])
             if v["total"] else ""))
+        scopes = _scopes(result)
+        dev = Counter(x["severity"] for x in result["vulnerabilities"].values() if dev_only(x, scopes))
+        if dev:
+            lines.append(f"             {dev.total()} of them only in development dependencies: "
+                         + _listing((k.lower(), dev[k]) for k in SEVERITIES))
         lines += _worst(result)
         lines += _reach_lines(result)
         advice = (s.get("upgrades") or {})
@@ -590,6 +595,8 @@ def render_summary(result: dict) -> str:
             and "maven-hashes" not in (result.get("data_sources") or {}).get("local", {}):
         lines.append(f"tip          {unknown_offline} jar{'' if unknown_offline == 1 else 's'} not identified offline: "
                      + HASH_INDEX_MISSING)
+    lines += [f"tip          {warning}" for warning in result["warnings"]
+              if warning.endswith("run `binwitness db sync fixes`")]
     unnamed = [u for u in result["unidentified"] if u["reason"].startswith("no registry has this file")]
     if unnamed and not (options.get("class_search") and options.get("maven_repos")):
         lines.append(f"tip          {len(unnamed)} unidentified jar{'' if len(unnamed) == 1 else 's'}: "
@@ -766,11 +773,23 @@ def _reach_tag(finding: dict) -> str | None:
     return "[not analysed]"
 
 
+def _scopes(result: dict) -> dict[str, str | None]:
+    return {c["purl"]: c.get("scope") for c in result["components"]}
+
+
+def dev_only(finding: dict, scopes: dict[str, str | None]) -> bool:
+    """Whether every component the finding affects is a development dependency: one of unknown scope may ship."""
+    return bool(finding["affects"]) and all(scopes.get(ref) == "dev" for ref in finding["affects"])
+
+
 def worst_findings(result: dict) -> list[dict]:
-    """Malicious packages, known-exploited and critical or high findings, worst first."""
+    """Malicious packages, known-exploited and critical or high findings, worst first; of one severity, those of
+    development dependencies alone last."""
+    scopes = _scopes(result)
     worst = [x for x in result["vulnerabilities"].values()
              if x["malicious"] or x["kev_date_added"] or x["severity"] in ("CRITICAL", "HIGH")]
-    worst.sort(key=lambda x: (not x["malicious"], not x["kev_date_added"], SEVERITIES.index(x["severity"]), x["id"]))
+    worst.sort(key=lambda x: (not x["malicious"], not x["kev_date_added"], SEVERITIES.index(x["severity"]),
+                              dev_only(x, scopes), x["id"]))
     return worst
 
 
@@ -786,7 +805,7 @@ def _worst(result: dict) -> list[str]:
     """The worst findings, each with what it affects; how many others there are, so that the counts add up."""
     named = {c["purl"]: c for c in result["components"]}
     families = families_of(result)
-    worst = worst_findings(result)
+    worst, scopes = worst_findings(result), _scopes(result)
     found = (result.get("summary") or {}).get("reachability") or {}
     # When no search was made at all, the reachable line says why once; a tag on every line would only repeat it.
     tagged = bool(found.get("potential_path") or found.get("no_path_found"))
@@ -798,7 +817,8 @@ def _worst(result: dict) -> list[str]:
         more = f" and {len(x['affects']) - 1} more" if len(x["affects"]) > 1 else ""
         fixed = finding_advice(component, x["id"], affected, families.get(component.get("upgrade_family"))) \
             if component else ""
-        flags = "".join((" MALICIOUS" if x["malicious"] else "", " KEV" if x["kev_date_added"] else ""))
+        flags = "".join((" MALICIOUS" if x["malicious"] else "", " KEV" if x["kev_date_added"] else "",
+                         " [dev only]" if dev_only(x, scopes) else ""))
         reach = _reach_tag(x) if tagged else None
         if reach:
             flags += " " + reach

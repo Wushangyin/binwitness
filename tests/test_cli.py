@@ -50,6 +50,48 @@ def test_fail_on_with_a_local_record_that_cannot_be_read(tmp_path, jar, capsys, 
     assert cli.main(offline(tmp_path, jar, "-o", str(tmp_path / "out"), "--fail-on", "high")) == status
 
 
+def npm_scan(tmp_path, records, packages):
+    """Scans a package-lock of ``packages`` ({name: is it a development dependency}), all at 1.0.0, with OSV
+    records of theirs ({id: (severity, names)}) in the local dataset."""
+    advisories = [{"id": osv_id, "modified": "2026-01-01T00:00:00Z", "aliases": [],
+                   "database_specific": {"severity": severity},
+                   "affected": [{"package": {"ecosystem": "npm", "name": name}, "versions": ["1.0.0"]} for name in names]}
+                  for osv_id, (severity, names) in records.items()]
+    LocalDb(tmp_path / "db").sync(["osv-npm"], fetcher=fetcher(ScriptedTransport({"/npm/all.zip": osv_zip(*advisories)})),
+                                  log=lambda m: None)
+    app = tmp_path / "app"
+    app.mkdir()
+    (app / "package-lock.json").write_text(json.dumps({"lockfileVersion": 3, "packages": {
+        f"node_modules/{name}": {"version": "1.0.0", **({"dev": True} if dev else {})}
+        for name, dev in packages.items()}}))
+    return offline(tmp_path, app, "-o", str(tmp_path / "out"))
+
+
+def test_the_summary_tells_findings_of_development_dependencies_alone_apart(tmp_path, capsys):
+    assert cli.main(npm_scan(tmp_path, {
+        "GHSA-a-dev": ("CRITICAL", ["bundler"]), "GHSA-b-both": ("CRITICAL", ["bundler", "server"]),
+        "GHSA-c-ships": ("CRITICAL", ["server"]), "GHSA-d-dev": ("LOW", ["bundler"])},
+        {"bundler": True, "server": False})) == 0
+    lines = capsys.readouterr().out.splitlines()
+    assert "             2 of them only in development dependencies: critical 1, low 1" in lines
+    named = [line for line in lines if " GHSA-" in line]
+    # Of one severity, what ships comes first.
+    assert [line.split()[1] for line in named] == ["GHSA-b-both", "GHSA-c-ships", "GHSA-a-dev"]
+    assert [" [dev only]" in line for line in named] == [False, False, True]
+
+
+def test_fail_on_counts_what_only_development_dependencies_have(tmp_path, capsys):
+    arguments = npm_scan(tmp_path, {"GHSA-a-dev": ("CRITICAL", ["bundler"])}, {"bundler": True})
+    assert cli.main([*arguments, "--fail-on", "high"]) == 3
+    assert "[dev only]" in capsys.readouterr().out
+
+
+def test_the_summary_says_nothing_of_development_dependencies_without_findings_in_them(tmp_path, capsys):
+    assert cli.main(npm_scan(tmp_path, {"GHSA-c-ships": ("CRITICAL", ["server"])},
+                             {"bundler": True, "server": False})) == 0
+    assert "development" not in capsys.readouterr().out
+
+
 def test_fail_on_exits_4_for_an_input_with_nothing_to_check(tmp_path, capsys):
     (tmp_path / "empty").mkdir()
     assert cli.main(offline(tmp_path, tmp_path / "empty", "-o", str(tmp_path / "out"), "--fail-on", "low")) == 4

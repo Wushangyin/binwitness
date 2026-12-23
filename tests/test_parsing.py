@@ -180,9 +180,231 @@ def test_pnpm_lockfiles_as_pnpm_writes_them_with_blank_lines():
     v6 = parse("pnpm-lock.yaml", (DATA / "pnpm-v6-lock.yaml").read_bytes())
     assert [(p.name, p.version, p.scope) for p in v6] == [
         ("@ampproject/remapping", "2.2.0", "dev"), ("@babel/code-frame", "7.18.6", "dev"),
-        ("@babel/compat-data", "7.21.0", "unknown")]
+        # pnpm 8 writes no "dev:" line for a package both kinds of dependency reach.
+        ("@babel/compat-data", "7.21.0", "runtime")]
     v9 = parse("pnpm-lock.yaml", (DATA / "pnpm-v9-lock.yaml").read_bytes())
     assert [(p.name, p.version) for p in v9] == [("@ant-design/colors", v) for v in ("6.0.0", "7.2.1", "8.0.1")]
+
+
+PNPM_9 = """\
+lockfileVersion: '9.0'
+
+importers:
+
+  .:
+    devDependencies:
+      '@types/node':
+        specifier: ^22.0.0
+        version: 22.1.0
+      app-lib:
+        specifier: workspace:*
+        version: link:packages/lib
+      vite:
+        specifier: ^5.0.0
+        version: 5.4.0(@types/node@22.1.0)
+
+  packages/lib:
+    dependencies:
+      renamed:
+        specifier: npm:@scope/real@^1.0.0
+        version: '@scope/real@1.2.3'
+      plain-alias:
+        specifier: npm:other@^2.0.0
+        version: other@2.0.0(vue@3.5.0)
+      sheet:
+        specifier: https://cdn.example.com/sheet-0.20.3.tgz
+        version: https://cdn.example.com/sheet-0.20.3.tgz
+      vue:
+        specifier: ^3.5.0
+        version: 3.5.0
+    optionalDependencies:
+      native:
+        specifier: ^1.0.0
+        version: 1.0.0
+
+packages:
+
+  '@scope/real@1.2.3':
+    resolution: {integrity: sha512-a}
+
+  '@types/node@22.1.0':
+    resolution: {integrity: sha512-b}
+
+  esbuild@0.21.5:
+    resolution: {integrity: sha512-c}
+
+  native@1.0.0:
+    resolution: {integrity: sha512-d}
+
+  other@2.0.0:
+    resolution: {integrity: sha512-e}
+
+  postcss@8.4.0:
+    resolution: {integrity: sha512-f}
+
+  sheet-reader@1.1.0:
+    resolution: {integrity: sha512-g}
+
+  sheet@https://cdn.example.com/sheet-0.20.3.tgz:
+    resolution: {tarball: https://cdn.example.com/sheet-0.20.3.tgz}
+    version: 0.20.3
+
+  vite@5.4.0:
+    resolution: {integrity: sha512-h}
+
+  vue@3.5.0:
+    resolution: {integrity: sha512-i}
+
+snapshots:
+
+  '@scope/real@1.2.3': {}
+
+  '@types/node@22.1.0': {}
+
+  esbuild@0.21.5: {}
+
+  native@1.0.0:
+    optional: true
+
+  other@2.0.0(vue@3.5.0):
+    dependencies:
+      vue: 3.5.0
+
+  postcss@8.4.0: {}
+
+  sheet-reader@1.1.0: {}
+
+  sheet@https://cdn.example.com/sheet-0.20.3.tgz:
+    dependencies:
+      sheet-reader: 1.1.0
+
+  vite@5.4.0(@types/node@22.1.0):
+    dependencies:
+      esbuild: 0.21.5
+      postcss: 8.4.0
+    optionalDependencies:
+      '@types/node': 22.1.0
+
+  vue@3.5.0:
+    dependencies:
+      postcss: 8.4.0
+"""
+
+
+def pnpm_scopes(text):
+    return {p.name: p.scope for p in parse("pnpm-lock.yaml", text.encode())}
+
+
+def test_pnpm_9_scopes_follow_the_importers_through_the_snapshots():
+    # Version 9 writes no "dev:" line: what ships is what the importers' own dependencies lead to.
+    assert pnpm_scopes(PNPM_9) == {
+        "@scope/real": "runtime", "other": "runtime", "vue": "runtime", "native": "runtime", "sheet-reader": "runtime",
+        "postcss": "runtime",    # of vite, a development dependency, and of vue
+        "@types/node": "dev", "esbuild": "dev", "vite": "dev"}
+
+
+def test_pnpm_9_says_dev_of_nothing_when_a_shipped_dependency_cannot_be_followed():
+    # What the missing entry would lead to is not known, so no package can be said to be left out of it.
+    lock = PNPM_9.replace("        version: 3.5.0\n    optional", "        version: 3.5.9\n    optional")
+    assert lock != PNPM_9
+    assert set(pnpm_scopes(lock).values()) == {"runtime", "unknown"} and pnpm_scopes(lock)["esbuild"] == "unknown"
+    # One only a development dependency names says nothing of what ships.
+    lock = PNPM_9.replace("      esbuild: 0.21.5\n", "      esbuild: 0.21.6\n")
+    assert pnpm_scopes(lock)["vite"] == "dev" and pnpm_scopes(lock)["vue"] == "runtime"
+
+
+def test_pnpm_9_package_no_importer_leads_to_has_no_known_scope():
+    lock = PNPM_9.replace("snapshots:\n", "snapshots:\n\n  stray@1.0.0: {}\n").replace(
+        "packages:\n\n", "packages:\n\n  stray@1.0.0:\n    resolution: {integrity: sha512-z}\n\n")
+    assert pnpm_scopes(lock)["stray"] == "unknown"
+
+
+# js-yaml, which pnpm writes with, puts a key of more than 1024 characters (one with many peers) after "? ".
+LONG_PEERS = "(peer-of-many@1.0.0)" * 60
+
+
+def test_pnpm_6_key_too_long_for_one_line_is_a_package_of_its_own():
+    lock = f"""\
+lockfileVersion: '6.0'
+
+packages:
+
+  /shared@1.0.0:
+    resolution: {{integrity: sha512-a}}
+
+  ? /only-dev@2.0.0{LONG_PEERS}
+  : resolution: {{integrity: sha512-b}}
+    dependencies:
+      shared: 1.0.0
+    dev: true
+
+  /empty@1.0.0: {{}}
+
+  /last@1.0.0:
+    resolution: {{integrity: sha512-c}}
+    dev: false
+"""
+    assert pnpm_scopes(lock) == {"shared": "runtime", "only-dev": "dev", "empty": "runtime", "last": "runtime"}
+
+
+def test_pnpm_9_snapshot_with_a_key_too_long_for_one_line_is_followed():
+    lock = PNPM_9.replace("        version: 3.5.0\n    optional", f"        version: 3.5.0{LONG_PEERS}\n    optional").replace(
+        "  vue@3.5.0:\n    dependencies:\n", f"  ? vue@3.5.0{LONG_PEERS}\n  : dependencies:\n").replace(
+        "      vue: 3.5.0\n", f"      vue: 3.5.0{LONG_PEERS}\n")
+    assert lock.count(LONG_PEERS) == 3
+    assert pnpm_scopes(lock) == pnpm_scopes(PNPM_9)
+
+
+@pytest.mark.parametrize("written, folded", [
+    ("        version: 3.5.0\n    optional", "        version:\n          3.5.0\n    optional"),
+    ("  other@2.0.0(vue@3.5.0):\n    dependencies:\n      vue: 3.5.0\n",
+     "  other@2.0.0(vue@3.5.0):\n    dependencies:\n      vue:\n        3.5.0\n"),
+])
+def test_pnpm_9_says_dev_of_nothing_when_a_shipped_dependency_cannot_be_read(written, folded):
+    # Not as pnpm writes it, but YAML all the same: a tool that formats the file may.
+    assert written in PNPM_9
+    scopes = pnpm_scopes(PNPM_9.replace(written, folded))
+    assert set(scopes.values()) == {"runtime", "unknown"} and scopes["esbuild"] == "unknown"
+
+
+def test_pnpm_lock_of_two_documents_keeps_pnpm_itself_apart_from_the_project():
+    # pnpm 11 and later put what they install to run themselves in a document of its own, before the project's.
+    first = """\
+---
+lockfileVersion: '9.0'
+
+importers:
+
+  .:
+    configDependencies:
+      policy:
+        specifier: 1.0.0
+        version: 1.0.0
+    packageManagerDependencies:
+      pnpm:
+        specifier: 12.29.0
+        version: 12.29.0
+
+packages:
+
+  policy@1.0.0:
+    resolution: {integrity: sha512-p}
+
+  pnpm@12.29.0:
+    resolution: {integrity: sha512-q}
+
+snapshots:
+
+  policy@1.0.0: {}
+
+  pnpm@12.29.0: {}
+
+---
+"""
+    assert pnpm_scopes(first + PNPM_9) == {**pnpm_scopes(PNPM_9), "pnpm": "dev", "policy": "dev"}
+    # What one document leaves unsaid takes nothing from the other.
+    unsaid = PNPM_9.replace("        version: 3.5.0\n    optional", "        version: 3.5.9\n    optional")
+    assert pnpm_scopes(first + unsaid) == {**pnpm_scopes(unsaid), "pnpm": "dev", "policy": "dev"}
 
 
 @pytest.mark.parametrize("text, names", [

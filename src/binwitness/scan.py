@@ -97,6 +97,9 @@ class _Components:
         self.items: dict[str, dict] = {}
         # A label in contained_in can name unrelated jars in different applications.
         self.hosts: dict[str, set[str]] = {}
+        # purl -> the folders of the files that state its scope, and where it was seen without one.
+        self.stated_in: dict[str, set[str]] = {}
+        self.unstated: dict[str, list[str]] = {}
 
     def add(self, ecosystem, name, version, *, method, confidence, location, scope="unknown", file=None,
             contained_in=None, license_=None, host_sha1=None):
@@ -118,17 +121,29 @@ class _Components:
             self.hosts.setdefault(key, set()).add(host_sha1)
         if contained_in and contained_in not in item["contained_in"]:
             item["contained_in"].append(contained_in)
-        # Shipped if any sighting says so; dev only when every sighting agrees. A sighting without a scope
-        # (an installed package.json) does not vote.
+        # Shipped if any sighting says so; dev only when every sighting agrees. A sighting without a scope (an
+        # installed package.json) does not vote: see settle_scopes.
         if scope is None:
-            pass
-        elif scope == "runtime" or item["scope"] is None:
-            item["scope"] = scope
-        elif item["scope"] != scope and item["scope"] != "runtime":
-            item["scope"] = "unknown"
+            self.unstated.setdefault(key, []).append(location)
+        else:
+            self.stated_in.setdefault(key, set()).add(location.rpartition("/")[0])
+            if scope == "runtime" or item["scope"] is None:
+                item["scope"] = scope
+            elif item["scope"] != scope and item["scope"] != "runtime":
+                item["scope"] = "unknown"
         if license_ and not item["declared_license"]:
             item["declared_license"] = license_
         return item
+
+    def settle_scopes(self):
+        """An installed copy is for development only when a lock file above it says so: one of another project says
+        nothing of whether this copy ships."""
+        for key, item in self.items.items():
+            item["scope"] = item["scope"] or "unknown"
+            if item["scope"] == "dev" and not all(
+                    any(not folder or location.startswith(f"{folder}/") for folder in self.stated_in[key])
+                    for location in self.unstated.get(key, ())):
+                item["scope"] = "unknown"
 
 
 def _input_labels(inputs: list[Path]) -> list[str]:
@@ -646,8 +661,7 @@ def scan(inputs: list[Path], net: Net, options: Options, log=None, db=None, cand
                           "are not in this result")
 
     items = list(components.items.values())
-    for item in items:
-        item["scope"] = item["scope"] or "unknown"
+    components.settle_scopes()
     licenses_not_looked_up = 0
     if options.licenses:
         licenses_not_looked_up = _attach_licenses(net, items, jar_hints, options.workers, warnings,
@@ -668,9 +682,12 @@ def scan(inputs: list[Path], net: Net, options: Options, log=None, db=None, cand
         # A library may be both a jar of its own and shaded into another: both copies are its.
         every_copy = _Listings(jars, components.hosts, items, every_shaded=True)
         delivery = _delivery(jars, loose, verdicts, every_copy, is_first_party_jar, inside_third_party)
+    fix_reader = reachability.FixReader(net, db, log) if reach else None
     reach_summary = reachability.annotate(
         delivery, vulnerabilities, items, lambda item: _classes_of(item, jars, every_copy), advisories,
-        reachability.FixReader(net, db, log) if reach else None, log) if options.vulnerabilities else None
+        fix_reader, log) if options.vulnerabilities else None
+    if fix_reader and fix_reader.outdated:
+        warnings.append(reachability.outdated_warning(len(fix_reader.outdated)))
     store = candidates_db or db
     candidates, candidate_links, candidate_summary = nvd.attach(
         store, items, vulnerabilities, kev_dates, OSV_DATASET, _candidates_unavailable(options, store),

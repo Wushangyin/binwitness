@@ -1043,6 +1043,21 @@ def offline_inventory(tmp_path, paths, **options):
                 Options(licenses=False, vulnerabilities=False, **options), log=lambda message: None)
 
 
+@pytest.mark.parametrize("installed, scope", [
+    ("web/node_modules/ws/package.json", "dev"),                    # what the lock file above it says
+    ("web/packages/site/node_modules/ws/package.json", "dev"),      # a workspace of its project
+    ("server/node_modules/ws/package.json", "unknown"),             # another project's, which may ship it
+    ("website/node_modules/ws/package.json", "unknown"),
+])
+def test_an_installed_package_is_for_development_only_if_a_lock_file_above_it_says_so(tmp_path, installed, scope):
+    lock = {"lockfileVersion": 3, "packages": {"node_modules/ws": {"version": "8.0.0", "dev": True}}}
+    path = tmp_path / "delivery.zip"
+    path.write_bytes(make_zip({"web/package-lock.json": json.dumps(lock),
+                               installed: '{"name": "ws", "version": "8.0.0"}'}))
+    component, = offline_inventory(tmp_path, [path])["components"]
+    assert component["scope"] == scope and len(component["locations"]) == 2
+
+
 def test_a_first_party_jar_keeps_its_only_shaded_library(tmp_path):
     path = tmp_path / "acme-service.jar"
     path.write_bytes(make_jar("org.other", "inner", "1", {

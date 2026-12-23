@@ -44,7 +44,9 @@ licenses     permissive 34
 commons-collections 3.2.1, mybatis 3.4.6 and netty-all 4.1.54.Final. The scan finds 34 components in them:
 the 27 modules bundled in netty-all, plus ognl and javassist, which are shaded into mybatis. None of the
 advisories filed against `netty-all` itself affects 4.1.54; its modules carry 71. The summary names the worst
-findings first (malicious, known exploited, critical, high); `vulnerabilities.csv` has all of them. Each
+findings first (malicious, known exploited, critical, high); `vulnerabilities.csv` has all of them. A finding
+that affects development dependencies alone is marked `[dev only]` and comes after the others of its severity;
+it is counted like any other, and `--fail-on` heeds it. Each
 comes with the nearest published release outside every advisory of its package: jackson-databind 2.18.11, not
 the 2.9.10.1 that fixes the first of its findings, since dozens of later advisories cover 2.9.10.1 too (see
 [Upgrade advice](#upgrade-advice)). The jars are libraries only: there is no application code to search
@@ -162,8 +164,8 @@ What is examined:
 | jars with none of the above (Gradle builds, renamed and re-zipped), with `--class-search` | candidates come from three places, tried in turn: a class from the jar's main package looked up on Maven Central search, narrowed to the version the manifest or file name suggests; the artifact names the file name and manifest suggest, under the groupIds of that package and of identified jars of the same family (`spring-jcl` beside `spring-core`); and, with `--maven-repo`, the artifacts Central search lists for the class, at the suggested version. A candidate is accepted only if its published entries match the jar's (`content`); the hints themselves are never trusted. |
 | shaded jars | extra `pom.properties` inside the jar become components contained in the jar (`contained_in`). So does a jar's only `pom.properties` when the jar's name does not mention it and either most of that artifact's published entries are missing (guice carries only cglib's) or the jar holds more entries of its own than the artifact has (a driver that bundles a compression library whole) |
 | `netty-all` style artifacts | the module list in `META-INF/io.netty.versions.properties` |
-| `package-lock.json` (v1-v3), `yarn.lock` (classic and berry), `pnpm-lock.yaml` | listed packages, with dev/runtime scope where the lockfile records it. An alias (`name@npm:other@1.0.0`) is named by the package it installs. Inside `node_modules`, only npm's own `node_modules/.package-lock.json` counts: the lockfiles that packages publish were never installed |
-| `node_modules/**/package.json` | installed packages |
+| `package-lock.json` (v1-v3), `yarn.lock` (classic and berry), `pnpm-lock.yaml` | listed packages, with dev/runtime scope where the lockfile records it (npm, pnpm; yarn's does not). pnpm 9 and later state no scope per package: it is what the importers' dependencies lead to, and what pnpm installs to run itself counts as dev. An alias (`name@npm:other@1.0.0`) is named by the package it installs. Inside `node_modules`, only npm's own `node_modules/.package-lock.json` counts: the lockfiles that packages publish were never installed |
+| `node_modules/**/package.json` | installed packages. A lockfile above one tells its scope; without one that lists it, the scope is unknown |
 | vendored `.js` files outside `node_modules` | byte-identical match with a file of an npm release (jsDelivr). A hash hit can name an npm release or a GitHub tag. For a tag, binwitness first verifies the file against the corresponding npm release. The index names one release even when many hold the same file, so the version is kept only when the releases before and after it hold a different file, or when a lockfile or `package.json` in the delivery declares a version whose release holds the file. Otherwise the file is listed in `scripts_without_version` with the releases found to hold it, and no component or vulnerability is made of it. A banner comment that names a release without a matching file gives a `declared` identification. Build configuration (`*.config.js`, `.eslintrc.js`) and plain sources under `src/`, `scripts/` or `tests/` (outside asset and library directories, with no license notice, UMD wrapper or minification) are the project's own and are not looked up (`project_scripts`). Of the files nothing matches, bundler output (webpack, Vite, Parcel chunks) is listed in `bundled_scripts`, the rest in `unmatched_scripts`. |
 | a file whose extension says nothing (`app.bin`, `plugin.dat`) | its first bytes: a zip with classes of its own is examined as a jar; other zips, tars (also gzip or xz compressed), rar and 7z archives are opened |
 
@@ -654,7 +656,9 @@ or run.
   taken once NVD tags it or an OSV record types it as the fix, but not on a citation alone; a dataset synced before 1.3.0 does not say why it set a commit apart,
   so each is taken so until `db sync fixes`. A commit the local `fixes` dataset has read is taken from it.
   The others, and one an earlier version read, are read from the cache when this version fetched them
-  before, else fetched (offline, not read), until `db sync fixes` reads them again. A path git quotes (one
+  before, else fetched. One an earlier version read stays so until `db sync fixes` reads it again: `db
+  status` counts them, and a scan that could not fetch one (offline, say) tells how many it went without,
+  and to sync. A path git quotes (one
   holding a non-ASCII byte, say) is read as git wrote it; a diff of more than 16 MB, or one whose file
   header cannot be read (a quoted name with an escape git does not write, a second path missing), is not
   read, and says so. `targets_from` names the source, the tier and who marked it, and where the diffs were

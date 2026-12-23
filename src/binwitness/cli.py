@@ -106,7 +106,10 @@ def _database(args) -> int:
                           f"learned" + (f"; {row['bodies_not_fetched']:,} texts not fetched yet: sync cvelist again"
                                         if row["bodies_not_fetched"] else ""))
                 if row["name"] == "fixes":
+                    outdated = row["commits_outdated"]
                     print(f"  {'':13} {row['commits'] or 0:,} commits read" + (
+                        f", {outdated:,} of them in a form this version no longer uses: the next sync reads "
+                        f"{'it' if outdated == 1 else 'those'} again" if outdated else "") + (
                         f"; {row['commits_not_read']:,} not fetched yet: sync fixes again" if row["commits_not_read"]
                         else ""))
             else:
