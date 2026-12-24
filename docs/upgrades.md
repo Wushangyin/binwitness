@@ -1,0 +1,79 @@
+# Upgrade advice
+
+[README](../README.md) · **English** · [简体中文](zh-CN/upgrades.md)
+
+For each vulnerable component, binwitness reads every advisory of its package and the list of versions
+actually published, and works out which release leaves the findings behind. The result is the `upgrade` block
+of the component in `binwitness.json`, the `upgrade` column of `components.csv` and the `binwitness:upgrade`
+property in the SBOM; the summary's worst findings show it too.
+
+| Verdict | Meaning |
+|---|---|
+| `upgrade` | a later release on the same major line is outside every advisory of the package |
+| `upgrade-across-major` | only a later major line leaves out more advisories; compatibility is not assessed |
+| `partial` | the best release on this line still falls inside some advisories, and no other line does better |
+| `relocated` | the artifact moved to new coordinates (its POM says so), and a release there leaves out more advisories than any release of the old ones: `target_package` names them, `same_coordinates` keeps the advice for the old ones |
+| `no-published-fix` | no published version of this coordinate leaves out more advisories (log4j 1.x): replace or remove it |
+| `remove-malicious` | a malicious package: remove it; no version of it is an upgrade. If the package advisory lookup fails, the advice still stands with an `advisories-unread` caveat. The component counts toward `summary.incomplete.upgrade_advisories_not_read` and MCP reports `lookups_complete: false` |
+| `unverified` | the version list or the advisories could not be read (one of them not a record, or listing the versions it affects in a form that cannot be read); the advisories' own fixed versions, where they were read, are listed, unchecked |
+
+## How the target is chosen
+
+- The candidates are the published versions later than the one in use. Pre-releases are left out unless the
+  version in use is one, and so are deprecated npm versions and withdrawn (yanked) Python ones. When only a
+  pre-release would leave out more, a caveat names it.
+- Each candidate is checked against all of the package's advisories, including those that do not affect the
+  version in use, so the target is not a version that a later advisory covers. The winner has the fewest
+  remaining findings, weighted by severity (one critical outweighs any number of highs; an unrated one counts
+  as medium); among equals, the lowest version.
+- A line is the first number of the version (`2.x`); calendar versions (`20231013`) form one line, and each
+  npm or Python `0.y` is a line of its own. The verdict is `upgrade-across-major` only when a later line
+  improves on both the version in use and the best candidate on its line, if any. A candidate on the current
+  line is also given when it improves on the version in use.
+- A fixed version that an advisory names but that was never published (a branch that stopped receiving
+  releases, or a fix filed under the package's old name after it moved) is listed in
+  `fix_versions_not_published` and never proposed.
+- Variant builds keep their variant even after a move to new coordinates. Guava `-jre` stays on `-jre` and a
+  driver built for `.jre11` stays on `.jre11`. A target without the suffix gets `flavor-dropped`. When the
+  version in use has no variant and the best target is one (`1.2.83_noneautotype`), a caveat says so and names
+  the alternatives. Variant builds that do equally well are all named (`33.7.2-android or 33.7.2-jre`).
+- Maven artifacts of one group at one version (`spring-core`, `spring-web` and `spring-webmvc` 5.3.4) are
+  released together and upgraded together, so they form a release family with one target: a version every
+  member is published at, chosen by the advisories of all of them. Families are listed in `upgrade_families`,
+  each member names its family in `upgrade_family`, and `per_member` shows what each member would need on its
+  own. When some members stop being published, a caveat says so.
+
+## Caveats
+
+Caveats state what the advice does not know:
+
+- a component bundled inside another artifact has to change with its host
+- a modified jar may carry local changes
+- declared coordinates are unverified
+- a finding that came through another coordinate of the same file has its fixed versions listed separately
+- a development dependency may not ship
+- what requires an npm package may not take the target (see [What brings an npm package
+  in](output.md#what-brings-an-npm-package-in))
+- a target whose license is more restrictive than the version in use, or not one binwitness classifies, is
+  named with both (`license-changes`: Elasticsearch 7.11 went from Apache-2.0 to Elastic-2.0 or SSPL-1.0).
+  Both sides are read from the registry, only when licenses are looked up.
+
+## Where version lists come from
+
+Version lists come from `maven-metadata.xml` on Maven Central (through `--maven-mirror` when given) and the
+`--maven-repo` repositories, from the npm registry and from PyPI.
+
+With the local hash index installed, `auto` uses the index when it contains every fixed version the advisories
+name. A pre-release such as `2.0.0-RC1` does not establish that `2.0.0` was published. The advice gives the
+date of the index.
+
+In `local` mode the index is the only list, so a missing fix gives the verdict `unverified`. npm and Python
+advice needs the registry or a cached answer.
+
+## Artifacts that moved
+
+Whether a Maven artifact left at `partial`, `no-published-fix` or `upgrade-across-major` moved to new
+coordinates is read from the POM of its latest version, from the cache in an offline scan.
+`relocation-unchecked` explains whether the move itself could not be established or the destination is known
+but its version list or advisories could not be read. The comparison counts both remaining and new findings at
+each target and uses the higher severity when the two coordinates disagree.

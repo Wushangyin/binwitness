@@ -1,0 +1,141 @@
+# 输出
+
+[README](../../README.zh-CN.md) · [English](../output.md) · **简体中文**
+
+## 终端摘要
+
+```
+$ binwitness scan release.zip -o out
+walked 1 input(s): 5 distinct jars, 0 npm package entries, 0 distinct scripts
+identified jars: 5 of 5
+vulnerabilities: 133 distinct across 22 components
+candidates: 2 NVD records not attributed to a package, for 22 components with a learned CPE
+upgrade advice: upgrade 22
+components   34  (maven 34; exact 5, declared 29)
+jars         5 distinct: third-party 5
+vulns        133 distinct: critical 12, high 73, medium 46, low 2, known exploited 2
+  critical CVE-2021-44228       org.apache.logging.log4j:log4j-core 2.14.1, upgrade to 2.25.4 KEV
+  critical CVE-2021-45046       org.apache.logging.log4j:log4j-core 2.14.1, upgrade to 2.25.4 KEV
+  critical CVE-2015-7501        commons-collections:commons-collections 3.2.1, upgrade to 3.2.2
+  critical CVE-2019-16942       com.fasterxml.jackson.core:jackson-databind 2.9.10, upgrade to 2.18.11
+  critical CVE-2019-16943       com.fasterxml.jackson.core:jackson-databind 2.9.10, upgrade to 2.18.11
+  critical CVE-2019-17531       com.fasterxml.jackson.core:jackson-databind 2.9.10, upgrade to 2.18.11
+  critical CVE-2019-20330       com.fasterxml.jackson.core:jackson-databind 2.9.10, upgrade to 2.18.11
+  critical CVE-2020-8840        com.fasterxml.jackson.core:jackson-databind 2.9.10, upgrade to 2.18.11
+  critical CVE-2020-9546        com.fasterxml.jackson.core:jackson-databind 2.9.10, upgrade to 2.18.11
+  critical CVE-2020-9547        com.fasterxml.jackson.core:jackson-databind 2.9.10, upgrade to 2.18.11
+  ... 75 more, and medium 46, low 2 not listed here (vulnerabilities.csv)
+reachable    of 135 finding-component pairs: potential path 0, no path found 0, not analysed 135 (100%): no application code 135
+             classes, not methods; a path is not proof of exploitability, and no path found is not proof of safety (README: Reachability)
+upgrades     upgrade on the same line 22; 2 advisories name a fixed version that is not published
+candidates   2 NVD records not attributed to a package in the local OSV data, not counted above; leads for manual review: high 1, medium 1, disputed 1 (candidates.csv)
+             looked for in 22 components whose CPE could be learned; 12 without one were not checked; NVD has given no CPE yet to 74,887 records (local nvd of 2026-10-29, osv-maven of 2026-10-28, osv-npm of 2026-10-29)
+             3 component pairs, flagged for review: none; 16 pairs left out: the record names another module; 2 CPE links refused: NVD's versions never meet OSV's
+licenses     permissive 34
+```
+
+示例中的 `release.zip` 装有从 Maven Central 下载的五个 jar：log4j-core 2.14.1、jackson-databind 2.9.10、commons-collections 3.2.1、mybatis 3.4.6 和 netty-all 4.1.54.Final。扫描从中识别出 34 个组件：netty-all 内含的 27 个模块，以及 shade 进 mybatis 的 ognl 和 javassist。`netty-all` 本身名下的公告都不影响 4.1.54，它的模块名下有 71 条。
+
+摘要先列最严重的发现（恶意包、已知被利用、严重、高危），全部发现见 `vulnerabilities.csv`。只影响开发依赖的发现标 `[dev only]`，排在同等级的其他发现之后；它照常计数，`--fail-on` 也照常算上它，除非加了 `--fail-on-ignore-dev`。
+
+每条发现都附上离开该包全部公告的最近已发布版本：jackson-databind 给的是 2.18.11，而不是修复其第一条发现的 2.9.10.1，因为此后几十条公告同样覆盖 2.9.10.1（见[升级建议](upgrades.md)）。
+
+这五个 jar 都是库，没有可作为起点的应用代码，所以每条发现的[可达性](reachability.md)都没有分析，摘要会写明这一点。
+
+两条候选是没有任何公告归到具体包名下的 NVD 记录；它们需要本地的 `nvd` 数据集，没装时摘要会写明候选未检查（见 [NVD 候选](candidates.md)）。
+
+（数字基于 2026 年 10 月的数据，会随新公告的发布而增长。）
+
+## 文件
+
+### `binwitness.json`
+
+全部信息：组件及其证据、位置、文件哈希、与发布件的比对、同一文件的其他坐标、许可证、漏洞及每个受影响组件的[可达性](reachability.md)、升级建议；自有文件和未识别文件；警告；各数据源及获取时间。
+
+### `sbom.cdx.json`
+
+CycloneDX 1.5 SBOM，含漏洞、识别证据、出现位置和[依赖关系图](#依赖关系图)。
+
+同一组件出现在几个不同文件里的，每个文件一条，各带哈希；自有 jar 和未识别 jar 作为 `file` 组件列出，带哈希。
+
+可识别的 SPDX 表达式写入 `expression`，其他声明的原文保存在 `license.name` 中。按名称识别出的许可证有 SPDX 编号时，写入 `license.id`。`metadata.component` 描述被扫描的对象。
+
+漏洞的可达性写成 `binwitness:reachability` 属性，而不是 VEX 的 `analysis`：「未发现路径」不等于「不受影响」。
+
+### `sbom.spdx.json`
+
+SPDX 2.3 SBOM，包与 CycloneDX 相同：每个输入、每个文件一个，各带校验和、purl 和声明的许可证。
+
+`CONTAINS` 按各自的发现位置给出（war 里的 jar、shade 进某个 jar 的库），`DEPENDS_ON` 即依赖关系图。漏洞写成受影响包上指向 OSV 的 `SECURITY` 引用。
+
+保留声明中明确写出的 GPL、LGPL 和 AGPL 的 `-only`、`-or-later` 编号及可识别的 `WITH` 例外。无法识别的声明用 `LicenseRef-` 保留原文。
+
+### `components.csv` 和 `vulnerabilities.csv`
+
+组件和漏洞的表格形式，UTF-8 带字节顺序标记，Excel 打开非 ASCII 路径不会乱码。
+
+`components.csv` 的最后三列是升级建议、发布族和 [npm 包由谁带入](#npm-包由谁带入)；发布族成员的升级建议写族的目标，自己单独升级的目标放在括号里。
+
+`vulnerabilities.csv` 的最后两列是每个受影响组件的可达性（一行写完），以及该发现是否只影响开发依赖。
+
+会被表格软件当成公式执行的单元格（如文件名以 `=` 开头）前面加一个撇号。
+
+### `candidates.csv`
+
+[NVD 候选](candidates.md)，每条记录、每个组件一行。没有查候选时，只有一行写明原因。
+
+## 结果不完整时
+
+查询失败时（服务宕机，或 `--offline` 时缓存里没有），或锁文件读不出来时，摘要中会有一行 `INCOMPLETE` 说明哪些没查，`binwitness.json` 的 `summary.incomplete` 给出计数，没查漏洞的组件标有 `vulnerabilities_checked: false`。这些组件漏洞为零的意思是「没查」，不是「没有」。
+
+本地 OSV 副本里有记录没读出影响在用的版本、却把受影响版本写成读不了的形式（版本不是文本、范围缺少事件或缺少 `introduced` 事件、该包的条目既没列版本也没给版本范围）时也一样：读不出它不影响这个版本，该包算作没查。
+
+OSV 重复返回翻页令牌时，扫描保留已读到的发现，并标记查询不完整。升级建议需要读全该包公告的所有页面。
+
+## 严重等级与合并
+
+严重等级优先取公告自己给出的等级（GitHub 的评级），没有时按 CVSS v3 向量计算。来自 OpenSSF 恶意包数据源的记录按严重（critical）计。
+
+发现按 CVE 合并，同一漏洞的 GHSA 与 CVE 只计一次。
+
+合并进来的记录只要有一条来自恶意包数据源，发现的 `malicious` 就为真；`affects` 下每个组件另有自己的 `malicious`，升级建议和摘要按它判断，只是与恶意包共用同一 CVE 的包不会被当作恶意包。
+
+每条发现都列出各组件的修复版本；已列入 CISA 已知被利用漏洞目录（KEV）的，注明列入日期。
+
+## 许可证
+
+许可证优先从构件本身取：内嵌的 `pom.xml`、`Bundle-License` 头或 LICENSE 文件。LICENSE 会完整读取，以免漏看附在 GPL 正文之后的例外条款。构件本身没有时，依次查 deps.dev 和已发布的 POM（包括其父 POM）。
+
+许可证分为以下几类：`permissive`、`weak-copyleft`、`copyleft-with-exception`、`strong-copyleft`、`source-available`、`unknown`。
+
+许可证名称写成 SPDX 编号，并带上原文写明的版本（`The Apache Software License, Version 2.0` 写作 `Apache-2.0`，`New BSD License` 写作 `BSD-3-Clause`）。原文没说明版本或变体的，例如单写一个 `BSD`，保持原样。GPL 原文既没写「only」也没写「or later」的，沿用 SPDX 的旧编号（`GPL-2.0`、`GPL-2.0-with-classpath-exception`），不替原文多说什么。
+
+## 依赖关系图
+
+每个 jar 的依赖取自它自带的 POM（`META-INF/maven/.../pom.xml`）所声明的依赖。不带 POM 的 jar（如 Gradle 构建的），只要文件与已发布的一致，就取随它发布的 POM。声明的依赖连到与声明方一起交付的 jar：同在最内层的归档里（war、发行版 zip）、同在一个容器镜像或同一个被扫描的目录里，或者装在声明方内部（Spring Boot jar 的 `BOOT-INF/lib`）。
+
+按 groupId 和 artifactId 匹配，不比较版本，因为交付的版本就是构建选定的版本。test 范围的依赖不算；provided 和 optional 的依赖，交付物里实际带了就算。
+
+`binwitness.json` 中，每个组件、每个自有 jar 和未识别 jar 上的 `depends_on` 列出它依赖的对象，用 purl 表示（没有 purl 的 jar 写作 `file:<sha1>`）。`[]` 表示它的依赖一个都没随交付，`null` 表示不知道它依赖什么。
+
+`summary.dependencies` 统计各依赖取自何处。两份 SBOM 带的是同一张图：CycloneDX 的 `dependencies`，SPDX 的 `DEPENDS_ON`。不知道依赖的 jar 在图中没有条目；每个输入依赖于其中没有被其他 jar 依赖的那些 jar。
+
+## npm 包由谁带入
+
+有漏洞的 npm 包多数不是项目自己的依赖，而是依赖的依赖，要改的版本在别人手里。对每个有发现的 npm 包，binwitness 从锁文件里读出谁要求它、要求的范围是什么，以及从项目自己的依赖经过哪条路走到它：
+
+```
+  high     CVE-2022-24999       qs 6.7.0, upgrade to 6.16.1, brought in by express@4.17.1
+```
+
+`binwitness.json` 里组件的 `introduced_by` 每个锁文件一项：`direct`（项目自己是否直接要求它，文件里看不出来时为 `null`）、`required_by`（要求它的每个包及其声明的范围，`package: null` 表示项目自己）、`paths`（从每个能走到它的项目依赖出发的一条最短路径，运行时依赖在前，最多十条，总数见 `paths_total`）。升级建议据此说明目标版本能不能装上：
+
+| 注意事项 | 含义 |
+|---|---|
+| `within-ranges` | 要求它的各方都接受目标版本，而且找到的每一份都来自锁文件：更新锁文件即可（`npm update qs`） |
+| `held-by-range` | 有一方声明的范围不含目标版本，文中写明是谁：升级那一方，或用 `overrides`、`resolutions` 固定目标版本。卡住它的就是项目自己的 `overrides` 或 `resolutions` 时，文中写明 |
+| `embedded-in-host` | 这一份装在另一个包的发布包里（`npm` 自己的依赖就是这样）：只有那个包发新版才会变 |
+
+npm 第 2、3 版锁文件、pnpm 的和 yarn 2 以后的都写明了项目自己要求什么；npm 第 1 版和 yarn 1 的要读旁边的 `package.json` 以及它列出的各工作区的。没有 `package.json` 时仍给出 `required_by`。项目用 `overrides`（npm）或 `resolutions`（yarn）给某个包定的版本只写在根 `package.json` 里，读到时列在该项的 `overrides` 中。
+
+pnpm 不记录各包声明的范围，所以隔着别的包的，两条范围注意事项都不给。中间那个包的新版本是否接受目标版本，不去查。

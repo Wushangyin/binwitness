@@ -1,0 +1,203 @@
+# Output
+
+[README](../README.md) · **English** · [简体中文](zh-CN/output.md)
+
+## The terminal summary
+
+```
+$ binwitness scan release.zip -o out
+walked 1 input(s): 5 distinct jars, 0 npm package entries, 0 distinct scripts
+identified jars: 5 of 5
+vulnerabilities: 133 distinct across 22 components
+candidates: 2 NVD records not attributed to a package, for 22 components with a learned CPE
+upgrade advice: upgrade 22
+components   34  (maven 34; exact 5, declared 29)
+jars         5 distinct: third-party 5
+vulns        133 distinct: critical 12, high 73, medium 46, low 2, known exploited 2
+  critical CVE-2021-44228       org.apache.logging.log4j:log4j-core 2.14.1, upgrade to 2.25.4 KEV
+  critical CVE-2021-45046       org.apache.logging.log4j:log4j-core 2.14.1, upgrade to 2.25.4 KEV
+  critical CVE-2015-7501        commons-collections:commons-collections 3.2.1, upgrade to 3.2.2
+  critical CVE-2019-16942       com.fasterxml.jackson.core:jackson-databind 2.9.10, upgrade to 2.18.11
+  critical CVE-2019-16943       com.fasterxml.jackson.core:jackson-databind 2.9.10, upgrade to 2.18.11
+  critical CVE-2019-17531       com.fasterxml.jackson.core:jackson-databind 2.9.10, upgrade to 2.18.11
+  critical CVE-2019-20330       com.fasterxml.jackson.core:jackson-databind 2.9.10, upgrade to 2.18.11
+  critical CVE-2020-8840        com.fasterxml.jackson.core:jackson-databind 2.9.10, upgrade to 2.18.11
+  critical CVE-2020-9546        com.fasterxml.jackson.core:jackson-databind 2.9.10, upgrade to 2.18.11
+  critical CVE-2020-9547        com.fasterxml.jackson.core:jackson-databind 2.9.10, upgrade to 2.18.11
+  ... 75 more, and medium 46, low 2 not listed here (vulnerabilities.csv)
+reachable    of 135 finding-component pairs: potential path 0, no path found 0, not analysed 135 (100%): no application code 135
+             classes, not methods; a path is not proof of exploitability, and no path found is not proof of safety (README: Reachability)
+upgrades     upgrade on the same line 22; 2 advisories name a fixed version that is not published
+candidates   2 NVD records not attributed to a package in the local OSV data, not counted above; leads for manual review: high 1, medium 1, disputed 1 (candidates.csv)
+             looked for in 22 components whose CPE could be learned; 12 without one were not checked; NVD has given no CPE yet to 74,887 records (local nvd of 2026-10-29, osv-maven of 2026-10-28, osv-npm of 2026-10-29)
+             3 component pairs, flagged for review: none; 16 pairs left out: the record names another module; 2 CPE links refused: NVD's versions never meet OSV's
+licenses     permissive 34
+```
+
+`release.zip` here holds five jars downloaded from Maven Central: log4j-core 2.14.1, jackson-databind 2.9.10,
+commons-collections 3.2.1, mybatis 3.4.6 and netty-all 4.1.54.Final. The scan finds 34 components in them: the
+27 modules bundled in netty-all, plus ognl and javassist, which are shaded into mybatis. None of the
+advisories filed against `netty-all` itself affects 4.1.54; its modules carry 71.
+
+The summary names the worst findings first (malicious, known exploited, critical, high); `vulnerabilities.csv`
+has all of them. A finding that affects development dependencies alone is marked `[dev only]` and comes after
+the others of its severity; it is counted like any other, and `--fail-on` heeds it unless
+`--fail-on-ignore-dev` is given.
+
+Each finding comes with the nearest published release outside every advisory of its package: jackson-databind
+2.18.11, not the 2.9.10.1 that fixes the first of its findings, since dozens of later advisories cover
+2.9.10.1 too (see [Upgrade advice](upgrades.md)).
+
+The jars are libraries only: there is no application code to search from, so the
+[reachability](reachability.md) of each finding is not analysed, and the summary says so.
+
+The two candidates are NVD records that no advisory attributes to a package; they need the local `nvd`
+dataset, and without it the summary says they were not checked (see [NVD candidates](candidates.md)).
+
+(Counts are from October 2026 data; they grow as advisories are published.)
+
+## Files
+
+### `binwitness.json`
+
+Everything: components with evidence, locations, file hashes, published-artifact comparison, other coordinates
+of the same file, licenses, vulnerabilities with the [reachability](reachability.md) of each affected
+component, upgrade advice; first-party and unidentified files; warnings; data sources with fetch times.
+
+### `sbom.cdx.json`
+
+CycloneDX 1.5 SBOM with vulnerabilities, identity evidence, occurrences and the [dependency
+graph](#dependency-graph).
+
+A component found in several different files has one entry per file, each with its hashes; first-party and
+unidentified jars are `file` components with their hashes.
+
+Recognized SPDX expressions go in `expression`. Other declarations retain their text in `license.name`.
+Licenses identified by name use `license.id` when available. `metadata.component` describes what was scanned.
+
+A vulnerability's reachability is a `binwitness:reachability` property, not a VEX `analysis`: "no path found"
+is not "not affected".
+
+### `sbom.spdx.json`
+
+SPDX 2.3 SBOM with the same packages, one per input and per file, each with its checksums, purl and declared
+license.
+
+`CONTAINS` follows where each was found (a jar in a war, a library shaded into the jar it is in), `DEPENDS_ON`
+the dependency graph. Vulnerabilities are `SECURITY` references to OSV on the packages they affect.
+
+Declarations keep explicit GPL, LGPL and AGPL `-only` and `-or-later` identifiers and recognized `WITH`
+exceptions. Unrecognized declarations use a `LicenseRef-` that carries the original text.
+
+### `components.csv` and `vulnerabilities.csv`
+
+The components and the vulnerabilities in spreadsheet form, UTF-8 with a byte order mark so that Excel reads
+non-ASCII paths correctly.
+
+The last three columns of `components.csv` are the upgrade advice, the release family and [what brings an npm
+package in](#what-brings-an-npm-package-in); for a family member the advice is the family's, with its own in
+parentheses.
+
+The last two columns of `vulnerabilities.csv` are the reachability of each affected component, in one line,
+and whether the finding affects development dependencies alone.
+
+A cell that a spreadsheet would run as a formula (a file named `=cmd…jar`) is written with a leading
+apostrophe.
+
+### `candidates.csv`
+
+The [NVD candidates](candidates.md), one row per record and component. When candidates were not looked for, a
+single row says why.
+
+## Incomplete results
+
+When a lookup fails (a service is down, or `--offline` finds nothing cached) or a lock file cannot be read,
+the summary has an `INCOMPLETE` line saying what was not checked, `summary.incomplete` in `binwitness.json`
+counts it, and each component whose vulnerabilities were not looked up has `vulnerabilities_checked: false`.
+No vulnerabilities there means "not checked", not "none".
+
+The same goes for a record of the local OSV copy that is not read as affecting the version in use but lists
+the versions it affects in a form that cannot be read (a version that is not text, a range without its events
+or without an `introduced` event, an entry of the package with neither versions nor a version range): it
+cannot be read as leaving that version out, so the package is not checked.
+
+If OSV repeats a page token, the scan keeps findings already read and marks the lookup incomplete. Upgrade
+advice needs all pages of the package's advisories.
+
+## Severity and merging
+
+Severity comes from the advisory where it states one (GitHub's rating). Otherwise it is computed from the CVSS
+v3 vector. Records from the OpenSSF malicious-packages feed count as critical.
+
+Findings are merged by CVE, so a GHSA and its CVE are counted once.
+
+A finding is `malicious` when any record merged into it comes from the malicious-packages feed; each component
+under `affects` has a `malicious` of its own, which upgrade advice and the summary go by, so that a package
+that only shares the CVE with a malicious one is not taken for one.
+
+Each finding lists the fixed versions per component and the date CISA added it to the Known Exploited
+Vulnerabilities catalog, if it is there.
+
+## Licenses
+
+Licenses are taken from the artifact first: the embedded `pom.xml`, the `Bundle-License` header or a LICENSE
+file, read in full so that exceptions appended after a GPL text are seen. When the artifact has none,
+binwitness uses the registry (deps.dev) and then the published POM, including its parents.
+
+Licenses are grouped into families: `permissive`, `weak-copyleft`, `copyleft-with-exception`,
+`strong-copyleft`, `source-available`, `unknown`.
+
+Names are given as SPDX ids, with the version the text states (`The Apache Software License, Version 2.0` is
+`Apache-2.0`, `New BSD License` is `BSD-3-Clause`). A name that does not say which version or variant, such as
+a bare `BSD`, is kept as it is. A GPL text that says neither "only" nor "or later" keeps SPDX's older id
+(`GPL-2.0`, `GPL-2.0-with-classpath-exception`), which claims no more than the text does.
+
+## Dependency graph
+
+Each jar's dependencies are those its own POM declares (`META-INF/maven/.../pom.xml`). A jar that carries
+none, such as a Gradle build, takes those of the POM published with it, if the file is the published one. A
+dependency is linked to a jar delivered with the one that declares it: in the same innermost archive (a war, a
+distribution zip), the same container image or the same scanned directory, or carried inside it (a Spring Boot
+jar's `BOOT-INF/lib`).
+
+It is matched by groupId and artifactId; versions are not compared, since the version delivered is the one the
+build chose. Test dependencies are left out; provided and optional ones count when the delivery carries them
+anyway.
+
+In `binwitness.json`, `depends_on` on each component and first-party or unidentified jar lists what it depends
+on, by purl (`file:<sha1>` for a jar without one). `[]` means none of its dependencies is delivered, `null`
+that they are not known.
+
+`summary.dependencies` counts where they were read from. The SBOMs carry the same graph: `dependencies` in
+CycloneDX, `DEPENDS_ON` in SPDX. A jar whose dependencies are not known has no entry there, and each input
+depends on the jars in it that no other jar there depends on.
+
+## What brings an npm package in
+
+Most vulnerable npm packages are not dependencies of the project but of its dependencies, so the version to
+change is somebody else's. For each npm package with findings, binwitness reads from the lock file who
+requires it, in which range, and by which way the project's own dependencies lead to it:
+
+```
+  high     CVE-2022-24999       qs 6.7.0, upgrade to 6.16.1, brought in by express@4.17.1
+```
+
+`introduced_by` on the component in `binwitness.json` has one entry per lock file: `direct` (whether the
+project requires the package itself; `null` when the files do not tell), `required_by` (each package that
+requires it and the range it declares, `package: null` for the project), and `paths`, a shortest way from each
+of the project's dependencies that leads to it, those of runtime dependencies first: ten at most, with their
+number in `paths_total`. The upgrade advice says what follows for its target:
+
+| Caveat | Meaning |
+|---|---|
+| `within-ranges` | everything that requires the package takes the target, and every copy found comes from a lock file: updating the lock file is enough (`npm update qs`) |
+| `held-by-range` | something declares a range that leaves the target out, and the caveat names it: upgrade that, or pin the target with `overrides` or `resolutions`. When the project's own `overrides` or `resolutions` hold the package back, the caveat names those |
+| `embedded-in-host` | the copy came inside another package's archive (`npm` itself ships its dependencies so): only a release of that package changes it |
+
+npm lock files of version 2 and 3, pnpm's and those of yarn 2 and later state what the project requires; for
+npm's version 1 and yarn 1 it is read from the `package.json` beside them and in the workspaces it names.
+Without one, `required_by` is still given. What the project sets a package to in `overrides` (npm) or
+`resolutions` (yarn) is in the root `package.json` alone, and in `overrides` of the entry.
+
+pnpm does not record the ranges its packages declare, so for a package behind another one neither range caveat
+is given. Whether a later release of the package in between takes the target is not looked up.

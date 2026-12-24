@@ -1,0 +1,185 @@
+# Limitations
+
+[README](../README.md) · **English** · [简体中文](zh-CN/limitations.md)
+
+These limits are deliberate, so read them before relying on a result.
+
+## Vulnerability data
+
+### Local matching uses binwitness's version ordering
+
+Advisory ranges in a local dataset are evaluated by binwitness's implementation of Maven and semver ordering,
+the online API by OSV's own. For events at the same version, binwitness applies `fixed`, then `introduced`,
+then `last_affected`. A finite `limit` is exclusive. In Maven versions, `Final`, `GA` and `RELEASE` are
+padding, and `a`, `b` and `m` denote pre-release stages only immediately before a digit. Unusual version
+strings can compare differently online.
+
+### Advisory coverage is that of OSV
+
+An advisory that names no package (GitHub "unreviewed", NVD-only CPE records) cannot be matched to a
+component, and is at most a [candidate](candidates.md) for a component whose CPE or product name could be
+learned. Vendor-private and national vulnerability databases are not consulted. Treat counts as a lower bound.
+`crosscheck` against a commercial tool's output is the practical way to see what such a database adds.
+
+### Candidates are read from the records' words
+
+The text and fields of a record are matched, not understood, and some readings are known to fail.
+
+Languages are read from the description only, not from the package name or repository a CNA's record gives,
+and a language written in lower case counts only in a list of bindings. Names written like classes that are
+not Java classes (TLS messages, native functions) are taken for classes the jar lacks: in the delivery of
+about 1,100 jars described under [NVD candidates](candidates.md#new-cves-show-up-here-first), 8 pairs of two
+records on builds of netty-tcnative are flagged so, although the records name that package.
+
+A class the fix changed may have had another name in an older version, so a pair on an old version can be
+flagged although the flaw is there; a fix that changed no Java code flags nothing; and a commit that merges
+many changes is read whole as the fix.
+
+The other way round, a pair on an old version is not flagged when its classes are there but the code the fix
+changed is not yet (hutool's `StrSplitter` before it used `PatternFinder`), or when the record cites no commit
+and names, besides the class the flaw is in, classes that older versions hold as well (netty's
+`SslClientHelloHandler`, which 4.1.29 lacks): members of classes are not compared.
+
+## Identification and coverage
+
+### Ecosystems: Java (Maven), JavaScript (npm) and Python (PyPI)
+
+OS packages, Go, .NET and native libraries are out of scope; use Trivy or Syft for an image's OS layer. Their
+dependency files are named in a warning. JDK/JRE runtime jars are skipped.
+
+### Identification needs a published artifact or a declaration
+
+A private build, a fork or a relocated copy of a library with no `pom.properties` stays unidentified, unless
+the same delivery also carries a copy that was identified (or `--class-search` finds it). A release that only
+another repository publishes (a milestone, a vendor's own build) needs `--maven-repo`.
+
+Each unidentified jar states why and shows what its manifest or file name suggests (`hint`), unverified.
+Classes shaded without their `pom.properties` are not recognised; binwitness does no bytecode or source
+fingerprinting.
+
+Content matching compares CRC-32 values. It catches rebuilds and ordinary edits, not a deliberately forged
+collision.
+
+Jars that hold only a manifest, a license and a notice (Spring Boot starters) look alike across artifacts;
+they are never matched by content and are reported as holding no code. Classifier jars (`-linux-x86_64`) are
+compared only with the main artifact.
+
+### Front-end bundles are opaque
+
+Code that webpack or rollup merged into chunks cannot be matched by hash. Ship the lockfile, or the
+`node_modules` the build used, alongside the bundle. Banner comments give only partial coverage. Recognised
+bundles are counted apart (`bundled_scripts`) so that they are not taken for unknown libraries.
+
+### Python support covers packages, not files
+
+A package is what a lock file, a requirements file or its installed metadata says it is (`declared`):
+installed files are not compared with the published ones, and code copied into a project is not recognised.
+NVD candidates are not looked for in Python packages, and their findings' reachability is not analysed. There
+is no option for your own packages: a private one listed like any other is looked up by name and version.
+
+### The dependency graph is what the POMs declare
+
+Dependencies a parent POM or a profile adds are not followed, nor what a build resolved beyond its POM (Gradle
+module metadata, shading). A groupId left to a property the POM does not define is matched by artifactId only
+when one jar delivered with it has that artifactId. Jars loose in a scanned directory are delivered together,
+so a directory holding several applications is linked across them.
+
+With `--lookup local` or `--offline`, published POMs are read only from the cache. npm and Python packages
+have no edges; for npm packages with findings, [what brings them in](output.md#what-brings-an-npm-package-in)
+is told apart from the graph.
+
+### Unusual licenses need a human
+
+Separate license entries are alternatives. If a single declaration has leftover text or unmatched parentheses,
+binwitness uses the most restrictive license it recognizes in the full text, or `unknown` if it recognizes
+none.
+
+## Upgrade advice and reachability
+
+### Upgrade advice is about advisories, not compatibility
+
+It says which published version is outside the package's advisories in OSV. Whether the application builds and
+runs with it, and whether the version is set by a BOM, a parent POM or another package, are not assessed, and
+no finding is weighed by its reachability. A version published after the version list was read is not
+considered.
+
+### Reachability is a search of classes, not of methods
+
+A chain means that each class on it refers to the next, not that the flawed method is called: an application
+that calls one method of a library class reaches all of that class, and through it what the class refers to.
+Paths are therefore far more common than calls of the flawed code: in a Spring web application of 24 jars, 7
+entry classes reach 5,861 of its 10,224 classes.
+
+Whether an attacker's input reaches the code, and whether configuration and the environment allow the flaw,
+are not judged at all, and what the search does not follow is listed under
+[Reachability](reachability.md#what-the-search-does-not-follow).
+
+A finding whose fix changed no class the jar holds, and whose advisory names none, is not analysed. Only Java
+is analysed. A search of methods, which would narrow the paths, is a direction for later versions.
+
+### Reachability has known gaps, to be closed in a later version
+
+When two components hold a class of the same name that is a target, a step to it is credited to the component
+of the finding at hand, and which copy is loaded is not judged.
+
+Classes and service files under `META-INF/versions/` are included even when the manifest lacks `Multi-Release:
+true` or the runtime would ignore those entries.
+
+A line of a service file naming a class whose name holds a combining mark or a currency sign other than `$`
+names no class here, where Java would load it.
+
+A record of an `nvd` dataset synced before 1.3.0 may lack the pull requests NVD tags as the patch until a sync
+by 1.3.0 or later writes it again (when NVD changes it); `binwitness db sync nvd --full` downloads the dataset
+again (about 235 MB) to write them all.
+
+The [NVD candidates](candidates.md) take the classes a fix changed from the `fixes` dataset as it stands:
+until `db sync fixes` reads again the commits an earlier version read, those of a diff that quotes a path may
+rest on that version's wrong reading.
+
+## Running a scan
+
+### Scanning speed depends on the network
+
+A cold-cache scan is almost entirely waiting for lookups: a war with 190 jars takes about three minutes, a
+delivery with a thousand jars roughly a quarter of an hour. A connection not made within 10 seconds, or a
+request that stalls for 30, name lookup included, is abandoned and retried.
+
+Maven Central's search service, which `--class-search` relies on, holds some requests for up to a minute
+before it answers; binwitness sends it two at a time and asks again after 8 seconds. A rerun from cache takes
+seconds, and common libraries looked up for one delivery are already cached for the next.
+
+### Online services can be down or rate-limited
+
+Failed lookups are retried with backoff for about a minute and then recorded as warnings, so a scan does not
+fail outright. The result is then marked `INCOMPLETE`, and `--fail-on` exits with status 4 rather than 0.
+
+## MCP code access and reviews
+
+### Masking is renaming, not anonymisation
+
+`--code-access masked` replaces application identifiers, strings, large numbers, byte-array initialisers and
+non-framework configuration keys, but class relationships, control flow and calls into public library APIs
+still convey structural information about what the application does.
+
+### Rule-based masking can miss a secret split across constants or built at run time
+
+A credential or internal value constructed from small integers, character codes, allowlisted short tokens or
+runtime concatenation may pass through the bytecode or configuration rules intact.
+
+### `masked` loses accuracy compared to raw code
+
+With business names, strings and configuration values removed, an assistant reading masked code has less
+context for judging whether user input reaches a sink or whether a safeguard applies, and may misread a path
+or need to record `unsure`.
+
+### The public Shiro key list is short, and "not listed" does not mean safe
+
+`get_facts` checks `shiro_cipher_key` against 22 widely circulated public keys only. A custom key that is
+weak, hardcoded in a shared repository or otherwise leaked is reported as `matches_public_key: false`, which
+is not evidence that the key is protected.
+
+### Reviews are the model's opinion, not binwitness's
+
+Even when backed by verified bytecode, resource or fact references, a review recorded via `record_review`
+reflects the assistant's judgment and can be wrong. Reviews never alter binwitness's finding counts or
+reachability labels.
