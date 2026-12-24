@@ -18,7 +18,7 @@ matched by its CVE and package, whatever the version, and each gets one status w
 | `fixed` | the component is at another version that the finding does not affect, or is no longer delivered |
 | `remaining` | still found, at the same version or at the new one |
 | `new` | not in the old scan: a component or version that was not there, an advisory published since, or something the old scan had not checked |
-| `unconfirmed` | not found, but the new scan does not show why: its lookup failed, or the component is gone while its file (or the jar that held it) is there unidentified, a requirement or script names it without a version, some files were not read or not looked up, or the new scan was told to leave out more |
+| `unconfirmed` | not found, but the new scan does not show why: its lookup failed, or the component is gone while its file (or the jar that held it) is there unidentified, a requirement or script names it without a version, some files were not read or not looked up, more projects than before came without their build or lock file, or the new scan was told to leave out more |
 | `no-longer-reported` | the same version is still delivered: the advisories changed, not the delivery |
 
 Options of the two scans that decide what is found (`--exclude`, first-party prefixes, `--class-search` and so

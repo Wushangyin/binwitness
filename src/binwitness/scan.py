@@ -16,7 +16,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from binwitness import (__version__, codestore, dependencies, maven, npmtree, nvd, origins, pypi, pypitree, reachability,
-                        staticjs, upgrades, vulns)
+                        staticjs, uncovered, upgrades, vulns)
 from binwitness.archive import Walker
 from binwitness.dependencies import containers, declared as declared_dependencies
 from binwitness.jar import (JarFacts, entries, file_digests, filename_match, jar_facts, name_hints,
@@ -158,6 +158,7 @@ class _NpmProjects:
     def __init__(self):
         self.locks: dict[str, bytes] = {}
         self.manifests: dict[str, bytes] = {}       # by folder
+        self.not_read: set[str] = set()             # lock files that are there and could not be read
         self._read: dict[str, object] = {}          # the same, as far as they were needed
 
     def is_for(self, lock: str, copy: str) -> bool:
@@ -204,6 +205,18 @@ class _NpmProjects:
         for package, location in sightings:
             if location in scopes:
                 package.scope = scopes[location].get(f"{package.name}@{package.version}", "unknown")
+
+    def not_covered(self, sightings: list[tuple[str, str]]) -> list[str]:
+        """The package.json files whose dependencies are not among the ``sightings`` (package name, location)."""
+        locks: dict[str, set[str] | None] = {posixpath.dirname(at): None for at in self.not_read}
+        installed: dict[str, set[str]] = {}
+        for name, at in sightings:
+            above, inside, _ = at.partition("/node_modules/")
+            stated = installed.setdefault(above, set()) if inside else locks.setdefault(posixpath.dirname(at), set())
+            if stated is not None:
+                stated.add(name)
+        return [posixpath.join(folder, "package.json") for folder in
+                uncovered.npm({folder: self._manifest(folder) for folder in self.manifests}, locks, installed)]
 
     def _manifest(self, folder: str):
         """What a folder's package.json holds; None without one that can be read."""
@@ -493,6 +506,7 @@ def scan(inputs: list[Path], net: Net, options: Options, log=None, db=None, cand
     npm_sightings = []
     npm_left_out = []
     npm_projects = _NpmProjects()
+    java_builds: dict[str, bytes] = {}
     python = _PythonFiles()
     scripts: dict[str, dict] = {}
     damaged = []
@@ -532,11 +546,14 @@ def scan(inputs: list[Path], net: Net, options: Options, log=None, db=None, cand
                     if item.kind == "lockfile" and not packages and not stated.left_out and len(data) > 2048:
                         damaged.append(f"{item.location}: no packages could be read from this lockfile")
                         lockfiles_not_read += 1
+                        npm_projects.not_read.add(item.location)
                     npm_sightings += [(package, item.location) for package in packages]
                     if item.kind == "lockfile" and packages:
                         npm_projects.locks[item.location] = data
                 elif item.kind == "npm-project":
                     npm_projects.manifests[posixpath.dirname(item.location)] = item.read()
+                elif item.kind == "java-build":
+                    java_builds[item.location] = item.read()
                 elif item.kind.startswith("python-"):
                     python.take(item.kind, item.location, item.read())
                 elif item.kind == "js":
@@ -553,11 +570,19 @@ def scan(inputs: list[Path], net: Net, options: Options, log=None, db=None, cand
         loose_unit(location).unreadable_resources[location] = why
     python_warnings = python.settle(walker.not_covered)
     npm_projects.settle_yarn(npm_sightings)
+    not_covered = {**walker.not_covered, "Java": uncovered.java(java_builds, (
+        (jar.locations, jar.facts.coordinate, jar.facts.embedded) for jar in jars.values())),
+        "npm": npm_projects.not_covered([(package.name, at) for package, at in npm_sightings]
+                                        + [(name, at) for name, _, at in npm_left_out])}
+    not_covered = {ecosystem: uncovered.nearest_first(found_at) for ecosystem, found_at in sorted(not_covered.items())
+                   if found_at}
     log(f"walked {len(inputs)} input(s): {len(jars)} distinct jars, {len(npm_sightings)} npm package entries, "
         f"{len(python.packages)} Python package entries, "
         f"{len(scripts)} distinct scripts")
 
-    warnings = list(walker.warnings) + damaged + python_warnings
+    # First, for what is missing altogether says more of the result than what one file had wrong with it.
+    warnings = [uncovered.warning(ecosystem, found_at) for ecosystem, found_at in not_covered.items()]
+    warnings += walker.warnings + damaged + python_warnings
     components = _Components()
     first_party, unidentified = [], []
 
@@ -982,15 +1007,6 @@ def scan(inputs: list[Path], net: Net, options: Options, log=None, db=None, cand
         log(f"skipped {len(walker.skipped_caches)} build cache director"
             f"{'y' if len(walker.skipped_caches) == 1 else 'ies'}: {', '.join(walker.skipped_caches[:3])}"
             + (f" and {len(walker.skipped_caches) - 3} more" if len(walker.skipped_caches) > 3 else ""))
-    for ecosystem, found_at in sorted(walker.not_covered.items()):
-        warnings.append(f"{ecosystem} dependency files found ({', '.join(found_at[:3])}"
-                        + (f" and {len(found_at) - 3} more" if len(found_at) > 3 else "")
-                        + ("): they state no installed versions, which binwitness reads from lock files, pinned "
-                           "requirements and installed packages, so these dependencies are not in this result"
-                           if ecosystem == "Python" else
-                           f"): binwitness reads Java, npm and Python packages only, so {ecosystem} dependencies "
-                           "are not in this result"))
-
     items = list(components.items.values())
     components.settle_scopes(lambda ecosystem, lock, copy: npm_projects.is_for(lock, copy) if ecosystem == "npm"
                              else _environment_is_for(lock, copy))
@@ -1103,7 +1119,7 @@ def scan(inputs: list[Path], net: Net, options: Options, log=None, db=None, cand
         "bundled_scripts": sorted(set(bundled_scripts)),
         "scripts_without_version": sorted(unpinned_scripts, key=lambda x: (x["package"], x["locations"])),
         "project_scripts": sorted(location for entry in project_scripts for location in entry["locations"]),
-        "not_covered": {ecosystem: sorted(found_at) for ecosystem, found_at in sorted(walker.not_covered.items())},
+        "not_covered": not_covered,
         "unpinned_requirements": python.unpinned,
         "skipped_build_caches": walker.skipped_caches,
         "vulnerabilities": dict(sorted(vulnerabilities.items())),

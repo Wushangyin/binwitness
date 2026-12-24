@@ -122,6 +122,16 @@ def test_a_component_gone_with_a_file_that_was_not_read_is_not_called_removed():
     assert told(old, new) == {("CVE-2026-1", "a"): ("fixed", "component-removed")}
 
 
+@pytest.mark.parametrize("ecosystem, kind, at", [("npm", "npm", "web/package.json"), ("maven", "Java", "api/pom.xml")])
+def test_a_component_gone_with_the_build_or_the_lock_file_of_its_project_is_not_called_removed(ecosystem, kind, at):
+    old, new = (json.loads(json.dumps(document).replace("pkg:npm/", f"pkg:{ecosystem}/").replace('"npm"', f'"{ecosystem}"'))
+                for document in (result(["npm:a@1.0.0"], [("CVE-2026-1", "HIGH", ["npm:a@1.0.0"])]), result([])))
+    new["not_covered"] = {kind: [at]}
+    assert told(old, new) == {("CVE-2026-1", "a"): ("unconfirmed", "files-not-looked-up")}
+    old["not_covered"] = {kind: [at]}
+    assert told(old, new) == {("CVE-2026-1", "a"): ("fixed", "component-removed")}
+
+
 @pytest.mark.parametrize("before, after, reason", [
     ({}, {"exclude": ["*/lib/*"]}, "scanned-differently"), ({"scan_js": True}, {"scan_js": False}, "scanned-differently"),
     ({}, {"first_party_npm": ["a"]}, "scanned-differently"), ({}, {"first_party_groups": ["a"]}, "component-removed"),

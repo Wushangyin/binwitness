@@ -10,7 +10,7 @@ from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
 
-from binwitness import __version__, dependencies, reachability
+from binwitness import __version__, dependencies, reachability, uncovered
 from binwitness.licenses import is_spdx_expression, spdx_id
 from binwitness.scan import HASH_INDEX_MISSING, OFFLINE_UNKNOWN, dev_only, scopes_of
 from binwitness.tree import SCOPE_ORDER
@@ -626,6 +626,10 @@ def render_summary(result: dict) -> str:
     if incomplete:
         lines.append("INCOMPLETE   " + "; ".join(INCOMPLETE[k].format(n=n) for k, n in incomplete.items())
                      + " (see warnings)")
+    if result.get("not_covered"):
+        lines.append("NOT COVERED  " + "; ".join(
+            f"{ecosystem}: {uncovered.first_few(found_at)}" for ecosystem, found_at in result["not_covered"].items())
+            + " (what they ask for is not in this result; see warnings)")
     unknown_offline = sum(1 for u in result["unidentified"] if u["reason"] == OFFLINE_UNKNOWN)
     if unknown_offline and options.get("lookup") != "online" \
             and "maven-hashes" not in (result.get("data_sources") or {}).get("local", {}):

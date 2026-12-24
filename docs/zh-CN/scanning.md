@@ -213,6 +213,15 @@ Linux 发行版装在 `/usr/lib` 下的不报告，只在警告里计数：发�
 
 binwitness 不读取的依赖文件（`go.mod`、`Cargo.toml`、`Gemfile`、`composer.json` 等，以及旁边没有锁文件或 requirements 文件的 `pyproject.toml`、`setup.py`、`Pipfile`）会在警告和 `not_covered` 中点名，免得把不含这些依赖的结果当成没有问题。
 
+项目缺少 binwitness 用来读取版本的文件时，同样会点名：
+
+- `pom.xml`、`build.gradle` 或 `build.gradle.kts` 所要的库不在输入的 jar 之中。请先构建项目（`mvn package`、`gradle build`），再扫描带有依赖库的 war 或 jar；如果构建出的 jar 不含依赖库，就把它们复制到旁边（`mvn dependency:copy-dependencies`）。
+- `package.json` 自己和所属工作区都没有 `package-lock.json`、`yarn.lock` 或 `pnpm-lock.yaml`，也没有 `node_modules`。`npm install --package-lock-only` 可以生成锁文件，其中的版本以运行当天为准。
+
+摘要的 `NOT COVERED` 一行点名这些项目，每个生态列三个并注明还有几个，离顶层最近的排在前面；`not_covered` 里是全部。它们不影响退出状态码，否则仓库里的示例会让每次构建都失败。不需要扫描的，用 `--exclude` 排除。
+
+Java 项目与 jar 按 artifactId 对应，先看构建产物所在的文件夹和文件名；两者都看不出来时，项目所要的库要几乎全部在场才算。`test` 和 `provided` 范围的依赖、可选依赖、输入中的其他模块，以及 `spring-boot-starter-*`（空壳 jar，Spring Boot 的打包插件会丢掉它们），不要求出现在 jar 之中。只有前三类依赖的模块不点名，测试数据（`src/test`、`fixtures`、`testdata`）里的也不点名。
+
 ## 组件用哪个坐标命名
 
 同一个文件有时以多个坐标发布：项目改过 groupId（`com.oracle.ojdbc` 与 `com.oracle.database.jdbc`）、别人重新发布的副本、某个 jar 没有变化的新版本。组件名按以下次序取第一个：

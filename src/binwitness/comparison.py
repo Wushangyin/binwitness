@@ -193,9 +193,10 @@ def _leaves_out_more(ecosystem: str, old: dict, new: dict) -> bool:
 def _unread(ecosystem: str, old: dict, new: dict) -> bool:
     incomplete = (new.get("summary") or {}).get("incomplete") or {}
     kinds = ["jars_not_looked_up", "scripts_not_looked_up"] + ["lockfiles_not_read"] * (ecosystem != "maven")
-    # More projects than before whose versions no file states.
-    stated_nowhere = [len((result.get("not_covered") or {}).get("Python") or ()) for result in (old, new)]
-    return any(incomplete.get(kind) for kind in kinds) or (ecosystem == "pypi" and stated_nowhere[1] > stated_nowhere[0])
+    # More projects than before that came without what states their versions.
+    named = {"pypi": "Python", "maven": "Java", "npm": "npm"}.get(ecosystem)
+    without = [len((result.get("not_covered") or {}).get(named) or ()) for result in (old, new)]
+    return any(incomplete.get(kind) for kind in kinds) or without[1] > without[0]
 
 
 def _stem(location: str) -> str:

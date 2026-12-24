@@ -283,6 +283,24 @@ Dependency files that binwitness does not read (`go.mod`, `Cargo.toml`, `Gemfile
 and a `pyproject.toml`, `setup.py` or `Pipfile` with no lock or requirements file beside it) are named in a
 warning and in `not_covered`, so that a result without their dependencies is not taken for a clean one.
 
+So is a project that came without what binwitness reads its versions from:
+
+- a `pom.xml`, `build.gradle` or `build.gradle.kts` whose libraries are not among the jars of the inputs. Build the
+  project first (`mvn package`, `gradle build`) and scan the war or the jar with its libraries in it. For a build that
+  makes a jar without them, copy them beside it (`mvn dependency:copy-dependencies`).
+- a `package.json` with no `package-lock.json`, `yarn.lock` or `pnpm-lock.yaml`, its own or its workspace's, and no
+  `node_modules`. `npm install --package-lock-only` writes a lock file, with the versions of the day it runs.
+
+The summary names them on its `NOT COVERED` line, three of each ecosystem and how many more, those nearest the top
+first; `not_covered` has them all. They do not change the exit status: a repository's samples would fail every
+build. Leave out with `--exclude` what is not to be scanned.
+
+A Java project is matched with jars by artifactId, going by the folder and name of what its build made; where neither
+tells, nearly all that it asks for has to be there. Not expected among the jars are dependencies of the scopes `test`
+and `provided`, optional ones, other modules of the inputs, and the `spring-boot-starter-*` jars, which are empty and
+which Spring Boot's plugins leave out. A module that asks only for the first three is not named, nor is anything in
+test data (`src/test`, `fixtures`, `testdata`).
+
 ## Which coordinates name a file
 
 The same file is sometimes published under several coordinates: a project that moved its groupId

@@ -9,43 +9,102 @@ compared: the version delivered is the one the build chose.
 from __future__ import annotations
 
 import re
+from collections.abc import Iterator
+from dataclasses import dataclass, field
 
 # Test dependencies are not shipped; whatever else is declared and delivered is used when it is there
 # (a provided or optional dependency the delivery carries anyway).
 _NOT_SHIPPED = {"test"}
 # Sections whose <dependency> elements are not the project's own: managed versions, plugins' classpaths,
 # profiles that may not be active.
-_OTHER_SECTIONS = re.compile(r"<(dependencyManagement|build|profiles|reporting)\b.*?</\1\s*>", re.S)
+_OTHER_SECTIONS = ("dependencyManagement", "build", "profiles", "reporting")
+
+
+@dataclass
+class Pom:
+    """What a POM states of its project, as far as it does so itself (not in a parent)."""
+    group: str | None = None
+    artifact: str | None = None
+    packaging: str = "jar"
+    parent: tuple[str, str] | None = None
+    # ((groupId, artifactId), scope) without the optional ones and BOMs; None for a scope it does not state.
+    dependencies: list[tuple[tuple[str, str], str | None]] = field(default_factory=list)
+    managed: dict[tuple[str, str], str] = field(default_factory=dict)       # the scopes dependencyManagement gives
 
 
 def declared(pom: str) -> list[str]:
     """``groupId:artifactId`` of the dependencies a POM declares for its project, test ones left out. A
     groupId the POM leaves to a property it does not define itself stays as written (``${netty.group}``)."""
-    text = _OTHER_SECTIONS.sub("", re.sub(r"<!--.*?-->", "", pom, flags=re.S))
-    parent = re.search(r"<parent>(.*?)</parent>", text, re.S)
-    head = re.sub(r"<(parent|dependencies|properties)\b.*?</\1\s*>", "", text, flags=re.S)
-    parent_group = _field(parent.group(1), "groupId") if parent else None
+    text, _, properties = _project(pom)
+    out = []
+    for (group, artifact), body in _stated(text, properties):
+        name = f"{group}:{artifact}"
+        if (_field(body, "scope") or "compile") not in _NOT_SHIPPED and name not in out:
+            out.append(name)
+    return out
+
+
+def read_pom(pom: str) -> Pom:
+    text, head, properties = _project(pom)
+    if "<project" not in text:
+        return Pom()
+    above = next(iter(_blocks(text, "parent")), None)
+    above = (_field(above, "groupId"), _field(above, "artifactId")) if above else None
+    managed = "".join(_blocks(_without(_uncommented(pom), "profiles", "build"), "dependencyManagement"))
+    return Pom(properties.get("project.groupId"), _field(head, "artifactId"), _field(head, "packaging") or "jar", above,
+               [(name, _field(body, "scope")) for name, body in _stated(text, properties)
+                if _field(body, "optional") != "true" and _field(body, "type") != "pom"],
+               {name: scope for name, body in _stated(managed, properties) if (scope := _field(body, "scope"))})
+
+
+def _uncommented(pom: str) -> str:
+    return re.sub(r"<!--.*?(-->|\Z)", "", pom, flags=re.S)
+
+
+def _closed(text: str, tag: str) -> tuple[str, str]:
+    """``text`` up to the last end of ``tag``, and the rest: looking for the end of one that has none would read all
+    the rest again for each."""
+    ends = [end.end() for end in re.finditer(rf"</{tag}\s*>", text)]
+    return (text[:ends[-1]], text[ends[-1]:]) if ends else ("", text)
+
+
+def _blocks(text: str, tag: str) -> list[str]:
+    return re.findall(rf"<{tag}>(.*?)</{tag}\s*>", _closed(text, tag)[0], re.S)
+
+
+def _without(text: str, *tags: str) -> str:
+    for tag in tags:
+        closed, rest = _closed(text, tag)
+        text = re.sub(rf"<{tag}(?=[\s/>]).*?</{tag}\s*>", "", closed, flags=re.S) + rest
+    return text
+
+
+def _project(pom: str) -> tuple[str, str, dict[str, str]]:
+    """The project's own sections, what of them is outside any block, and the properties."""
+    text = _without(_uncommented(pom), *_OTHER_SECTIONS)
+    parent = next(iter(_blocks(text, "parent")), None)
+    head = _without(text, "parent", "dependencies", "properties")
+    parent_group = _field(parent, "groupId") if parent else None
     group = _field(head, "groupId") or parent_group
     properties = {}
-    block = re.search(r"<properties>(.*?)</properties>", text, re.S)
-    if block:
-        properties.update(re.findall(r"<([\w.-]+)>\s*([^<]*?)\s*</\1>", block.group(1)))
+    for block in _blocks(text, "properties")[:1]:
+        properties.update(re.findall(r"<([\w.-]+)>\s*([^<]*?)\s*</\1>", block))
     for key in ("project.groupId", "pom.groupId", "groupId"):
         if group:
             properties[key] = group
     for key in ("project.parent.groupId", "parent.groupId"):
         if parent_group:
             properties[key] = parent_group
-    out = []
-    for body in re.findall(r"<dependency>(.*?)</dependency>", text, re.S):
-        body = re.sub(r"<exclusions>.*?</exclusions>", "", body, flags=re.S)
-        dependency_group, artifact = _field(body, "groupId"), _field(body, "artifactId")
-        if not (dependency_group and artifact) or (_field(body, "scope") or "compile") in _NOT_SHIPPED:
-            continue
-        name = f"{_expand(dependency_group, properties)}:{_expand(artifact, properties)}"
-        if "${" not in name.split(":", 1)[1] and name not in out:
-            out.append(name)
-    return out
+    return text, head, properties
+
+
+def _stated(text: str, properties: dict[str, str]) -> Iterator[tuple[tuple[str, str], str]]:
+    """(groupId, artifactId) and the text of each dependency whose artifactId is known."""
+    for body in _blocks(text, "dependency"):
+        body = _without(body, "exclusions")
+        group, artifact = _field(body, "groupId"), _field(body, "artifactId")
+        if group and artifact and "${" not in (artifact := _expand(artifact, properties)):
+            yield (_expand(group, properties), artifact), body
 
 
 def _field(body: str, name: str) -> str | None:

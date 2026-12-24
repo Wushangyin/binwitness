@@ -58,6 +58,13 @@ def sha1(data):
 
 # --- what a POM declares -------------------------------------------------------------------------------------
 
+def test_a_property_named_like_a_section_does_not_hide_the_dependencies():
+    pom = """<project><properties><build.number>4</build.number></properties>
+      <dependencies><dependency><groupId>g</groupId><artifactId>a</artifactId></dependency></dependencies>
+      <build><plugins/></build></project>"""
+    assert set(declared(pom)) == {"g:a"}
+
+
 def test_a_pom_declares_its_projects_own_dependencies_and_not_the_others_it_mentions():
     text = """<project>
       <parent><groupId>org.parent</groupId><artifactId>parent</artifactId><version>1</version></parent>

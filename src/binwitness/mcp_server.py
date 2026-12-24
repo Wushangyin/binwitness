@@ -65,7 +65,8 @@ SCAN_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,80}$")
 
 STATEMENT = ("Findings are the advisories OSV attributes to the components that were identified, as of the dates "
              "in data_sources. A component without findings has no such advisory as of then, which is not evidence "
-             "that it has no flaws. Jars and scripts counted under not_identified are not covered, and first-party "
+             "that it has no flaws. Jars and scripts counted under not_identified are not covered, nor are the "
+             "projects counted under not_covered (named in overview's warnings), and first-party "
              "jars are not looked up. A finding means the version is affected. Its reachability annotation says "
              "only whether the application's classes can call the classes the finding is about (see "
              "reachability in coverage); it never removes, downgrades or filters a finding.")
@@ -1758,7 +1759,8 @@ class Service:
                                "bundled_scripts": len(result.get("bundled_scripts") or []),
                                "scripts_without_version": len(result.get("scripts_without_version") or []),
                                "first_party_jars": len(result["first_party"])},
-            # Ecosystems binwitness does not read, by the dependency files found: their dependencies are absent.
+            # Projects whose dependencies are absent, by ecosystem: one binwitness does not read, or a project that
+            # came without its build or lock file.
             "not_covered": {k: len(v) for k, v in (result.get("not_covered") or {}).items()},
             "turned_off": off,
             "candidates": self._candidate_brief(result),
@@ -2128,7 +2130,8 @@ list_candidates and get_candidate show NVD records no advisory attributes to a p
 through a learned CPE. open_result reads a binwitness.json made earlier on the command line.
 
 When reporting to the user:
-- Lead with coverage: name what was not identified or not checked. A component without findings has no \
+- Lead with coverage: name what was not identified, not covered (a project that came without its \
+build or lock file, an ecosystem not read: overview's warnings name them) or not checked. A component without findings has no \
 advisory in the data used, as of its date; do not present that as proof of absence.
 - A finding means the version is affected. Its reachability annotation answers one question only, at the \
 level of classes: can the application's code call the classes the fix changed or the advisory names \

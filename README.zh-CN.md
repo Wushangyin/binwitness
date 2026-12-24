@@ -60,7 +60,7 @@ binwitness scan INPUT... -o OUTDIR [options]
 | 容器镜像 | `docker save` 的 tar 包和 OCI 镜像布局，只看最终镜像中存在的文件 |
 | 压缩包 | zip、tar、rar 和 7z |
 
-操作系统软件包、Go、.NET 和原生库不在范围内，它们的依赖文件会在警告中点名。
+源码仓库要在构建之后扫描：版本在 jar 和锁文件里，不在 `pom.xml` 或 `package.json` 里。没有构建的后端、没有锁文件的前端，会在摘要的 `NOT COVERED` 一行点名；Go、.NET 等不在范围内的生态，它们的依赖文件也在这一行。操作系统软件包和原生库同样不在范围内。
 
 常用选项：
 

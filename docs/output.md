@@ -121,6 +121,10 @@ the summary has an `INCOMPLETE` line saying what was not checked, `summary.incom
 counts it, and each component whose vulnerabilities were not looked up has `vulnerabilities_checked: false`.
 No vulnerabilities there means "not checked", not "none".
 
+A `NOT COVERED` line names the projects whose dependencies are not in the result at all: a back end that was not
+built, a front end without a lock file, an ecosystem binwitness does not read. See [dependency files that are not
+read](scanning.md#dependency-files-that-are-not-read).
+
 The same goes for a record of the local OSV copy that is not read as affecting the version in use but lists
 the versions it affects in a form that cannot be read (a version that is not text, a range without its events
 or without an `introduced` event, an entry of the package with neither versions nor a version range): it

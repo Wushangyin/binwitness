@@ -76,7 +76,10 @@ binwitness scan INPUT... -o OUTDIR [options]
 | Container images | `docker save` tarballs and OCI image layouts, looking only at files that exist in the final image |
 | Archives | zip, tar, rar and 7z |
 
-OS packages, Go, .NET and native libraries are out of scope. Their dependency files are named in a warning.
+A source repository is scanned after its build: the versions are in the jars and lock files, not in a `pom.xml` or
+`package.json`. A back end that was not built and a front end without a lock file are named on the summary's
+`NOT COVERED` line, and so are the dependency files of what is out of scope: Go, .NET and others. OS packages and
+native libraries are out of scope too.
 
 The options used most:
 

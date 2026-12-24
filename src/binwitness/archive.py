@@ -48,6 +48,11 @@ FOREIGN_MANIFESTS = {"pyproject.toml": "Python", "setup.py": "Python", "pipfile"
                      "gemfile.lock": "Ruby", "composer.json": "PHP", "composer.lock": "PHP",
                      "packages.config": ".NET", "pubspec.yaml": "Dart", "package.swift": "Swift",
                      "podfile": "CocoaPods", "mix.exs": "Elixir"}
+# What a Java project asks for; what it got is in the jars its build makes (see uncovered). Not those of other
+# projects among a project's sources: test data, templates, the build's own code.
+BUILD_FILES = {"pom.xml", "build.gradle", "build.gradle.kts"}
+_NOT_A_PROJECT = re.compile(r"(^|/)(src/(test|it|main|integration-?test|testFixtures|functional-?test)/|META-INF/maven/"
+                            r"|archetype-resources/|buildSrc/|fixtures/|__fixtures__/|testdata/)", re.I)
 # Files with these extensions never hold anything this tool reads, so their content is not sniffed. Office
 # documents and browser extensions are zips too, but carry no component of an ecosystem read here.
 NOT_ARCHIVES = frozenset("""
@@ -281,7 +286,7 @@ class Walker:
                         return
                     yield Item(kind, location, data)
                 return
-            if kind in ("lockfile", "npm-package", "npm-project", "js") or kind.startswith("python-"):
+            if kind in ("lockfile", "npm-package", "npm-project", "java-build", "js") or kind.startswith("python-"):
                 limit = JS_MAX_SIZE if kind == "js" else MANIFEST_MAX_SIZE
                 if entry.size is not None and entry.size > limit:
                     if kind != "js":
@@ -329,6 +334,8 @@ class Walker:
         installed_here = {"node_modules", "site-packages", "dist-packages", "vendor"} & set(parts[:-1])
         if foreign and not installed_here:
             return f"foreign:{foreign}"
+        if lower in BUILD_FILES and not installed_here and not _NOT_A_PROJECT.search(inner_name):
+            return "java-build"
         if pypi.is_lock(lower) or pypi.is_requirements(parts):
             return None if installed_here else "python-lock"
         if pypi.is_installed(parts):
