@@ -89,7 +89,7 @@ def test_what_brings_an_archive_in_is_told_like_that_of_any_package(name):
 
 def test_a_pnpm_archive_is_of_the_scope_its_entry_states():
     filename, data = npm_lock("pnpm-v6.yaml")
-    head, entry, rest = data.decode().partition("    name: xlsx\n")
+    head, entry, rest = data.decode().partition("    name: xlsx")
     text = head + entry + rest.replace("dev: false", "dev: true", 1)
     assert {p.name: p.scope for p in npm.parse(filename, text.encode()).packages} == {
         "debug": "runtime", "ms": "runtime", "is-number": "runtime", "xlsx": "dev", "packed-lib": "runtime"}
