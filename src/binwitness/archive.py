@@ -247,7 +247,7 @@ class Walker:
                 dirs[:] = []
                 continue
             if not follow_links:
-                links |= {relative + name: os.readlink(here / name) for name in dirs + files if (here / name).is_symlink()}
+                links |= {relative + name: _target(here / name) for name in dirs + files if (here / name).is_symlink()}
             kept = []
             for name in sorted(dirs):
                 if name in SKIP_DIRS or self._pruned(f"{prefix}{relative}{name}"):
@@ -278,7 +278,7 @@ class Walker:
                         continue
                     if not full.exists():
                         why = "broken symbolic link, skipped"
-                        if self._stands_for_a_component(rel, os.readlink(full)):
+                        if self._stands_for_a_component(rel, _target(full)):
                             self._unread(prefix + rel, why)
                         else:
                             self.warnings.append(f"{prefix}{rel}: {why}")
@@ -1064,6 +1064,11 @@ def _installed_by(link: str, held: str, links: dict[str, str]) -> Iterator[tuple
         place = f"{link}/{inner[len(held) + 1:]}"
         if inner.startswith(held + "/") and _INSTALLED_PACKAGE.search(place) and (folder := _resolved(inner, links)):
             yield from _installed_by(place, folder, links)
+
+
+def _target(link: Path) -> str:
+    """Where a link leads, with the slashes of an archive: Windows gives its own."""
+    return os.readlink(link).replace(os.sep, "/")
 
 
 def _above(folder: str) -> Iterator[str]:

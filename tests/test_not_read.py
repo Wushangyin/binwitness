@@ -8,6 +8,7 @@ import posixpath
 import struct
 import zipfile
 import zlib
+from pathlib import Path
 
 import pytest
 
@@ -438,7 +439,7 @@ def test_what_a_link_makes_a_lock_file_in_a_folder_is_read_as_one(tmp_path):
     (tmp_path / "app/deps").mkdir(parents=True)
     (tmp_path / "app/deps/production.json").write_bytes(lock())
     try:
-        (tmp_path / "app/package-lock.json").symlink_to("deps/production.json")
+        (tmp_path / "app/package-lock.json").symlink_to(Path("deps/production.json"))      # Windows follows its own slashes only
     except OSError:
         pytest.skip("symbolic links are not permitted here")
     status, result = gated(tmp_path, {})
