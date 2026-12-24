@@ -30,6 +30,10 @@ from helpers import ScriptedTransport, make_zip
     ("==1.0.*", ["1.0.3", "1"], ["1.1"]),
     ("!=1.3.*,>=1", ["1.2", "1.4"], ["1.3.1", "0.9"]),
     ("==1.0", ["1.0", "1.0.0", "1.0+cu118"], ["1.0.1"]),
+    ("==1.0+cu118", ["1.0+cu118", "1.0.0+CU118"], ["1.0", "1.0+cpu", "1.0.1+cu118"]),
+    ("!=1.0+cu118", ["1.0", "1.0+cpu"], ["1.0+cu118"]),
+    ("==1.0rc1+cu118", ["1.0rc1+cu118"], ["1.0rc1"]),
+    (">=1.0+cu118", ["1.0", "1.1"], ["0.9"]),
     ("===1.0", ["1.0"], ["1.0.0"]),
     ("!=2.2.0,>=1.25.4,<3", ["2.2.1", "2.1"], ["2.2.0", "3.0"]),
     ("<3.1", ["3.0.9"], ["3.1", "3.1rc1", "3.1.dev0"]),
@@ -102,6 +106,12 @@ PY312, FROM_39 = Environment((3, 12), (3, 12)), Environment((3, 9), None)
     ("python_version <= '3.12'", PY312, True), ("python_version > '3.12'", PY312, False),
     ("python_full_version < '3.12.4'", PY312, None), ("python_full_version >= '3.12.0'", PY312, True),
     ("python_full_version == '3.12.*'", PY312, True), ("python_full_version < '3.11.4'", PY312, False),
+    # 3.12 and 3.12.0 are one version.
+    ("python_version >= '3.12.0'", PY312, True), ("python_version < '3.12.0'", PY312, False),
+    ("python_version == '3.12.0'", PY312, True), ("python_version != '3.12.0'", PY312, False),
+    ("python_version > '3.12.0'", PY312, False), ("python_version <= '3.12.0'", PY312, True),
+    ("python_version ~= '3.12.0'", PY312, True), ("python_version >= '3.12.1'", PY312, False),
+    ("python_version >= '3.9.0'", FROM_39, True), ("python_version < '3.9.0'", FROM_39, False),
     ("python_version in '3.11 3.12'", PY312, True), ("python_version not in '3.11 3.12'", PY312, False),
     ("python_version in '2.7 3.10'", FROM_39, None),
     ("sys_platform == 'win32'", Environment(windows=True), True),
@@ -390,6 +400,12 @@ def test_a_condition_that_never_holds_or_a_range_that_was_not_taken_is_no_relati
     assert brought("poetry.lock", lock, "http", "1.26.5")["required_by"] == [{"package": None, "range": None}]
     lock = lock.replace('">=3.9"', '">=3.7"').replace("1.26.5", "2.1")
     assert "aws" not in json.dumps(brought("poetry.lock", lock, "http", "2.1"))
+
+
+def test_poetry_s_main_group_is_what_ships_and_the_others_are_not():
+    project = '[tool.poetry.group.main.dependencies]\nweb = "*"\n[tool.poetry.group.dev.dependencies]\ntool = "*"\n'
+    found = brought("poetry.lock", POETRY, "idna", "2.10", project)
+    assert {way["path"][0]: way["scope"] for way in found["paths"]} == {"web@2.1": "runtime", "tool@1.0.4": "dev"}
 
 
 def test_a_version_forced_past_a_range_keeps_the_relation():

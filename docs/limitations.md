@@ -14,6 +14,10 @@ then `last_affected`. A finite `limit` is exclusive. In Maven versions, `Final`,
 padding, and `a`, `b` and `m` denote pre-release stages only immediately before a digit. Unusual version
 strings can compare differently online.
 
+Maven versions are ordered as Maven 3.9 orders them, with two exceptions. A leading `v` is dropped (`v1.2` is `1.2`),
+where Maven takes it for a word. And a stage that is set apart from its number by a dot keeps its rank, as it did up to
+Maven 3.8: `1.0.0.RC1` comes after `1.0.0.beta.2`, where Maven 3.9 puts it before.
+
 ### Advisory coverage is that of OSV
 
 An advisory that names no package (GitHub "unreviewed", NVD-only CPE records) cannot be matched to a
@@ -55,13 +59,17 @@ and names, besides the class the flaw is in, classes that older versions hold as
 ### Ecosystems: Java (Maven), JavaScript (npm) and Python (PyPI)
 
 OS packages, Go, .NET and native libraries are out of scope; use Trivy or Syft for an image's OS layer. Their
-dependency files are named in a warning. JDK/JRE runtime jars are skipped.
+dependency files are named in a warning. A JDK's or JRE's own jars are skipped.
 
 ### Identification needs a published artifact or a declaration
 
 A private build, a fork or a relocated copy of a library with no `pom.properties` stays unidentified, unless
 the same delivery also carries a copy that was identified (or `--class-search` finds it). A release that only
 another repository publishes (a milestone, a vendor's own build) needs `--maven-repo`.
+
+A few artifacts of 2005 and 2006 were published under two groupIds at once, and the hash index lists each file under
+one of them. A local scan looks for the advisories of the other groupId as well when the jar's packages are
+in it or both end in the same name (`hsqldb` and `org.hsqldb`); otherwise it does not report them.
 
 Each unidentified jar states why and shows what its manifest or file name suggests (`hint`), unverified.
 Classes shaded without their `pom.properties` are not recognised; binwitness does no bytecode or source
@@ -79,6 +87,12 @@ compared only with the main artifact.
 Code that webpack or rollup merged into chunks cannot be matched by hash. Ship the lockfile, or the
 `node_modules` the build used, alongside the bundle. Banner comments give only partial coverage. Recognised
 bundles are counted apart (`bundled_scripts`) so that they are not taken for unknown libraries.
+
+### Programs in one file
+
+A program that was compiled together with its libraries (GraalVM's native images, Node's single executable applications,
+`pkg`, Nuitka) shows nothing of them, and is passed over without a warning like any other program. Scan what it was
+built from. Only [PyInstaller's](scanning.md#packages-of-a-system-installers-and-disk-images) are recognised and named.
 
 ### Python support covers packages, not files
 
@@ -161,7 +175,8 @@ seconds, and common libraries looked up for one delivery are already cached for 
 ### Online services can be down or rate-limited
 
 Failed lookups are retried with backoff for about a minute and then recorded as warnings, so a scan does not
-fail outright. The result is then marked `INCOMPLETE`, and `--fail-on` exits with status 4 rather than 0.
+fail outright. The result is then marked `INCOMPLETE`, and `--fail-on` exits with status 4 rather than 0 when it
+finds nothing.
 
 ## MCP code access and reviews
 

@@ -86,7 +86,7 @@ The options used most:
 | Option | Purpose |
 |---|---|
 | `--first-party-group com.acme` | your own code, by Maven groupId: never looked up, listed apart |
-| `--fail-on high` | exit with status 3 on findings of this severity or above, and with 4 when there are none but the scan was incomplete or found nothing at all (for CI) |
+| `--fail-on high` | exit with status 3 on findings of this severity or above, and with 4 when there are none but the scan was incomplete or found nothing at all (for CI); [what 0 means](https://github.com/Wushangyin/binwitness/blob/main/docs/scanning.md#the-exit-status-of---fail-on) |
 | `--fail-on-ignore-dev` | with `--fail-on`: do not count findings that affect development dependencies alone, malicious packages excepted |
 | `--lookup auto\|local\|online` | whether [local datasets](#local-datasets) or online services answer lookups |
 | `--offline` | no network: local datasets and the response cache only |

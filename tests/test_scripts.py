@@ -3,15 +3,19 @@ import base64
 import hashlib
 import json
 
+import pytest
+
 from binwitness.net import Net
 from binwitness.output import render_summary
-from binwitness.scan import Options, scan
+from binwitness.scan import Options, _NpmProjects, scan
 
-from helpers import ScriptedTransport
+from helpers import ScriptedTransport, make_zip
 
 # Minified: one long line, the way published dist files look.
 POLYFILL = ("!function(){" + "var a=1;" * 200 + "}();").encode()
 JQUERY = ("/*! jQuery v3.6.0 | (c) OpenJS Foundation */\n!function(e){" + "e.x=1;" * 200 + "}();").encode()
+# The same without a word of what it is.
+PLAIN_JQUERY = JQUERY.partition(b"\n")[2]
 OLDER_JQUERY = JQUERY.replace(b"e.x=1", b"e.y=1")
 NEWER_JQUERY = JQUERY.replace(b"e.x=1", b"e.z=1")
 BUNDLE = ("(self.webpackChunkapp=self.webpackChunkapp||[]).push([[1],{" + "1:function(){}," * 100 + "}]);").encode()
@@ -42,6 +46,7 @@ def versions(*listed: str) -> dict:
 ROUTES = dict([
     hash_hit(POLYFILL, "next", "15.0.2"),
     hash_hit(JQUERY, "jquery", "3.6.0"),
+    hash_hit(PLAIN_JQUERY, "jquery", "3.6.0"),
     ("/lookup/hash/", None),
     # The polyfill is the same file in three releases in a row; jQuery's file is its release's own.
     ("/packages/npm/next@15.0.1?", release(POLYFILL)),
@@ -50,7 +55,7 @@ ROUTES = dict([
     ("/packages/npm/next@15.3.0?", release(POLYFILL)),
     ("/packages/npm/next@14.2.0?", release(b"other")),
     ("/packages/npm/jquery@3.5.1?", release(OLDER_JQUERY)),
-    ("/packages/npm/jquery@3.6.0?", release(JQUERY)),
+    ("/packages/npm/jquery@3.6.0?", release(JQUERY, PLAIN_JQUERY)),
     ("/packages/npm/jquery@3.6.1?", release(NEWER_JQUERY)),
     ("registry.npmjs.org/next", versions("14.2.0", "15.0.1", "15.0.2", "15.0.3", "15.3.0", "15.4.0-canary.1")),
     ("registry.npmjs.org/jquery", versions("3.5.1", "3.6.0", "3.6.1", "3.6.1-rc.1")),
@@ -98,6 +103,77 @@ def test_the_version_a_lockfile_declares_takes_the_file(tmp_path):
     [component] = result["components"]
     assert sorted(component["locations"]) == ["app/package-lock.json", "app/static/js/polyfill.js"]
     assert result["scripts_without_version"] == []
+
+
+def test_a_project_is_not_taken_for_another_release_of_itself(tmp_path):
+    """uptime-kuma 1.21.0, which npm never had, holds a file that uptime-kuma 2.0.0-dev.0 on npm holds as well."""
+    def of(place, project: bytes):
+        result, _ = scan_tree(tmp_path / place, {"tool/package.json": project, "tool/extra/close.js": PLAIN_JQUERY,
+                                                 "tool/extra/polyfill.js": POLYFILL})
+        return named(result), result["project_scripts"], [s["package"] for s in result["scripts_without_version"]]
+    own = ["app/tool/extra/close.js"]
+    assert of("own", b'{"name": "jquery", "version": "1.21.0"}') == (set(), own, ["next"])
+    assert of("next", b'{"name": "next", "version": "99.0.0"}') == ({("jquery", "3.6.0")}, ["app/tool/extra/polyfill.js"], [])
+    # A copied library: the release it says it is, one that npm has though the file is another's, one somebody changed.
+    for number, version in enumerate(("3.6.0", "3.5.1", "3.6.0-acme.1")):
+        project = json.dumps({"name": "jquery", "version": version}).encode()
+        assert of(f"copy{number}", project) == ({("jquery", "3.6.0")}, [], ["next"]), version
+    # Nothing is known of a project that does not say its version, or cannot be read; another project's says nothing.
+    for number, project in enumerate((b'{"name": "jquery"}', b'{"name": "jquery", "version": 7}', b"[]", b"{", b'{"name": "x", "version": "1.21.0"}')):
+        assert of(f"unknown{number}", project)[0] == {("jquery", "3.6.0")}, project
+
+
+def test_the_package_json_of_an_unpacked_package_tells_the_version_of_its_scripts(tmp_path):
+    """/opt/yarn-v1.22.19 of the Node.js images: no node_modules, no lock file, and files that many releases have."""
+    def of(place, version, name="next"):
+        result, transport = scan_tree(tmp_path / place, {
+            "opt/tool/package.json": json.dumps({"name": name, "version": version}).encode(), "opt/tool/lib/polyfill.js": POLYFILL})
+        asked = {url.partition("/npm/")[2].partition("?")[0] for _, url, _ in transport.calls if "/packages/npm/" in url}
+        return named(result), [s["package"] for s in result["scripts_without_version"]], result["project_scripts"], asked
+    assert of("stated", "15.0.3") == ({("next", "15.0.3")}, [], [], {"next@15.0.3"})
+    neighbours = {"next@15.0.1", "next@15.0.3"}
+    assert of("changed", "14.2.0") == (set(), ["next"], [], {"next@14.2.0"} | neighbours)
+    # A version that npm does not have is the project's own business.
+    assert of("own", "15.0.3-acme.1") == (set(), ["next"], [], neighbours)
+    # That of a project of another name says nothing about it.
+    assert of("other", "15.0.3", "shop") == (set(), ["next"], [], neighbours)
+
+
+@pytest.mark.parametrize("files, own", [
+    # A demo or a wrapper named like the library, with a version of its own: the library in it says its release.
+    ({"public/jquery.js": JQUERY}, []), ({"public/jquery-3.6.0.min.js": PLAIN_JQUERY}, []),
+    ({"public/jquery-3.6.0.js": PLAIN_JQUERY, "public/close.js": PLAIN_JQUERY}, ["app/public/close.js"]),
+    # That is another number.
+    ({"public/jquery-13.6.0.js": PLAIN_JQUERY}, ["app/public/jquery-13.6.0.js"]), ({"public/jquery-3.6.01.js": PLAIN_JQUERY}, ["app/public/jquery-3.6.01.js"])])
+def test_a_library_that_says_its_release_is_not_a_file_of_the_project_named_like_it(tmp_path, files, own):
+    result, _ = scan_tree(tmp_path, {"package.json": b'{"name": "jquery", "version": "0.0.1-demo", "private": true}', **files})
+    assert (sorted(at for c in result["components"] for at in c["locations"]), result["project_scripts"]) == (
+        sorted({f"app/{at}" for at in files} - set(own)), own)
+
+
+def test_the_nearest_package_json_says_whose_a_script_is(tmp_path):
+    jquery = b'{"name": "jquery", "version": "1.21.0"}'
+    result, _ = scan_tree(tmp_path / "a", {"package.json": jquery, "web/package.json": b'{"name": "web", "version": "1.0.0"}',
+                                           "web/static/jquery.js": PLAIN_JQUERY})
+    assert named(result) == {("jquery", "3.6.0")}
+    # The same file twice, of which one is in the project: the other is a copy that somebody put there.
+    result, _ = scan_tree(tmp_path / "b", {"tool/package.json": jquery, "tool/a/jquery.js": PLAIN_JQUERY, "web/jquery.js": PLAIN_JQUERY})
+    [component] = result["components"]
+    assert (component["locations"], result["project_scripts"]) == (["app/web/jquery.js"], ["app/tool/a/jquery.js"])
+    assert result["summary"]["scripts"]["matched"] == 1
+    # A lock file beside it that has the release changes nothing about the project's own file.
+    lock = json.dumps({"lockfileVersion": 3, "packages": {"node_modules/jquery": {"version": "3.6.0"}}}).encode()
+    result, _ = scan_tree(tmp_path / "d", {"tool/package.json": jquery, "tool/a/jquery.js": PLAIN_JQUERY, "web/package-lock.json": lock})
+    assert [c["locations"] for c in result["components"]] == [["app/web/package-lock.json"]]
+    assert result["project_scripts"] == ["app/tool/a/jquery.js"]
+    # Where an archive ends, so does what is around it.
+    result, _ = scan_tree(tmp_path / "c", {"package.json": jquery, "theme.zip": make_zip({"static/jquery.js": PLAIN_JQUERY})})
+    assert named(result) == {("jquery", "3.6.0")}
+
+
+def test_what_is_around_a_file_ends_at_the_top():
+    projects = _NpmProjects()
+    assert projects.around("/srv/app/x.js") is projects.around("x.js") is projects.around("a/x.js") is None
 
 
 def test_project_sources_and_build_configs_are_not_looked_up(tmp_path):

@@ -19,6 +19,7 @@ import pytest
 from binwitness import localdb, maven
 from binwitness.cli import main
 from binwitness.localdb import Fetcher, LocalDb, SyncError, expand
+from binwitness.jar import own_stem
 from binwitness.net import Net
 from binwitness.output import render_summary
 from binwitness.scan import OFFLINE_UNKNOWN, Options, scan
@@ -182,6 +183,43 @@ def test_failed_sync_keeps_the_installed_copy(tmp_path):
     assert [r["id"] for r in LocalDb(tmp_path).osv_records("maven", "g:a")] == ["GHSA-a"]
 
 
+LOGIN_PAGE = b"<!DOCTYPE html>\n<html><head><title>Sign in, please</title></head>\n<body>login</body></html>\n"
+
+
+@pytest.mark.parametrize("bad", [
+    {"/Maven/modified_id.csv": Served(LOGIN_PAGE)},
+    {"/Maven/modified_id.csv": Served(b"")},
+    {"/Maven/modified_id.csv": Served(b'{"error": "busy", "code": 14}\n')},
+    {"/Maven/modified_id.csv": changes(("2026-03-01T00:00:00Z", "GHSA-b")), "/Maven/GHSA-b.json": LOGIN_PAGE},
+    {"/Maven/modified_id.csv": changes(("2026-03-01T00:00:00Z", "GHSA-b")), "/Maven/GHSA-b.json": {"code": 14}},
+    {"/Maven/modified_id.csv": changes(("2026-03-01T00:00:00Z", "GHSA-b")), "/Maven/GHSA-b.json": b"[]"},
+], ids=["page", "nothing", "error", "record page", "record error", "record list"])
+def test_a_change_list_that_is_a_proxy_s_page_does_not_pass_for_up_to_date(tmp_path, bad):
+    db = LocalDb(tmp_path)
+    db.sync(["osv-maven"], fetcher=fetcher(ScriptedTransport({"/Maven/all.zip": osv_zip(advisory("GHSA-a", "g:a"))})),
+            log=lambda m: None)
+    before = dict(db.state["osv-maven"])
+    outcome = db.sync(["osv-maven"], fetcher=fetcher(ScriptedTransport(bad)), log=lambda m: None)
+    assert outcome["osv-maven"].startswith("failed: ") and db.state["osv-maven"] == before
+
+
+def test_an_archive_without_records_does_not_replace_the_copy(tmp_path):
+    db = LocalDb(tmp_path)
+    db.sync(["osv-maven"], fetcher=fetcher(ScriptedTransport({"/Maven/all.zip": osv_zip(advisory("GHSA-a", "g:a"))})),
+            log=lambda m: None)
+    empty = ScriptedTransport({"/Maven/all.zip": Served(make_zip({"README": "moved"}))})
+    assert db.sync(["osv-maven"], full=True, fetcher=fetcher(empty), log=lambda m: None)["osv-maven"].startswith("failed: ")
+    assert [r["id"] for r in LocalDb(tmp_path).osv_records("maven", "g:a")] == ["GHSA-a"]
+
+
+@pytest.mark.parametrize("body", [LOGIN_PAGE, b"[]", b'{"code": 14}', b'{"vulnerabilities": []}', b'{"vulnerabilities": 3}'])
+def test_a_catalog_that_is_something_else_is_a_failed_sync(tmp_path, body):
+    transport = ScriptedTransport({"known_exploited": body, "spring.io": body})
+    db = LocalDb(tmp_path)
+    outcomes = db.sync(["kev", "spring"], fetcher=fetcher(transport), log=lambda m: None)
+    assert all(outcome.startswith("failed: ") for outcome in outcomes.values()) and not db.state
+
+
 class Dropping(io.BytesIO):
     def read(self, size=-1):
         chunk = super().read(size)
@@ -228,8 +266,34 @@ def test_kev_sync(tmp_path):
     assert LocalDb(tmp_path).kev()["CVE-2026-0001"] == "2026-10-29"
 
 
+@pytest.mark.parametrize("answer", [{"error": "try later"}, {"vulnerabilities": []}, {"vulnerabilities": {"a": 1}}, []])
+def test_an_answer_that_is_no_catalog_does_not_replace_the_one_held(tmp_path, answer):
+    db = LocalDb(tmp_path)
+    catalog = {"dateReleased": "2026-10-28T17:00:00.000Z", "vulnerabilities": [{"cveID": "CVE-2021-1", "dateAdded": "2021-12-10"}]}
+    db.sync(["kev"], fetcher=fetcher(ScriptedTransport({"known_exploited": catalog})), log=lambda m: None)
+    outcome = db.sync(["kev"], fetcher=fetcher(ScriptedTransport({"known_exploited": answer})), log=lambda m: None)
+    assert outcome["kev"].startswith("failed: ") and "not a KEV catalog" in outcome["kev"]
+    assert LocalDb(tmp_path).kev() == {"CVE-2021-1": "2021-12-10"}
+
+
+@pytest.mark.parametrize("listed, record, why", [
+    (Served(b"<html>sign in</html>"), None, "not a list of changes"), (Served(b"2026-02-01T00:00:00Z"), None, "not a list of changes"),
+    (None, [], "not this record"), (None, {"error": "try later"}, "not this record"),
+    (None, advisory("GHSA-other", "g:a"), "not this record")])
+def test_an_update_that_is_answered_with_something_else_leaves_the_copy_as_it_was(tmp_path, listed, record, why):
+    held = advisory("GHSA-held", "g:a")
+    LocalDb(tmp_path).sync(["osv-maven"], fetcher=fetcher(ScriptedTransport({"/Maven/all.zip": osv_zip(held)})), log=lambda m: None)
+    before = LocalDb(tmp_path).state["osv-maven"]
+    transport = ScriptedTransport({"modified_id.csv": listed or changes(("2026-02-01T00:00:00Z", "GHSA-held")),
+                                   "/Maven/GHSA-held.json": record, "/Maven/all.zip": never})
+    outcome = LocalDb(tmp_path).sync(["osv-maven"], fetcher=fetcher(transport), log=lambda m: None)
+    assert outcome["osv-maven"].startswith("failed: ") and why in outcome["osv-maven"]
+    db = LocalDb(tmp_path)
+    assert db.state["osv-maven"] == before and db.osv_records("maven", "g:a") == [held]
+
+
 def test_concurrent_syncs_keep_each_others_datasets(tmp_path):
-    catalog = {"dateReleased": "2026-10-28T17:00:00.000Z", "vulnerabilities": []}
+    catalog = {"dateReleased": "2026-10-28T17:00:00.000Z", "vulnerabilities": [{"cveID": "CVE-2020-1"}]}
     opened_earlier = LocalDb(tmp_path)
     LocalDb(tmp_path).sync(["kev"], fetcher=fetcher(ScriptedTransport({"known_exploited": catalog})),
                            log=lambda m: None)
@@ -803,6 +867,15 @@ def central_routes(chunks, chain="7", listed=None):
                for n, c in chunks.items()}}
 
 
+@pytest.mark.parametrize("page", [LOGIN_PAGE, b"", b"nexus.index.chain-id=7\n"])
+def test_an_index_listing_that_is_something_else_does_not_pass_for_no_additions(tmp_path, page):
+    sha1 = hashlib.sha1(PUBLISHED).hexdigest()
+    layer = java_db_layer(tmp_path, [("org.example", "lib", "1.0", sha1)])
+    transport = ScriptedTransport({**ghcr_routes(layer), "nexus-maven-repository-index.properties": Served(page)})
+    outcome = LocalDb(tmp_path / "db").sync(["maven-hashes"], fetcher=fetcher(transport), log=lambda m: None)
+    assert outcome["maven-hashes"].startswith("failed: ")
+
+
 def test_maven_hashes_sync_skips_an_unchanged_release(tmp_path):
     sha1 = hashlib.sha1(PUBLISHED).hexdigest()
     layer = java_db_layer(tmp_path, [("org.example", "lib", "1.0", sha1)])
@@ -886,6 +959,8 @@ def test_central_additions_extend_the_base(tmp_path):
     assert [db.coordinates_for_sha1(x * 40) for x in "96a"] == [[], [], []]
     assert [db.maven_groups(a) for a in ("base", "early", "nothing")] == [["g"], ["g"], []]
     assert LocalDb(tmp_path / "none").maven_groups("base") == []
+    # In the base, in the additions, in neither.
+    assert [db.maven_released("g", v) for v in ("1", "2", "3")] == [True, True, False] and not db.maven_released("h", "1")
     entry = db.state["maven-hashes"]
     assert (entry["chunk"], entry["chain"], entry["data_as_of"]) == (12, "7", iso(BASE + timedelta(days=4)))
     assert (entry["base_records"], entry["recent_records"], entry["records"]) == (3, 4, 7)
@@ -1010,10 +1085,10 @@ def test_rate_limit_stops_at_once_and_keeps_what_was_applied(tmp_path):
 
 # ---- scanning with local datasets ----------------------------------------------------------------------
 
-def installed(tmp_path, hashes):
+def installed(tmp_path, hashes, records=None):
     db = LocalDb(tmp_path / "db")
     catalog = {"dateReleased": "2026-10-28", "vulnerabilities": [{"cveID": "CVE-2023-0001", "dateAdded": "2024-02-02"}]}
-    transport = ScriptedTransport({"/Maven/all.zip": osv_zip(*RECORDS.values()), "known_exploited": catalog,
+    transport = ScriptedTransport({"/Maven/all.zip": osv_zip(*(records or RECORDS.values())), "known_exploited": catalog,
                                    **ghcr_routes(java_db_layer(tmp_path, hashes))})
     outcomes = db.sync(expand(["java"]), fetcher=fetcher(transport), log=lambda m: None)
     assert not any(o.startswith("failed") for o in outcomes.values())
@@ -1027,6 +1102,12 @@ def bundle(tmp_path):
                                "lib/service-1.0-SNAPSHOT.jar": make_jar("com.acme", "service", "1.0-SNAPSHOT"),
                                "lib/private.jar": make_zip({"x/Y.class": b"\xca\xfe"})}))
     return path
+
+
+def test_a_groupid_released_a_version_when_any_artifact_of_it_has_it(tmp_path):
+    db = installed(tmp_path, [("org.example", "lib", "1.0", "1" * 40), ("org.example", "more", "1.1", "2" * 40)])
+    assert [db.maven_released(*of) for of in (("org.example", "1.0"), ("org.example", "1.1"), ("org.example", "2.0"), ("org", "1.0"))] == [
+        True, True, False, False]
 
 
 def test_local_lookup_needs_no_network(tmp_path, bundle):
@@ -1150,6 +1231,53 @@ def test_cli_db_status_tells_what_the_next_sync_will_do(tmp_path, capsys):
     assert "last synced more than 7 days ago: kev; run `binwitness db sync`" in out
 
 
+def test_an_advisory_under_the_groupid_that_the_packages_are_in_counts_for_the_file(tmp_path):
+    """hsqldb 1.8.0.10 is on Central as hsqldb:hsqldb and as org.hsqldb:hsqldb, one file, and the index has the first."""
+    jar, rebuilt = make_zip({"org/hsqldb/Server.class": b"\xca\xfe\xba\xbe"}), make_zip({"org/hsqldb/Server.class": b"\xca\xfe\xba\xbf"})
+    listing = dict(name="org.hsqldb:hsqldb", events=[{"introduced": "0"}, {"fixed": "2.7.1"}])
+    named = advisory("GHSA-1", **listing)
+    named["affected"][0]["versions"] = ["1.8.0.10", "2.0.0"]
+    # Its versions are not of a release that is known to be there: not told of a file that has another name.
+    unlisted = advisory("GHSA-2", **listing)
+    db = installed(tmp_path, [("hsqldb", "hsqldb", "1.8.0.10", hashlib.sha1(jar).hexdigest()),
+                              ("hsqldb", "hsqldb", "1.8.0.7", hashlib.sha1(rebuilt).hexdigest()),
+                              ("org.hsqldb", "hsqldb", "2.0.0", "1" * 40), ("com.other", "hsqldb", "1.0", "2" * 40)],
+                   [named, unlisted, advisory("GHSA-3", "com.other:hsqldb")])
+    delivery = tmp_path / "app.zip"
+    delivery.write_bytes(make_zip({"lib/hsqldb-1.8.0.10.jar": jar, "lib/hsqldb-1.8.0.7.jar": rebuilt}))
+    net = Net(cache_dir=tmp_path / "cache", offline=True, transport=ScriptedTransport({"": never}))
+    result = scan([delivery], net, Options(scan_js=False), log=lambda m: None, db=db)
+    assert {c["purl"]: c["vulnerabilities"] for c in result["components"]} == {
+        "pkg:maven/hsqldb/hsqldb@1.8.0.10": ["GHSA-1"], "pkg:maven/hsqldb/hsqldb@1.8.0.7": []}
+    found = result["vulnerabilities"]["GHSA-1"]["affects"]["pkg:maven/hsqldb/hsqldb@1.8.0.10"]
+    assert (found["via"], found["fixed"]) == ("pkg:maven/org.hsqldb/hsqldb@1.8.0.10", ["2.7.1"])
+    # That it was published there is not known, only that an advisory lists it.
+    assert not any("also_published_as" in f for c in result["components"] for f in c["files"])
+
+
+def test_namesakes_are_the_groupids_that_a_file_may_have_been_published_under_besides(tmp_path):
+    def namesakes(indexed, package, *others):
+        versions = {indexed[:2]: ["1.0", indexed[2]], **{other[:2]: list(other[2:]) for other in others}}
+        hit = maven.lookup_hash(quiet_net(tmp_path), REPUBLISHED, f"{indexed[1]}-{indexed[2]}.jar",
+                                OneCoordinateIndex({REPUBLISHED: indexed}, versions), package=lambda: package)
+        return hit["namesakes"]
+    client = ("org.danbrough.ktor", "client", "2.2.4")
+    assert namesakes(client, "io.ktor.client", ("io.ktor", "client", "2.2.3"), ("com.other", "client", "2.2.3")) == [
+        ("io.ktor", "client", "2.2.4")]
+    # The index has that release, as another file.
+    assert namesakes(client, "io.ktor.client", ("io.ktor", "client", "2.2.3", "2.2.4")) == []
+    assert namesakes(("com.mirror", "spring-core", "1.1.1"), "org.springframework.core", ("org.springframework", "spring-core", "1.0")) == [
+        ("org.springframework", "spring-core", "1.1.1")]
+    # One groupId ends as the other does, or as packages without a domain begin.
+    assert namesakes(("org.dnsjava", "dnsjava", "2.0.6"), "org.xbill.DNS", ("dnsjava", "dnsjava", "2.0.8")) == [
+        ("dnsjava", "dnsjava", "2.0.6")]
+    assert namesakes(("com.sun.phobos", "freemarker", "2.3.9"), "freemarker.core", ("org.freemarker", "freemarker", "2.3.10")) == [
+        ("org.freemarker", "freemarker", "2.3.9")]
+    assert namesakes(("com.sun.phobos", "freemarker", "2.3.9"), None, ("org.freemarker", "freemarker", "2.3.10")) == []
+    # The packages are in the groupId that the index has.
+    assert namesakes(("io.ktor", "client", "2.2.4"), "io.ktor.client", ("io.ktor.client", "client", "2.2.3")) == []
+
+
 def test_an_offline_scan_counts_the_scripts_it_could_not_look_up(tmp_path):
     db = installed(tmp_path, [])
     delivery = tmp_path / "site.zip"
@@ -1207,6 +1335,9 @@ class OneCoordinateIndex:
 
     def maven_versions(self, group, artifact):
         return list(self.versions.get((group, artifact), []))
+
+    def maven_released(self, group, version):
+        return any(version in versions for (other, _), versions in self.versions.items() if other == group)
 
 
 def deps_dev_answer(*coordinates):
@@ -1393,14 +1524,13 @@ def test_the_groupid_a_file_name_is_given_is_the_package_s_then_the_indexed_one_
         "servletapi", "servlet-api", "2.5")
     annotations, older = "e5" * 20, ("com.google.code.findbugs", "jsr305", "2.0.3")
     index = OneCoordinateIndex({annotations: older}, {
-        older[:2]: ["1.3.9", "2.0.3", "3.0.1", "3.0.2"],
+        older[:2]: ["1.3.9", "2.0.3", "3.0.1", "3.0.2"], (older[0], "annotations"): ["2.0.3", "3.0.0", "3.0.1"],
         ("dev.example.jpms", "jsr305"): ["3.0.2-r1", "3.0.2-r2", "3.0.2-r4", "3.0.2-r5", "3.0.2-r6"]})
     assert maven.lookup_hash(net, annotations, "jsr305-3.0.0.jar", index, package=lambda: "javax.annotation")[
         "coordinate"] == ("com.google.code.findbugs", "jsr305", "3.0.0")
-    # With no line around the version, the indexed groupId, which publishes this very file, before a longer line.
+    # With no line around the version the file is the release that it is indexed as, and not one of a longer line.
     last = OneCoordinateIndex(index.entries, {**index.versions, older[:2]: ["1.3.9", "2.0.3"]})
-    assert maven.lookup_hash(net, annotations, "jsr305-3.0.0.jar", last)["coordinate"] == (
-        "com.google.code.findbugs", "jsr305", "3.0.0")
+    assert maven.lookup_hash(net, annotations, "jsr305-3.0.0.jar", last)["coordinate"] == older
     # Before the indexed groupId: the line whose releases come before and after the version.
     first = ("net.example.findbugs", "jsr305", "1.3.7")
     index = OneCoordinateIndex({annotations: first}, {
@@ -1608,6 +1738,88 @@ def test_a_file_name_alone_does_not_make_coordinates_no_repository_has(tmp_path)
     index = OneCoordinateIndex({REPUBLISHED: mirror}, {mirror[:2]: ["RELEASE113"], ("org.ow2.asm", "asm"): ["9.0"]})
     hit = maven.lookup_hash(net, REPUBLISHED, "asm-7.2.jar", index)
     assert (hit["coordinate"], hit["named_by"]) == (("org.ow2.asm", "asm", "7.2"), "file name")
+
+
+def test_a_version_only_the_file_name_makes_up_is_not_taken_for_a_release(tmp_path):
+    beans = ("org.springframework", "spring-beans", "5.3.17")
+    index = OneCoordinateIndex({REPUBLISHED: beans}, {beans[:2]: ["5.3.16", "5.3.17", "5.3.18", "5.3.19", "6.0.0-M1"]})
+    for name in ("spring-beans-5.3.18-custom.jar", "spring-beans-5.3.18.acme1.jar", "org.springframework.spring-beans-5.3.18-custom.jar"):
+        hit = maven.lookup_hash(quiet_net(tmp_path), REPUBLISHED, name, index)
+        assert (hit["coordinate"], "named_by" in hit) == (beans, False)
+
+
+@pytest.mark.parametrize("indexed, versions, name", [
+    # Numbers like the project's own, before, between and after its releases.
+    (("com.h2database", "h2", "1.4.200"), ["1.4.199", "1.4.200", "2.2.224"], "h2-2.2.999.jar"),
+    (("com.h2database", "h2", "1.4.200"), ["1.4.199", "1.4.200", "2.2.224"], "h2-2.1.50.jar"),
+    (("com.h2database", "h2", "1.4.200"), ["1.4.200"], "h2-1.4.100.jar"),
+    # Only the suffix is gone.
+    (("com.google.guava", "guava", "30.1.1-jre"), ["30.1-jre", "30.1.1-jre", "32.0.0-jre"], "guava-30.1.1.jar"),
+    (("org.springframework", "spring-core", "5.2.9.RELEASE"), ["5.2.9.RELEASE", "5.3.0"], "spring-core-5.2.9.jar")])
+def test_a_renamed_jar_stays_the_release_that_its_content_is(tmp_path, indexed, versions, name):
+    index = OneCoordinateIndex({REPUBLISHED: indexed}, {indexed[:2]: versions, (indexed[0], "more"): versions})
+    hit = maven.lookup_hash(quiet_net(tmp_path), REPUBLISHED, name, index)
+    assert (hit["coordinate"], "named_by" in hit) == (indexed, False)
+
+
+def test_a_release_that_did_not_change_a_jar_is_the_one_its_file_name_says(tmp_path):
+    """google-extensions 0.6 and 0.7.1 are one file, of which the index has the first alone."""
+    indexed, sibling = ("com.google.flogger", "google-extensions", "0.6"), ("com.google.flogger", "flogger")
+    versions = {indexed[:2]: ["0.1", "0.6", "0.8"], sibling: ["0.6", "0.7", "0.7.1", "0.8"]}
+
+    def named(filename, **more):
+        index = OneCoordinateIndex({REPUBLISHED: indexed}, {**versions, **more})
+        hit = maven.lookup_hash(quiet_net(tmp_path), REPUBLISHED, filename, index)
+        return hit["coordinate"][2], hit.get("named_by"), hit["alternatives"]
+    assert named("google-extensions-0.7.1.jar") == ("0.7.1", "file name", [indexed])
+    # Nothing else of the groupId was ever released as that: whoever renamed the file made it up.
+    assert named("google-extensions-0.7.9.jar") == ("0.6", None, [])
+    # Nor does a module that is numbered in its own way (log4j-api-scala 11.0) tell of this one.
+    for version in ("11.0", "0.0.1"):
+        index = OneCoordinateIndex({REPUBLISHED: indexed}, {**versions, sibling: ["0.6", version]})
+        assert maven.lookup_hash(quiet_net(tmp_path), REPUBLISHED, f"google-extensions-{version}.jar", index)["coordinate"] == indexed
+    # A project's other groupId is no evidence.
+    index = OneCoordinateIndex({REPUBLISHED: indexed}, {indexed[:2]: ["0.1", "0.6", "0.8"], ("org.other", "flogger"): ["0.7.1"]})
+    assert maven.lookup_hash(quiet_net(tmp_path), REPUBLISHED, "google-extensions-0.7.1.jar", index)["coordinate"] == indexed
+
+
+def test_a_module_s_other_name_in_its_pom_properties_is_no_original(tmp_path):
+    """byteman 4.0.20 declares byteman-agent, which that release did not publish."""
+    byteman = ("org.jboss.byteman", "byteman", "4.0.20")
+    index = OneCoordinateIndex({REPUBLISHED: byteman}, {
+        byteman[:2]: ["4.0.19", "4.0.20"], ("org.jboss.byteman", "byteman-agent"): ["1.5.0", "1.6.0"]})
+    hit = maven.lookup_hash(quiet_net(tmp_path), REPUBLISHED, "org.jboss.byteman.byteman-4.0.20.jar", index,
+                            ("org.jboss.byteman", "byteman-agent", "4.0.20"))
+    assert (hit["coordinate"], "named_by" in hit) == (byteman, False)
+
+
+def test_a_file_named_with_its_groupid_is_the_original_it_names(tmp_path):
+    hit = maven.lookup_hash(quiet_net(tmp_path), REPUBLISHED, "commons-io.commons-io-2.6.jar", INDEX)
+    assert (hit["coordinate"], hit["named_by"]) == (COMMONS_IO, "file name")
+    # The groupId in the name is the indexed one: a project that moved, whose packages kept the old name.
+    moved = ("com.github.java-json-tools", "btf", "1.3")
+    index = OneCoordinateIndex({REPUBLISHED: moved}, {moved[:2]: ["1.3"], ("com.github.fge", "btf"): ["1.0", "1.1", "1.2"]})
+    hit = maven.lookup_hash(quiet_net(tmp_path), REPUBLISHED, "com.github.java-json-tools.btf-1.3.jar", index,
+                            package=lambda: "com.github.fge.btf")
+    assert (hit["coordinate"], "named_by" in hit) == (moved, False)
+    # Online, of several coordinates the one the whole name spells.
+    listed = [("org.lucee", "commons-io", "2.6"), COMMONS_IO]
+    net = Net(cache_dir=tmp_path / "online", transport=ScriptedTransport({"hash.value=": deps_dev_answer(*listed)}),
+              sleep=lambda s: None)
+    assert maven.lookup_hash(net, REPUBLISHED, "commons-io.commons-io-2.6.jar")["coordinate"] == COMMONS_IO
+
+
+def test_a_jar_named_with_its_groupid_and_a_longer_version_is_not_the_shorter_ones():
+    named = ("com.mirror", "foo", "1.0")
+    assert own_stem("com.mirror.foo-1.0.1", named) == "com.mirror.foo-1.0.1"
+    assert [own_stem(f"com.mirror.foo-1.0{more}", named) for more in ("", "-linux")] == ["foo-1.0", "foo-1.0-linux"]
+
+
+def test_the_published_file_of_a_jar_named_with_its_groupid(tmp_path):
+    transport = ScriptedTransport({"/org/example/lib/1.0/lib-1.0-linux.jar.sha1": b"a1" * 20})
+    net = Net(cache_dir=tmp_path / "cache", transport=transport, sleep=lambda s: None)
+    status = maven.published_status(net, ("org.example", "lib", "1.0"), "org.example.lib-1.0-linux.jar", "a1" * 20)
+    assert status == ("identical", maven.CENTRAL)
 
 
 @pytest.mark.parametrize("coordinate", [

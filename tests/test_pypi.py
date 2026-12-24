@@ -305,6 +305,26 @@ def test_the_walk_yields_python_files_and_opens_wheels(tmp_path):
         ("jar", "d/demo-2.0-py3-none-any.whl!/demo/lib/inner.jar")}
 
 
+def test_the_walk_reads_eggs_unpacked_and_not(tmp_path):
+    """What setup.py install, easy_install and buildout leave: a package and its metadata in one directory or zip."""
+    root = tmp_path / "d"
+    site = root / "lib" / "python3.8" / "site-packages"
+    egg = {"EGG-INFO/PKG-INFO": "x", "EGG-INFO/requires.txt": "x", "demo/requirements.txt": "x", "demo/setup.py": "x"}
+    for name, text in egg.items():
+        for folder in (site / "Unpacked-1.0-py3.8.egg", root / "eggs" / "Built-1.0-py2.7.egg"):
+            (folder / name).parent.mkdir(parents=True, exist_ok=True)
+            (folder / name).write_text(text)
+    (site / "Zipped-1.0-py3.8.egg").write_bytes(make_zip(egg))
+    # A develop install's link and a source tree's own metadata name no installed package.
+    (site / "own.egg-link").write_text("/src/own")
+    (root / "own.egg-info").mkdir()
+    (root / "own.egg-info" / "PKG-INFO").write_text("x")
+    assert walked(root) == {
+        ("python-package", "d/lib/python3.8/site-packages/Unpacked-1.0-py3.8.egg/EGG-INFO/PKG-INFO"),
+        ("python-package", "d/lib/python3.8/site-packages/Zipped-1.0-py3.8.egg!/EGG-INFO/PKG-INFO"),
+        ("python-package", "d/eggs/Built-1.0-py2.7.egg/EGG-INFO/PKG-INFO")}
+
+
 # ---- a scan ----
 
 def advisory(id_, name, versions=(), **more):
@@ -336,15 +356,16 @@ def test_a_scan_finds_the_vulnerabilities_of_python_packages(tmp_path):
     assert component["vulnerabilities"] == ["PYSEC-1"] and component["vulnerabilities_checked"]
     assert result["vulnerabilities"]["PYSEC-1"]["affects"]["pkg:pypi/django@3.2.1"]["fixed"] == ["3.2.2"]
     assert result["unpinned_requirements"] == [{"file": "app/requirements.txt", "requirements": ["requests>=2"]}]
-    assert any("1 requirement states no exact version" in w for w in result["warnings"])
+    assert ("1 requirement states no exact version (app/requirements.txt): which one is installed is not known from it, so "
+            "it is looked up only if another file of the project states the version") in result["warnings"]
     assert "nothing to identify" not in " ".join(result["warnings"])
     assert "Python" not in result["not_covered"]
     assert cyclonedx(result)["components"][0]["purl"] == "pkg:pypi/django@3.2.1"
 
 
 def test_a_project_file_without_versions_is_named_unless_what_locks_it_was_read(tmp_path):
-    result = scanned(tmp_path, {"one/pyproject.toml": "[project]", "one/uv.lock": UV, "two/setup.py": "",
-                                "three/pyproject.toml": ""})
+    result = scanned(tmp_path, {"one/pyproject.toml": "[project]", "one/uv.lock": UV, "two/setup.py": "setup(install_requires=['a'])",
+                                "three/pyproject.toml": "[project]\ndependencies = ['a']"})
     assert result["not_covered"] == {"Python": ["app/three/pyproject.toml", "app/two/setup.py"]}
     assert any("app/three/pyproject.toml" in w and "no installed versions" in w for w in result["warnings"])
 
@@ -381,6 +402,26 @@ def test_the_packages_of_an_image_and_not_those_of_its_distribution(tmp_path):
     requests, = [c for c in result["components"] if c["name"] == "requests"]
     assert requests["evidence"][0]["method"] == "installed package (dist-info METADATA)"
     assert any("3 Python packages" in w and "distribution" in w for w in result["warnings"])
+    assert [(p["package"], p["version"]) for p in result["distribution_packages"]] == [
+        ("apk-owned", "1.0"), ("cryptography", "41.0.7"), ("rpm-owned", "1.0")]
+    assert result["distribution_packages"][1]["location"].endswith("usr/lib/python3/dist-packages/cryptography-41.0.7.dist-info/METADATA")
+
+
+def test_eggs_are_packages_of_the_environment_they_are_in(tmp_path):
+    """No distribution packs its own as eggs: one under /usr/lib is there by setup.py install."""
+    site = "usr/lib/python3.8/site-packages"
+    result = scanned(tmp_path, {
+        f"{site}/Demo_App-1.0-py3.8.egg/EGG-INFO/PKG-INFO": METADATA.format("Demo-App", "1.0", "\n"),
+        f"{site}/Demo_Lib-2.0-py3.8.egg": make_zip({"EGG-INFO/PKG-INFO": METADATA.format("Demo-Lib", "2.0", "\n")}),
+        f"{site}/requests-2.31.0.dist-info/METADATA": METADATA.format("requests", "2.31.0", "Requires-Dist: demo-lib\n"),
+        f"{site}/requests-2.31.0.dist-info/INSTALLER": "pip\n"}, advisory("PYSEC-1", "demo-lib", ["2.0"]))
+    assert {(c["name"], c["version"]) for c in result["components"]} == {
+        ("demo-app", "1.0"), ("demo-lib", "2.0"), ("requests", "2.31.0")}
+    lib, = [c for c in result["components"] if c["name"] == "demo-lib"]
+    assert lib["evidence"][0]["method"] == "installed package (egg-info)"
+    brought, = lib["introduced_by"]
+    assert brought["environment"] == f"app/{site}"
+    assert [way["path"] for way in brought["paths"]] == [["requests@2.31.0", "demo-lib@2.0"]]
 
 
 def test_versions_on_the_registry_leave_out_what_was_withdrawn(tmp_path):

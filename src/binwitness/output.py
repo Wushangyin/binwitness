@@ -12,7 +12,7 @@ from pathlib import Path
 
 from binwitness import __version__, dependencies, reachability, uncovered
 from binwitness.licenses import is_spdx_expression, spdx_id
-from binwitness.scan import HASH_INDEX_MISSING, OFFLINE_UNKNOWN, dev_only, scopes_of
+from binwitness.scan import HASH_INDEX_MISSING, OFFLINE_UNKNOWN, dev_only, lookup_failed, scopes_of
 from binwitness.tree import SCOPE_ORDER
 from binwitness.versions import compare
 from binwitness.vulns import SEVERITIES
@@ -171,6 +171,9 @@ def cyclonedx(result: dict) -> dict:
     for number, subject in enumerate(subjects):
         if any(other["bom-ref"] == subject["bom-ref"] for other in subjects[:number]):
             subject["bom-ref"] += f"#{number + 1}"
+    missing = gaps(result)
+    if missing:
+        metadata["properties"] = [{"name": "binwitness:incomplete", "value": text} for text in missing]
     if len(subjects) == 1:
         metadata["component"] = subjects[0]
     elif subjects:
@@ -242,7 +245,9 @@ def spdx(result: dict) -> dict:
                      "licenseConcluded": "NOASSERTION",
                      "licenseDeclared": _spdx_license(c.get("license"), extracted),
                      "copyrightText": "NOASSERTION",
-                     "comment": "identified by " + "; ".join(e["method"] for e in c["evidence"]),
+                     "comment": "identified by " + "; ".join(e["method"] for e in c["evidence"])
+                                + ("; vulnerabilities not checked: the lookup failed"
+                                   if c.get("vulnerabilities_checked") is False else ""),
                      "externalRefs": [{"referenceCategory": "PACKAGE-MANAGER", "referenceType": "purl",
                                        "referenceLocator": c["purl"]}]
                      + [{"referenceCategory": "SECURITY", "referenceType": "advisory",
@@ -291,6 +296,7 @@ def spdx(result: dict) -> dict:
         "name": ", ".join(names) or "binwitness scan",
         "documentNamespace": f"https://spdx.org/spdxdocs/binwitness-{uuid.uuid4()}",
         "creationInfo": {"created": stamp, "creators": [f"Tool: binwitness-{__version__}"]},
+        **({"comment": "Not complete: " + "; ".join(missing)} if (missing := gaps(result)) else {}),
         "packages": packages,
         "relationships": relationships,
     }
@@ -397,7 +403,8 @@ def components_csv(result: dict, path: Path):
                 "; ".join(dict.fromkeys(p for f in c["files"] for p in f.get("also_published_as", []))),
                 "; ".join(c["contained_in"]),
                 license_.get("family", ""), "; ".join(license_.get("expressions") or license_.get("names") or []),
-                *_counts(c, table),
+                # A blank, not a 0, where nothing was found because not everything was looked up.
+                *(n or "" if _unchecked(c, result) else n for n in _counts(c, table)),
                 " ".join(c["vulnerabilities"] + (["(lookup incomplete)"] if c.get("vulnerabilities_checked") is False
                                                  else [])),
                 len(c["locations"]), c["locations"][0], _upgrade_cell(c, families.get(c.get("upgrade_family"))),
@@ -469,6 +476,10 @@ def vulnerabilities_csv(result: dict, path: Path):
             writer.writerow([v["id"], " ".join(v["aliases"]), v["severity"], v["severity_source"], v["cvss_score"],
                              v["cvss_vector"], v["kev_date_added"] or "", "yes" if v["malicious"] else "",
                              v["published"], affects, v["summary"], reach, "yes" if dev_only(v, scopes) else ""])
+        # Without it, a table without rows reads the same whether nothing was found or nothing was looked up.
+        missing = gaps(result)
+        if missing:
+            writer.writerow(["INCOMPLETE", *[""] * 9, "; ".join(missing), "", ""])
 
 
 CANDIDATE_COLUMNS = ["id", "severity", "cvss score", "cvss vector", "cvss source", "nvd status", "disputed",
@@ -622,14 +633,15 @@ def render_summary(result: dict) -> str:
         lines.append("licenses     not looked up (--no-licenses)")
     elif c["total"]:
         lines.append("licenses     " + _listing(sorted(s["licenses"]["by_family"].items())))
-    incomplete = s.get("incomplete") or {}
+    incomplete = _incomplete(result)
     if incomplete:
-        lines.append("INCOMPLETE   " + "; ".join(INCOMPLETE[k].format(n=n) for k, n in incomplete.items())
-                     + " (see warnings)")
+        lines.append("INCOMPLETE   " + "; ".join(incomplete) + " (see warnings)")
     if result.get("not_covered"):
         lines.append("NOT COVERED  " + "; ".join(
             f"{ecosystem}: {uncovered.first_few(found_at)}" for ecosystem, found_at in result["not_covered"].items())
             + " (what they ask for is not in this result; see warnings)")
+    if nameless := uncovered.without_version(result):
+        lines.append("NO VERSION   " + "; ".join(nameless) + " (see binwitness.json)")
     unknown_offline = sum(1 for u in result["unidentified"] if u["reason"] == OFFLINE_UNKNOWN)
     if unknown_offline and options.get("lookup") != "online" \
             and "maven-hashes" not in (result.get("data_sources") or {}).get("local", {}):
@@ -726,6 +738,7 @@ LEFT_OUT = {"names_another_module": "the record names another module",
 INCOMPLETE = {
     "jars_not_looked_up": "{n} jars not looked up",
     "scripts_not_looked_up": "{n} scripts not looked up",
+    "files_not_read": "{n} file(s) not read",
     "lockfiles_not_read": "{n} lock file(s) not read",
     "jar_files_not_compared": "{n} jars not compared with the published artifact",
     "vulnerabilities_not_checked": "vulnerabilities not checked for {n} components",
@@ -741,6 +754,26 @@ _VERDICT_LABEL = {"remove-malicious": "remove (malicious)", "upgrade": "upgrade 
                   "no-published-fix": "no published fix", "unverified": "not checked"}
 # The summary names this many of the worst findings; the CSV and JSON have all of them.
 WORST_SHOWN = 10
+
+
+def _incomplete(result: dict) -> list[str]:
+    return [INCOMPLETE[k].format(n=n) for k, n in ((result["summary"] or {}).get("incomplete") or {}).items()]
+
+
+def gaps(result: dict) -> list[str]:
+    """What a reader of one output alone would take for "none found": lookups that failed, were not asked for, or
+    concern projects binwitness does not read, packages it has no version of or jars it has no name for."""
+    skipped = [] if result["options"].get("vulnerabilities", True) else ["vulnerabilities not looked up (--no-vulns)"]
+    unknown = [jar["locations"][0] for jar in result.get("unidentified") or [] if not lookup_failed(jar)]
+    return skipped + _incomplete(result) + [
+        f"{ecosystem} project files found, whose components are not in this result: {uncovered.first_few(found_at)}"
+        for ecosystem, found_at in (result.get("not_covered") or {}).items()] + uncovered.without_version(result) + (
+        [f"{len(unknown)} jar{'' if len(unknown) == 1 else 's'} that could not be identified: {uncovered.first_few(unknown)}"]
+        if unknown else [])
+
+
+def _unchecked(component: dict, result: dict) -> bool:
+    return component.get("vulnerabilities_checked") is False or not result["options"].get("vulnerabilities", True)
 
 
 def _listing(pairs) -> str:

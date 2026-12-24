@@ -64,11 +64,15 @@ Version lists come from `maven-metadata.xml` on Maven Central (through `--maven-
 `--maven-repo` repositories, from the npm registry and from PyPI.
 
 With the local hash index installed, `auto` uses the index when it contains every fixed version the advisories
-name. A pre-release such as `2.0.0-RC1` does not establish that `2.0.0` was published. The advice gives the
-date of the index.
+name and, for each version in use, one on the same release line and for the same platform that none of the package's
+advisories covers; otherwise it asks the repository. A pre-release such as `2.0.0-RC1` does not establish that `2.0.0`
+was published. The advice gives the date of the index.
 
-In `local` mode the index is the only list, so a missing fix gives the verdict `unverified`. npm and Python
-advice needs the registry or a cached answer.
+In `local` mode the lists come from the cache, or else from the index alone, so a missing fix gives the verdict
+`unverified`. npm and Python advice needs the registry or a cached answer.
+
+The builds of the 2000s that Maven Central keeps under the day they were made (`dom4j` 20040902.021138) are left out when
+the artifact has numbered versions too: by number they come last, although they are the oldest.
 
 ## Artifacts that moved
 

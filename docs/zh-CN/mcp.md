@@ -71,7 +71,7 @@ Claude Desktop、Cursor 等用 `mcpServers` JSON 文件配置的客户端填同�
 
 每个关于结果的回答都以 `coverage` 开头：是否每次查询都成功、哪些没识别、没覆盖或没查、哪些查询被关闭、各数据源及其日期、做扫描的和提供服务的 binwitness 版本。
 
-`get_component`、`get_vulnerability` 和 `get_candidate` 由助手逐项调用，只给简短的 `coverage`：是否每次查询都成功、哪些失败、可达性分析是否完整，其余见 `overview`。没有发现的组件仍附数据日期，结论含 `no_path_found` 的回答仍附那次搜索不覆盖的内容。
+`get_component`、`get_vulnerability` 和 `get_candidate` 由助手逐项调用，只给简短的 `coverage`：是否每次查询都成功、哪些失败、没有查漏洞时哪些查询被关闭、可达性分析是否完整，其余见 `overview`。没有发现的组件仍附数据日期，结论含 `no_path_found` 的回答仍附那次搜索不覆盖的内容。
 
 完整的 `coverage` 还写明结果说明不了什么：没有发现的组件，只表示截至数据日期所用数据中没有针对它的公告，不能证明它没有缺陷；发现的可达性标注只回答应用的类能否调用到受影响的类，并写明依据和不覆盖的内容（`coverage.reachability`，其中 `completeness` 统计未分析的对数、修复提交没读全的对数、有目标或应用没被搜索的对数，以及读不了的类文件和其他文件数）：未发现路径不能证明缺陷不可利用。
 

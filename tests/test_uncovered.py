@@ -43,6 +43,10 @@ def left_out(result):
     return {kind: [at.removeprefix("app/") for at in places] for kind, places in result["not_covered"].items()}
 
 
+def taken_for_covered(result):
+    return {kind: [at.removeprefix("app/") for at in places] for kind, places in result["taken_for_covered"].items()}
+
+
 LOCK = {"name": "web", "lockfileVersion": 3, "packages": {"": {"dependencies": {"axios": "1.0.0"}},
                                                           "node_modules/axios": {"version": "1.0.0"}}}
 WEB = {"name": "web", "dependencies": {"axios": "^1.0.0"}}
@@ -429,8 +433,12 @@ def test_a_lock_file_above_covers_what_it_lists(tmp_path):
     assert left_out(scanned(tmp_path, {"package.json": root, "package-lock.json": tools, "web/package.json": WEB})) == {
         "npm": ["web/package.json"]}
     # A workspace is locked there; so is what the lock file has all of, though nothing says that it is one (pnpm).
-    assert left_out(scanned(tmp_path, {"package.json": {**root, "workspaces": ["web"]}})) == {}
-    assert left_out(scanned(tmp_path, {"package.json": root, "package-lock.json": LOCK})) == {}
+    for project, lock, taken in (({**root, "workspaces": ["web"]}, tools, {}), (root, LOCK, {"npm": ["web/package.json"]}),
+                                 ({**root, "workspaces": ["web"]}, LOCK, {})):
+        result = scanned(tmp_path, {"package.json": project, "package-lock.json": lock})
+        assert (left_out(result), taken_for_covered(result)) == ({}, taken)
+        assert result["covered_from_elsewhere"] == {"npm": ["app/web/package.json"]}
+    scanned(tmp_path, {"package.json": root})
     more = {"dependencies": {"axios": "^1.0.0", "vue": "^3.0.0"}}
     assert left_out(scanned(tmp_path, {"web/package.json": more})) == {"npm": ["web/package.json"]}
     # Nor is one nobody could read, which has a warning of its own, and a package that is not the registry's is listed.
@@ -440,11 +448,52 @@ def test_a_lock_file_above_covers_what_it_lists(tmp_path):
     assert left_out(scanned(tmp_path, {"package-lock.json": "{" + " " * 3000})) == {}
 
 
+@pytest.mark.parametrize("asked, named", [
+    ("^1.0.0", False), ("1.x || ^2", False), ("latest", False), ("catalog:", False), ("npm:axios@1", False),
+    ("^2.0.0", True), ("~1.1", True), ("npm:axios@^2.0.0", True)])
+@pytest.mark.parametrize("above", [
+    {"package-lock.json": LOCK}, {"yarn.lock": '# yarn lockfile v1\n\n\naxios@^1.0.0:\n  version "1.0.0"\n'},
+    {"node_modules/axios/package.json": {"name": "axios", "version": "1.0.0"}}])
+def test_a_version_that_is_not_asked_for_does_not_cover_a_project(tmp_path, asked, named, above):
+    """A project of its own below another that uses the same package: what it has is not known."""
+    files = {"package.json": WEB, "admin/package.json": {"name": "admin", "dependencies": {"axios": asked}}, **above}
+    assert left_out(scanned(tmp_path, files)) == ({"npm": ["admin/package.json"]} if named else {})
+    # The project above can set the versions of its workspaces, whatever they ask for.
+    if "yarn.lock" in above or "package-lock.json" in above:
+        assert left_out(scanned(tmp_path, {"package.json": {**WEB, "workspaces": ["*"]}})) == {}
+
+
+def test_a_pnpm_lock_file_covers_the_projects_it_names(tmp_path):
+    lock = ("lockfileVersion: '9.0'\n\nimporters:\n\n  .: {}\n\n  'packages/a':\n    dependencies:\n      axios:\n"
+            "        specifier: ^1.0.0\n        version: 2.0.0\n\npackages:\n\n  axios@2.0.0:\n    resolution: {integrity: sha512-x}\n\n"
+            "snapshots:\n\n  axios@2.0.0: {}\n")
+    files = {"package.json": {"name": "root"}, "pnpm-lock.yaml": lock, "packages/a/package.json": WEB, "packages/b/package.json": WEB}
+    assert left_out(scanned(tmp_path, files)) == {"npm": ["packages/b/package.json"]}
+
+
+def test_the_lock_file_of_a_rush_repository_covers_the_projects_it_names(tmp_path):
+    """It is in a folder of its own, and names the projects from there."""
+    lock = ("lockfileVersion: '9.0'\n\nimporters:\n\n  .: {}\n\n  ../../../apps/shop:\n    dependencies:\n      axios:\n"
+            "        specifier: ^1.0.0\n        version: 1.0.0\n\npackages:\n\n  axios@1.0.0:\n    resolution: {integrity: sha512-x}\n\n"
+            "snapshots:\n\n  axios@1.0.0: {}\n")
+    files = {"common/config/rush/pnpm-lock.yaml": lock, "apps/shop/package.json": WEB, "apps/new/package.json": WEB}
+    assert left_out(scanned(tmp_path, files)) == {"npm": ["apps/new/package.json"]}
+
+
 def test_packages_installed_above_cover_what_is_all_there(tmp_path):
     files = {"web/package.json": {**WEB, "devDependencies": {"vite": "^5"}},
              "node_modules/axios/package.json": {"name": "axios", "version": "1.0.0"}}
-    assert left_out(scanned(tmp_path, files)) == {}
+    result = scanned(tmp_path, files)
+    # That is where node looks for them.
+    assert (left_out(result), taken_for_covered(result)) == ({}, {})
     assert left_out(scanned(tmp_path, {"web/package.json": {"dependencies": {"axios": "1", "vue": "3"}}})) == {"npm": ["web/package.json"]}
+
+
+def test_what_a_project_asks_for_that_is_not_known_or_not_there_is_not_taken_for_covered(tmp_path):
+    above = {"node_modules/axios/package.json": {"name": "axios", "version": "1.0.0"}}
+    assert left_out(scanned(tmp_path / "a", {"web/package.json": '{"dependencies": ', **above})) == {"npm": ["web/package.json"]}
+    assert left_out(scanned(tmp_path / "b", {"web/package.json": {"devDependencies": {"vite": "^5"}}, **above})) == {
+        "npm": ["web/package.json"]}
 
 
 def test_what_npm_may_leave_out_is_not_waited_for(tmp_path):
@@ -476,7 +525,7 @@ def test_an_alias_is_looked_for_under_the_name_of_what_it_installs(tmp_path):
 
 def test_a_lock_file_that_could_not_be_read_is_said_to_be_that(tmp_path):
     result = scanned(tmp_path, {"web/package.json": WEB, "web/package-lock.json": "{" + " " * 3000})
-    assert left_out(result) == {} and any("no packages could be read" in w for w in result["warnings"])
+    assert left_out(result) == {} and any("cannot be read as JSON" in w for w in result["warnings"])
 
 
 def test_the_projects_nearest_the_top_are_named_first(tmp_path):
@@ -484,3 +533,221 @@ def test_the_projects_nearest_the_top_are_named_first(tmp_path):
     result = scanned(tmp_path, files)
     warning, = [w for w in result["warnings"] if "lock file" in w and "app/" in w]
     assert "(app/web/package.json, app/a/b/other/package.json, app/a/b/third/package.json and 1 more)" in warning
+
+
+SBT = """name := "shop"
+// "org.lib" % "old" % "1.0"
+lazy val api = project.settings(libraryDependencies ++= Seq("org.lib" %% "cats-core" % "2.9.0", "org.lib" % "one" % oneVersion,
+  "org.lib" %% "scalatest" % "3.2" % Test, "org.lib" % "servlet-api" % "4" % "provided"))
+"""
+
+
+def test_an_sbt_project_is_named_unless_its_libraries_are_there(tmp_path):
+    assert left_out(scanned(tmp_path / "a", {"build.sbt": SBT, "project/plugins.sbt": 'addSbtPlugin("a" % "b" % "1")'})) == {"Java": ["build.sbt"]}
+    built = {f"target/universal/stage/lib/org.lib.{name}-2.9.0.jar": make_jar("org.lib", name, "2.9.0") for name in ("cats-core_2.13", "x")}
+    assert left_out(scanned(tmp_path / "b", {"build.sbt": SBT, **built})) == {}
+    assert left_out(scanned(tmp_path / "c", {"build.sbt": "libraryDependencies ++= Dependencies.all\n"})) == {"Java": ["build.sbt"]}
+    assert left_out(scanned(tmp_path / "d", {"build.sbt": 'name := "shop"\n'})) == {}
+    other = {f"target/universal/stage/lib/{name}.jar": make_jar("org.lib", name, "1.0") for name in ("shop", "y", "z")}
+    assert left_out(scanned(tmp_path / "f", {"build.sbt": SBT, **other})) == {"Java": ["build.sbt"]}
+    commented = 'name := "shop" // libraryDependencies += "a" % "b" % "1"\n/* "a" % "c" % "1" */\n'
+    assert left_out(scanned(tmp_path / "e", {"build.sbt": commented})) == {}
+
+
+# ---- Python ----
+
+ASKS = '[project]\nname = "api"\ndependencies = ["django>=1.0,<2", "tomli; python_version < \'3.11\'"]\n'
+SETUP = "from setuptools import setup\nsetup(name='api', install_requires=['django>=1.0'], extras_require={'x': ['celery']})\n"
+DYNAMIC = '[project]\nname = "api"\ndynamic = ["dependencies"]\n'
+UV_LOCK = 'version = 1\n[[package]]\nname = "api"\nversion = "1"\nsource = { virtual = "." }\n'
+PIPFILE_LOCK = '{"_meta": {}, "default": {"flask": {"version": "==1.0"}}}'
+
+
+@pytest.mark.parametrize("files", [
+    {"pyproject.toml": ASKS, "requirements-dev.txt": "pytest==8.0.0\n"},
+    {"pyproject.toml": ASKS, "requirements-docs.txt": "sphinx==8.0.0\n", "requirements.txt": "-r requirements-docs.txt\n"},
+    {"setup.py": SETUP, "requirements.txt": "-e .\n"}, {"setup.py": SETUP},
+    # What it asks for is put together when it runs, and what is beside it is for the developer, or is the project.
+    {"setup.py": "from setuptools import setup\nsetup(install_requires=read('x.txt'))\n", "requirements-dev.txt": "pytest==8.0.0\n"},
+    {"setup.py": "from setuptools import setup\nsetup(**about)\n", "requirements.txt": "-e .\n"},
+    {"pyproject.toml": '[project]\nname = "api"\ndynamic = ["dependencies"]\n', "requirements-test.txt": "pytest==8.0.0\n"},
+    {"pyproject.toml": "[tool.poetry.dependencies]\npython = '^3.10'\ndjango = '^1.0'\n"},
+    {"pyproject.toml": "[tool.poetry.group.main.dependencies]\ndjango = '^1.0'\n", "requirements.txt": "flask==1.0\n"},
+    {"pyproject.toml": "[dependency-groups]\ndev = ['pytest']\n"}, {"pyproject.toml": "[project\n"},
+    {"Pipfile": "[packages]\ndjango = '*'\n[dev-packages]\npytest = '*'\n", "requirements.txt": "pytest==8.0.0\n"},
+    {"setup.cfg": "[metadata]\nname = api\n[options]\ninstall_requires =\n  django>=1.0\n  six\n"},
+    {"setup.cfg": "[options]\ninstall_requires = file: deps.txt\n"},
+    {"pyproject.toml": "[project]\ndependencies = ['django']\n[tool.pixi.project]\n", "requirements.txt": "flask==1.0\n"},
+    {"pyproject.toml": "[tool.pixi.dependencies]\ndjango = '*'\n"}, {"pyproject.toml": "[tool.flit.metadata]\nrequires = ['django']\n"},
+    {"pyproject.toml": "[project]\ndependencies = ['django']\n[project.optional-dependencies]\nx = ['django']\ny = 1\n"},
+    {"pyproject.toml": "[tool.poetry.dependencies]\ndjango = {version = '*', optional = false}\n"},
+    {"setup.py": "print('building')\n" + SETUP}, {"Pipfile": "[dev-packages]\npytest = '*'\n"},
+    {"environment.yml": "dependencies:\n- django\n", "requirements.txt": "flask==1.0\n"}, {"environment.yml": "dependencies: [django]\n"},
+    {"pyproject.toml": "[project]\ndependencies = [\"tomli; python_version < '3.11'\"]\n", "requirements.txt": "flask==1.0\n"},
+    {"requirements.in": "django\n"}, {"requirements/base.in": "django>=1\n", "requirements/dev.txt": "pytest==8.0.0\n"},
+    {"environment.yml": "name: api\nchannels:\n  - defaults\ndependencies:\n  - python=3.11\n  - pip:\n    - django==1.0.0\n"},
+    {"environment.yaml": "dependencies:\n- conda-forge::numpy=1.26\n"},
+    # A list that is added to does not tell what is in it in the end.
+    {"setup.py": "from setuptools import setup\nNEEDS = []\nNEEDS.extend(open('deps.txt'))\nsetup(install_requires=NEEDS)\n"},
+    {"setup.py": "from setuptools import setup\nNEEDS = []\nif True:\n    NEEDS += ['django']\nsetup(install_requires=NEEDS)\n"},
+    {"setup.py": "from setuptools import setup\nNEEDS = []\nread_into(NEEDS)\nsetup(install_requires=NEEDS)\n"},
+    {"setup.py": "from setuptools import setup\nNEEDS = ['django']\nNEEDS.append(more())\nsetup(install_requires=NEEDS)\n", "requirements.txt": "flask==1.0\n"},
+    {"pyproject.toml": "[project]\nname = 'api'\n[tool.hatch.envs.default]\ndependencies = ['django']\n"},
+    {"pyproject.toml": "[project]\nname = 'api'\n[tool.hatch.envs.test]\nextra-dependencies = ['pytest']\n"},
+    {"pixi.toml": "[dependencies]\npython = '*'\ndjango = '*'\n", "requirements.txt": "flask==1.0\n"},
+    {"pixi.toml": "[feature.web.pypi-dependencies]\ndjango = '*'\n"}, {"pixi.toml": "[dependencies\n"},
+    # A lock file is for the project file that its tool reads.
+    {"environment.yml": "dependencies:\n- django\n", "Pipfile.lock": PIPFILE_LOCK}, {"pyproject.toml": ASKS, "Pipfile.lock": PIPFILE_LOCK},
+    {"requirements.in": "django\n", "poetry.lock": '[[package]]\nname = "flask"\nversion = "1.0"\n'},
+    {"Pipfile": "[packages]\ndjango = '*'\n", "poetry.lock": '[[package]]\nname = "flask"\nversion = "1.0"\n'},
+    # It says that it is for the project here, which is another file's to tell of.
+    {"environment.yml": "dependencies:\n- django\n", "uv.lock": UV_LOCK, "pyproject.toml": '[project]\nname = "api"\n'},
+    {"Pipfile": "[packages]\ndjango = '*'\n", "uv.lock": UV_LOCK},
+    # What is added to the list.
+    {"setup.py": "from setuptools import setup\nNEEDS = ['flask']\nNEEDS += ['django']\nsetup(install_requires=NEEDS)\n", "requirements.txt": "flask==1.0\n"},
+    {"setup.py": "from setuptools import setup\nNEEDS = ['flask']\nNEEDS.extend(('django', 'six'))\nsetup(install_requires=NEEDS)\n", "requirements.txt": "flask==1.0\n"},
+    {"setup.py": "from setuptools import setup\nNEEDS = []\nNEEDS.append('django>=1')\nsetup(install_requires=NEEDS)\n", "requirements.txt": "flask==1.0\n"},
+    # An environment without a package of the project's.
+    {"pyproject.toml": DYNAMIC, ".venv/lib/python3.12/site-packages/pip-24.0.dist-info/METADATA": "Name: pip\nVersion: 24.0\n"}])
+def test_a_python_project_is_named_when_what_it_asks_for_is_nowhere(tmp_path, files):
+    named = next(iter(files))
+    assert left_out(scanned(tmp_path, {f"api/{at}": text for at, text in files.items()})) == {"Python": [f"api/{named}"]}
+
+
+@pytest.mark.parametrize("files", [
+    {"pyproject.toml": ASKS, "requirements.txt": "Django==1.0.0\n"},
+    {"pyproject.toml": ASKS, "requirements.txt": "-r base.txt\n", "base.txt": "", "requirements/prod.txt": "django==1.0.0\n"},
+    {"pyproject.toml": ASKS, "requirements.txt": "django>=1.0\n"},     # which is told of the requirements file
+    {"pyproject.toml": ASKS, "uv.lock": 'version = 1\n[[package]]\nname = "other"\nversion = "1"\n'},
+    {"pyproject.toml": ASKS, ".venv/lib/python3.12/site-packages/django-1.0.0.dist-info/METADATA": "Name: django\nVersion: 1.0.0\n"},
+    {"setup.py": SETUP, "requirements.txt": "django==1.0.0\n-e .\n"},
+    {"setup.py": "from setuptools import setup\nsetup(install_requires=read('requirements.txt'))\n", "requirements.txt": "six==1.0.0\n"},
+    {"setup.py": "import setuptools\nsetuptools.setup()\n", "setup.cfg": "[options]\npackages = find:\n",
+     "pyproject.toml": "[build-system]\nrequires = ['setuptools']\n"},
+    # Settings of tools, and no project that asks for anything.
+    {"pyproject.toml": "[tool.black]\nline-length = 120\n", "setup.cfg": "[flake8]\nmax-line-length = 120\n"},
+    {"pyproject.toml": '[project]\nname = "api"\n'}, {"environment.yml": "name: production\nurl: https://example.org\n"},
+    {"requirements.in": "django\n", "requirements.txt": "django==1.0.0\nsqlparse==0.1\n"},
+    # In a file that another takes in.
+    {"pyproject.toml": ASKS, "requirements.txt": "-r deps/requirements-a.txt\n", "deps/requirements-a.txt": "-r requirements-b.txt\n",
+     "deps/requirements-b.txt": "django==1.0.0\n"},
+    {"requirements.in": "django\n==1.0\n", "requirements.txt": "django==1.0.0\n"},
+    {"environment.yml": "channels:\n- conda-forge\ndependencies:\n- django\n", "requirements.txt": "django==1.0.0\n"},
+    # Those for developers, and those that it can do without, are not missed.
+    {"Pipfile": "[packages]\ndjango = '*'\n[dev-packages]\npytest = '*'\n", "requirements.txt": "django==1.0.0\n"},
+    {"pyproject.toml": ASKS + "[project.optional-dependencies]\nx = ['celery']\n[dependency-groups]\ndev = ['pytest']\n", "requirements.txt": "django==1.0.0\n"},
+    {"pyproject.toml": "[tool.poetry.dependencies]\ndjango = '*'\ncelery = {version = '*', optional = true}\n", "requirements.txt": "django==1.0.0\n"},
+    {"pyproject.toml": "[project.optional-dependencies]\nx = ['celery']\n[dependency-groups]\ndev = ['pytest']\n", "requirements.txt": "pytest==8.0.0\n"},
+    {"environment.yml": "dependencies:\n  - python=3.11\n  - pip:\n    - -r requirements.txt\n", "requirements.txt": "django==1.0.0\n"},
+    {"setup.py": "from setuptools import setup\nNEEDS = ['django']\nprint(len(NEEDS))\nsetup(install_requires=NEEDS, extras_require={'x': NEEDS})\n",
+     "requirements.txt": "django==1.0.0\n"},
+    # Which may be for another system, or for a Python that is not in use.
+    {"setup.py": "from setuptools import setup\nNEEDS = ['django']\nif old:\n    NEEDS.append('dataclasses')\nOTHERS.append('six')\nsetup(install_requires=NEEDS)\n",
+     "requirements.txt": "django==1.0.0\n"}, {"setup.py": SETUP, "uv.lock": UV_LOCK},
+    {"pyproject.toml": ASKS, "reqs/base.txt": "django==1.0.0\n"}, {"pyproject.toml": DYNAMIC, "requirement/base.txt": "django==1.0.0\n"},
+    {"pyproject.toml": DYNAMIC, ".venv/lib/python3.12/site-packages/django-1.0.0.dist-info/METADATA": "Name: django\nVersion: 1.0.0\n"},
+    {"pyproject.toml": DYNAMIC, "poetry.lock": '[[package]]\nname = "flask"\nversion = "1.0"\n'}, {"setup.py": "import setuptools\nsetuptools.setup(**about)\n", "Pipfile.lock": PIPFILE_LOCK},
+    {"environment.yml": "dependencies:\n- flask\n", "Pipfile.lock": PIPFILE_LOCK}, {"Pipfile": "[packages]\ndjango = '*'\n", "Pipfile.lock": PIPFILE_LOCK},
+    {"pixi.toml": "[tasks]\nstart = 'x'\n[dependencies]\npython = '*'\n"}, {"pixi.toml": "[dependencies]\ndjango = '*'\n", "requirements.txt": "django==1.0.0\n"}])
+def test_a_python_project_is_not_named_when_what_it_asks_for_is_listed(tmp_path, files):
+    assert left_out(scanned(tmp_path, {f"api/{at}": text for at, text in files.items()})) == {}
+
+
+def test_a_lock_file_above_covers_the_python_projects_whose_packages_it_has(tmp_path):
+    lock = 'version = 1\n[[package]]\nname = "django"\nversion = "1.0.0"\nsource = { registry = "https://pypi.org/simple" }\n'
+    files = {"uv.lock": lock, "tool/uv.lock": lock.replace("django", "celery"), "packages/a/pyproject.toml": ASKS,
+             "packages/b/pyproject.toml": '[project]\nname = "b"\ndependencies = ["api", "django"]\n',
+             "packages/c/pyproject.toml": '[project]\nname = "c"\ndependencies = ["celery"]\n',
+             "packages/d/pyproject.toml": '[tool.poetry]\nname = "d"\n[tool.poetry.dependencies]\ndjango = "*"\n',
+             "packages/e/pyproject.toml": '[project]\nname = "e"\ndependencies = ["d", "django"]\n'}
+    result = scanned(tmp_path, files)
+    assert left_out(result) == {"Python": ["packages/c/pyproject.toml"]}
+    assert taken_for_covered(result) == {"Python": [f"packages/{name}/pyproject.toml" for name in "abde"]}
+    # Not where it says that it is for them.
+    member = '[[package]]\nname = "b"\nversion = "1"\nsource = { editable = "packages/b" }\n'
+    result = scanned(tmp_path, {"uv.lock": lock + member, "packages/.venv/lib/python3.12/site-packages/django-1.0.0.dist-info/METADATA":
+                                "Name: django\nVersion: 1.0.0\n", "packages/c/pyproject.toml": ASKS})
+    everyone = {"Python": [f"packages/{name}/pyproject.toml" for name in "abcde"]}
+    assert (left_out(result), taken_for_covered(result)) == ({}, {"Python": [at for at in everyone["Python"] if "/b/" not in at]})
+    assert result["covered_from_elsewhere"] == {"Python": [f"app/{at}" for at in everyone["Python"]]}
+
+
+@pytest.mark.parametrize("own, taken", [("", True), ("api", False)])
+def test_an_environment_that_has_what_a_project_asks_for_is_its_own_when_the_project_is_in_it(tmp_path, own, taken):
+    place = "job/lib/python3.12/site-packages/{}-1.0.dist-info/METADATA"
+    files = {"api/pyproject.toml": '[project]\nname = "api"\ndependencies = ["django"]\n',
+             **{place.format(name): f"Name: {name}\nVersion: 1.0\n" for name in ("django", own) if name}}
+    result = scanned(tmp_path, files)
+    assert result["covered_from_elsewhere"] == {"Python": ["app/api/pyproject.toml"]}
+    assert taken_for_covered(result) == ({"Python": ["api/pyproject.toml"]} if taken else {})
+
+
+def test_two_environments_are_not_one_that_has_what_is_in_either(tmp_path):
+    asks = '[project]\nname = "x"\ndependencies = ["django", "six"]\n'
+
+    def left(name, *installed, at="api/pyproject.toml"):
+        files = {f"{place}/{package}-1.0.dist-info/METADATA": f"Name: {package}\nVersion: 1.0\n" for place, package in installed}
+        return left_out(scanned(tmp_path / name, {at: asks, **files}))
+    one, other = "web/lib/python3.12/site-packages", "job/lib/python3.12/site-packages"
+    assert left("a", (one, "django"), (other, "six")) == {"Python": ["api/pyproject.toml"]}
+    assert left("b", (one, "django"), (other, "six"), at="pyproject.toml") == {"Python": ["pyproject.toml"]}
+    assert left("c", (one, "django"), (other, "django"), (other, "six")) == left("d", (one, "django"), (one.replace("lib", "lib64"), "six")) == {}
+    assert left("g", (one, "django"), ("site-packages", "six")) == {"Python": ["api/pyproject.toml"]}      # installed with --target
+    # One that sees the packages of the system.
+    system = "usr/lib/python3/dist-packages"
+    assert left("e", (one, "django"), (system, "six")) == left("f", (system, "django"), ("usr/local/lib/python3.12/site-packages", "six")) == {}
+
+
+def test_a_lock_file_that_could_not_be_read_is_not_said_to_lack_what_is_asked_for(tmp_path):
+    result = scanned(tmp_path, {"environment.yml": "dependencies:\n- django\n", "poetry.lock": "[[package\n"})
+    assert left_out(result) == {} and result["summary"]["incomplete"] == {"lockfiles_not_read": 1}
+
+
+def test_what_does_not_tell_what_it_asks_for_is_covered_where_the_project_itself_is(tmp_path):
+    """In an environment with the project in it, or by a lock file that says where the project is."""
+    environment = "{}lib/python3.12/site-packages/{}-1.0.dist-info/METADATA"
+    files = {"a/api/pyproject.toml": DYNAMIC, environment.format("a/venv/", "api"): "Name: api\nVersion: 1.0\n",
+             environment.format("a/venv/", "six"): "Name: six\nVersion: 1.0\n",
+             "b/api/pyproject.toml": DYNAMIC, environment.format("b/venv/", "six"): "Name: six\nVersion: 1.0\n",
+             "c/uv.lock": '[[package]]\nname = "x"\nversion = "1"\nsource = { editable = "api" }\n', "c/api/pyproject.toml": DYNAMIC, "c/web/setup.py": SETUP,
+             "d/app/poetry.lock": '[[package]]\nname = "api"\nversion = "1"\n[package.source]\ntype = "directory"\nurl = "../api"\n', "d/api/setup.py": SETUP,
+             "e/pdm.lock": '[[package]]\nname = "api"\nversion = "1"\npath = "./api"\neditable = true\n', "e/api/setup.py": SETUP}
+    assert left_out(scanned(tmp_path, files)) == {"Python": ["b/api/pyproject.toml", "c/web/setup.py"]}
+
+
+def test_a_setup_py_is_read_and_not_run(tmp_path):
+    ran = tmp_path / "ran"
+    files = {"a/setup.py": f"open({str(ran)!r}, 'w')\nREQUIRES = ['django']\nsys.x, y = 1, 2\nfrom setuptools import setup\nsetup(install_requires=REQUIRES)\n",
+             "a/requirements.txt": "django==1.0.0\n", "b/setup.py": "print 'an old one'\n", "c/setup.py": "(" * 5000,
+             "d/setup.py": "\0", "e/setup.py": "from distutils.core import setup\nsetup(name='e')\n"}
+    assert left_out(scanned(tmp_path, files)) == {"Python": ["b/setup.py", "c/setup.py", "d/setup.py"]}
+    assert not ran.exists()
+
+
+def test_a_module_that_is_only_called_setup_is_no_project(tmp_path):
+    files = {"python3.9/test/libregrtest/setup.py": "import sys\n\ndef setup_process():\n    sys.flags\n",
+             "app/setup.py": "def setup(app):\n    app.ready = True\n",
+             "own/setup.py": "from setuptools import setup as install\ninstall(install_requires=['django'])\n"}
+    assert left_out(scanned(tmp_path, files)) == {"Python": ["own/setup.py"]}
+
+
+@pytest.mark.parametrize("name", ["requirement.txt", "reqs.txt", "reqs/prod.txt", "dev-reqs.txt", "requirement-prod.txt"])
+def test_requirements_under_a_shorter_name_are_read(tmp_path, name):
+    result = scanned(tmp_path, {f"api/{name}": "# pinned\ndjango==1.0.0  # why\nsix>=1 ; python_version < '4'\n"})
+    assert [item["purl"] for item in result["components"]] == ["pkg:pypi/django@1.0.0"]
+    # A text about what is asked of a project is under such a name as well.
+    prose = {f"doc/{name}": "# Requirements\n\nPython 3.8\nThe system shall start.\n"}
+    result = scanned(tmp_path / "prose", prose)
+    assert (result["components"], result["unpinned_requirements"], result["outside_registry"]) == ([], [], [])
+
+
+def test_a_line_that_is_no_requirement_does_not_hide_a_file_with_the_usual_name(tmp_path):
+    result = scanned(tmp_path, {"reqs/requirements-prod.txt": "django==1.0.0\nask the team before changing this\n"})
+    assert [item["purl"] for item in result["components"]] == ["pkg:pypi/django@1.0.0"]
+
+
+def test_what_a_net_or_cpp_project_asks_for_is_named(tmp_path):
+    files = {"src/Shop.csproj": "<Project/>", "src/Shop.Core.fsproj": "<Project/>", "bin/Shop.deps.json": "{}", "native/vcpkg.json": "{}",
+             "native/conanfile.txt": "[requires]\n"}
+    assert left_out(scanned(tmp_path, files)) == {
+        ".NET": ["bin/Shop.deps.json", "src/Shop.Core.fsproj", "src/Shop.csproj"], "C/C++": ["native/conanfile.txt", "native/vcpkg.json"]}

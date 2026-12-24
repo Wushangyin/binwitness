@@ -12,12 +12,20 @@ import functools
 import posixpath
 import re
 import urllib.parse
+from collections.abc import Iterable
 
-from binwitness.net import Net
+from binwitness.net import Kind, Net
 from binwitness.upgrades import NPM_ABBREVIATED, NPM_REGISTRY
 from binwitness.versions import compare, prerelease
 
 JSDELIVR = "https://data.jsdelivr.com/v1"
+HASH_HIT = Kind("a file's package", lambda d: isinstance(d, dict) and isinstance(d.get("type"), str)
+                and isinstance(d.get("name"), str) and (d["type"] != "npm" or isinstance(d.get("version"), str)))
+RELEASE_FILES = Kind("a release's file list", lambda d: isinstance(d, dict) and isinstance(d.get("files"), list)
+                     and all(isinstance(f, dict) and isinstance(f.get("name"), str) for f in d["files"]))
+# The registry's document of an unpublished package has no versions, yet names the package.
+NPM_PACKAGE = Kind("a package of the npm registry", lambda d: isinstance(d, dict) and (
+    isinstance(d["versions"], dict) if "versions" in d else isinstance(d.get("name"), str)))
 HEAD_SIZE = 4096
 # Build and tool configuration: always the project's own.
 CONFIG_FILE = re.compile(r"(?:^|[.-])(?:config|conf)\.[cm]?js$|^\.[\w.-]+rc\.[cm]?js$|^(?:gulpfile|gruntfile)\.[cm]?js$",
@@ -69,31 +77,46 @@ def is_bundle(locations: list[str], head: bytes) -> bool:
     return False
 
 
-def identify(net: Net, digest: bytes, head: bytes, declared: dict | None = None) -> dict | None:
+def identify(net: Net, digest: bytes, head: bytes, declared: dict | None = None,
+             projects: Iterable[tuple[str, str]] = ()) -> dict | None:
     """``digest`` is the file's SHA-256, ``head`` its first bytes (where banners live), ``declared`` the npm
-    versions that lockfiles or package.json files in the same scan name, by package."""
-    hit = net.get_json(f"{JSDELIVR}/lookup/hash/{digest.hex()}", stable=True)
+    versions that lockfiles or installed packages in the same scan name, by package, ``projects`` the names and
+    versions in the package.json files that the file is below."""
+    def stated(name: str) -> set[str]:
+        """A project's version is told to nobody unless npm has it."""
+        own = {version for project, version in projects if project == name}
+        return set((declared or {}).get(name, ())) | (own and own.intersection(release_versions(net, name)))
+
+    hit = net.get_json(f"{JSDELIVR}/lookup/hash/{digest.hex()}", stable=True, kind=HASH_HIT)
     sha256_b64 = base64.b64encode(digest).decode()
-    if hit and hit.get("type") == "npm":
-        return pin(net, hit, sha256_b64, (declared or {}).get(hit["name"], ()))
     candidates = banners(head)
+    if hit and hit.get("type") == "npm":
+        # The index can name a package that carries a copy of the library: the file says whose it is.
+        library = _released(net, [c for c in candidates if c[0] != hit["name"].lower()], sha256_b64)
+        return library or pin(net, hit, sha256_b64, stated(hit["name"]))
     if hit and hit.get("type") == "gh" and re.match(r"v?\d", hit.get("version") or ""):
         name, version = hit["name"].rsplit("/", 1)[-1].lower(), hit["version"].lstrip("v")
         if (name, version) not in candidates:
             file = file_in_release(net, name, version, sha256_b64)
             if file:
-                return pin(net, {"name": name, "version": version, "file": file}, sha256_b64,
-                           (declared or {}).get(name, ()))
-    for name, version in dict.fromkeys(candidates):
-        file = file_in_release(net, name, version, sha256_b64)
-        if file:
-            return {"name": name, "version": version, "file": file,
-                    "method": "byte-identical to a file of the npm release (jsDelivr)", "confidence": "exact"}
+                return pin(net, {"name": name, "version": version, "file": file}, sha256_b64, stated(name))
+    if library := _released(net, candidates, sha256_b64):
+        return library
     for name, version in candidates[:1]:
         if release_exists(net, name, version):
             return {"name": name, "version": version, "file": "",
                     "method": "banner comment names an npm release; file differs from the release",
                     "confidence": "declared"}
+    return None
+
+
+def _released(net: Net, candidates: list[tuple[str, str]], sha256_b64: str) -> dict | None:
+    """The first of the releases that a file's banners name, by package and version, that holds the file."""
+    for name, version in dict.fromkeys(candidates):
+        file = file_in_release(net, name, version, sha256_b64)
+        if file:
+            return {"name": name, "version": version, "file": file,
+                    "method": "byte-identical to a file of the npm release (jsDelivr)", "confidence": "exact"}
     return None
 
 
@@ -120,10 +143,23 @@ def pin(net: Net, hit: dict, sha256_b64: str, declared) -> dict:
             "method": "jsDelivr file-hash index; the neighbouring releases hold a different file"}
 
 
+def is_project_s_own(net: Net, hit: dict, project: tuple[str, str] | None, filename: str, head: bytes) -> bool:
+    """Whether a file is of the ``project`` (name, version) whose package.json is above it, and not of the release of
+    the same name that holds the same file: the project's version is none that npm has, and neither the file's name nor
+    what is at the top of it says the release. A copy of a library says the release it is of, or that release's number
+    with something added (3.6.0-acme.1)."""
+    if project is None or project[0] != hit["name"]:
+        return False
+    number = re.split(r"[-+]", project[1])[0]
+    held_by = {re.split(r"[-+]", v)[0] for v in hit.get("versions") or hit.get("same_file_in") or [hit["version"]]}
+    told = set(re.findall(r"\d+(?:\.\d+)+", filename + "\n" + head[:HEAD_SIZE].decode("utf-8", "replace")))
+    return held_by.isdisjoint({number, *told}) and project[1] not in release_versions(net, hit["name"])
+
+
 def release_versions(net: Net, name: str) -> list[str]:
     """Published versions in version order (the registry's abbreviated document, shared with upgrade advice)."""
     document = net.get_json(f"{NPM_REGISTRY}/{urllib.parse.quote(name, safe='@')}",
-                            headers={"Accept": NPM_ABBREVIATED})
+                            headers={"Accept": NPM_ABBREVIATED}, kind=NPM_PACKAGE)
     return sorted((document or {}).get("versions") or {}, key=_npm_order)
 
 
@@ -142,7 +178,7 @@ def banners(head: bytes) -> list[tuple[str, str]]:
 def _release_files(net: Net, name: str, version: str) -> dict | None:
     quote = urllib.parse.quote
     return net.get_json(f"{JSDELIVR}/packages/npm/{quote(name, safe='@/')}@{quote(version, safe='')}?structure=flat",
-                        stable=True)
+                        stable=True, kind=RELEASE_FILES)
 
 
 def file_in_release(net: Net, name: str, version: str, sha256_b64: str) -> str | None:

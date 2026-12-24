@@ -17,12 +17,25 @@ from binwitness.maven import CENTRAL
 from binwitness.net import Net, default_cache_dir
 from binwitness.output import render_summary, write_all
 from binwitness.scan import Options, scan
+from binwitness.uncovered import first_few, without_version
 from binwitness.vulns import SEVERITIES
 
 DESCRIPTION = ("Evidence-backed software composition analysis for delivered binaries: jars, wars, container images "
                "and front-end builds.")
 # What a --fail-on gate cannot vouch for: components it could not name, or could not look up.
-UNCHECKED = ("jars_not_looked_up", "scripts_not_looked_up", "lockfiles_not_read", "vulnerabilities_not_checked")
+UNCHECKED = ("jars_not_looked_up", "scripts_not_looked_up", "files_not_read", "lockfiles_not_read", "vulnerabilities_not_checked")
+
+
+def _not_vouched_for(result: dict) -> list[str]:
+    """What a gate that passes says nothing about: what was found in the inputs and has no version, or no name, to look
+    up. It does not fail the gate, which would then fail on every scan of such a project."""
+    unrated = [v["id"] for v in result["vulnerabilities"].values() if v["severity"] == "UNKNOWN"]
+    jars = len(result["unidentified"])
+    return ([f"{len(unrated)} finding{'' if len(unrated) == 1 else 's'} whose advisories state no severity "
+             f"({first_few(unrated)})"] if unrated else []) + [
+        f"what the {ecosystem} project files ask for" for ecosystem in result["not_covered"]] + [
+        text.partition(", not looked up")[0] for text in without_version(result)] + (
+        [f"{jars} jar{'' if jars == 1 else 's'} that could not be identified"] if jars else [])
 
 
 def _at_least_one(text: str) -> int:
@@ -245,8 +258,9 @@ def _main(argv: list[str] | None) -> int:
     run.add_argument("--unpacker", help="rar/7z extractor to use (unrar, 7z or bsdtar; default: first on PATH)")
     run.add_argument("--fail-on", choices=[s.lower() for s in SEVERITIES[:4]],
                      help="exit with status 3 if any vulnerability at or above this severity is found, or 4 if "
-                          "none is but the scan could not check everything (failed or offline lookups) or "
-                          "found nothing to check")
+                          "none is but the scan could not check everything (failed or offline lookups, files "
+                          "that could not be read) or found nothing to check; low includes findings whose "
+                          "advisories state no severity")
     run.add_argument("--fail-on-ignore-dev", action="store_true",
                      help="--fail-on does not count findings that only development dependencies have (they stay in "
                           "the result); malicious packages always count")
@@ -369,7 +383,8 @@ def _main(argv: list[str] | None) -> int:
             print(f"wrote {path}", file=sys.stderr)
         print(render_summary(result))
         if args.fail_on:
-            threshold = SEVERITIES.index(args.fail_on.upper())
+            # A finding without a severity counts at the lowest one that can be given: there is none below it.
+            threshold = SEVERITIES.index("UNKNOWN" if args.fail_on == "low" else args.fail_on.upper())
             reached = [v for v in result["vulnerabilities"].values() if SEVERITIES.index(v["severity"]) <= threshold]
             ignored = [v for v in reached if v["dev_only"] and not v["malicious"]] if args.fail_on_ignore_dev else []
             if ignored:
@@ -384,6 +399,10 @@ def _main(argv: list[str] | None) -> int:
                 print(f"binwitness: --fail-on: nothing {'else ' if ignored else ''}at that severity was found, but "
                       "the scan " + ("could not check everything" if unchecked else "found nothing to check"), file=sys.stderr)
                 return 4
+            left_out = _not_vouched_for(result)
+            if left_out:
+                print("binwitness: --fail-on: nothing at that severity was found in what was identified; that leaves out "
+                      + ", ".join(left_out), file=sys.stderr)
         return 0
 
     if args.out.is_dir():

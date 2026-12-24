@@ -88,7 +88,9 @@ def test_lockfiles_and_installed_packages(tmp_path):
 
 
 def test_macos_metadata_and_corrupt_archives(tmp_path):
-    bundle = make_zip({"__MACOSX/._a.zip": b"junk", "._b.jar": b"junk", "broken.zip": b"not a zip"})
+    # What version control keeps is no part of a delivery, in an archive as in a folder.
+    bundle = make_zip({"__MACOSX/._a.zip": b"junk", "._b.jar": b"junk", "broken.zip": b"not a zip",
+                       "app/.hg/store/00changelog.d": archive.ZSTD_MAGIC + b"\x60\x23\x07", ".git/a.zip": b"junk", "x/.svn/a.jar": b"junk"})
     walker, items = walk(tmp_path, "bundle.zip", bundle)
     assert items == []
     assert len(walker.warnings) == 1 and "broken.zip" in walker.warnings[0]
@@ -168,6 +170,14 @@ def test_plugins_and_resource_adapters_are_opened_like_jars(tmp_path):
                                "skipped"]
 
 
+def test_an_extension_of_a_browser_or_an_editor_is_opened(tmp_path):
+    held = make_zip({"extension/node_modules/a/package.json": "{}"})
+    walker, items = walk(tmp_path, "bundle.zip", make_zip({"a.vsix": held, "b.xpi": held, "c.crx": b"Cr24\3\0\0\0" + held}))
+    assert items == [("npm-package", f"bundle.zip!/{name}!/extension/node_modules/a/package.json")
+                     for name in ("a.vsix", "b.xpi", "c.crx")]
+    assert not walker.warnings
+
+
 def test_archives_under_unknown_names_are_recognised_by_their_content(tmp_path):
     bundle = make_zip({"payload.bin": make_zip({"lib/c-1.jar": make_jar()}),
                        "classes.dat": make_jar(extra={"org/example/Main.class": b"\xca\xfe\xba\xbe"}),
@@ -229,16 +239,72 @@ def test_large_entries_are_read_from_a_temporary_file_removed_afterwards(tmp_pat
 def test_jars_of_a_java_installation_found_by_its_release_file_are_skipped(tmp_path):
     bundle = make_zip({"opt/runtime/release": "JAVA_VERSION=\"17\"", "opt/runtime/lib/modules": b"",
                        "opt/runtime/lib/ct.sym": CT_SYM,
-                       "opt/runtime/lib/vendor-crypto.jar": make_jar(), "app/app-1.jar": make_jar()})
+                       "opt/runtime/lib/jrt-fs.jar": make_jar(), "app/app-1.jar": make_jar()})
     walker, items = walk(tmp_path, "bundle.zip", bundle)
     assert items == [("jar", "bundle.zip!/app/app-1.jar")] and walker.skipped_runtime_jars == 1
     root = tmp_path / "dist"
-    for name in ("runtime/release", "runtime/bin/java", "runtime/lib/ct.sym", "runtime/lib/vendor-crypto.jar",
+    for name in ("runtime/release", "runtime/bin/java", "runtime/lib/ct.sym", "runtime/lib/jrt-fs.jar",
                  "app/app-1.jar"):
         (root / name).parent.mkdir(parents=True, exist_ok=True)
         (root / name).write_bytes(CT_SYM if name.endswith(".sym") else make_jar() if name.endswith(".jar") else b"")
     walker = Walker()
     assert [i.location for i in walker.walk(root)] == ["dist/app/app-1.jar"] and walker.skipped_runtime_jars == 1
+
+
+def test_a_jar_in_a_java_installation_that_is_not_known_to_be_its_own_is_told_apart(tmp_path):
+    """bcprov in jre/lib/ext is what the application's cryptography runs on."""
+    image = make_image([{"usr/lib/jvm/java-8/jre/lib/rt.jar": make_jar(), "usr/lib/jvm/java-8/jre/lib/ext/bcprov-1.jar": make_jar(),
+                         "opt/runtime/release": "", "opt/runtime/bin/java": "", "opt/runtime/lib/vendor-crypto.jar": make_jar()}])
+    walker, items = walk(tmp_path, "image.tar", image)
+    assert [(kind, at.rsplit("/", 1)[1]) for kind, at in items] == [("runtime-jar", "bcprov-1.jar"), ("runtime-jar", "vendor-crypto.jar")]
+    assert walker.skipped_runtime_jars == 1
+
+
+def test_a_jar_in_a_java_installation_is_looked_into_like_any_other(tmp_path):
+    agent = make_zip({"BOOT-INF/lib/inner-1.jar": make_jar(), "com/corp/Agent.class": b"\xca\xfe\xba\xbe"})
+    image = make_image([{"opt/jdk/jre/lib/rt.jar": make_jar(), "opt/jdk/jre/lib/ext/agent.jar": agent,
+                         "opt/jdk/jre/lib/ext/broken.jar": b"no zip" * 9}])
+    walker, items = walk(tmp_path, "image.tar", image)
+    assert [(kind, at.rsplit("/", 1)[1]) for kind, at in items] == [
+        ("runtime-jar", "agent.jar"), ("jar", "inner-1.jar"), ("runtime-jar", "broken.jar")]
+    assert [at.rsplit("/", 1)[1] for at in walker.not_read] == ["broken.jar"]
+
+
+@pytest.mark.parametrize("path", ["libs/jvm/main/core-jvm-1.0.jar", "opt/jvm/app.jar", "shared/target/jvm/lib-1.0.jar", "app/jmods-tool/a.jar"])
+def test_a_folder_named_jvm_is_not_a_java_installation(tmp_path, path):
+    # Kotlin's and sbt's projects for several platforms put what is built for the JVM there.
+    walker, items = walk(tmp_path, "app.zip", make_zip({path: make_jar()}))
+    assert items == [("jar", f"app.zip!/{path}")]
+
+
+@pytest.mark.parametrize("name", ["service.jar", "service.sh", "service.bash", "service", "service.exe", "service.run"])
+def test_a_jar_behind_a_script_or_a_program_is_opened(tmp_path, name):
+    """Spring Boot's fully executable jars begin with a shell script, launch4j's with a Windows program."""
+    app = make_zip({"BOOT-INF/lib/lib-1.0.jar": make_jar("org.example", "lib", "1.0"), 
+                    "org/springframework/boot/loader/JarLauncher.class": b"\xca\xfe\xba\xbe", "pad": b"x" * 20000})
+    head = b"MZ" + b"\0" * 600 if name.endswith(".exe") else b"#!/bin/bash\n# a launcher\n" + b"exec java -jar\n" * 40 + b"exit 0\n"
+    walker, items = walk(tmp_path, name, head + app)
+    assert items == [("jar", name), ("jar", f"{name}!/BOOT-INF/lib/lib-1.0.jar")] and walker.not_read == []
+
+
+def test_a_script_is_only_a_script(tmp_path):
+    walker, items = walk(tmp_path, "run.sh", b"#!/bin/sh\n" + b"echo hello\n" * 5000)
+    assert items == [] and walker.warnings == []
+    walker, items = walk(tmp_path, "install.sh", b"#!/bin/sh\nexit 0\n" + b"\x1f\x8b\0\0junk" * 200000)
+    assert items == [] and walker.not_read == ["install.sh"] and "self-extracting" in walker.warnings[0]
+    # Neither a long script nor a short one with a stray byte packs anything, and a program is none.
+    for name, data in (("long.sh", b"#!/bin/sh\n" + b"echo hello\n" * 200000), ("short.sh", b"#!/bin/sh\n" + b"echo hello\0\n" * 5000),
+                       ("tool.exe", b"MZ" + b"\0" * 2_000_000)):
+        walker, items = walk(tmp_path, name, data)
+        assert items == [] and walker.warnings == []
+
+
+@pytest.mark.parametrize("name", ["system/modules.zip", "embedded.war", "dist.tar.gz", "plugins/a.zip"])
+def test_an_archive_packed_in_a_jar_is_opened(tmp_path, name):
+    inner = {"lib/lib-1.0.jar": make_jar("org.example", "lib", "1.0")}
+    data = gzip.compress(make_tar(inner)) if name.endswith(".gz") else make_zip(inner)
+    _, items = walk(tmp_path, "server.jar", make_zip({name: data, "META-INF/package-lock.json": "{}"}))
+    assert items == [("jar", "server.jar"), ("jar", f"server.jar!/{name}!/lib/lib-1.0.jar")]
 
 
 def test_zstd_compressed_archives_are_named_not_silently_dropped(tmp_path):
@@ -308,7 +374,8 @@ def test_manifests_of_other_ecosystems_are_noted_outside_their_installed_package
         (project / name).parent.mkdir(parents=True, exist_ok=True)
         (project / name).write_text("x")
     walker = Walker()
-    assert list(walker.walk(project)) == []
+    # What a Python project asks for is compared with what the inputs have.
+    assert [(item.kind, item.location) for item in walker.walk(project)] == [("python-project", "mixed/setup.py")]
     assert walker.not_covered == {"Python": ["mixed/setup.py"], "Go": ["mixed/svc/go.mod"],
                                   "Rust": ["mixed/rs/Cargo.toml"], "Ruby": ["mixed/Gemfile"]}
 

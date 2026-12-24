@@ -251,6 +251,18 @@ def metadata(*versions):
     return f"<metadata><versioning><versions>{listed}</versions></versioning></metadata>".encode()
 
 
+def test_a_build_named_by_its_day_is_no_later_release_than_the_numbered_ones(tmp_path):
+    """The files of 2002 to 2004 that Maven Central took over: dom4j 20040902.021138 is older than 1.6.1."""
+    def listed(*versions, index=None):
+        net = Net(cache_dir=tmp_path / "-".join(versions), transport=ScriptedTransport({"maven-metadata.xml": metadata(*versions)}))
+        return published_versions(net, IndexOnly(index) if index else None, "maven", "org.example:lib").versions
+    assert listed("1.6", "1.6.1", "20040902.021138") == ["1.6", "1.6.1"]
+    assert listed("x", index=["1.6", "1.6.1", "20040902.021138"]) == ["1.6", "1.6.1"]
+    # A project that changed to such versions later on goes on with them, and one that has no others has them.
+    assert listed("1.1", "20260101.1") == ["1.1", "20260101.1"]
+    assert listed("20040616", "20050101") == ["20040616", "20050101"]
+
+
 def test_the_registry_is_asked_only_when_the_local_index_lacks_a_fixed_version(tmp_path):
     transport = ScriptedTransport({"maven-metadata.xml": metadata("1.0", "1.1", "1.2")})
     net = Net(cache_dir=tmp_path / "cache", transport=transport)
@@ -260,6 +272,7 @@ def test_the_registry_is_asked_only_when_the_local_index_lacks_a_fixed_version(t
     assert [url for _, url, _ in transport.calls] == [f"{CENTRAL}/org/example/lib/maven-metadata.xml"]
     assert online.versions == ["1.0", "1.1", "1.2"] and online.source["source"] == "maven-metadata.xml"
     # Offline, the index is what there is; the advice then says what it cannot tell (see the log4j case).
+    assert published_versions(net, IndexOnly([]), "maven", "org.example:lib").versions == ["1.0", "1.1", "1.2"]
     offline = Net(cache_dir=tmp_path / "empty", offline=True, transport=transport)
     assert published_versions(offline, IndexOnly(["1.0"]), "maven", "org.example:lib", expected=("1.1",)).source["as_of"]
     assert published_versions(offline, None, "maven", "org.example:lib").error == \
@@ -587,6 +600,65 @@ def test_a_malicious_package_is_removed_though_another_of_its_records_cannot_be_
     assert items[0]["upgrade"]["verdict"] == "remove-malicious"
 
 
+def ending_with(osv_id, cve, last, introduced="0"):
+    return {"id": osv_id, "aliases": [cve], "database_specific": {"severity": "HIGH"}, "affected": [{
+        "package": {"ecosystem": "Maven", "name": "org.example:core"},
+        "ranges": [{"type": "ECOSYSTEM", "events": [{"introduced": introduced}, {"last_affected": last}]}]}]}
+
+
+@pytest.mark.parametrize("records", [
+    [ending_with("GHSA-last", "CVE-2026-0009", "1.1")],
+    # The index has the version that fixes the one, and none that is clear of the other.
+    [ending_with("GHSA-last", "CVE-2026-0009", "1.1"), FAMILY_RECORDS[0]]])
+def test_an_index_whose_every_version_is_affected_is_not_the_last_word(tmp_path, records):
+    """No advisory says which version is fixed, so none is missing from the index, which trails the registry."""
+    def advised(versions, **net):
+        items = [item("org.example:core", "1.0", [(r.get("aliases") or [r["id"]])[0] for r in records])]
+        transport = ScriptedTransport({"maven-metadata.xml": metadata("1.0", "1.1", "1.2")})
+        upgrades.attach(Net(cache_dir=tmp_path / str(len(versions)), transport=transport, **net),
+                        Store(records, {"org.example:core": versions}), items, table_for(items))
+        return items[0]["upgrade"], transport.calls
+
+    block, calls = advised(["1.0", "1.1"])
+    assert (block["verdict"], block["target"], block["remaining"]) == ("upgrade", "1.2", [])
+    assert calls
+    # One that has a version clear of them all answers by itself.
+    block, calls = advised(["1.0", "1.1", "1.2"])
+    assert block["target"] == "1.2" and not calls
+    # A release candidate is none to move to.
+    block, calls = advised(["1.0", "1.1", "1.2-rc1", "1.2-rc2"])
+    assert block["target"] == "1.2" and calls
+    block, calls = advised([], offline=True)
+    assert block["target"] is None
+
+
+@pytest.mark.parametrize("older", ["0.9", "1.0"])
+def test_an_older_version_that_is_clear_does_not_keep_the_registry_from_being_asked(tmp_path, older):
+    items, transport = [item("org.example:core", "1.1", ["CVE-2026-0009"])], ScriptedTransport({"maven-metadata.xml": metadata("1.1", "1.2")})
+    upgrades.attach(Net(cache_dir=tmp_path, transport=transport),
+                    Store([ending_with("GHSA-last", "CVE-2026-0009", "1.1", "1.1")], {"org.example:core": [older, "1.1"]}),
+                    items, table_for(items))
+    assert items[0]["upgrade"]["target"] == "1.2"
+
+
+@pytest.mark.parametrize("in_use, last, introduced, index, published, target", [
+    # Clear of the advisory in the index: the version of another project, one for another platform, another major version.
+    (["1.0", "2.0"], "2.0", "2.0", ["1.0", "2.0"], ["1.0", "2.0", "2.1"], "2.1"),
+    (["31.1-jre"], "31.1-jre", "0", ["31.1-jre", "31.2-android"], ["31.1-jre", "31.2-android", "31.2-jre"], "31.2-jre"),
+    (["1.2"], "1.2", "0", ["1.2", "2.0"], ["1.2", "1.3", "2.0"], "1.3")])
+def test_a_version_in_the_index_that_is_no_upgrade_for_the_one_in_use_is_not_the_last_word(
+        tmp_path, in_use, last, introduced, index, published, target):
+    record = ending_with("GHSA-last", "CVE-2026-0009", last, introduced)
+    items = [item("org.example:core", version, ["CVE-2026-0009"] if version == in_use[-1] else []) for version in in_use]
+    # What is clean is looked at for the family it is in.
+    items += [item("org.example:other", "1.0", ["CVE-2026-0001"])] if len(in_use) > 1 else []
+    transport = ScriptedTransport({"core/maven-metadata.xml": metadata(*published), "other/maven-metadata.xml": metadata("1.0", "1.1")})
+    upgrades.attach(Net(cache_dir=tmp_path, transport=transport),
+                    Store([record], {"org.example:core": index, "org.example:other": ["1.0", "1.1"]}), items, table_for(items))
+    block = items[len(in_use) - 1]["upgrade"]
+    assert (block["verdict"], block["target"]) == ("upgrade", target)
+
+
 @pytest.mark.parametrize("answer", [{"vulns": [FAMILY_RECORDS[0], None]}, {"vulns": None}, {"vulns": FAMILY_RECORDS[0]},
                                     [FAMILY_RECORDS[0]], [], None, False, 0, "", {"vulns": [FAMILY_RECORDS[0]]}])
 def test_an_online_listing_not_of_records_leaves_the_advice_unverified(tmp_path, answer):
@@ -777,10 +849,58 @@ def test_empty_family_listing_is_unverified():
     assert block["verdict"] == "unverified" and "lib" in block["reason"]
 
 
+def rated(osv_id, cve, severity, name, introduced, fixed=None):
+    return {"id": osv_id, "aliases": [cve], "database_specific": {"severity": severity}, "affected": [{
+        "package": {"ecosystem": "Maven", "name": f"org.example:{name}"},
+        "ranges": [{"type": "ECOSYSTEM", "events": [{"introduced": introduced}, *([{"fixed": fixed}] if fixed else [])]}]}]}
+
+
+def family_of(records, reported=(), versions=("1.0", "1.1", "1.2")):
+    """The advice for the members one and two at 1.0; ``reported``: what OSV itself names for one."""
+    named = {key: {"severity": "HIGH"} for key in reported}
+    members = [(name, upgrades._Advisories("maven", f"org.example:{name}", "1.0", records, named if name == "one" else None),
+                Listing(list(versions))) for name in ("one", "two")]
+    return upgrades.family_advice("maven", "org.example", "1.0", members, {})
+
+
+def test_a_family_is_weighed_by_the_highest_rating_a_member_s_advisory_has():
+    records = [rated("GHSA-1", "CVE-2026-0001", "CRITICAL", "one", "0", "1.2"), rated("GHSA-2", "CVE-2026-0001", "LOW", "two", "0", "1.2"),
+               rated("GHSA-3", "CVE-2026-0002", "MEDIUM", "one", "0", "1.1"), rated("GHSA-4", "CVE-2026-0003", "MEDIUM", "one", "1.2")]
+    # Each member rates it by its own record.
+    records[1]["affected"][0]["package"]["name"] = "org.example:two"
+    members = [(name, upgrades._Advisories("maven", f"org.example:{name}", "1.0", [r for r in records if r["affected"][0]["package"]["name"].endswith(name)]),
+                Listing(["1.0", "1.1", "1.2"])) for name in ("one", "two")]
+    for order in (members, members[::-1]):
+        block = upgrades.family_advice("maven", "org.example", "1.0", order, {})
+        assert (block["target"], block["remaining"], block["introduced"]) == ("1.2", [], ["CVE-2026-0003"])
+
+
+def test_a_family_s_target_that_is_not_the_build_in_use_is_said_to_be_none():
+    records = [rated("GHSA-1", "CVE-2026-0001", "HIGH", "one", "0", "2.0"), rated("GHSA-2", "CVE-2026-0001", "HIGH", "two", "0", "2.0")]
+
+    def told(*versions):
+        members = [(name, upgrades._Advisories("maven", f"org.example:{name}", "1.0.jre8", records), Listing(list(versions))) for name in ("one", "two")]
+        block = upgrades.family_advice("maven", "org.example", "1.0.jre8", members, {})
+        return block["target"], "flavor-dropped" in codes(block)
+    assert told("1.0.jre8", "2.0") == ("2.0", True)
+    assert told("1.0.jre8", "2.0.jre8") == ("2.0.jre8", False)
+
+
+def test_a_family_is_not_said_to_have_no_fix_for_an_advisory_that_cannot_be_read():
+    unread = {**rated("GHSA-9", "CVE-2026-0009", "HIGH", "one", "0"), "affected": [
+        {"package": {"ecosystem": "Maven", "name": "org.example:one"}, "ranges": []}]}
+    block = family_of([unread], ["CVE-2026-0009"])
+    assert (block["verdict"], block["target"]) == ("unverified", None) and "CVE-2026-0009" in block["reason"]
+    # What the others can be cleared of is said, and that this one stays open.
+    block = family_of([unread, rated("GHSA-1", "CVE-2026-0001", "HIGH", "two", "0", "1.1")], ["CVE-2026-0009"])
+    assert (block["target"], block["clears"], block["remaining"]) == ("1.1", ["CVE-2026-0001"], ["CVE-2026-0009"])
+    assert [c["ids"] for c in block["caveats"] if c["code"] == "range-unreadable"] == ["CVE-2026-0009"]
+
+
 def test_repeated_advisory_page_leaves_advice_unverified(tmp_path):
     pages = iter([{"vulns": [FAMILY_RECORDS[0]], "next_page_token": "again"}, {"next_page_token": "again"}])
     net = Net(cache_dir=tmp_path)
-    net.post_json = lambda *args: next(pages)
+    net.post_json = lambda *args, **kind: next(pages)
     items = [item("org.example:core", "1.0", ["CVE-2026-0001"])]
     upgrades.attach(net, None, items, table_for(items))
     block = items[0]["upgrade"]

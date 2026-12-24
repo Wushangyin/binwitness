@@ -1,22 +1,24 @@
 """Two scans of a delivery compared, for a retest: which findings the new one fixed, left and brought.
 
-A finding that is gone is called fixed only when the new scan shows why: the component is at another version, or
-is not there, and no project that may have it came without what states its versions. One whose version is still
-delivered was dropped by the advisories, not by the supplier, and one the new scan could not check is not confirmed
-either way."""
+A finding that is gone is called fixed only when the new scan shows why: the component is at another version where it
+was, or nowhere, and nothing that may have it was left unread, unidentified or out of the scan. One whose version, or
+whose very file, is still delivered was dropped by the advisories or the scan, not by the supplier, and one the new scan
+could not check is not confirmed either way."""
 from __future__ import annotations
 
 import json
 import posixpath
 import re
 from collections import Counter, defaultdict
+from collections.abc import Callable
+from fnmatch import fnmatch
 from pathlib import Path
 
 from binwitness import __version__
 from binwitness.output import _listing, _Sheet
 from binwitness.pypi import requirement_name
 from binwitness.scan import dev_only, scopes_of
-from binwitness.uncovered import first_few
+from binwitness.uncovered import first_few, folders_above, project_folder
 from binwitness.versions import compare, identity
 from binwitness.vulns import SEVERITIES
 
@@ -34,17 +36,25 @@ REASONS = {
     "not-checked": "not checked in the new scan",
     "file-unidentified": "component gone, but its file, or the one that held it, is there unidentified",
     "version-not-stated": "component gone, but the new delivery names it without a version",
+    "not-from-the-registry": "component gone, but the new delivery has a package of its name that is not the registry's",
+    "only-in-packed-scripts": "component gone with the file that listed it, but the new delivery has packed scripts, and what is "
+                              "in them is not known",
     "scanned-differently": "component gone, but the new scan was told to leave out more",
     "files-not-looked-up": "not found, but some files were not read or not looked up",
+    "identified-differently": "the same file is delivered, identified as another component",
     "new-component": "new component", "published-since": "advisory published since",
     "not-checked-before": "not checked in the old scan", "advisory-data-changed": "advisory data changed since",
 }
 # Options that decide what a scan finds: compared, so that a difference they make is not taken for the delivery's.
 OPTIONS = ("first_party_groups", "first_party_jars", "first_party_npm", "exclude", "scan_js", "class_search",
            "maven_repos", "lookup", "offline")
-# Those of them that leave components out, by ecosystem.
+# Those of them that leave components out, by ecosystem: by a list of names, or when they are off.
 LEAVE_OUT = {"maven": ("exclude", "first_party_groups", "first_party_jars"), "npm": ("exclude", "first_party_npm"),
              "pypi": ("exclude",)}
+SEARCHES = {"maven": "class_search", "npm": "scan_js"}
+# What a result counts as not read or not looked up that can hold a component of the ecosystem.
+UNREAD = {"maven": ("jars_not_looked_up", "files_not_read"), "npm": ("scripts_not_looked_up", "files_not_read"),
+          "pypi": ("files_not_read",)}
 NOT_COVERED = {"pypi": "Python", "maven": "Java", "npm": "npm"}      # an ecosystem's name in a result's not_covered
 # What changes in the name of a folder or an archive from one delivery to the next: a version ("shop-1.0.zip!",
 # "1.0-rc1", "<me/shop:1.0>"), a date and a commit ("me-shop-1a2b3c4"). What follows is kept: "shop-1.0-api" is not
@@ -88,6 +98,12 @@ class _Scan:
         for item in result["components"]:
             package = named[item["purl"]] = (item["ecosystem"], item["name"])
             self.components.setdefault(package, {})[item["version"]] = item
+        # What a file is identified as, by its digest.
+        self.identified: dict[str, set[tuple[str, str]]] = {}
+        for package, by_version in self.components.items():
+            for item in by_version.values():
+                for digest in _digests(item):
+                    self.identified.setdefault(digest, set()).add(package)
         # (finding, package) -> the versions that have it.
         self.affected: dict[tuple[str, tuple[str, str]], set[str]] = {}
         versions = {item["purl"]: item["version"] for item in result["components"]}
@@ -99,6 +115,14 @@ class _Scan:
     def delivers(self, package: tuple[str, str], versions: set[str]) -> list[dict]:
         """The components of the package at one of the versions, however it is written ("3.2" and "3.2.0")."""
         return [item for version, item in self.components.get(package, {}).items() if _is_among(package, version, versions)]
+
+
+    def has_file_of(self, items: list[dict]) -> bool:
+        return any(digest in self.identified for item in items for digest in _digests(item))
+
+
+def _digests(item: dict) -> set[str]:
+    return {file["sha1"] for file in item.get("files") or [] if file.get("sha1")}
 
 
 def _is_among(package: tuple[str, str], version: str, versions: set[str]) -> bool:
@@ -136,8 +160,9 @@ def compare_results(old: dict, new: dict) -> dict:
     for (key, package), versions in after.affected.items():
         if (key, package) not in matched:
             finding = new["vulnerabilities"][key]
-            findings.append(_row("new", _brought(finding, package, versions, before, old.get("finished") or ""), finding,
-                                 after, package, before.components.get(package, ()), versions, ()))
+            reason = _brought(finding, package, versions, [after.components[package][v] for v in versions], before,
+                              old.get("finished") or "")
+            findings.append(_row("new", reason, finding, after, package, before.components.get(package, ()), versions, ()))
     findings = _one_row_each(findings)
     findings.sort(key=lambda f: (list(STATUSES).index(f["status"]), not f["malicious"], not f["known_exploited_since"],
                                  SEVERITIES.index(f["severity"]), f["package"], f["id"]))
@@ -175,26 +200,120 @@ def _ids(key: str, finding: dict) -> set[str]:
 
 
 class _Hidden:
-    """The projects that only the new scan did not cover, and what may be in them."""
+    """What the new scan does not show: the projects that only it did not cover, and what became of a copy that it does
+    not list. A file or a package of one project says nothing of another's, so that all is told folder by folder."""
 
     def __init__(self, before: _Scan, after: _Scan, lost: dict[str, list[str]], same_folders: dict[str, str]):
-        self.before, self.lost = before, lost
+        self.before, self.after, self.lost = before, after, lost
+        self.was_at = same_folders
         self.now_at = {there: here for here, there in same_folders.items()}
+        # The places where it lists anything of an ecosystem, and where each package.
         self.shown, self.shown_there = set(), set()
         for package, versions in after.components.items():
             for at in {at for item in versions.values() for at in item["locations"]}:
-                self.shown |= {(package[0], *_place(after.result, at, unpacked)) for unpacked in (False, True)}
-                self.shown_there.add((package, _place(after.result, at)[0]))
+                places = {_place(after.result, at, unpacked) for unpacked in (False, True)}
+                self.shown |= {(package[0], *place) for place in places}
+                self.shown_there |= {(package, *place) for place in places}
+        self.files = {(_folder(after.result, at), posixpath.basename(at)) for versions in after.components.values()
+                      for item in versions.values() for at in item["locations"]}
         self.holding = Counter(at for (ecosystem, _), versions in before.components.items() if ecosystem == "maven"
                                for at in {at for item in versions.values() for at in item["locations"]})
         self.folders = {kind: {_folder(after.result, at) for at in found_at} for kind, found_at in lost.items()}
-        self.above_now = {("npm", up) for folder in self.folders.get("npm", ()) for up in _and_above(folder)}
+        self.above_now = {(kind, up) for kind, folders in self.folders.items() for folder in folders for up in folders_above(folder)}
         # Where they were in the old scan; None for one that was not there, or not there under that name. What a Java
         # project's build made can be anywhere, so that its build file was there says nothing.
         self.were = {kind: {None if kind == "Java" else same_folders.get(folder) for folder in folders}
                      for kind, folders in self.folders.items()}
-        self.above = {kind: {up for folder in were if folder is not None for up in _and_above(folder)}
+        self.above = {kind: {up for folder in were if folder is not None for up in folders_above(folder)}
                       for kind, were in self.were.items()}
+        # Where the projects that neither scan covered were in the old one.
+        self.never = {kind: {same_folders.get(_folder(after.result, at)) for at in found_at}
+                      & {_folder(before.result, at) for at in (before.result.get("not_covered") or {}).get(kind) or ()}
+                      for kind, found_at in (after.result.get("not_covered") or {}).items()}
+        self.packed = _packed(after)
+        self.taken, elsewhere = ({(kind, _folder(after.result, at)) for kind, found_at in (after.result.get(told) or {}).items()
+                                  for at in found_at} for told in ("taken_for_covered", "covered_from_elsewhere"))
+        # The folders with a project of npm's that something says a lock file above it is for.
+        self.spoken_for = {up for kind, folder in elsewhere - self.taken if kind == "npm" for up in folders_above(folder)}
+        self.told_to_pass_over = set(after.result["options"].get("exclude") or ()) - set(before.result["options"].get("exclude") or ())
+        self.unread = {(_folder(after.result, at), _stem(at)): at for at in after.result.get("not_read") or []}
+
+    def read_again(self, location: str) -> bool:
+        """Whether the new scan has something from the file: what it does not have from it is gone from it."""
+        here = self.now_at.get(_folder(self.before.result, location))
+        return here is not None and (here, posixpath.basename(location)) in self.files
+
+    def looked_into(self, ecosystem: str, location: str) -> bool:
+        """Whether the new scan has something from where the copy was: from the file that listed it, or, for one that was
+        there itself, from the folder it was in."""
+        folder = _folder(self.before.result, location)
+        alone = ecosystem == "maven" or INSTALLED_INTO.search(folder)
+        return self.read_again(location) or bool(alone) and (ecosystem, self.now_at.get(INSTALLED_INTO.sub("", folder)), "") in self.shown
+
+    def passed_over(self, location: str) -> bool:
+        """Whether the new scan was told to leave out the file, or a folder or an archive that it is in, and the old one was
+        not: what is there now in its place says nothing of it."""
+        if not self.told_to_pass_over:
+            return False
+        folder, inputs = _folder(self.before.result, location), self.after.result["inputs"]
+        places = {location}
+        if len(inputs) == len(self.before.result["inputs"]) == 1:
+            # A folder may have become an archive.
+            places = {posixpath.join(inputs[0]["name"] + into, at, posixpath.basename(location))
+                      for into in ("", "!") for at in (folder, self.now_at.get(folder, folder))}
+        return any(fnmatch(part, pattern) for place in places for up in folders_above(place) for part in (up, up.rstrip("!"))
+                   for pattern in self.told_to_pass_over)
+
+    def could_not_read(self, package: tuple[str, str], location: str) -> bool:
+        """Whether the file that had the copy is there and was not read, or in part. A library's own that tells its version
+        was read as far as it matters here."""
+        at = self.unread.get((self.now_at.get(_folder(self.before.result, location)), _stem(location)))
+        return at is not None and not (package[0] == "maven" and any(
+            at in item["locations"] for item in self.after.components.get(package, {}).values()))
+
+    def lost_its_lock(self, ecosystem: str, location: str) -> bool:
+        """Whether the project came without what listed the copy, and is taken for covered by a lock file above it, which
+        has all that it asks for. That one need not be about it."""
+        project = _folder(self.before.result, posixpath.join(project_folder(location), "file"))
+        return (NOT_COVERED.get(ecosystem), self.now_at.get(project)) in self.taken
+
+    def was_never_covered(self, ecosystem: str, location: str) -> bool:
+        """Whether the copy was in a project that neither scan covered. What an npm project has is in its folder itself."""
+        folder = INSTALLED_INTO.sub("", _folder(self.before.result, location))
+        return not self.never.get(NOT_COVERED.get(ecosystem), set()).isdisjoint([folder] if ecosystem == "npm" else folders_above(folder))
+
+    def replaced(self, package: tuple[str, str], location: str) -> bool:
+        """Whether, for every copy of the package that is gone from where one was, there is one at another version. One
+        that was beside it before says nothing of it."""
+        folder, part = _place(self.before.result, location)
+        were = _copies(self.before, package, folder, part)
+        now = _copies(self.after, package, self.now_at.get(folder), part)
+        versions, versions_now = {version for version, _ in were}, {version for version, _ in now}
+        return (sum(version not in versions for version, _ in now)
+                >= sum(version not in versions_now for version, _ in were))
+
+    def one_more(self, now: list[tuple[str, str]], before: list[tuple[str, str]], accounted_for: bool) -> bool:
+        """Whether the new scan found one of the things, each with its location, in more files of a folder. One in a new
+        folder may have been in one that is gone, if it is known what became of the copies that are asked about
+        (``accounted_for``), and may be one of them if not."""
+        here = Counter((what, self.was_at.get(_folder(self.after.result, at))) for what, at in now)
+        folders = [(what, _folder(self.before.result, at)) for what, at in before]
+        return bool(here - Counter((what, folder if folder in self.now_at else None) for what, folder in folders
+                                   if accounted_for or folder in self.now_at))
+
+    def may_be_packed(self, package: tuple[str, str], location: str) -> bool:
+        """Whether what a lock file or a node_modules listed, which is gone, may be in packed scripts now. Those of a
+        project that never listed it are not made of it, unless they are in a folder of another below it: the one that is
+        gone, or a new one, which that may have become."""
+        folder = INSTALLED_INTO.sub("", _folder(self.before.result, location))
+        for project, below in self.packed:
+            if project is None:
+                return True
+            was = self.was_at.get(below)
+            if not ((package, project, "") in self.shown_there and below in self.spoken_for) and (
+                    folder not in self.now_at if was is None else was in folders_above(folder)):
+                return True
+        return False
 
     def may_hold(self, package: tuple[str, str], versions: set[str]) -> bool:
         """Whether one of the versions may still be delivered in such a project, though the package is seen elsewhere at
@@ -202,18 +321,67 @@ class _Hidden:
         kind = NOT_COVERED.get(package[0])
         if kind not in self.lost:
             return False
-        for folder, part in {_place(self.before.result, at, self.holding[at] > 1) for version in versions
-                             for at in self.before.components[package][version]["locations"]}:
+        for folder, part, project in {(*_place(self.before.result, at, self.holding[at] > 1), project_folder(at)) for version in versions
+                                      for at in self.before.components[package][version]["locations"]}:
             here = self.now_at.get(folder)
             if here in self.folders[kind]:
                 return True
             if (package[0], here, part) in self.shown:
-                # A lock file has the versions of the projects below it too, until they are taken out of it.
-                if not part and (package[0], here) in self.above_now and (package, here) not in self.shown_there:
+                shows_it = (package, here, part) in self.shown_there
+                # An environment that does not have it any more, of a project that is not covered now, or that one below it
+                # had its packages from.
+                whose = _folder(self.before.result, posixpath.join(project, "file"))
+                if kind == "Python" and not shows_it and (self.now_at.get(whose) in self.folders[kind] or (
+                        kind, self.now_at.get(whose)) in self.above_now and self.had_from(whose, kind)):
                     return True
-            elif None in self.were[kind] or folder in self.above[kind] or not self.were[kind].isdisjoint(_and_above(folder)):
+                # A lock file has the versions of the projects below it too, until they are taken out of it, or it has
+                # others than they ask for. The jars beside a build file are in folders below it, and it is not covered
+                # once one that it asks for is gone.
+                if part != "a script" and (not shows_it and not self.folders[kind].isdisjoint(folders_above(here)) if kind == "Java"
+                                           else (kind, here) in self.above_now and (not shows_it or self.had_from(folder, kind))):
+                    return True
+            elif None in self.were[kind] or folder in self.above[kind] or not self.were[kind].isdisjoint(folders_above(folder)):
                 return True
         return False
+
+
+    def had_from(self, folder: str, kind: str) -> bool:
+        """Whether one of the projects that only the new scan did not cover may have had its packages from the folder's
+        lock file before. A result of a version before 1.8.0 does not say which had."""
+        elsewhere = self.before.result.get("covered_from_elsewhere")
+        if elsewhere is None:
+            return True
+        now = {self.now_at.get(was) for was in (_folder(self.before.result, at) for at in elsewhere.get(kind) or ())
+               if folder in folders_above(was)}
+        return not now.isdisjoint(self.folders[kind]) or None in now and None in self.were[kind]
+
+
+def _packed(scan: _Scan) -> set[tuple[str | None, str]]:
+    """Where there are packed scripts of which it is not sure what they were made of: the folder of the nearest lock file
+    or node_modules above them, None if there is none, and the folder in it that they are in or below. What came in a
+    library, or lies beside the lock file, is made of that."""
+    folders, libraries = set(), set()
+    for (ecosystem, _), versions in scan.components.items():
+        for at in {at for item in versions.values() for at in item["locations"]}:
+            if ecosystem == "npm" and not at.lower().endswith(".js"):
+                folders.add(INSTALLED_INTO.sub("", _folder(scan.result, at)))
+            elif ecosystem == "maven":
+                libraries.add(_folder(scan.result, at + "!/"))
+    out = set()
+    for folder in {_folder(scan.result, at) for at in scan.result.get("bundled_scripts") or []}:
+        above = folders_above(folder)
+        place = next((n for n, up in enumerate(above) if up in folders or up in libraries), None)
+        if place is None:
+            out.add((None, folder))
+        elif place and above[place] not in libraries:
+            out.add((above[place], above[place - 1]))
+    return out
+
+
+def _copies(scan: _Scan, package: tuple[str, str], folder: str | None, part: str) -> set[tuple]:
+    """(version, location) of each copy of the package in the folder."""
+    return {(identity(package[0], version), at) for version, item in scan.components.get(package, {}).items()
+            for at in item["locations"] if _place(scan.result, at) == (folder, part)}
 
 
 def _place(result: dict, location: str, unpacked: bool = False) -> tuple[str, str]:
@@ -223,52 +391,98 @@ def _place(result: dict, location: str, unpacked: bool = False) -> tuple[str, st
     return INSTALLED_INTO.sub("", _folder(result, location)), part
 
 
-def _and_above(folder: str) -> list[str]:
-    folders = [folder]
-    while (above := posixpath.dirname(folders[-1])) != folders[-1]:
-        folders.append(above)
-    return folders
-
-
 def _gone(package: tuple[str, str], versions: set[str], before: _Scan, after: _Scan, hidden: _Hidden) -> tuple[str, str]:
+    ecosystem, name = package
     delivered = after.components.get(package)
+    were = [before.components[package][version] for version in versions]
     if delivered:
         if any(item.get("vulnerabilities_checked") is False for item in delivered.values()):
             return "unconfirmed", "not-checked"
         if after.delivers(package, versions):
             return "no-longer-reported", "same-version"
-        if hidden.may_hold(package, versions):
-            return "unconfirmed", "files-not-looked-up"
-        return "fixed", "version-changed"
+    if after.has_file_of(were):
+        return "no-longer-reported", "identified-differently"
+
+    copies = {at for item in were for at in item["locations"]}
+    replaced = {at for at in copies if delivered and hidden.replaced(package, at)}
+    shown = bool(delivered) and all(at in replaced or hidden.read_again(at) for at in copies)
+
+    def there(listed) -> bool:
+        """Whether the new scan lists something that may be one that is gone. The version seen may be another copy's:
+        what the old scan had as well says nothing of it."""
+        now = listed(after.result)
+        return hidden.one_more(now, listed(before.result), shown) if delivered else bool(now)
+
     # The file itself, or for a library inside another's jar the file that holds it.
-    names = {_stem(location) for version in versions for item in [before.components[package][version]]
-             for location in [*item["locations"], *(at for file in item.get("files") or [] for at in file["locations"])]}
-    if names & {_stem(jar["filename"]) for jar in after.result.get("unidentified") or []}:
+    locations = {at for item in were for at in [*item["locations"], *(
+        at for file in item.get("files") or [] for at in file["locations"])]}
+    if any(jar.get("sha1") in _digests(item) for item in were for jar in after.result.get("unidentified") or []) \
+            or there(_unidentified_jars({_stem(at) for at in locations})) \
+            or ecosystem == "npm" and there(_unidentified_scripts(name, locations, before, hidden)):
         return "unconfirmed", "file-unidentified"
-    if package[1] in _named_without_version(package[0], after.result):
+    if there(lambda result: [found for found in _named_without_version(ecosystem, result) if found[0] == name]):
         return "unconfirmed", "version-not-stated"
-    if _leaves_out_more(package[0], before.result["options"], after.result["options"]):
+    if there(lambda result: [(name, at) for kind in ("outside_registry", "version_from_elsewhere") for entry in result.get(kind) or []
+                             if (entry["ecosystem"], entry["package"]) == package for at in entry["locations"]]) or \
+            ecosystem == "pypi" and there(lambda result: [(name, entry["location"]) for entry in result.get("distribution_packages") or []
+                                                          if entry["package"] == name]):
+        return "unconfirmed", "not-from-the-registry"
+    unseen = [at for at in copies - replaced if not hidden.looked_into(ecosystem, at)]
+    if ecosystem == "npm" and any(not at.lower().endswith(".js") and hidden.may_be_packed(package, at) for at in unseen):
+        return "unconfirmed", "only-in-packed-scripts"
+    if not shown and _leaves_out_more(ecosystem, before.result["options"], after.result["options"]) or any(map(hidden.passed_over, copies)):
         return "unconfirmed", "scanned-differently"
-    if NOT_COVERED.get(package[0]) in hidden.lost or _unread(package[0], after.result):
+    incomplete = (after.result.get("summary") or {}).get("incomplete") or {}
+    # Of a lock file, a part may have been read.
+    if not shown and any(incomplete.get(kind) for kind in UNREAD[ecosystem]) or (
+            ecosystem != "maven" and incomplete.get("lockfiles_not_read") and replaced != copies) or (
+            hidden.may_hold(package, versions) if delivered else NOT_COVERED.get(ecosystem) in hidden.lost) or any(
+            # A file of requirements has some of what its project asks for, and that one is gone from it says no more.
+            hidden.was_never_covered(ecosystem, at) for at in (copies - replaced if ecosystem == "pypi" else unseen)
+            if at in unseen or not INSTALLED_INTO.search(posixpath.dirname(at))) or any(
+            hidden.lost_its_lock(ecosystem, at) for at in unseen) or any(hidden.could_not_read(package, at) for at in copies):
         return "unconfirmed", "files-not-looked-up"
-    return "fixed", "component-removed"
+    return "fixed", "version-changed" if delivered else "component-removed"
 
 
-def _named_without_version(ecosystem: str, result: dict) -> set[str]:
+def _unidentified_jars(names: set[str]) -> Callable[[dict], list[tuple[str, str]]]:
+    return lambda result: [(_stem(at), at) for jar in result.get("unidentified") or []
+                           for at in jar.get("locations") or [jar["filename"]] if _stem(at) in names]
+
+
+def _unidentified_scripts(package: str, locations: set[str], before: _Scan, hidden: _Hidden) -> Callable[[dict], list[tuple[str, str]]]:
+    """Those named for the package, and those that are under the name of one it was found as where that was. Any project
+    has a main.js."""
+    scripts = [at for at in locations if at.lower().endswith(".js")]
+    were = {(_script(at), _folder(before.result, at)) for at in scripts}
+    own = {package.rpartition("/")[2].lower()} if scripts else set()
+
+    def listed(result: dict) -> list[tuple[str, str]]:
+        def was_at(at):
+            folder = _folder(result, at)
+            return folder if result is before.result else hidden.was_at.get(folder)
+        return [(name, at) for kind in ("unmatched_scripts", "bundled_scripts", "project_scripts") if scripts
+                for at in result.get(kind) or [] if (name := _script(at)) in own or (name, was_at(at)) in were]
+    return listed
+
+
+def _script(location: str) -> str:
+    return re.sub(r"[-.](?:min|slim)$", "", _stem(location))
+
+
+def _named_without_version(ecosystem: str, result: dict) -> list[tuple[str, str]]:
+    """The packages that a file names so, each with the file."""
     if ecosystem == "pypi":
-        return {requirement_name(text) for entry in result.get("unpinned_requirements") or [] for text in entry["requirements"]}
-    return {entry["package"] for entry in result.get("scripts_without_version") or []} if ecosystem == "npm" else set()
+        return [(name, entry["file"]) for entry in result.get("unpinned_requirements") or []
+                for name in {requirement_name(text) for text in entry["requirements"]} if name]
+    return [(entry["package"], at) for entry in result.get("scripts_without_version") or [] if ecosystem == "npm"
+            for at in entry["locations"]]
 
 
 def _leaves_out_more(ecosystem: str, old: dict, new: dict) -> bool:
-    return any(set(new.get(name) or ()) - set(old.get(name) or ()) for name in LEAVE_OUT.get(ecosystem, ())) or (
-        ecosystem == "npm" and old.get("scan_js", True) and not new.get("scan_js", True))
-
-
-def _unread(ecosystem: str, new: dict) -> bool:
-    incomplete = (new.get("summary") or {}).get("incomplete") or {}
-    kinds = ["jars_not_looked_up", "scripts_not_looked_up"] + ["lockfiles_not_read"] * (ecosystem != "maven")
-    return any(incomplete.get(kind) for kind in kinds)
+    search = SEARCHES.get(ecosystem)
+    return any(set(new.get(name) or ()) - set(old.get(name) or ()) for name in LEAVE_OUT.get(ecosystem, ())) or bool(
+        search and old.get(search, True) and not new.get(search, True))
 
 
 def _not_covered_only_in(one: dict, other: dict, same_folders: dict[str, str]) -> dict[str, list[str]]:
@@ -305,7 +519,12 @@ def _same_folders(one: dict, other: dict) -> dict[str, str]:
 def _tree(result: dict) -> dict[str, set[str]]:
     """The names in every folder that leads to something the scan found."""
     tree: dict[str, set[str]] = defaultdict(set)
-    listed = [item["locations"] for item in result["components"]] + list((result.get("not_covered") or {}).values())
+    listed = [item["locations"] for item in result["components"]]
+    listed += [found_at for kind in ("not_covered", "covered_from_elsewhere") for found_at in (result.get(kind) or {}).values()]
+    listed += [entry.get("locations") or () for kind in ("unidentified", "outside_registry", "version_from_elsewhere", "scripts_without_version")
+               for entry in result.get(kind) or []]
+    listed += [result.get(kind) or () for kind in ("unmatched_scripts", "bundled_scripts", "project_scripts", "not_read")]
+    listed.append([entry["file"] for entry in result.get("unpinned_requirements") or []])
     for folder in {_folder(result, location) for locations in listed for location in locations}:
         while folder:
             folder, name = posixpath.split(folder)
@@ -338,13 +557,13 @@ def _stem(location: str) -> str:
     return re.sub(r"[-_.]v?\d.*$", "", name) or name
 
 
-def _brought(finding: dict, package: tuple[str, str], versions: set[str], before: _Scan, scanned: str) -> str:
-    delivered = before.components.get(package)
-    if not delivered:
-        return "new-component"
+def _brought(finding: dict, package: tuple[str, str], versions: set[str], items: list[dict], before: _Scan,
+             scanned: str) -> str:
     held = before.delivers(package, versions)
     if not held:
-        return "version-changed"
+        if before.has_file_of(items):
+            return "identified-differently"
+        return "version-changed" if package in before.components else "new-component"
     if any(item.get("vulnerabilities_checked") is False for item in held):
         return "not-checked-before"
     return "published-since" if (finding.get("published") or "")[:10] > scanned[:10] else "advisory-data-changed"

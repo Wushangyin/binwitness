@@ -7,9 +7,11 @@ import pytest
 
 from binwitness import cli
 from binwitness.localdb import LocalDb
+from binwitness.output import gaps
+from binwitness.scan import OFFLINE_UNKNOWN
 
 from helpers import ScriptedTransport, make_jar
-from test_localdb import fetcher, osv_zip
+from test_localdb import advisory, fetcher, osv_zip
 
 
 @pytest.fixture
@@ -57,8 +59,9 @@ def npm_scan(tmp_path, records, packages):
                    "database_specific": {"severity": severity},
                    "affected": [{"package": {"ecosystem": "npm", "name": name}, "versions": ["1.0.0"]} for name in names]}
                   for osv_id, (severity, names) in records.items()]
-    LocalDb(tmp_path / "db").sync(["osv-npm"], fetcher=fetcher(ScriptedTransport({"/npm/all.zip": osv_zip(*advisories)})),
-                                  log=lambda m: None)
+    advisories.append(advisory("GHSA-z-other", "something-else", ecosystem="npm"))
+    LocalDb(tmp_path / "db").sync(["osv-npm", "kev"], log=lambda m: None, fetcher=fetcher(ScriptedTransport({
+        "/npm/all.zip": osv_zip(*advisories), "known_exploited": {"vulnerabilities": [{"cveID": "CVE-2020-0001"}]}})))
     app = tmp_path / "app"
     app.mkdir()
     (app / "package-lock.json").write_text(json.dumps({"lockfileVersion": 3, "packages": {
@@ -121,6 +124,159 @@ def test_findings_say_whether_only_development_dependencies_have_them(tmp_path):
         rows = {row["id"]: row for row in csv.DictReader(handle)}
     assert rows["GHSA-a-dev"]["only in development dependencies"] == "yes"
     assert rows["GHSA-b-both"]["only in development dependencies"] == ""
+
+
+def test_a_gate_names_the_findings_without_a_severity_that_it_lets_pass(tmp_path, capsys):
+    arguments = npm_scan(tmp_path, {"GHSA-a-none": ("", ["server"]), "GHSA-b-low": ("LOW", ["server"])}, {"server": False})
+    assert cli.main([*arguments, "--fail-on", "high"]) == 0
+    assert "that leaves out 1 finding whose advisories state no severity (GHSA-a-none)" in capsys.readouterr().err
+
+
+def test_the_lowest_severity_takes_findings_without_one(tmp_path):
+    arguments = npm_scan(tmp_path, {"GHSA-a-none": ("", ["bundler"])}, {"bundler": True})
+    assert cli.main([*arguments, "--fail-on", "low"]) == 3
+    assert cli.main([*arguments, "--fail-on", "medium"]) == 0
+    assert cli.main([*arguments, "--fail-on", "low", "--fail-on-ignore-dev"]) == 0
+
+
+def test_a_gate_that_passes_names_what_it_says_nothing_about(tmp_path, capsys):
+    arguments = npm_scan(tmp_path, {}, {"server": False}) + ["--fail-on", "high"]
+    LocalDb(tmp_path / "db").sync(["osv-pypi"], fetcher=fetcher(ScriptedTransport({
+        "/PyPI/all.zip": osv_zip(advisory("GHSA-py", "other", ecosystem="PyPI"))})), log=lambda m: None)
+    assert cli.main(arguments) == 0
+    assert "--fail-on" not in capsys.readouterr().err
+    (tmp_path / "app/go.mod").write_text("module example.org/app\n\nrequire golang.org/x/net v0.1.0\n")
+    (tmp_path / "app/requirements.txt").write_text("flask>=2\nrequests\nown @ git+https://example.com/own.git\n")
+    assert cli.main(arguments) == 0
+    told = capsys.readouterr().err
+    assert "--fail-on: nothing at that severity was found in what was identified; that leaves out " \
+           "what the Go project files ask for, 2 requirements without an exact version, " \
+           "1 package that does not come from the registry" in told
+
+
+@pytest.fixture
+def unchecked(tmp_path, jar):
+    """What a scan writes whose component could not be looked up."""
+    assert cli.main(offline(tmp_path, jar, "-o", str(tmp_path / "out"))) == 0
+    return tmp_path / "out"
+
+
+def rows(path):
+    with path.open(encoding="utf-8-sig", newline="") as handle:
+        return list(csv.DictReader(handle))
+
+
+NOT_CHECKED = "vulnerabilities not checked for 1 components"
+
+
+def test_every_output_says_that_vulnerabilities_were_not_checked(unchecked):
+    [row] = rows(unchecked / "vulnerabilities.csv")
+    assert row["id"] == "INCOMPLETE" and NOT_CHECKED in row["summary"] and row["severity"] == ""
+    [component] = rows(unchecked / "components.csv")
+    assert [component[level] for level in ("critical", "high", "medium", "low", "unknown")] == [""] * 5
+    assert component["vulnerabilities"] == "(lookup incomplete)"
+    bom = json.loads((unchecked / "sbom.cdx.json").read_text("utf-8"))
+    assert [p["name"] for p in bom["metadata"]["properties"]] == ["binwitness:incomplete"] * len(bom["metadata"]["properties"])
+    assert NOT_CHECKED in [p["value"] for p in bom["metadata"]["properties"]]
+    document = json.loads((unchecked / "sbom.spdx.json").read_text("utf-8"))
+    assert NOT_CHECKED in document["comment"]
+    [package] = [p for p in document["packages"] if p["name"] == "org.example:lib"]
+    assert package["comment"].endswith("; vulnerabilities not checked: the lookup failed")
+
+
+def test_every_output_says_that_vulnerabilities_were_not_asked_for(tmp_path, jar):
+    assert cli.main(offline(tmp_path, jar, "-o", str(tmp_path / "out"), "--no-vulns")) == 0
+    told = "vulnerabilities not looked up (--no-vulns)"
+    [row] = rows(tmp_path / "out/vulnerabilities.csv")
+    assert row["id"] == "INCOMPLETE" and told in row["summary"]
+    assert rows(tmp_path / "out/components.csv")[0]["critical"] == ""
+    assert told in [p["value"] for p in json.loads((tmp_path / "out/sbom.cdx.json").read_text())["metadata"]["properties"]]
+    assert told in json.loads((tmp_path / "out/sbom.spdx.json").read_text())["comment"]
+
+
+def test_a_scan_that_checked_everything_adds_nothing_to_its_outputs(tmp_path):
+    assert cli.main(npm_scan(tmp_path, {}, {"server": False}) + ["--no-licenses"]) == 0
+    assert json.loads((tmp_path / "out/binwitness.json").read_text())["summary"]["incomplete"] == {}
+    assert rows(tmp_path / "out/vulnerabilities.csv") == []
+    assert rows(tmp_path / "out/components.csv")[0]["critical"] == "0"
+    assert "properties" not in json.loads((tmp_path / "out/sbom.cdx.json").read_text())["metadata"]
+    assert "comment" not in json.loads((tmp_path / "out/sbom.spdx.json").read_text())
+
+
+def test_every_output_names_the_projects_that_are_not_read(tmp_path):
+    arguments = npm_scan(tmp_path, {}, {"server": False}) + ["--no-licenses"]
+    (tmp_path / "app/go.mod").write_text("module example.org/app\n\nrequire golang.org/x/net v0.1.0\n")
+    assert cli.main(arguments) == 0
+    told = "Go project files found, whose components are not in this result: app/go.mod"
+    [row] = rows(tmp_path / "out/vulnerabilities.csv")
+    assert row["id"] == "INCOMPLETE" and told in row["summary"]
+    assert told in [p["value"] for p in json.loads((tmp_path / "out/sbom.cdx.json").read_text())["metadata"]["properties"]]
+    assert told in json.loads((tmp_path / "out/sbom.spdx.json").read_text())["comment"]
+
+
+def told_by_every_output(out) -> list[str]:
+    """What the outputs name as not checked, which is the same in each."""
+    told = [p["value"] for p in json.loads((out / "sbom.cdx.json").read_text())["metadata"].get("properties", [])]
+    assert [row["summary"] for row in rows(out / "vulnerabilities.csv") if row["id"] == "INCOMPLETE"] == ["; ".join(told)] * bool(told)
+    assert json.loads((out / "sbom.spdx.json").read_text()).get("comment", "") == ("Not complete: " + "; ".join(told) if told else "")
+    return told
+
+
+def with_python(tmp_path, files: dict[str, str]) -> list[str]:
+    arguments = npm_scan(tmp_path, {}, {"server": False}) + ["--no-licenses"]
+    LocalDb(tmp_path / "db").sync(["osv-pypi"], fetcher=fetcher(ScriptedTransport({
+        "/PyPI/all.zip": osv_zip(advisory("GHSA-py", "other", ecosystem="PyPI"))})), log=lambda m: None)
+    for name, text in files.items():
+        (tmp_path / "app" / name).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / "app" / name).write_text(text)
+    return arguments
+
+
+def test_every_output_names_the_packages_that_have_no_version(tmp_path, capsys):
+    """A list of names is as little looked up as a project without its lock file."""
+    assert cli.main(with_python(tmp_path, {
+        "requirements.txt": "flask>=2\nrequests\nown @ git+https://example.com/own.git\n", "api/requirements.txt": "django\n"})) == 0
+    told = ["3 requirements without an exact version, not looked up: app/requirements.txt, app/api/requirements.txt",
+            "1 package that does not come from the registry, not looked up: own"]
+    assert told_by_every_output(tmp_path / "out") == told
+    assert "NO VERSION   " + "; ".join(told) + " (see binwitness.json)" in capsys.readouterr().out.splitlines()
+
+
+def test_every_output_names_the_jars_that_were_not_identified():
+    reasons = ["no registry has this file and the jar declares no Maven coordinates", OFFLINE_UNKNOWN, "registry lookup failed: 503"]
+    result = {"options": {}, "summary": {"incomplete": {"jars_not_looked_up": 2}}, "components": [], "unidentified": [
+        {"reason": reason, "locations": [f"app/{n}.jar", f"lib/{n}.jar"]} for n, reason in enumerate(reasons)]}
+    assert gaps(result) == ["2 jars not looked up", "1 jar that could not be identified: app/0.jar"]
+
+
+FLASK = "Metadata-Version: 2.1\nName: Flask\nVersion: 2.0.0\n"
+
+
+@pytest.mark.parametrize("files, told", [
+    # What is installed for the project, or another of its files, says the version.
+    ({"requirements.txt": "flask>=2\n", ".venv/lib/python3.12/site-packages/flask-2.0.0.dist-info/METADATA": FLASK}, 0),
+    ({"requirements.txt": "flask>=2\n", "requirements/prod.txt": "Flask==2.0.0\n"}, 0),
+    ({"requirements/base.txt": "flask>=2\n", "prod-requirements.txt": "Flask==2.0.0\n"}, 0),
+    ({"api/requirements.txt": "flask>=2\n", "requirements.txt": "flask==2.0.0\n"}, 0),
+    # Another project's says nothing of this one, nor another package's.
+    ({"requirements.txt": "flask>=2\n", "api/requirements.txt": "flask==2.0.0\n"}, 1),
+    ({"web/requirements.txt": "flask>=2\n", "api/requirements.txt": "flask==2.0.0\n"}, 1),
+    ({"requirements.txt": "flask>=2\ndjango==4.2\n"}, 1)])
+def test_a_requirement_whose_version_the_project_states_elsewhere_is_no_gap(tmp_path, capsys, files, told):
+    assert cli.main(with_python(tmp_path, files) + ["--fail-on", "critical"]) == 0
+    shown = capsys.readouterr()
+    assert ["requirement without an exact version" in text for text in told_by_every_output(tmp_path / "out")] == [True] * told
+    assert ("NO VERSION" in shown.out, "1 requirement without an exact version" in shown.err.rpartition("--fail-on")[2]) == (
+        bool(told), bool(told))
+
+
+def test_every_output_names_the_scripts_whose_version_is_not_known():
+    result = {"options": {}, "summary": {}, "components": [], "scripts_without_version": [
+        {"package": "jquery", "locations": ["app/a.js"]}, {"package": "jquery", "locations": ["app/b.js"]},
+        {"package": "next", "locations": ["app/c.js"]}]}
+    assert gaps(result) == ["3 scripts of packages whose version could not be told, not looked up: jquery, next"]
+    # A result of a version that did not have them yet.
+    assert gaps({"options": {}, "summary": {}, "components": []}) == []
 
 
 def test_fail_on_exits_4_for_an_input_with_nothing_to_check(tmp_path, capsys):

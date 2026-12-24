@@ -1424,7 +1424,8 @@ class Service:
                 entry_out["brought_in_by"] = {"direct": ways["direct"], "paths": [" > ".join(way) for way in others[:3]],
                                               "total": ways["total"] - len(ways["paths"]) + len(others)}
             queue.append(entry_out)
-        payload = {"scan_id": scan_id, "counts": counts, **paging, "queue": queue, "judging": QUEUE_JUDGING,
+        payload = {"coverage": self._coverage(result, path), "scan_id": scan_id, "counts": counts, **paging,
+                   "queue": queue, "judging": QUEUE_JUDGING,
                    "statement": "What the rules leave open, not a list of false alarms: every finding here is of an "
                                 "affected version. no_path_found is left out unless asked for by kind; it is not proof "
                                 "that the flaw cannot be used."}
@@ -1745,11 +1746,6 @@ class Service:
     def _coverage(self, result: dict, path: Path) -> dict:
         s, options = result["summary"], result["options"]
         incomplete = s.get("incomplete") or {}
-        off = [label for label, on in (("vulnerability lookup", options.get("vulnerabilities", True)),
-                                       ("license lookup", options.get("licenses", True)),
-                                       ("vendored JavaScript lookup", options.get("scan_js", True)),
-                                       ("upgrade advice", options.get("upgrades", False)))
-               if not on]
         return {
             "lookups_complete": not incomplete,
             "not_checked": {k: {"count": n, "meaning": INCOMPLETE.get(k, k).format(n=n)}
@@ -1758,11 +1754,15 @@ class Service:
                                "unmatched_scripts": len(result["unmatched_scripts"]),
                                "bundled_scripts": len(result.get("bundled_scripts") or []),
                                "scripts_without_version": len(result.get("scripts_without_version") or []),
+                               "requirements_without_version": sum(
+                                   len(entry["requirements"]) for entry in result.get("unpinned_requirements") or []),
+                               "packages_outside_registries": len(result.get("outside_registry") or []),
+                               "linux_distribution_python_packages": len(result.get("distribution_packages") or []),
                                "first_party_jars": len(result["first_party"])},
             # Projects whose dependencies are absent, by ecosystem: one binwitness does not read, or a project that
             # came without its build or lock file.
             "not_covered": {k: len(v) for k, v in (result.get("not_covered") or {}).items()},
-            "turned_off": off,
+            "turned_off": self._turned_off(options),
             "candidates": self._candidate_brief(result),
             "reachability": self._reach_coverage(result),
             "statement": STATEMENT,
@@ -1774,6 +1774,14 @@ class Service:
             "result": str(path),
         }
 
+    @staticmethod
+    def _turned_off(options: dict) -> list[str]:
+        return [label for label, on in (("vulnerability lookup", options.get("vulnerabilities", True)),
+                                        ("license lookup", options.get("licenses", True)),
+                                        ("vendored JavaScript lookup", options.get("scan_js", True)),
+                                        ("upgrade advice", options.get("upgrades", False)))
+                if not on]
+
     def _coverage_in_brief(self, result: dict, findings: list[dict] | None = None) -> dict:
         """For an answer about one item, of which a client asks for tens. ``findings``: those the answer gives; what
         their reachability cannot say, or as of when there are none, stays part of it."""
@@ -1783,6 +1791,8 @@ class Service:
                  "reachability_complete": reach["completeness"]["complete"],
                  "in_full": "overview has it: what was not identified or not covered, the data's dates, what the result "
                             "cannot say"}
+        if not result["options"].get("vulnerabilities", True):
+            brief["turned_off"] = self._turned_off(result["options"])
         if any((f.get("reachability") or {}).get("finding") == "no_path_found" for f in findings or ()):
             brief["reachability_not_covered"] = reach.get("not_covered")
         if findings == []:
@@ -1948,7 +1958,7 @@ class Service:
                         break
         if record is None and self.config.lookup != "local":
             try:
-                record = self.net.get_json(f"{vulns.OSV}/vulns/{osv_id}")
+                record = self.net.get_json(f"{vulns.OSV}/vulns/{osv_id}", kind=vulns.RECORD)
                 source = "api.osv.dev"
             except NetError as error:
                 return {"id": osv_id, "note": f"the OSV record could not be fetched: {error}"}

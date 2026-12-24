@@ -22,7 +22,7 @@ binwitness scan INPUT... -o OUTDIR [options]
 | `--no-upgrades` | 不计算[升级建议](upgrades.md)（省掉每个有漏洞的包的公告查询和版本列表查询） |
 | `--no-reachability` | 不搜索发现的[可达性](reachability.md)：每一对 Java 的都标 `not_analysed`（`turned_off`），不解析类文件，不取修复提交 |
 | `--keep-code` | 在扫描结果旁写出本地代码库（`<out>/code/`），保存类文件、应用配置资源、索引和确定性脱敏映射（`names.json`），供 MCP 后续查代码（不能与 `--no-reachability` 同用） |
-| `--fail-on high` | 发现该等级及以上的问题时以状态码 3 退出；没有发现、但扫描未能查全（查询失败或离线查不到）或什么都没找到时以状态码 4 退出（用于 CI） |
+| `--fail-on high` | 发现该等级及以上的问题时以状态码 3 退出；没有发现、但扫描未能查全或什么都没找到时以状态码 4 退出（用于 CI）；见[下文](#--fail-on-的退出状态码) |
 | `--fail-on-ignore-dev` | 配合 `--fail-on`：只影响开发依赖的发现不计入。它们仍留在所有输出里，并标明。恶意包不论在哪都计入，因为它在安装时就会运行。范围不明的依赖照常计入 |
 | `--unpacker PROGRAM` | 指定 rar/7z 解压程序（`unrar`、`7z` 或 `bsdtar`），默认用 `PATH` 中找到的第一个 |
 | `--lookup auto\|local\|online` | 由谁回答查询，见[本地数据集](datasets.md)。默认 `auto` |
@@ -30,6 +30,20 @@ binwitness scan INPUT... -o OUTDIR [options]
 | `--offline` / `--max-age H` | 不联网，只用本地数据集和响应缓存 / 联网获取的漏洞数据超过 H 小时（默认 12）就重新获取 |
 | `--workers N` | 并行查询数（默认 16）。Maven Central 搜索最多同时两个 |
 | `--cache-dir DIR` / `--db-dir DIR` | 响应缓存（默认 `~/.cache/binwitness`，或 `$BINWITNESS_CACHE`）/ 本地数据集（见[本地数据集](datasets.md)） |
+
+### `--fail-on` 的退出状态码
+
+| 状态码 | 含义 |
+|---|---|
+| 0 | 没有达到该等级的发现，且识别出来的内容都查过 |
+| 3 | 有达到该等级的发现 |
+| 4 | 没有达到该等级的发现，但有查询失败、有文件或锁文件读不出来，或没有找到任何可查的内容 |
+
+公告没有给出严重等级的发现（`UNKNOWN`）只在 `--fail-on low` 时计入。
+
+状态码 0 只说明识别出来的内容。输入中的其他内容在错误输出里点名，不改变状态码，否则这类项目每次构建都会失败：没有严重等级的发现、[不读取的依赖文件](#不读取的依赖文件)、没写死版本的依赖、没能识别的 jar、版本无法确定的脚本，以及[其他来源的包](#其他来源的包)。
+
+有文件注定读不了时（例如测试目录里的 rar，而本机没有解压程序），状态码会一直是 4，用 `--exclude` 排除它即可。
 
 ## 识别依据
 
@@ -60,6 +74,8 @@ fat jar 构建常把依赖重新压缩：删掉目录条目、改写 manifest、
 都查不到时，读 jar 自带的 `META-INF/maven/**/pom.properties`，先在 Maven Central、再在 `--maven-repo` 仓库中与该坐标下的发布件比对：发布的校验和一致判 `exact`，条目一致判 `content`。
 
 只有 `.sha1` 回答中含有 40 位十六进制摘要时才比对，支持 BSD 格式。
+
+jar 里的 jar 和压缩包同样会打开。已识别的 jar 里有识别不出的 jar 时，它的包与外层 jar 相同的，算作该发布件的一部分；否则列为未识别。
 
 ### 哪份 `pom.properties` 是 jar 自己的
 
@@ -127,9 +143,9 @@ pnpm 9 起不再逐包写明范围，改为从各 importer 的依赖一路推出
 
 ### requirements 文件
 
-适用于：`requirements*.txt`、`*requirements.txt` 和 `requirements/*.txt`。
+适用于：`requirements*.txt`、`*requirements.txt` 和 `requirements/*.txt`，以及用简称的（`reqs.txt`、`dev-req.txt`、`requirement.txt`、`reqs/*.txt`）；简称的文件如果内容是文章而不是依赖清单，就不读。
 
-读取写死版本（`==`）的依赖，范围不明。没写死版本的，在警告里计数，并列入 `unpinned_requirements`：装的是哪个版本无从得知，所以不当作组件。写的是地址的（`name @ https://...`，或单独一个 URL、路径），按[其他来源的包](#其他来源的包)处理。
+读取写死版本（`==`）的依赖，范围不明。没写死版本的，在警告里计数，并列入 `unpinned_requirements`：装的是哪个版本无从得知，所以不当作组件；pip 不接受的写法（`django 3.2.0`，漏了 `==`）也在其中。写的是地址的（`name @ https://...`，或单独一个 URL、路径），按[其他来源的包](#其他来源的包)处理。
 
 用 `-r` 或 `-c` 引入、但不在输入里或文件名不符合以上写法的文件，在警告里点名。
 
@@ -150,13 +166,13 @@ pnpm 9 起不再逐包写明范围，改为从各 importer 的依赖一路推出
 
 ### 已安装的 Python 包
 
-适用于：`*.dist-info/METADATA`、`site-packages` 或 `dist-packages` 里的 `*.egg-info`，以及 `.whl` 文件。
+适用于：`*.dist-info/METADATA`、`site-packages` 或 `dist-packages` 里的 `*.egg-info`、egg（`.egg` 目录或 zip），以及 `.whl` 文件。
 
 读取的是目录或镜像里已安装的 Python 包，范围由与其环境同目录或在环境内的锁文件说明（`app/.venv` 看 `app/poetry.lock`），没有则不明。
 
 Python 自带的 `ensurepip` 里有 pip 和 setuptools 的 wheel，也会列出：只有换新版 Python 才会变。
 
-Linux 发行版装在 `/usr/lib` 下的不报告，只在警告里计数：发行版给它们打补丁时不改版本号，而公告是按版本号判断的。
+Linux 发行版装在 `/usr/lib` 下的不报告：发行版给它们打补丁时不改版本号，而公告是按版本号判断的。警告里给出数目，`distribution_packages` 列出是哪些。
 
 同一版本可以有几种写法（`0.14` 和 `0.14.0`），只算一个组件，写法以已安装的包为准，其次是锁文件，最后是 requirements 文件。
 
@@ -167,9 +183,11 @@ Linux 发行版装在 `/usr/lib` 下的不报告，只在警告里计数：发�
 | 包的来源 | 在结果里 |
 |---|---|
 | 单独地址上或项目旁边的归档（`https://cdn.sheetjs.com/...tgz`、`file:lib-1.2.0.tgz`、wheel），或附在 GitHub release 上的文件 | 和其他组件一样列出，按写明的名称和版本查询 |
-| 代码仓库（`git+https://...`、`github:owner/lib`），或 GitHub、GitLab、Bitbucket 由仓库生成的归档 | 不列为组件：分叉的名称和版本由它自己说了算，包仓库里同名包的公告对它未必成立。在警告里点名 |
-| 没写明版本的归档（npm 6 及以前只写地址） | 不列为组件，在警告里点名 |
+| 代码仓库（`git+https://...`、`github:owner/lib`），或 GitHub、GitLab、Bitbucket 由仓库生成的归档 | 不列为组件：分叉的名称和版本由它自己说了算，包仓库里同名包的公告对它未必成立。在警告里点名，并列入 `outside_registry` |
+| 没写明版本的归档（npm 6 及以前只写地址） | 不列为组件，在警告里点名，并列入 `outside_registry` |
 | 文件夹、工作区或链接 | 不出现：它是项目自己的一部分 |
+
+这种条目没写的版本，由已安装的那份或项目的其他文件写明时，那个版本列为组件，警告里不再点名这一条，只把它列入 `version_from_elsewhere`，供 [`compare`](comparing.md) 使用：那一份未必就是这个文件会装上的。
 
 私有包仓库和镜像也算包仓库。
 
@@ -181,11 +199,13 @@ Linux 发行版装在 `/usr/lib` 下的不报告，只在警告里计数：发�
 
 脚本凭与某个 npm 发布版中的文件逐字节相同来识别（jsDelivr）。哈希索引可能返回 npm 发布版或 GitHub 标签。遇到标签时，先核对对应 npm 发布版中的文件。
 
-同一个文件出现在多个版本里时，哈希索引也只报其中一个版本，所以只有前后相邻的版本里没有这个文件，或者交付物里的锁文件、`package.json` 声明的版本恰好含有这个文件时，才采用这个版本。否则把文件和查到含有它的版本列入 `scripts_without_version`，不生成组件，也不挂漏洞。
+同一个文件出现在多个版本里时，哈希索引也只报其中一个版本，所以只有前后相邻的版本里没有这个文件，或者交付物里的锁文件、已安装的包、文件上方最近的 `package.json`（如 Node.js 官方镜像里 `/opt/yarn-v1.22.19` 的那份）写明的版本恰好含有这个文件时，才采用这个版本。否则把文件和查到含有它的版本列入 `scripts_without_version`，不生成组件，也不挂漏洞。索引对每个文件也只报一个包：某个 fork 原样发布过的文件，可能列在这个 fork 名下，除非文件里的注释写明了它属于哪个包。
 
 文件头注释写明了发布版本、但找不到相同文件的，判 `declared`。
 
 构建配置（`*.config.js`、`.eslintrc.js`）以及 `src/`、`scripts/`、`tests/` 下的普通源码（不在资源或库目录里，没有许可证注释、UMD 包装，也未压缩）属于项目自己，不查询（`project_scripts`）。
+
+与所在项目自己的某个发布版本相同的文件也归入这一项：离它最近的上级 `package.json` 写着同一个包名，版本号却是 npm 上没有的，而且文件名和文件开头都没有写明所对应的那个发布版本（`jquery-3.4.1.min.js` 写明了，仍算 jQuery）。这类文件不算组件。
 
 查不到的文件中，打包工具产物（webpack、Vite、Parcel 的 chunk）列入 `bundled_scripts`，其余列入 `unmatched_scripts`。
 
@@ -193,30 +213,49 @@ Linux 发行版装在 `/usr/lib` 下的不报告，只在警告里计数：发�
 
 适用于：扩展名看不出格式的文件（`app.bin`、`plugin.dat`）。
 
-看文件头：自带类文件的 zip 按 jar 检查；其他 zip、tar（含 gzip 或 xz 压缩的）、rar 和 7z 压缩包会被打开。
+看文件头：自带类文件的 zip 按 jar 检查；其他 zip、tar（含 gzip、bzip2、xz 或 lzma 压缩的）、rar 和 7z 压缩包，以及 Electron 的 `.asar` 会被打开。尾部附有 zip 的程序同样会打开，例如可直接执行的 Spring Boot jar、包装成 `.exe` 的 jar。
+
+用其他方式压缩的（zstd、lz4、lzip、`compress`），或在外面又压了一层的（`app.jar.gz`），在警告里点名，并计为未读文件。
+
+浏览器和编辑器的扩展（`.xpi`、`.crx`、`.vsix`）也会打开。
+
+### 系统安装包、安装程序和磁盘映像
+
+适用于：`.deb`、`.rpm`、`.msi`、`.msix`、`.cab`、`.iso`、`.dmg`、`.apk`、`.aab`、`.ipa`、`.appimage`、`.flatpak` 文件，看文件头属于这几类的文件，以及用 NSIS、Inno Setup 或 7-Zip 制作的 Windows 安装程序。
+
+这些文件不会打开，每个都在警告里点名，并计为未读文件，`--fail-on` 因此返回 4。请先解包（`dpkg-deb -x`、`rpm2cpio`、`7z x`）或安装，再扫描得到的目录。
+
+PyInstaller 打成单个文件的程序也这样处理，请扫描构建它的那个环境。[其他单文件程序](limitations.md#单文件程序)与普通程序分不出来。
 
 ### 容器镜像
 
-支持 `docker save` 的 tar 包和 OCI 镜像布局（打成 tar 或解开成目录均可），多平台镜像的每个平台分别检查。按顺序叠加各层，包括 whiteout 删除标记，所以只检查最终镜像中存在的文件。属于 JDK/JRE 安装目录（`bin/java` 或 `lib/modules` 旁边有 `release` 文件的目录）的 jar 会跳过并计数。
+支持 `docker save` 的 tar 包和 OCI 镜像布局（打成 tar 或解开成目录均可），多平台镜像的每个平台分别检查，以 tar 包里实际带有的平台为准（`docker save` 会提到它没有打包的平台）。按顺序叠加各层，包括 whiteout 删除标记，所以只检查最终镜像中存在的文件。
+
+JDK/JRE 安装目录（`bin/java` 或 `lib/modules` 旁边有 `release` 文件的目录，或名字符合惯例的目录）里，运行时自己的 jar（`rt.jar`、`tools.jar`）会跳过并计数。其他 jar 照常查询，因为常有人往里面添加库（`jre/lib/ext/bcprov-jdk15on-1.60.jar`）：识别不出的列为未识别；只有里面全是 Java 自己的类（`sun.*`、`com.sun.*` 之类）时，才与运行时自己的一起计数。
 
 ### 目录与压缩包
 
 目录输入会跟随其中的符号链接；指回已遍历目录的链接不会重复进入。
 
+压缩包里的链接，目标也在包内的不提示，因为目标本身会读到。代表组件、目标却不在包内的链接（jar、锁文件、`node_modules` 里的包）计为未读文件，目录里和容器最终镜像里失效的这类链接也一样。其余找不到目标的合成一条警告，镜像里的不提示。以 `node_modules` 或 `site-packages` 为名链接到的目录，以及作为 `node_modules` 里的包链接到的目录，按安装好的包读取。压缩包和镜像里链接到项目自己文件夹的包（npm 工作区，或 `npm link` 建的链接）除外。
+
 大于 16 MB 的条目先写入临时文件再读取，不整个放进内存；解压后膨胀一百倍以上的条目视为解压炸弹跳过。
 
-所有被跳过的内容（失效的链接、读不了的压缩包、解压炸弹、压缩包内的链接）都会列在警告中。
+所有被跳过的内容（失效的链接、读不了的压缩包、解压炸弹）都会列在警告中。不完整的压缩包也会列出：tar 会读取断口之前的部分；zip 的目录在文件末尾，断了就整个读不了。
 
 构建缓存会跳过，并列入 `skipped_build_caches`：带 `CACHEDIR.TAG` 标记的目录（Cargo 的 `target/`）、`.next/cache`、`node_modules/.cache`、`.angular/cache`、`.parcel-cache` 等。Python 虚拟环境即使带有这个标记也会读取：uv 会给它建的每个环境都加上。
 
 ### 不读取的依赖文件
 
-binwitness 不读取的依赖文件（`go.mod`、`Cargo.toml`、`Gemfile`、`composer.json` 等，以及旁边没有锁文件或 requirements 文件的 `pyproject.toml`、`setup.py`、`Pipfile`）会在警告和 `not_covered` 中点名，免得把不含这些依赖的结果当成没有问题。
+其他生态的依赖文件（`go.mod`、`Cargo.toml`、`Gemfile`、`composer.json`、`*.csproj`、`conanfile.txt` 等）会在警告和 `not_covered` 中点名，免得把不含这些依赖的结果当成没有问题。
 
 项目缺少 binwitness 用来读取版本的文件时，同样会点名：
 
-- `pom.xml`、`build.gradle` 或 `build.gradle.kts` 所要的库不在输入的 jar 之中。请先构建项目（`mvn package`、`gradle build`），再扫描带有依赖库的 war 或 jar；如果构建出的 jar 不含依赖库，就把它们复制到旁边（`mvn dependency:copy-dependencies`）。
-- `package.json` 自己和所属工作区都没有 `package-lock.json`、`yarn.lock` 或 `pnpm-lock.yaml`，也没有 `node_modules`。`npm install --package-lock-only` 可以生成锁文件，其中的版本以运行当天为准。
+- `pom.xml`、`build.gradle`、`build.gradle.kts` 或 `build.sbt` 所要的库不在输入的 jar 之中。请先构建项目（`mvn package`、`gradle build`），再扫描带有依赖库的 war 或 jar；如果构建出的 jar 不含依赖库，就把它们复制到旁边（`mvn dependency:copy-dependencies`）。
+- `package.json` 自己和所属工作区都没有 `package-lock.json`、`yarn.lock` 或 `pnpm-lock.yaml`，也没有 `node_modules`。`npm install --package-lock-only` 可以生成锁文件，其中的版本以运行当天为准。上层文件夹的锁文件或 `node_modules` 在两种情况下算数：那里的 `pnpm-lock.yaml` 列出了这个项目，或项目所要的包在那里全都有、版本也符合它的要求。
+- `pyproject.toml`、`setup.py`、`setup.cfg`、`Pipfile`、`environment.yml`、`pixi.toml` 或 `requirements.in` 旁边没有由它生成的锁文件。如果它必需的包在旁边（或 `requirements/` 里）的 requirements 文件中都有，或者在本文件夹或上层文件夹的某一个环境、某一份锁文件中都有，就不点名；可选依赖和开发依赖不作要求。看不出它需要什么的（`setup.py` 运行时才算出依赖），旁边有锁文件或 requirements 文件就算有，只用于测试或文档的除外。
+
+只靠其他文件夹的锁文件或环境才算覆盖到的项目，列在 `covered_from_elsewhere` 里；如果没有任何内容写明那个锁文件或环境是给它的，只是恰好有它所要的全部，还会列在 `taken_for_covered` 里。环境里装着这个项目本身，就是给它的；镜像里的环境，则是给镜像里所有项目的。某次交付里项目没带自己的锁文件或已安装的包时，[`compare`](comparing.md) 会以此为据。
 
 摘要的 `NOT COVERED` 一行点名这些项目，每个生态列三个并注明还有几个，离顶层最近的排在前面；`not_covered` 里是全部。它们不影响退出状态码，否则仓库里的示例会让每次构建都失败。不需要扫描的，用 `--exclude` 排除。
 
@@ -242,8 +281,12 @@ Java 项目与 jar 按 artifactId 对应，先看构建产物所在的文件夹�
 
 索引所记的坐标同样与文件名相符时（`one.gfw:activation` 下的 `activation-1.1.1.jar`），只有它是包名之外的一次性转发才让位：索引所记的 groupId 下这个构件没有别的版本、jar 内的包也不在它之下，而包所在的 groupId（`javax.activation`）发布过更早的版本、其下又没有这个版本的文件。
 
+项目可能把同一个 jar 原样以新版本再发布一次，索引只记其中一个版本。这时由文件名给出版本（`google-extensions-0.7.1.jar`，索引记在 0.6 下），条件是索引里这个 groupId 下有别的构件是该版本。没有的话，文件名被改成该项目从没有过的版本时，仍按文件内容对应的版本算。
+
 改了 groupId 的项目会在新 groupId 下继续发版，所以不让位；包所在的 groupId 起步更晚的也不让位（`dom4j:dom4j` 1.6.1，而不是 `org.dom4j`）。
+
+名称不变的文件，也可能还以另一个 groupId 发布过，而索引没有体现：`hsqldb:hsqldb` 1.8.0.10 同时也是 `org.hsqldb:hsqldb`，漏洞公告登记在后者名下。公告所登记的 groupId 是 jar 内的包所在的 groupId，或与索引所记的 groupId 末段同名时，只要公告列出了这个版本、而索引在该 groupId 下没有这个版本的文件，就计入该组件，并注明公告针对的坐标（`via`）。
 
 ### 同一版本的几个副本
 
-内容同时对上同一版本几个副本的 jar，取打包差异最少的那个命名：是原件，而不是 `org.lucee` 重新发布的 `commons-collections`。其余坐标随文件列出（`also_published_as`），登记在其中任何一个坐标下的漏洞公告都计入该组件，并注明公告针对的是哪个坐标。
+内容同时对上同一版本几个副本的 jar，取打包差异最少的那个命名：是原件，而不是 `org.lucee` 重新发布的 `commons-collections`。其余坐标随文件列出（`also_published_as`），登记在其中任何一个坐标下的漏洞公告都计入该组件，并注明公告针对的是哪个坐标。同一构件的其他版本，只有在 `pom.properties` 和文件名都没写明版本时才计入。

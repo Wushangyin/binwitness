@@ -62,6 +62,8 @@ CycloneDX 1.5 SBOM，含漏洞、识别证据、出现位置和[依赖关系图]
 
 漏洞的可达性写成 `binwitness:reachability` 属性，而不是 VEX 的 `analysis`：「未发现路径」不等于「不受影响」。
 
+扫描没查到的内容写成 `metadata` 的 `binwitness:incomplete` 属性：摘要中 `INCOMPLETE`、`NOT COVERED` 和 `NO VERSION` 的每一项各一条，未识别的 jar 一条，使用 `--no-vulns` 时另有一条。全部查完的扫描没有这个属性。
+
 ### `sbom.spdx.json`
 
 SPDX 2.3 SBOM，包与 CycloneDX 相同：每个输入、每个文件一个，各带校验和、purl 和声明的许可证。
@@ -70,6 +72,8 @@ SPDX 2.3 SBOM，包与 CycloneDX 相同：每个输入、每个文件一个，�
 
 保留声明中明确写出的 GPL、LGPL 和 AGPL 的 `-only`、`-or-later` 编号及可识别的 `WITH` 例外。无法识别的声明用 `LicenseRef-` 保留原文。
 
+扫描没查到的内容写在文档的 `comment` 里，以 `Not complete:` 开头。漏洞没能查询的包，它自己的 `comment` 也会写明。
+
 ### `components.csv` 和 `vulnerabilities.csv`
 
 组件和漏洞的表格形式，UTF-8 带字节顺序标记，Excel 打开非 ASCII 路径不会乱码。
@@ -77,6 +81,8 @@ SPDX 2.3 SBOM，包与 CycloneDX 相同：每个输入、每个文件一个，�
 `components.csv` 的最后三列是升级建议、发布族和 [包由谁带入](#包由谁带入)；发布族成员的升级建议写族的目标，自己单独升级的目标放在括号里。
 
 `vulnerabilities.csv` 的最后两列是每个受影响组件的可达性（一行写完），以及该发现是否只影响开发依赖。
+
+组件的漏洞没有查询时，`components.csv` 里的计数留空，不写 0。扫描没有查全时，`vulnerabilities.csv` 的最后一行 id 为 `INCOMPLETE`，在 `summary` 列写明哪些没查，免得把没有发现的表格当成没有问题。
 
 会被表格软件当成公式执行的单元格（如文件名以 `=` 开头）前面加一个撇号。
 
@@ -90,9 +96,15 @@ SPDX 2.3 SBOM，包与 CycloneDX 相同：每个输入、每个文件一个，�
 
 ## 结果不完整时
 
-查询失败时（服务宕机，或 `--offline` 时缓存里没有），或锁文件读不出来时，摘要中会有一行 `INCOMPLETE` 说明哪些没查，`binwitness.json` 的 `summary.incomplete` 给出计数，没查漏洞的组件标有 `vulnerabilities_checked: false`。这些组件漏洞为零的意思是「没查」，不是「没有」。
+查询失败时（服务宕机，或 `--offline` 时缓存里没有），或有文件读不出来时，摘要中会有一行 `INCOMPLETE` 说明哪些没查，`binwitness.json` 的 `summary.incomplete` 给出计数，没查漏洞的组件标有 `vulnerabilities_checked: false`。这些组件漏洞为零的意思是「没查」，不是「没有」。SBOM 和表格也会按上文所述的方式写明。
+
+答非所问的回答不论状态码是什么，都算查询失败，例如该返回版本列表却返回了代理的登录页，或记录只有半截。这样的回答不进缓存。
+
+`files_not_read` 统计读不了的压缩包、镜像和已安装的包：损坏或加密的、缺了某一层的镜像、本机没有解压程序的 rar 或 7z、疑似解压炸弹。`lockfiles_not_read` 统计没读全或完全没读出来的锁文件：内容被截断、留有合并冲突标记、格式不认识。其中读得出来的部分仍在结果里，警告会点名文件并写明原因。这两类文件都列在 `not_read` 里。用 `--exclude` 排除的不计入。
 
 `NOT COVERED` 一行点名依赖完全不在结果里的项目：没有构建的后端、没有锁文件的前端、binwitness 不读取的生态。见[不读取的依赖文件](scanning.md#不读取的依赖文件)。
+
+`NO VERSION` 一行统计只知道名字、因此没有查询的内容：没写死版本的依赖（同一项目或其上级目录已有该包的组件时不算）、无法确定版本的包的脚本、来自代码仓库或归档而不是注册表的包。和 `NOT COVERED` 一样，它不影响退出状态码。未识别的 jar 在摘要的 `jars` 一行里，其他输出在说明哪些没查时也会列出。
 
 本地 OSV 副本里有记录没读出影响在用的版本、却把受影响版本写成读不了的形式（版本不是文本、范围缺少事件或缺少 `introduced` 事件、该包的条目既没列版本也没给版本范围）时也一样：读不出它不影响这个版本，该包算作没查。
 

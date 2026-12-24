@@ -15,11 +15,13 @@ import re
 from collections import Counter, defaultdict
 from collections.abc import Iterable
 from dataclasses import dataclass, field
-from functools import lru_cache
+from functools import cached_property, lru_cache
 
 from binwitness.dependencies import Pom, read_pom
 from binwitness.jar import split_name
 from binwitness.npmtree import in_project
+from binwitness.pypi import REQUIREMENTS_FOLDERS, requirement_name
+from binwitness.versions import npm_accepts
 
 _BUILT = ("target/", "build/")
 # Used by the compiler or the developer; the build leaves them out of what it packs though no scope says so.
@@ -66,6 +68,13 @@ class _Copy:
     coordinate: tuple[str, str, str] | None
     shaded: set[str]                # those of the libraries unpacked into it
 
+    @cached_property
+    def names(self) -> set[str]:
+        """The artifactIds it may be asked for by: sbt adds the version of Scala to those of Scala's libraries."""
+        if not self.coordinate:
+            return _file_names(self.at)
+        return {self.coordinate[1], re.sub(r"_(?:2\.\d+|3)$", "", self.coordinate[1])}
+
 
 @dataclass
 class _Lot:
@@ -100,10 +109,9 @@ class _Copies:
         if key not in self.lots:
             self.lots[key] = _Lot(*key)
             self.of_archive[copy.archive].append(self.lots[key])
-        own_names = {copy.coordinate[1]} if copy.coordinate else _file_names(copy.at)
         self.lots[key].copies.append(copy)
-        self.lots[key].names |= own_names | _file_names(copy.at)
-        for name in own_names:
+        self.lots[key].names |= copy.names | _file_names(copy.at)
+        for name in copy.names:
             self.named[name].append(copy)
         if copy.project is not None and copy.at[len(copy.project):].startswith(_BUILT):
             self.built[copy.project].append(copy)
@@ -170,7 +178,7 @@ def _is_covered(module: _Module, named: Counter, copies: _Copies) -> bool:
             "/lib/" in copy.at[len(module.folder):] for copy in built)
     came_with = {name for lot in inside for name in lot.names & module.asks}
     for copy in own + beside:
-        came_with |= module.asks & (copy.shaded | _file_names(copy.at) | {copy.coordinate[1] if copy.coordinate else ""})
+        came_with |= module.asks & (copy.shaded | _file_names(copy.at) | copy.names)
     if 2 * len(came_with) >= len(module.asks):
         return True
     # Any with nearly all of them, unless it is another project's by its name.
@@ -222,7 +230,7 @@ def _modules(files: dict[str, bytes]) -> list[_Module]:
         if at not in poms:
             folder = folder_of(at)
             name = posixpath.basename(folder.rstrip("/")).removesuffix("!")
-            out.append(_gradle(text, _Module(at, folder, name, gradle=True)))
+            out.append((_sbt if at.lower().endswith(".sbt") else _gradle)(text, _Module(at, folder, name, gradle=True)))
     return out
 
 
@@ -263,6 +271,20 @@ def _gradle(script: str, module: _Module) -> _Module:
     return module
 
 
+# "group" %% "name" % "version" % "scope"
+_OF_SBT = re.compile(r"""['"][\w.-]+['"]\s*%{1,3}\s*['"]([\w.-]+)['"](?:\s*%\s*[^\s%,()]+(?:\s*%\s*['"]?([\w,>-]+))?)?""")
+
+
+def _sbt(script: str, module: _Module) -> _Module:
+    """One file states what all the modules below it ask for."""
+    script = _COMMENT.sub(lambda found: found[1] or "", script)
+    for name, scope in _OF_SBT.findall(script):
+        if not re.match(r"test|it\b|provided", scope, re.I):
+            module.ask_for(name)
+    module.others |= not module.asks and "libraryDependencies" in script
+    return module
+
+
 def _without_constraints(script: str) -> str:
     """The script without its ``constraints { }``: they say in which version something comes if it is asked for."""
     out, kept_to, depth, inside = [], 0, 0, False
@@ -279,30 +301,49 @@ def _without_constraints(script: str) -> str:
 
 # ---- npm ----
 
-def npm(manifests: dict[str, object], locks: dict[str, set[str] | None], installed: dict[str, set[str]]) -> list[str]:
-    """The folders of the package.json files whose dependencies no lock file and no node_modules states.
-    ``manifests``: what each folder's holds. ``locks``: the packages a folder's lock file lists, None for one that
-    could not be read (which has a warning of its own). ``installed``: those in a folder's node_modules."""
+def npm(manifests: dict[str, object], locks: dict[str, dict[str, set] | None], installed: dict[str, dict[str, set]],
+        named: dict[str, set[str]]) -> tuple[list[str], list[str], list[str]]:
+    """The folders of the package.json files whose dependencies no lock file and no node_modules states, of those that
+    only one of another folder does, and of the ones among these that nothing says a lock file is for: it has all they
+    ask for. ``manifests``: what each folder's holds. ``locks``: the packages a folder's lock
+    file lists and their versions, None for one that could not be read (which has a warning of its own). ``installed``:
+    those in a folder's node_modules. ``named``: the folders of the projects a folder's lock file is for, where it says
+    so."""
     own = {manifest["name"] for manifest in manifests.values()
            if isinstance(manifest, dict) and isinstance(manifest.get("name"), str)}
-    left = []
+    # Not only by a lock file above them: Rush keeps its own in common/config/rush.
+    named_anywhere = set().union(*named.values())
+    left, elsewhere, taken = [], [], []
     for folder, manifest in manifests.items():
-        if not isinstance(manifest, dict) or _NO_PROJECTS_IN.search(folder + "/"):
+        if not isinstance(manifest, dict | None) or _NO_PROJECTS_IN.search(folder + "/"):
             continue
-        shipped = _from_registry(manifest, "dependencies") - own
-        asks = shipped | _from_registry(manifest, "optionalDependencies", "devDependencies") - own
-        if not asks or folder in locks or folder in installed:
+        unread = manifest is None       # what it asks for is not known, so that it may ask for anything
+        shipped = _from_registry(manifest or {}, own, "dependencies")
+        asks = {**_from_registry(manifest or {}, own, "devDependencies", "optionalDependencies"), **shipped}
+        if not asks and not unread or folder in locks or folder in installed:
             continue
+
         above = [folder[:cut.start()] for cut in re.finditer("/", folder)] + ([""] if folder else [])
-        if not any(at in locks and (locks[at] is None or asks <= locks[at]
-                                    or in_project(manifests.get(at), folder[len(at) + 1 if at else 0:]))
-                   or (shipped or asks) <= installed.get(at, set()) for at in above):
-            left.append(folder)
-    return left
+        is_covered = folder in named_anywhere or any(
+            at in locks and (locks[at] is None or in_project(manifests.get(at), folder[len(at) + 1 if at else 0:]))
+            or asks and _all_in(installed.get(at), shipped or asks) for at in above)
+        # Nothing says that it is a project of its own, nor whose it is: it is that one's if it can be.
+        if not is_covered and asks and any(_all_in(locks.get(at), asks) for at in above):
+            taken.append(folder)
+            is_covered = True
+        (elsewhere if is_covered else left).append(folder)
+    return left, elsewhere, taken
 
 
-def _from_registry(manifest: dict, *kinds: str) -> set[str]:
-    out = set()
+def _all_in(there: dict[str, set] | None, asks: dict[str, str]) -> bool:
+    """Whether all that is asked for is there, in a version that is asked for as far as this can be told."""
+    return bool(there) and all(name in there and any(
+        npm_accepts(wanted, version or "") is not False for version in there[name]) for name, wanted in asks.items())
+
+
+def _from_registry(manifest: dict, own: set[str], *kinds: str) -> dict[str, str]:
+    """What a package.json asks the registry for, and in which range."""
+    out = {}
     for kind in kinds:
         stated = manifest.get(kind)
         for name, spec in stated.items() if isinstance(stated, dict) else ():
@@ -310,11 +351,145 @@ def _from_registry(manifest: dict, *kinds: str) -> set[str]:
                 continue
             alias = re.match(r"npm:(@?[^@]+)", spec)
             if alias and not re.match(r"[\d^~<>=*]", alias[1]):
-                out.add(alias[1])
+                out[alias[1]] = spec
             # A folder, a repository ("user/repo") or an address is not the registry's.
             elif alias or spec.startswith(("patch:", "catalog:")) or not re.search(r"[/:]", spec):
-                out.add(name)
-    return out
+                out[name] = spec
+    return {name: spec for name, spec in out.items() if name not in own}
+
+
+# ---- Python ----
+
+# Files of requirements that say in their name that they are not what the project itself needs.
+_FOR_ANOTHER_USE = re.compile(r"(?<![a-z])(dev|develop|development|tests?|testing|docs?|lint|linting|ci|build|typing|types)(?![a-z])", re.I)
+
+
+# In an environment that nothing was installed into yet.
+_INSTALLERS_OWN = {"pip", "setuptools", "wheel", "distribute", "pkg-resources"}
+
+
+def python(asks: dict[str, tuple[str | None, set[str] | None]], locks: dict[str, set[str] | None], lists: dict[str, set[str]],
+           installed: dict[str, list[set[str]]], locked_for: set[str]) -> tuple[list[str], list[str], list[str]]:
+    """The project files whose dependencies no file states the versions of, those that only one of another folder does,
+    and the ones among these that nothing says the lock file or the environment is for: it has all they ask for.
+    ``asks``: the name of the project of each and the packages that it cannot do without, None where it does not tell.
+    ``locks`` and ``lists``: what each lock file and each requirements file names, those it takes in included; None for a
+    lock file that could not be read, which has a warning of its own. ``installed``: what each environment of a folder
+    has. ``locked_for``: the folders of the projects that a lock file says it has the packages of."""
+    left, elsewhere, taken = [], [], []
+    locks_in: dict[str, list[tuple[str, set[str] | None]]] = defaultdict(list)
+    for lock, names in locks.items():
+        locks_in[posixpath.dirname(lock)].append((posixpath.basename(lock).lower(), names))
+
+    def has_any(folder: str) -> bool:
+        return any(names - _INSTALLERS_OWN for names in installed.get(folder, ()))
+
+    for at, (itself, wanted) in asks.items():
+        folder = posixpath.dirname(at)
+        if wanted is not None and not wanted or any(
+                names is None or wanted is None or posixpath.basename(at).lower() == ("pipfile" if lock == "pipfile.lock" else "pyproject.toml")
+                for lock, names in locks_in[folder]):
+            continue
+        # It is the project of these, and not the environment that another tool makes in the same folder.
+        if folder in locked_for and posixpath.basename(at).lower() in ("pyproject.toml", "setup.py", "setup.cfg"):
+            elsewhere.append(at)
+            continue
+        beside = {listing: names for listing, names in lists.items() if _is_beside(folder, listing)}
+        if wanted is None:
+            # Nothing says what is missing: what is there is taken for it, unless it is for something else.
+            if has_any(folder) or any(
+                    names and not _FOR_ANOTHER_USE.search(posixpath.basename(listing)) for listing, names in beside.items()):
+                continue
+            is_covered = any(any(itself in names for names in installed.get(up, ())) or up.endswith(">") and has_any(up)
+                             for up in folders_above(folder)[1:])
+            (elsewhere if is_covered else left).append(at)
+            continue
+        own = [set().union(*beside.values(), *(names for _, names in locks_in[folder])), *installed.get(folder, ())]
+        above = folders_above(folder)[1:]
+        if any(wanted <= names for names in own):
+            continue
+        if holding := [(up, names) for up in above for names in installed.get(up, ()) if wanted <= names]:
+            elsewhere.append(at)
+            # An image is one machine, whose environment is anybody's in it.
+            if not any(itself in names or up.endswith(">") for up, names in holding):
+                taken.append(at)
+        elif any(wanted <= (names or set()) for up in above for _, names in locks_in[up]):
+            elsewhere.append(at)
+            taken.append(at)
+        else:
+            left.append(at)
+    return left, elsewhere, taken
+
+
+def _is_beside(folder: str, listing: str) -> bool:
+    above, name = posixpath.split(posixpath.dirname(listing))
+    return posixpath.dirname(listing) == folder or above == folder and name.lower() in REQUIREMENTS_FOLDERS
+
+
+def folders_above(folder: str) -> list[str]:
+    """The folder itself first."""
+    folders = [folder]
+    while (above := posixpath.dirname(folders[-1])) != folders[-1]:
+        folders.append(above)
+    return folders
+
+
+_ENVIRONMENT = re.compile(r"/(?:lib|lib64|Lib)/(?:[^/]+/)?(?:site-packages|dist-packages)(?:/|$)")
+_SYSTEM = re.compile(r"/usr(?:/local)?$")
+
+
+def environments(packages: Iterable[tuple[str, str]]) -> dict[str, list[set[str]]]:
+    """What each environment of a project's folder has, from the installed packages and where they are. One may see those
+    of the system as well, and never those of another."""
+    found: dict[str, dict[str | None, set[str]]] = defaultdict(lambda: defaultdict(set))
+    for name, at in packages:
+        inside = _ENVIRONMENT.search(posixpath.dirname(at))
+        whose = at[:inside.start()] if inside else None
+        found[project_folder(at)]["the system" if whose is not None and _SYSTEM.search(whose) else whose].add(name)
+    return {folder: [names | of_folder.get("the system", set()) for names in of_folder.values()] for folder, of_folder in found.items()}
+
+
+def project_folder(location: str) -> str:
+    """The folder of the project that a file is about. What a package manager installs is the project's it was installed
+    for, and what is installed for the whole system anybody's in it."""
+    folder = posixpath.dirname(location)
+    if environment := _ENVIRONMENT.search(folder):
+        above = folder[:environment.start()]
+        system = _SYSTEM.search(above)
+        above = above[:system.start()] if system else posixpath.dirname(above)
+        # An image is one machine: an environment at the top of it (/venv, /opt/venv, /app/.venv) serves what is there.
+        image = re.match(r".*<[^<>]*>(?=/|$)", above)
+        return image.group() if image and above[image.end():].count("/") < 2 else above
+    return re.sub(r"/(?:node_modules|site-packages|dist-packages)(?:/.*)?$", "", folder)
+
+
+def without_version(result: dict) -> list[str]:
+    """What names a package that was not looked up, for want of its version or of a registry that has it. A requirement
+    is none of them where the package is in the result from the project itself or from what is above it."""
+    known: dict[str, set[str]] = defaultdict(set)
+    for component in result["components"]:
+        if component["ecosystem"] == "pypi":
+            known[component["name"]] |= {_listed_for(at) for at in component["locations"]}
+    count, files = 0, set()
+    for entry in result.get("unpinned_requirements") or []:
+        above = folders_above(_listed_for(entry["file"]))
+        if missing := [text for text in entry["requirements"] if known[requirement_name(text) or ""].isdisjoint(above)]:
+            count += len(missing)
+            files.add(entry["file"])
+    scripts, outside = ([entry["package"] for entry in result.get(kind) or []] for kind in ("scripts_without_version", "outside_registry"))
+    return [f"{number} {one if number == 1 else many}, not looked up: {first_few(names)}" for number, one, many, names in (
+        (count, "requirement without an exact version", "requirements without an exact version", nearest_first(files)),
+        (len(scripts), "script of a package whose version could not be told",
+         "scripts of packages whose version could not be told", sorted(set(scripts))),
+        (len(outside), "package that does not come from the registry", "packages that do not come from the registry",
+         sorted(set(outside)))) if number]
+
+
+def _listed_for(location: str) -> str:
+    """The folder of the project whose requirements, or whose packages, a file has."""
+    folder = project_folder(location)
+    above, name = posixpath.split(folder)
+    return above if name.lower() in REQUIREMENTS_FOLDERS else folder
 
 
 # ---- what is said of them ----
@@ -337,6 +512,6 @@ def warning(ecosystem: str, found_at: list[str]) -> str:
                 "--package-lock-only` writes one)")
     if ecosystem == "Python":
         return (f"Python dependency files found ({listed}): they state no installed versions, which binwitness reads from "
-                "lock files, pinned requirements and installed packages, so these dependencies are not in this result")
+                "lock files, pinned requirements and installed packages, so what they ask for is not all in this result")
     return (f"{ecosystem} dependency files found ({listed}): binwitness reads Java, npm and Python packages only, so "
             f"{ecosystem} dependencies are not in this result")

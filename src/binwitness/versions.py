@@ -2,73 +2,132 @@
 from __future__ import annotations
 
 import functools
+import itertools
 import re
 
-_MAVEN_QUALIFIERS = {"alpha": 1, "a": 1, "beta": 2, "b": 2, "milestone": 3, "m": 3, "rc": 4, "cr": 4,
-                     "snapshot": 5, "": 6, "ga": 6, "final": 6, "release": 6, "sp": 7}
+# Ranks that compare as text; any other qualifier comes after them all, as "7-" and its name.
+_MAVEN_QUALIFIERS = {"alpha": "0", "beta": "1", "milestone": "2", "rc": "3", "cr": "3", "snapshot": "4",
+                     "": "5", "ga": "5", "final": "5", "release": "5", "sp": "6"}
+_MAVEN_RELEASE = "5"
+_MAVEN_STAGES = {name for name, rank in _MAVEN_QUALIFIERS.items() if rank < _MAVEN_RELEASE}
+_MAVEN_SHORT = {"a": "alpha", "b": "beta", "m": "milestone"}
 # Stages Maven has no rank for and orders after the release, which projects nonetheless publish ahead of it:
 # 2.0.0-preview, 21-ea, 4.0.0-dev-123. They change what counts as a release to move to, not the order.
 _EARLY = {"pre", "preview", "dev", "ea", "eap", "next", "nightly", "canary", "experimental"}
 _VARIANT = re.compile(r"(?:[.-](?:jre|jdk)\d*|[-_][a-z]+)$", re.I)
+# Each part of a Maven version may nest one level deeper: more characters than any real version has are not read.
+_MAVEN_LENGTH = 200
+
+
+def _number(digits: str) -> int:
+    # Python refuses to read a number of more than 4300 digits.
+    return int(digits[:4000])
 
 
 # Upgrade advice compares every published version of a package with every bound of its advisories.
 @functools.lru_cache(maxsize=1 << 16)
 def maven_key(version: str) -> tuple:
-    """Approximation of Maven's ComparableVersion: numbers compare numerically, known qualifiers by rank,
-    unknown qualifiers after releases (as Maven does) and lexically among themselves."""
-    # A tag's "v" is no qualifier: v1.2.3 is 1.2.3.
-    version = re.sub(r"^v(?=\d)", "", version.lower())
-    key = []
-    for match in re.finditer(r"\d+|[a-z]+", version):
-        token = match.group()
-        if token.isdigit():
-            key.append((2, int(token), ""))
-            continue
-        # A release marker before another number must preserve its place: 1.0.Final.1 == 1.0.1.
-        if token in ("final", "ga", "release"):
-            continue
-        # Zeros before a qualifier are padding as much as trailing ones: 1.0.0-rc1 == 1-rc1.
-        while key and key[-1] == (2, 0, ""):
-            key.pop()
-        short_stage = token in ("a", "b", "m")
-        if token in _MAVEN_QUALIFIERS and (not short_stage or version[match.end():match.end() + 1].isdigit()):
-            key.append((1, _MAVEN_QUALIFIERS[token], ""))
+    """The parts of a version as Maven's ComparableVersion (3.9) reads them: a number, a qualifier by its rank, and a
+    tuple for what follows a hyphen or a change between digits and letters. ``2.0.1`` is ``(2, 0, 1)``, ``2.0-1`` is
+    ``(2, (1,))``."""
+    # Maven takes a tag's "v" for a qualifier, which puts v6.3 before 0.1; it is no part of the version.
+    text = re.sub(r"^v(?=\d)", "", version.lower())[:_MAVEN_LENGTH]
+    top: list = []
+    current, nested = top, [top]
+
+    def deeper():
+        nonlocal current
+        inner: list = []
+        current.append(inner)
+        nested.append(inner)
+        current = inner
+
+    def add(part: str, digits: bool, before_digit: bool = False):
+        if digits:
+            current.append(_number(part))
+            return
+        if before_digit:
+            part = _MAVEN_SHORT.get(part, part)
+        current.append(_MAVEN_QUALIFIERS.get(part, f"7-{part}"))
+
+    start, digits = 0, False
+    for index, character in enumerate(text):
+        if character in ".-":
+            if index == start:
+                current.append(0)
+            else:
+                # Maven 3.9 nests a qualifier at the end of a version but not one before a dot, which puts 1.0.0.RC1
+                # before 1.0.0.beta.2. A release marker is padding wherever it is.
+                if not digits and current and _MAVEN_QUALIFIERS.get(text[start:index]) != _MAVEN_RELEASE:
+                    deeper()
+                add(text[start:index], digits)
+            start = index + 1
+            if character == "-":
+                deeper()
+        elif character.isdecimal():
+            if not digits and index > start:
+                if current:
+                    deeper()
+                add(text[start:index], False, before_digit=True)
+                start = index
+                deeper()
+            digits = True
         else:
-            key.append((1, 8, token))
-    while key and key[-1] == (2, 0, ""):
-        key.pop()
-    return tuple(key)
+            if digits and index > start:
+                add(text[start:index], True)
+                start = index
+                deeper()
+            digits = False
+    if start < len(text):
+        if not digits and current:
+            deeper()
+        add(text[start:], digits)
+    # Zeros and release markers at the end of a part, and before what is nested in it, are padding.
+    for part in reversed(nested):
+        for index in range(len(part) - 1, -1, -1):
+            if part[index] in (0, _MAVEN_RELEASE, []):
+                del part[index]
+            elif not isinstance(part[index], list):
+                break
+
+    def frozen(part):
+        return tuple(frozen(inner) for inner in part) if isinstance(part, list) else part
+    return frozen(top)
+
+
+def _maven_order(x, y) -> int:
+    """Two parts at one position; None where a version has none there."""
+    if x is None:
+        return 0 if y is None else -_maven_order(y, None)
+    if isinstance(x, int):
+        y = 0 if y is None else y
+        return (x > y) - (x < y) if isinstance(y, int) else 1
+    if isinstance(x, str):
+        y = _MAVEN_RELEASE if y is None else y
+        return (x > y) - (x < y) if isinstance(y, str) else -1
+    if isinstance(y, (int, str)):
+        return -1 if isinstance(y, int) else 1
+    for left, right in itertools.zip_longest(x, y or ()):
+        if order := _maven_order(left, right):
+            return order
+    return 0
 
 
 def _compare_maven(left: str, right: str) -> int:
-    a, b = maven_key(left), maven_key(right)
-    for index in range(max(len(a), len(b))):
-        x = a[index] if index < len(a) else None
-        y = b[index] if index < len(b) else None
-        if x == y:
-            continue
-        # A missing component equals 0 / release: "1.0" vs "1.0.1" -> less; "1.0" vs "1.0-rc1" -> greater.
-        x = x if x is not None else ((2, 0, "") if y[0] == 2 else (1, 6, ""))
-        y = y if y is not None else ((2, 0, "") if x[0] == 2 else (1, 6, ""))
-        if x == y:
-            continue
-        if x[0] != y[0]:
-            # Numbers rank above qualifiers at the same position (1.1 > 1-rc).
-            return 1 if x[0] > y[0] else -1
-        return 1 if x[1:] > y[1:] else -1
-    return 0
+    return _maven_order(maven_key(left), maven_key(right))
 
 
 @functools.lru_cache(maxsize=1 << 16)
 def npm_key(version: str):
-    match = re.match(r"^v?(\d+)(?:\.(\d+))?(?:\.(\d+))?(?:-([0-9A-Za-z.-]+))?", version.strip())
+    # A pre-release may lack its hyphen (1.0.0rc1), as in what was published before npm asked for one.
+    match = re.match(r"^v?(\d+)(?:\.(\d+))?(?:\.(\d+))?(?:-([0-9A-Za-z.-]+)|([A-Za-z][0-9A-Za-z.-]*))?", version.strip())
     if not match:
         return None
-    major, minor, patch, pre = match.groups()
-    pre_key = tuple((0, int(p), "") if p.isdigit() else (1, 0, p) for p in pre.split(".")) if pre else None
+    major, minor, patch = match.groups()[:3]
+    pre = match[4] or match[5]
+    pre_key = tuple((0, _number(p), "") if p.isdigit() else (1, 0, p) for p in pre.split(".")) if pre else None
     # A release sorts after any of its prereleases.
-    return (int(major), int(minor or 0), int(patch or 0), (1,) if pre_key is None else (0, pre_key))
+    return (_number(major), _number(minor or "0"), _number(patch or "0"), (1,) if pre_key is None else (0, pre_key))
 
 
 _NPM_PART = r"[v=\s]*(\d+|[xX*])(?:\.(\d+|[xX*])(?:\.(\d+|[xX*])(?:-?([0-9A-Za-z][0-9A-Za-z.-]*|-[0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?)?)?"
@@ -121,7 +180,7 @@ def _npm_comparison(operator: str, stated: tuple) -> list[tuple[str, tuple]]:
     for number in stated[:3]:
         if number is None or number in "xX*":
             break
-        numbers.append(int(number))
+        numbers.append(_number(number))
     known = len(numbers)
     low = (*numbers, *[0] * (3 - known), npm_key(f"0.0.0-{stated[3]}")[3] if known == 3 and stated[3] else (1,))
 
@@ -162,16 +221,16 @@ def pypi_key(version: str) -> tuple | None:
     if not match:
         return None
     epoch, release, stage, stage_number, implicit, post, post_number, dev, dev_number = match.groups()
-    numbers = [int(n) for n in release.split(".")]
+    numbers = [_number(n) for n in release.split(".")]
     while len(numbers) > 1 and numbers[-1] == 0:
         numbers.pop()
-    after = int(implicit or post_number or 0) if implicit or post else -1
+    after = _number(implicit or post_number or "0") if implicit or post else -1
     if stage:
-        rank = (0, {"a": 0, "alpha": 0, "b": 1, "beta": 1}.get(stage.lower(), 2), int(stage_number or 0))
+        rank = (0, {"a": 0, "alpha": 0, "b": 1, "beta": 1}.get(stage.lower(), 2), _number(stage_number or "0"))
     else:
         # A development release of the version itself (1.0.dev1) comes before its alphas.
         rank = (-1,) if dev and after < 0 else (1,)
-    return int(epoch or 0), tuple(numbers), rank, after, (0, int(dev_number or 0)) if dev else (1,)
+    return _number(epoch or "0"), tuple(numbers), rank, after, (0, _number(dev_number or "0")) if dev else (1,)
 
 
 _PYPI_COMPARATOR = re.compile(r"[\s,]*(~=|={2,3}|[!<>]=|[<>^~=]?)\s*(\*|v?\d[^\s,]*)(?=[\s,]|$)")
@@ -199,6 +258,10 @@ def _pypi_within(key: tuple, version: str, part: str) -> bool | None:
         bound = pypi_key(stated.removesuffix(".*")) if stated != "*" else None
         if operator == "===":
             held.append(version.strip().lower() == stated.lower())
+        elif bound is not None and "+" in stated and operator in ("", "=", "==", "!="):
+            # Without a label the range takes every build of the version, with one that build alone.
+            held.append((identity("pypi", version) == identity("pypi", stated)) is (operator != "!="))
+            early = early and not _pypi_early(bound)
         elif bound is not None:
             held.append(_pypi_compares(key, operator, bound, stated))
             early = early and not _pypi_early(bound)
@@ -216,7 +279,7 @@ def _pypi_early(key: tuple) -> bool:
 
 
 def _pypi_compares(key: tuple, operator: str, bound: tuple, stated: str) -> bool | None:
-    numbers = [int(n) for n in re.match(r"v?(?:\d+!)?(\d+(?:\.\d+)*)", stated).group(1).split(".")]
+    numbers = [_number(n) for n in re.match(r"v?(?:\d+!)?(\d+(?:\.\d+)*)", stated).group(1).split(".")]
 
     def shares(count: int) -> bool:
         """Whether the version begins with the same numbers."""
@@ -285,7 +348,8 @@ def prerelease(ecosystem: str, version: str) -> bool:
         key = pypi_key(version)
         if key is not None:
             return key[2] != (1,) or key[4] != (1,)
-    return any(kind == 1 and (1 <= rank <= 5 or word in _EARLY) for kind, rank, word in maven_key(version))
+    return any(word in _MAVEN_STAGES or word in _EARLY or (digit and word in _MAVEN_SHORT)
+               for word, digit in re.findall(r"([a-z]+)(\d?)", version.lower()))
 
 
 def variant(ecosystem: str, version: str) -> str | None:
@@ -296,7 +360,7 @@ def variant(ecosystem: str, version: str) -> str | None:
     if ecosystem.lower() != "maven" or not match:
         return None
     suffix = match.group()[1:].lower()
-    return None if suffix in _MAVEN_QUALIFIERS or suffix in _EARLY else suffix
+    return None if suffix in _MAVEN_QUALIFIERS or suffix in _MAVEN_SHORT or suffix in _EARLY else suffix
 
 
 def without_variant(version: str) -> str:

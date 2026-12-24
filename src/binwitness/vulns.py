@@ -6,13 +6,20 @@ import math
 import re
 from collections.abc import Iterator
 
-from binwitness.net import Net, NetError, map_parallel
+from binwitness.net import Kind, Net, NetError, map_parallel
 from binwitness.versions import compare, pypi_key
 
 OSV = "https://api.osv.dev/v1"
 KEV = "https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json"
 SEVERITIES = ("CRITICAL", "HIGH", "MEDIUM", "LOW", "UNKNOWN")
 OSV_ECOSYSTEM = {"maven": "Maven", "npm": "npm", "pypi": "PyPI"}
+# A record a mirror garbled still has some of its fields; the JSON of an error has none.
+RECORD = Kind("an OSV record", lambda d: isinstance(d, dict)
+              and not d.keys().isdisjoint({"id", "modified", "affected", "aliases", "schema_version"}))
+# {} for a package with none.
+FINDINGS = Kind("a list of vulnerabilities", lambda d: isinstance(d, dict)
+                and (not d or not d.keys().isdisjoint({"vulns", "next_page_token"})))
+KEV_CATALOG = Kind("a KEV catalog", lambda d: isinstance(d, dict) and isinstance(d.get("vulnerabilities"), list))
 
 
 def public(ecosystem: str, version: str) -> str:
@@ -32,20 +39,22 @@ def query(net: Net, packages: list[tuple[str, str, str]], workers: int = 16) -> 
     for start in range(0, len(packages), 500):
         chunk = packages[start:start + 500]
         bodies = [{"package": {"name": n, "ecosystem": OSV_ECOSYSTEM[e]}, "version": public(e, v)} for e, n, v in chunk]
+        # An answer that does not cover every package asked is no answer for the ones it leaves out: taking it as "none
+        # found" would report them clean.
+        covering = Kind("one for every package asked", lambda d: isinstance(d, dict)
+                        and isinstance(d.get("results"), list) and len(d["results"]) == len(bodies))
         try:
-            answer = net.post_json(f"{OSV}/querybatch", {"queries": bodies})
-            results = answer.get("results") if isinstance(answer, dict) else None
-            # An answer that does not cover every package asked is no answer for the ones it leaves out:
-            # taking it as "none found" would report them clean.
-            if not isinstance(results, list) or len(results) != len(chunk):
-                raise NetError("the answer does not cover the packages asked")
+            answer = net.post_json(f"{OSV}/querybatch", {"queries": bodies}, kind=covering)
+            if answer is None:
+                raise NetError("the service is not there")
+            results = answer["results"]
         except NetError as error:
             failures.append(f"OSV: vulnerabilities of {len(chunk)} package{'' if len(chunk) == 1 else 's'} "
                             f"not checked: {error}")
             incomplete.update(chunk)
             continue
         for package, body, result in zip(chunk, bodies, results):
-            if not isinstance(result, dict):
+            if not FINDINGS.holds(result):
                 # OSV answers {} for a package with none: anything else is no answer, not "none found".
                 failures.append(f"OSV {package[1]}@{package[2]}: the answer for it is not a record")
                 incomplete.add(package)
@@ -69,11 +78,9 @@ def query(net: Net, packages: list[tuple[str, str, str]], workers: int = 16) -> 
     def fetch(hit):
         vuln_id, modified = hit
         url = f"{OSV}/vulns/{vuln_id}"
-        record = net.get_json(url, stable=True)
+        record = net.get_json(url, stable=True, kind=RECORD)
         if isinstance(record, dict) and modified and _instant(record.get("modified")) < _instant(modified):
-            record = net.get_json(url, stable=True, refresh=True)
-        if record is not None and not isinstance(record, dict):
-            raise NetError("the answer is not a record")
+            record = net.get_json(url, stable=True, refresh=True, kind=RECORD)
         if record is not None and not isinstance(record.get("id"), str):
             # Fetched by its id: a record that leaves it out or garbles it is still that one.
             record = {**record, "id": vuln_id}
@@ -103,8 +110,8 @@ def later_pages(net: Net, body: dict, page: dict) -> Iterator[dict]:
         if not isinstance(token, str) or token in seen:
             raise NetError("invalid or repeated page token")
         seen.add(token)
-        page = net.post_json(f"{OSV}/query", body | {"page_token": token})
-        if not isinstance(page, dict):
+        page = net.post_json(f"{OSV}/query", body | {"page_token": token}, kind=FINDINGS)
+        if page is None:
             raise NetError("the page is not there")
         yield page
 
@@ -184,6 +191,11 @@ def affects(record: dict, ecosystem: str, name: str, version: str, archive: bool
     from the registry, but from an archive kept somewhere else."""
     entries, covering = _covering(record, ecosystem, name, version)
     return any(not _ended(ecosystem, entry, entries, version, archive) for entry in covering)
+
+
+def lists(record: dict, ecosystem: str, name: str, version: str) -> bool:
+    """Whether the record names the version itself, as one that was published, and not only a range it is in."""
+    return any(version in entry["versions"] for entry in _covering(record, ecosystem, name, version)[1])
 
 
 def past_its_end(record: dict, ecosystem: str, name: str, version: str, archive: bool = False) -> bool:
@@ -309,9 +321,9 @@ def _instant(stamp) -> str:
 
 def kev(net: Net) -> dict[str, str]:
     """CVE -> date added to CISA's Known Exploited Vulnerabilities catalog."""
-    data = net.get_json(KEV)
-    if not isinstance(data, dict) or not isinstance(data.get("vulnerabilities"), list):
-        raise NetError("not found" if data is None else "the answer is not a KEV catalog")
+    data = net.get_json(KEV, kind=KEV_CATALOG)
+    if data is None:
+        raise NetError("not found")
     return {v["cveID"]: v.get("dateAdded", "") for v in data["vulnerabilities"]
             if isinstance(v, dict) and isinstance(v.get("cveID"), str)}
 

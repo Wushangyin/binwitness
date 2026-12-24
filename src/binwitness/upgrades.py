@@ -16,17 +16,19 @@ import itertools
 import posixpath
 import re
 import urllib.parse
+from collections.abc import Callable
 from dataclasses import dataclass, field
 
-from binwitness import pypi, vulns
+from binwitness import maven, pypi, vulns
 from binwitness.licenses import FAMILIES, UNKNOWN
 from binwitness.localdb import OSV_DATASET
 from binwitness.maven import CENTRAL
-from binwitness.net import Net, NetError, OfflineMiss, map_parallel
+from binwitness.net import Kind, Net, NetError, OfflineMiss, map_parallel
 from binwitness.versions import compare, npm_accepts, prerelease, pypi_accepts, pypi_key, variant, without_variant
 
 NPM_REGISTRY = "https://registry.npmjs.org"
 PYPI_SIMPLE = "https://pypi.org/simple"
+VERSION_LIST = Kind("a maven-metadata.xml", lambda body: b"<metadata" in body)
 # The abbreviated document lists versions and deprecations without readmes: kilobytes instead of megabytes.
 NPM_ABBREVIATED = "application/vnd.npm.install-v1+json"
 VERDICTS = ("remove-malicious", "upgrade", "upgrade-across-major", "relocated", "partial", "no-published-fix",
@@ -326,9 +328,10 @@ def family_advice(ecosystem: str, group: str, version: str, members: list[tuple[
     block = {"family": f"{group}@{version}", "group": group, "version": version,
              "members": [purl for purl, _, _ in members], "verdict": None, "target": None,
              "clears": [], "remaining": [], "introduced": [], "caveats": []}
-    severity_of = {}
+    severity_of: dict[str, str] = {}
     for _, package, _ in members:
-        severity_of.update(package.severity_of)
+        for key, severity in package.severity_of.items():
+            severity_of[key] = min(severity_of.get(key, severity), severity, key=vulns.SEVERITIES.index)
     ordered = functools.partial(sorted, key=lambda k: (vulns.SEVERITIES.index(severity_of.get(k, "UNKNOWN")), k))
 
     def hits(candidate):
@@ -340,6 +343,12 @@ def family_advice(ecosystem: str, group: str, version: str, members: list[tuple[
     if missing:
         return block | {"verdict": "unverified",
                         "reason": "no version list for " + ", ".join(missing)}
+    unread = frozenset().union(*(package.unread for _, package, _ in members))
+    if unread and current == unread:
+        return block | {"verdict": "unverified", "reason": "none of the members' OSV records reads as covering this "
+                        f"version, although OSV reports {', '.join(ordered(unread))} for it"}
+    if unread:
+        block["caveats"].append(caveat("range-unreadable", ids=", ".join(ordered(unread))))
     order = functools.cmp_to_key(lambda a, b: compare(ecosystem, a, b))
     lists = [set(listing.versions) - listing.deprecated for _, _, listing in members]
     common = set.intersection(*lists)
@@ -364,6 +373,7 @@ def family_advice(ecosystem: str, group: str, version: str, members: list[tuple[
             at = hits(same_line[0])
             block["same_line"] = {"target": same_line[0], "clears": ordered(current - at),
                                   "remaining": ordered(current & at), "introduced": ordered(at - current)}
+    _note_flavor(block, ecosystem, own_variant, pool, hits)
     if verdict != "upgrade":
         last = {purl: max([v for v in listing.versions if not prerelease(ecosystem, v)] or listing.versions, key=order)
                 for purl, _, listing in members}
@@ -460,7 +470,7 @@ def package_records(net: Net, db, ecosystem: str, name: str) -> list:
         records = db.osv_records(ecosystem, name)
     else:
         body = {"package": {"name": name, "ecosystem": vulns.OSV_ECOSYSTEM[ecosystem]}}
-        first = net.post_json(f"{vulns.OSV}/query", body)
+        first = net.post_json(f"{vulns.OSV}/query", body, kind=vulns.FINDINGS)
         if not isinstance(first, dict):
             return [None]
         records = []
@@ -470,17 +480,24 @@ def package_records(net: Net, db, ecosystem: str, name: str) -> list:
     return [r for r in records if not (isinstance(r, dict) and r.get("withdrawn"))]
 
 
+def _releases(versions: list[str]) -> list[str]:
+    """Without the builds of the 2000s that Maven Central keeps under the day they were made (dom4j 20040902.021138): by
+    number they come after 1.6.1, which is the later one."""
+    old = {v for v in versions if re.match(r"200\d[01]\d[0-3]\d(?!\d)", v)}
+    return [v for v in versions if v not in old] if any(line_of("maven", v) != "calendar" for v in versions) else versions
+
+
 def _maven_metadata(net: Net, group: str, artifact: str, repositories: tuple[str, ...]) -> tuple[list[str], list[str]]:
     versions, answered = [], []
     for repository in (CENTRAL, *repositories):
-        body = net.get(f"{repository}/{group.replace('.', '/')}/{artifact}/maven-metadata.xml")
+        body = net.get(f"{repository}/{group.replace('.', '/')}/{artifact}/maven-metadata.xml", kind=VERSION_LIST)
         if body is None:
             continue
         answered.append(repository)
         block = re.search(rb"<versions>(.*?)</versions>", body, re.S)
         versions += [v.decode("utf-8", "replace").strip()
                      for v in re.findall(rb"<version>([^<]+)</version>", block.group(1) if block else b"")]
-    return list(dict.fromkeys(versions)), answered
+    return _releases(list(dict.fromkeys(versions))), answered
 
 
 def _pypi_versions(net: Net, name: str) -> Listing:
@@ -511,9 +528,10 @@ def _pypi_versions(net: Net, name: str) -> Listing:
 
 
 def published_versions(net: Net, db, ecosystem: str, name: str, repositories: tuple[str, ...] = (),
-                       expected: tuple[str, ...] = ()) -> Listing:
-    """``expected``: versions the advisories call fixed. The local hash index answers when it has them all;
-    otherwise the registry is asked, because the index trails it by up to a few weeks."""
+                       expected: tuple[str, ...] = (), suffice: Callable[[list[str]], bool] | None = None) -> Listing:
+    """``expected``: versions the advisories call fixed. The local hash index answers when it has them all and its
+    versions ``suffice``, as the advisories may name none; otherwise the registry is asked, because the index trails it
+    by up to a few weeks."""
     if ecosystem == "npm":
         try:
             document = net.get_json(f"{NPM_REGISTRY}/{urllib.parse.quote(name, safe='@')}",
@@ -534,9 +552,10 @@ def published_versions(net: Net, db, ecosystem: str, name: str, repositories: tu
     group, artifact = name.split(":", 1)
     local = None
     if db is not None and db.has("maven-hashes"):
-        local = Listing(db.maven_versions(group, artifact),
+        local = Listing(_releases(db.maven_versions(group, artifact)),
                         source={"source": "local Maven Central hash index", "as_of": db.data_as_of("maven-hashes")})
-        if local.versions and (net.offline or all(is_published("maven", f, local.versions) for f in expected)):
+        if local.versions and all(is_published("maven", f, local.versions) for f in expected) \
+                and (suffice is None or suffice(local.versions)):
             return local
     try:
         versions, answered = _maven_metadata(net, group, artifact, repositories)
@@ -565,7 +584,7 @@ def relocation(net: Net, name: str, version: str, repositories: tuple[str, ...] 
     for repository in (CENTRAL, *repositories):
         try:
             body = net.get(f"{repository}/{group.replace('.', '/')}/{artifact}/{version}/{artifact}-{version}.pom",
-                           stable=True)
+                           stable=True, kind=maven.POM)
         except NetError as error:
             failure = failure or error
             continue
@@ -595,7 +614,7 @@ def packaging(net: Net, name: str, version: str, repositories: tuple[str, ...] =
     for repository in (CENTRAL, *repositories):
         try:
             body = net.get(f"{repository}/{group.replace('.', '/')}/{artifact}/{version}/{artifact}-{version}.pom",
-                           stable=True)
+                           stable=True, kind=maven.POM)
         except NetError as error:
             failure = failure or error
             continue
@@ -707,13 +726,11 @@ def attach(net: Net, db, items: list[dict], table: dict, repositories: tuple[str
     grouped = _families(items, table)
     involved = wanted + [m for members in grouped.values() for m in members if not m["vulnerabilities"]]
     packages = sorted({(i["ecosystem"], i["name"]) for i in involved})
-    lowest = {}
+    in_use: dict[tuple[str, str], set[str]] = {}
     for item in involved:
-        key = (item["ecosystem"], item["name"])
-        if key not in lowest or compare(key[0], item["version"], lowest[key]) < 0:
-            lowest[key] = item["version"]
+        in_use.setdefault((item["ecosystem"], item["name"]), set()).add(item["version"])
 
-    def gather(package, floor=None):
+    def gather(package, used=None):
         ecosystem, name = package
         try:
             records = package_records(net, db, ecosystem, name)
@@ -725,10 +742,19 @@ def attach(net: Net, db, items: list[dict], table: dict, repositories: tuple[str
         if unread:
             return None, Listing(None, error=f"OSV advisories of the package: {unread}")
         records = [vulns.cleaned(r) for r in records]
-        floor = floor or lowest[package]
+        used = {used} if used else in_use[package]
+        floor = min(used, key=functools.cmp_to_key(functools.partial(compare, ecosystem)))
         expected = tuple(dict.fromkeys(
             f for r in records for f in vulns.fixed_versions(r, ecosystem, name) if compare(ecosystem, f, floor) > 0))
-        return records, published_versions(net, db, ecosystem, name, repositories, expected)
+
+        def suffice(versions: list[str]) -> bool:
+            """Whether every version in use has one to stay at or move to that no later one would be better than: on
+            its line, for its platform and clear of every advisory."""
+            affected = functools.cache(lambda v: any(vulns.affects(r, ecosystem, name, v) for r in records))
+            return all(any(line_of(ecosystem, v) == line_of(ecosystem, version) and compare(ecosystem, v, version) >= 0
+                           and _same_flavor(ecosystem, variant(ecosystem, version), v) and not prerelease(ecosystem, v)
+                           and not affected(v) for v in versions) for version in used)
+        return records, published_versions(net, db, ecosystem, name, repositories, expected, suffice)
 
     gathered = dict(zip(packages, map_parallel(gather, packages, max(workers, 4))))
     not_checked = 0

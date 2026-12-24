@@ -67,7 +67,7 @@ binwitness scan INPUT... -o OUTDIR [options]
 | 选项 | 作用 |
 |---|---|
 | `--first-party-group com.acme` | 自有代码的 Maven groupId：不做查询，单独列出 |
-| `--fail-on high` | 发现该等级及以上的问题时以状态码 3 退出；没有发现、但扫描不完整或什么都没找到时以状态码 4 退出（用于 CI） |
+| `--fail-on high` | 发现该等级及以上的问题时以状态码 3 退出；没有发现、但扫描不完整或什么都没找到时以状态码 4 退出（用于 CI）；[状态码 0 的含义](https://github.com/Wushangyin/binwitness/blob/main/docs/zh-CN/scanning.md#--fail-on-的退出状态码) |
 | `--fail-on-ignore-dev` | 配合 `--fail-on`：只影响开发依赖的发现不计入，恶意包除外 |
 | `--lookup auto\|local\|online` | 由[本地数据集](#本地数据集)还是在线服务回答查询 |
 | `--offline` | 不联网，只用本地数据集和响应缓存 |

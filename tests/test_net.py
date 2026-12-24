@@ -170,6 +170,16 @@ def test_not_found_is_remembered_no_longer_than_other_answers_even_when_stable(t
     assert client.get_json("https://example.test/a", stable=True) == {"v": 1}
 
 
+def test_an_answer_from_the_future_is_asked_for_again(tmp_path, monkeypatch):
+    """Kept while the clock was wrong, it would be taken for a new one until that time comes."""
+    answers, now = [(200, b'{"v": 1}', {}), (200, b'{"v": 2}', {})], time.time()
+    client = net.Net(cache_dir=tmp_path, transport=lambda *request: answers.pop(0), sleep=lambda seconds: None)
+    monkeypatch.setattr(net.time, "time", lambda: now + 9e7)
+    assert client.get_json("https://example.test/a") == {"v": 1}
+    monkeypatch.setattr(net.time, "time", lambda: now)
+    assert [client.get_json("https://example.test/a") for _ in range(2)] == [{"v": 2}] * 2
+
+
 def test_a_success_that_is_not_json_is_a_failed_lookup_and_is_not_kept(tmp_path):
     answers = [(200, b"<html>sign in</html>", {}), (200, b'{"v": 1}', {})]
     client = net.Net(cache_dir=tmp_path, transport=lambda *request: answers.pop(0), sleep=lambda seconds: None)

@@ -1,6 +1,7 @@
 """Where a package comes from, by the address a lock file, a requirement or an installed package's notes give."""
 from __future__ import annotations
 
+import codecs
 import re
 from dataclasses import dataclass, field
 
@@ -23,6 +24,7 @@ class Found:
     # (name, version if stated) of what is from a repository, which is another thing than the registry's package of
     # that name and has advisories of its own, or from an archive of a version nobody states.
     left_out: list[tuple[str, str | None]] = field(default_factory=list)
+    problem: str | None = None      # why the file, or a part of it, could not be read
 
     def take(self, origin: str, package) -> None:
         if origin == FOLDER:
@@ -32,6 +34,8 @@ class Found:
             self.packages.append(package)
         elif origin != REGISTRY:
             self.left_out.append((package.name, package.version))
+        else:
+            self.problem = self.problem or f"states no version that can be looked up for {without_credentials(package.name)}"
 
     def drop_unwritable(self) -> None:
         """A name or version with blanks, control characters or half a surrogate pair is no package's. Nor is an address
@@ -39,8 +43,28 @@ class Found:
         def writable(name: str, version: str | None) -> bool:
             return bool(_NAME.fullmatch(name) and _WRITABLE.fullmatch(name + (version or "")))
 
-        self.packages = [package for package in self.packages if writable(package.name, package.version)]
+        packages = [package for package in self.packages if writable(package.name, package.version)]
+        if len(packages) < len(self.packages):
+            self.packages = packages
+            self.problem = self.problem or "has an entry whose name or version is no package's"
         self.left_out = [stated for stated in self.left_out if writable(*stated)]
+
+
+def text_of(data: bytes) -> str:
+    # A Windows shell's ">" writes UTF-16; npm and pip read a file by its byte order mark too.
+    for mark, encoding in ((codecs.BOM_UTF8, "utf-8-sig"), (codecs.BOM_UTF16_LE, "utf-16"), (codecs.BOM_UTF16_BE, "utf-16")):
+        if data.startswith(mark):
+            return data.decode(encoding, "replace")
+    return data.decode("utf-8", "replace")
+
+
+def problem_of(text: str) -> str | None:
+    """What keeps a file from being read line by line, whatever is in it."""
+    if "\0" in text:
+        return "is not text in UTF-8"
+    if re.search(r"(?m)^(<{7}|>{7}|\|{7})( |$)", text):
+        return "has the marks of a merge that was not finished in it"
+    return None
 
 
 def without_credentials(stated: str) -> str:

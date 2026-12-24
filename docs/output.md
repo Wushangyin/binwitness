@@ -78,6 +78,10 @@ Licenses identified by name use `license.id` when available. `metadata.component
 A vulnerability's reachability is a `binwitness:reachability` property, not a VEX `analysis`: "no path found"
 is not "not affected".
 
+What the scan did not check is a `binwitness:incomplete` property of `metadata`, one for each entry of the summary's
+`INCOMPLETE`, `NOT COVERED` and `NO VERSION` lines, one for the jars that could not be identified and one for
+`--no-vulns`. A complete scan has none.
+
 ### `sbom.spdx.json`
 
 SPDX 2.3 SBOM with the same packages, one per input and per file, each with its checksums, purl and declared
@@ -88,6 +92,9 @@ the dependency graph. Vulnerabilities are `SECURITY` references to OSV on the pa
 
 Declarations keep explicit GPL, LGPL and AGPL `-only` and `-or-later` identifiers and recognized `WITH`
 exceptions. Unrecognized declarations use a `LicenseRef-` that carries the original text.
+
+What the scan did not check is in the document's `comment`, which then starts with `Not complete:`. The comment of a
+package whose vulnerabilities could not be looked up says so.
 
 ### `components.csv` and `vulnerabilities.csv`
 
@@ -100,6 +107,10 @@ parentheses.
 
 The last two columns of `vulnerabilities.csv` are the reachability of each affected component, in one line,
 and whether the finding affects development dependencies alone.
+
+Where the vulnerabilities of a component were not looked up, a count in `components.csv` is blank instead of 0. When
+the scan did not check everything, the last row of `vulnerabilities.csv` has the id `INCOMPLETE` and names in `summary`
+what was not checked, so that a table without findings is not taken for a clean one.
 
 A cell that a spreadsheet would run as a formula (a file named `=cmd…jar`) is written with a leading
 apostrophe.
@@ -116,14 +127,29 @@ A scan does not write these. An assistant's [reviews](mcp.md#reviews) are kept i
 
 ## Incomplete results
 
-When a lookup fails (a service is down, or `--offline` finds nothing cached) or a lock file cannot be read,
-the summary has an `INCOMPLETE` line saying what was not checked, `summary.incomplete` in `binwitness.json`
-counts it, and each component whose vulnerabilities were not looked up has `vulnerabilities_checked: false`.
-No vulnerabilities there means "not checked", not "none".
+When a lookup fails (a service is down, or `--offline` finds nothing cached) or a file cannot be read, the summary has
+an `INCOMPLETE` line saying what was not checked, `summary.incomplete` in `binwitness.json` counts it, and each
+component whose vulnerabilities were not looked up has `vulnerabilities_checked: false`. No vulnerabilities there means
+"not checked", not "none". The SBOMs and the tables say so as well, each in the way described above.
+
+An answer that is not what was asked for is a failed lookup too, whatever its status: a proxy's login page in place of
+a version list, a record cut short. It is not kept in the cache.
+
+`files_not_read` counts archives, images and installed packages that could not be read: damaged or encrypted, an image
+without one of its layers, a rar or 7z when no program that extracts it is installed, a likely decompression bomb.
+`lockfiles_not_read` counts lock files read in part or not at all: cut short, with the marks of a merge conflict, in a
+format that is not known. What could be read of them is in the result, and a warning names the file and the reason.
+`not_read` lists the files of both kinds. What `--exclude` leaves out is not counted.
 
 A `NOT COVERED` line names the projects whose dependencies are not in the result at all: a back end that was not
 built, a front end without a lock file, an ecosystem binwitness does not read. See [dependency files that are not
 read](scanning.md#dependency-files-that-are-not-read).
+
+A `NO VERSION` line counts what is known by name only and was therefore not looked up: requirements without an exact
+version, unless the package is in the result from the same project or one above it; scripts of a package whose version
+could not be told; packages that come from a repository or an archive instead of the registry. It does not change the
+exit status, as `NOT COVERED` does not. Jars that could not be identified are on the summary's `jars` line, and the
+other outputs name them where they say what was not checked.
 
 The same goes for a record of the local OSV copy that is not read as affecting the version in use but lists
 the versions it affects in a form that cannot be read (a version that is not text, a range without its events

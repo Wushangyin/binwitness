@@ -12,6 +12,7 @@ from urllib.parse import unquote
 
 from binwitness import tree as tree_of
 from binwitness.npm import pnpm_documents, pnpm_key, spec_name, yarn_entries
+from binwitness.origins import text_of
 from binwitness.origins import without_credentials
 from binwitness.tree import Tree
 from binwitness.versions import npm_accepts
@@ -20,7 +21,7 @@ from binwitness.versions import npm_accepts
 def read(filename: str, data: bytes, manifests: dict[str, dict]) -> Tree:
     """``manifests``: the project's package.json files by their folder under the lock file's ("" for the one beside
     it). npm until 6 and yarn do not write in the lock file which packages the project itself requires."""
-    text = data.decode("utf-8", "replace")
+    text = text_of(data)
     reader = {"yarn.lock": _yarn, "pnpm-lock.yaml": _pnpm}.get(posixpath.basename(filename).lower(), _npm)
     try:
         tree = reader(text, _of_project({folder: manifest for folder, manifest in manifests.items() if manifest is not None}))
@@ -287,7 +288,7 @@ def yarn_scopes(data: bytes, manifests: dict[str, dict]) -> dict[str, str]:
     the package.json files of the project tell what it requires, and a package is for development only if all of the
     project was seen and nothing that ships leads to it. ``manifests``: as :func:`read` takes them."""
     try:
-        return _yarn_scopes(data.decode("utf-8", "replace"), manifests)
+        return _yarn_scopes(text_of(data), manifests)
     except RecursionError:
         return {}
 

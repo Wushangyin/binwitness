@@ -5,10 +5,13 @@ an environment do not, and there the packages themselves tell what they require.
 leaves them out (uv, pip-compile). See :func:`with_requirements`."""
 from __future__ import annotations
 
+import ast
+import configparser
 import posixpath
 import re
 import urllib.parse
-from collections import defaultdict
+import warnings
+from collections import Counter, defaultdict
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field, replace
 from typing import NamedTuple
@@ -16,7 +19,7 @@ from typing import NamedTuple
 from binwitness import pypi
 from binwitness import tree as tree_of
 from binwitness.conditions import Environment, applies, requirement
-from binwitness.net import Net
+from binwitness.net import Kind, Net
 from binwitness.tree import Tree
 from binwitness.versions import identity, pypi_accepts
 from binwitness.vulns import public
@@ -24,6 +27,8 @@ from binwitness.vulns import public
 # The file beside a lock file that states what the project itself requires. uv repeats it in the lock file.
 PROJECT_OF = {"poetry.lock": "pyproject.toml", "pdm.lock": "pyproject.toml", "pipfile.lock": "pipfile"}
 PYPI_JSON, PYPI_FILES = "https://pypi.org/pypi", "https://files.pythonhosted.org/"
+PROJECT = Kind("a version of a project", lambda d: isinstance(d, dict) and isinstance(d.get("info"), dict))
+METADATA = Kind("a wheel's metadata", lambda body: bool(re.search(rb"^Metadata-Version\s*:", body, re.M | re.I)))
 # Folders of a package that has another name.
 FOLDER_OF = {"pkg-resources": "setuptools"}
 
@@ -97,7 +102,7 @@ def read(filename: str, data: bytes, project: bytes | None = None) -> Lock:
 def published_requirements(net: Net, name: str, version: str) -> tuple[list[str] | None, str | None]:
     """What a version on PyPI requires, None when PyPI does not have it or does not know, and the Pythons it is for."""
     document = net.get_json(f"{PYPI_JSON}/{urllib.parse.quote(name, safe='')}/"
-                            f"{urllib.parse.quote(public('pypi', version), safe='')}/json", stable=True)
+                            f"{urllib.parse.quote(public('pypi', version), safe='')}/json", stable=True, kind=PROJECT)
     info = _table(_table(document).get("info"))
     stated, python = info.get("requires_dist"), _text(info.get("requires_python"))
     if isinstance(stated, list):
@@ -105,7 +110,7 @@ def published_requirements(net: Net, name: str, version: str) -> tuple[list[str]
     # Null is for no requirements, and for those that PyPI did not read: a wheel's own metadata tells which.
     wheels = [file["url"] for file in _entries(_table(document).get("urls"))
               if file.get("packagetype") == "bdist_wheel" and str(file.get("url")).startswith(PYPI_FILES)]
-    metadata = net.get(f"{wheels[0]}.metadata", stable=True) if wheels else None
+    metadata = net.get(f"{wheels[0]}.metadata", stable=True, kind=METADATA) if wheels else None
     packages = pypi.parse("METADATA", metadata).packages if metadata else []
     return packages[0].requires if packages else None, python
 
@@ -437,12 +442,13 @@ def _of_pyproject(document: dict) -> tuple[list[tuple[Need, str]], dict[str, lis
     stated = project.get("dependencies")
     shipped = _needs(stated if isinstance(stated, list) else ()) + lists(project.get("optional-dependencies"))
     named = {need.name for need in shipped}
-    # Beside [project], poetry's own table adds where to get a package from.
-    shipped += [need for need in tables(poetry.get("dependencies"))
+    groups = {name: tables(_table(group).get("dependencies")) for name, group in _table(poetry.get("group")).items()}
+    # Beside [project], poetry's own table, or its group by the name of main, adds where to get a package from.
+    shipped += [need for need in tables(poetry.get("dependencies")) + groups.pop("main", [])
                 if need.name != "python" and not (need.range is None and need.name in named)]
     development = lists(document.get("dependency-groups")) + lists(pdm.get("dev-dependencies")) \
         + tables(poetry.get("dev-dependencies")) \
-        + [need for group in _table(poetry.get("group")).values() for need in tables(_table(group).get("dependencies"))]
+        + [need for group in groups.values() for need in group]
     overrides = {pypi.normalized(name): [value] for name, value in
                  _table(_table(pdm.get("resolution")).get("overrides")).items() if isinstance(value, str)}
     return [(need, "runtime") for need in shipped] + [(need, "dev") for need in development], overrides
@@ -453,6 +459,122 @@ def _of_pipfile(document: dict) -> tuple[list[tuple[Need, str]], dict[str, list[
     return [(need, scopes.get(section, "unknown")) for section, listed in document.items()
             if section not in ("source", "requires", "scripts", "pipenv", "pipfile")
             for name, stated in _table(listed).items() for need in _of_poetry(name, stated)], {}
+
+
+def asked(filename: str, data: bytes) -> tuple[str | None, set[str] | None]:
+    """The name of the project whose file it is, and the packages that it cannot do without, by name; None for what the
+    file does not tell. Those that only some systems get are left out, and those for development unless there are no
+    others."""
+    base, text = posixpath.basename(filename).lower(), pypi.text_of(data)
+    try:
+        if base == "setup.py":
+            return _asked_by_setup(text)
+        if base == "setup.cfg":
+            stated = configparser.ConfigParser(strict=False, interpolation=None)
+            stated.read_string(text)
+            listed = stated.get("options", "install_requires", fallback="")
+            return stated.get("metadata", "name", fallback=None), None if listed.strip().startswith("file:") else _names(listed)
+        if base in ("environment.yml", "environment.yaml"):
+            return None, _asked_of_conda(text)
+        if base.endswith(".in"):
+            return None, _names(text)
+        document = pypi.toml(text)
+    except (ValueError, SyntaxError, RecursionError, MemoryError, configparser.Error):
+        return None, None
+    if document is None:
+        return None, None
+    if base == "pipfile":
+        by_scope = _of_pipfile(document)[0]
+        return None, _needed([need for need, scope in by_scope if scope == "runtime"]) or _needed([need for need, _ in by_scope])
+    if base == "pixi.toml":
+        return None, _asked_of_pixi(document) or set().union(*map(_asked_of_pixi, _table(document.get("feature")).values()))
+    project, tool = _table(document.get("project")), _table(document.get("tool"))
+    poetry = _table(tool.get("poetry"))
+    name = _text(project.get("name")) or _text(poetry.get("name"))
+    optional = {pypi.normalized(one) for one, stated in _table(poetry.get("dependencies")).items()
+                if isinstance(stated, dict) and stated.get("optional") is True}
+    extras = {need.name for listed in _table(project.get("optional-dependencies")).values() if isinstance(listed, list)
+              for need in _needs(listed)}
+    stated = project.get("dependencies")
+    always = {need.name for need in _needs(stated if isinstance(stated, list) else ())}
+    needs, _ = _of_pyproject(document)
+    # What hatch makes environments of; no lock file has it.
+    needs += [(need, "dev") for environment in _table(_table(tool.get("hatch")).get("envs")).values()
+              for kind in ("dependencies", "extra-dependencies") if isinstance(listed := _table(environment).get(kind), list)
+              for need in _needs(listed)]
+    shipped = [need for need, scope in needs if scope == "runtime" and (need.name in always or need.name not in optional | extras)]
+    if not shipped and ("dependencies" in (project.get("dynamic") or ()) or "pixi" in tool or "metadata" in _table(tool.get("flit"))):
+        return name, None
+    return name, _needed(shipped) or _needed([need for need, scope in needs if scope == "dev"])
+
+
+def _needed(needs: list[Need]) -> set[str]:
+    return {need.name for need in needs if not need.condition} or {need.name for need in needs}
+
+
+def _names(requirements: str) -> set[str]:
+    found = pypi.parse("requirements.txt", requirements.encode("utf-8", "replace"))
+    return {package.name for package in found.packages} | {name for name, _ in found.left_out} | {
+        name for name in map(pypi.requirement_name, found.unpinned) if name}
+
+
+def _asked_by_setup(text: str) -> tuple[str | None, set[str] | None]:
+    """What a setup.py tells without being run: a list written out in it."""
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")         # of the project's code
+        module = ast.parse(text)
+    # What each is set to, and what is added to it whatever the system and the Python in use are.
+    lists: dict[str, list[ast.expr]] = {}
+    for node in module.body:
+        call = node.value if isinstance(node, ast.Expr) else None
+        if isinstance(node, ast.Assign):
+            lists.update({target.id: [node.value] for target in node.targets if isinstance(target, ast.Name)})
+        elif isinstance(node, ast.AugAssign) and isinstance(node.target, ast.Name):
+            lists.setdefault(node.target.id, []).append(node.value)
+        elif isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute) and isinstance(call.func.value, ast.Name) and len(call.args) == 1:
+            if call.func.attr in ("append", "extend"):
+                added = ast.List(call.args) if call.func.attr == "append" else call.args[0]
+                lists.setdefault(call.func.value.id, []).append(added)
+    mentioned = Counter(node.id for node in ast.walk(module) if isinstance(node, ast.Name))
+    for call in ast.walk(module):
+        if isinstance(call, ast.Call) and "setup" in (getattr(call.func, "id", None), getattr(call.func, "attr", None)):
+            stated = {argument.arg: argument.value for argument in call.keywords}
+            name = getattr(stated.get("name"), "value", None)
+            listed = stated.get("install_requires")
+            if listed is None:
+                return _text(name), None if None in stated else set()       # None: from a table, **about
+            # Named where it is set, here, and where it may be added to.
+            grows = isinstance(listed, ast.Name) and mentioned[listed.id] > 2
+            first, *more = lists.get(listed.id) or [None] if isinstance(listed, ast.Name) else [listed]
+            wanted = _written_out(first)
+            added = [one for each in more for one in _written_out(each) if isinstance(one, str)]
+            names = _names("\n".join([*wanted, *added])) if all(isinstance(one, str) for one in wanted) else None
+            return _text(name), None if grows and not names else names
+    # Without a word of what builds packages it is a module of that name.
+    return None, None if re.search(r"setuptools|distutils|skbuild|install_requires", text) else set()
+
+
+def _written_out(listed: ast.expr | None) -> list:
+    """The elements of a list, with None for one that is not a text."""
+    return [getattr(one, "value", None) for one in listed.elts] if isinstance(listed, (ast.List, ast.Tuple)) else [None]
+
+
+def _asked_of_pixi(stated) -> set[str]:
+    tables = [_table(stated), *map(_table, _table(_table(stated).get("target")).values())]
+    return {pypi.normalized(name) for table in tables for kind in ("dependencies", "pypi-dependencies")
+            for name in _table(table.get(kind))} - {"python", "pip"}
+
+
+def _asked_of_conda(text: str) -> set[str] | None:
+    names, inside = set(), False
+    for line in text.splitlines():
+        if re.match(r"[^\s#-]", line):
+            inside = line.startswith("dependencies:")
+            if inside and line.partition(":")[2].partition("#")[0].strip():
+                return None
+        elif inside and (named := re.match(r"\s*-\s*[\"']?(?:[\w./-]+::)?([A-Za-z0-9][\w.-]*)", line)):
+            names.add(pypi.normalized(named[1]))
+    return names - {"python", "pip"}
 
 
 def _pipenv_python(text: str) -> Environment:

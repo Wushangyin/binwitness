@@ -23,7 +23,7 @@ from binwitness.nvd import Match, matches, split_cpe
 from binwitness.output import render_summary, write_all
 from binwitness.scan import Options, scan
 
-from helpers import ScriptedTransport, Served, make_zip
+from helpers import ScriptedTransport, Served
 from test_localdb import fetcher, never, opener, osv_zip
 from test_scan import delivery, routes  # noqa: F401 (delivery is a fixture)
 
@@ -1351,7 +1351,7 @@ def test_a_scan_says_when_candidates_were_not_looked_for(tmp_path, delivery, why
     # Never an empty table, which reads as none.
     assert rows[1][0] == "not checked" and expected in rows[1][rows[0].index("description")]
     if options.get("vulnerabilities", True):
-        assert f"candidates   not checked: " in render_summary(result)
+        assert "candidates   not checked: " in render_summary(result)
 
 
 def test_crosscheck_marks_the_other_tools_findings_that_are_candidates(tmp_path, delivery, world):  # noqa: F811

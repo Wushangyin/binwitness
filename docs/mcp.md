@@ -76,8 +76,8 @@ not covered or not checked, which lookups were off, the data sources and their d
 the one serving.
 
 `get_component`, `get_vulnerability` and `get_candidate`, which an assistant calls once per item, give it in brief:
-whether every lookup succeeded, what failed, whether the reachability analysis was complete, and that `overview` has
-the rest. A component without findings still comes with the dates of the data, and an answer with a
+whether every lookup succeeded, what failed, which were off when vulnerabilities were not looked up, whether the
+reachability analysis was complete, and that `overview` has the rest. A component without findings still comes with the dates of the data, and an answer with a
 `no_path_found` with what that search does not cover.
 
 In full it also states what the result cannot say: a component without findings has no advisory in the data used as of

@@ -11,6 +11,8 @@ from binwitness.origins import ARCHIVE, FOLDER, REGISTRY, REPOSITORY, of_address
 from binwitness.scan import Options, scan
 
 from helpers import ScriptedTransport, make_image
+from test_comparison import told as became_of
+from test_comparison import with_finding
 
 LOCKS = Path(__file__).parent / "data" / "from-elsewhere"
 
@@ -312,16 +314,19 @@ def left_out_warnings(result):
 
 def test_a_scan_names_the_packages_it_left_out(tmp_path):
     result = scanned(tmp_path, {
-        "web/package-lock.json": npm_lock("npm-v1.json")[1], "api/pnpm-lock.yaml": npm_lock("pnpm-v9.yaml")[1],
+        "web/package-lock.json": npm_lock("npm-v1.json")[1], "web/pnpm-lock.yaml": npm_lock("pnpm-v9.yaml")[1],
         "tool/requirements.txt": "own @ git+https://user:secret@example.com/own.git\n"})
     assert {"pkg:npm/xlsx@0.19.3", "pkg:npm/packed-lib@2.4.1"} <= {c["purl"] for c in result["components"]}
     told_npm, told_python = left_out_warnings(result)
     # xlsx and packed-lib are components, from the other lock file: only what the result holds in no form is named.
     assert told_npm.startswith("2 npm packages do not come from the registry")
     assert "is-odd 3.0.1, kind-of 6.0.3" in told_npm and "xlsx" not in told_npm
-    assert "app/api/pnpm-lock.yaml" in told_npm and "app/web/package-lock.json" in told_npm
+    assert "app/web/pnpm-lock.yaml" in told_npm and "app/web/package-lock.json" in told_npm
     assert told_python.startswith("1 Python package does not come from the registry") and "own" in told_python
     assert not any("secret" in w or "://" in w for w in result["warnings"])
+    assert {(p["ecosystem"], p["package"], p["version"]) for p in result["outside_registry"]} == {
+        ("npm", "is-odd", "3.0.1"), ("npm", "kind-of", "6.0.3"), ("pypi", "own", None)}
+    assert next(p for p in result["outside_registry"] if p["package"] == "own")["locations"] == ["app/tool/requirements.txt"]
 
 
 def test_a_lock_file_of_nothing_but_repositories_was_still_read(tmp_path):
@@ -331,6 +336,7 @@ def test_a_lock_file_of_nothing_but_repositories_was_still_read(tmp_path):
     assert not any("no packages could be read" in w for w in result["warnings"])
     warning, = left_out_warnings(result)
     assert warning.startswith("40 npm packages") and " and 20 more" in warning
+    assert len(result["outside_registry"]) == 40
     assert not any("nothing to identify" in w for w in result["warnings"])
 
 
@@ -342,6 +348,26 @@ def test_what_an_installed_copy_puts_in_the_result_is_not_named_as_left_out(tmp_
     assert "kind-of" in warning and "is-odd" not in warning
 
 
+@pytest.mark.parametrize("copy, repository", [(None, False), ("1.1.0", False), ("1.1.0", True)])
+def test_a_package_that_now_comes_from_a_repository_is_not_fixed_by_the_upgrade_of_an_installed_copy(tmp_path, copy, repository):
+    """The environment beside it states the version that the requirement does not, so it is not named as left out. It
+    need not be the one that the requirement gets."""
+    def delivery(name, asked, version):
+        files, notes = {"api/requirements.txt": asked + "\n"}, f"job/lib/python3.11/site-packages/x-{version}.dist-info/"
+        if version:
+            files[notes + "METADATA"] = f"Metadata-Version: 2.1\nName: x\nVersion: {version}\n"
+            if repository:
+                files[notes + "direct_url.json"] = json.dumps({"url": "https://example.com/x", "vcs_info": {"vcs": "git", "commit_id": "a" * 40}})
+        return scanned(tmp_path / name, files)
+    address = "x @ git+https://example.com/x@main"
+    old, new = delivery("old", "x==1.0.0", copy), delivery("new", address, copy and "2.0.0")
+    assert became_of(with_finding(old, "pkg:pypi/x@1.0.0"), new) == {("CVE-2026-1", "x"): ("unconfirmed", "not-from-the-registry")}
+    assert len(left_out_warnings(new)) == (not copy or repository)
+    if copy and not repository:     # It was so before, and the installed copy is what changed.
+        old = with_finding(delivery("before", address, copy), "pkg:pypi/x@1.1.0")
+        assert became_of(old, new) == {("CVE-2026-1", "x"): ("fixed", "version-changed")}
+
+
 def test_a_wheel_kept_beside_an_images_build_is_taken_for_the_registrys():
     def origin(address):
         return pypi.installed_from({"direct_url.json": json.dumps({"url": address, "archive_info": {}}).encode()})
@@ -351,7 +377,9 @@ def test_a_wheel_kept_beside_an_images_build_is_taken_for_the_registrys():
 
 def test_a_first_partys_own_packages_are_not_named_as_left_out(tmp_path):
     result = scanned(tmp_path, {"package-lock.json": npm_lock("npm-v3.json")[1]}, first_party_npm=("is-", "kind-of"))
-    assert left_out_warnings(result) == []
+    assert left_out_warnings(result) == [] and result["outside_registry"] == []
+    result = scanned(tmp_path / "2", {"package-lock.json": npm_lock("npm-v3.json")[1]}, first_party_npm=("is-",))
+    assert [p["package"] for p in result["outside_registry"]] == ["kind-of"]
 
 
 def test_an_installed_python_package_from_a_repository_is_named_and_one_from_a_folder_is_not(tmp_path):
@@ -493,3 +521,68 @@ def test_a_line_made_to_be_slow_is_read_at_once(name, text):
     start = time.monotonic()
     npm.parse(name, text.encode())
     assert time.monotonic() - start < 3     # by a pattern that tries every pair of places: 15 seconds and more
+
+
+@pytest.mark.parametrize("key", [
+    "registry.corp.example/lib/1.2.0", "registry.corp.example/lib@1.2.0", "registry.corp.example:8443/lib/1.2.0_react@18.0.0",
+    "registry.corp.example/@scope/lib@1.2.0(react@18.0.0)", "/lib@1.2.0", "lodash.merge/1.2.0", "/@scope/lib/1.2.0"])
+def test_a_pnpm_key_names_the_package_after_the_registry_it_is_from(key):
+    """pnpm states the name beside a key with a registry in it; another tool that writes its lock files may not."""
+    text = f"lockfileVersion: 5.4\npackages:\n\n  {key}:\n    resolution: {{integrity: sha512-a}}\n"
+    found = npm.parse("pnpm-lock.yaml", text.encode())
+    name = "@scope/lib" if "@scope" in key else "lodash.merge" if "merge" in key else "lib"
+    assert ([(p.name, p.version) for p in found.packages], found.problem) == ([(name, "1.2.0")], None)
+
+
+def test_an_entry_whose_name_is_no_packages_is_a_problem_of_the_file():
+    entries = {"node_modules/a b": {"version": "1.0.0"}, "node_modules/c": {"version": "1.0.0"}}
+    found = npm.parse("package-lock.json", json.dumps({"lockfileVersion": 3, "packages": entries}).encode())
+    assert [p.name for p in found.packages] == ["c"] and found.problem == "has an entry whose name or version is no package's"
+
+
+FORK = "git+https://example.com/fork.git"
+INSTALLED = "Metadata-Version: 2.1\nName: lib\nVersion: 1.0.0\n\n"
+
+
+@pytest.mark.parametrize("ours, version, theirs, own_places", [
+    ({"requirements.txt": f"lib @ {FORK}\n"}, None, {"venv/lib/python3.11/site-packages/lib-1.0.0.dist-info/METADATA": INSTALLED}, ("a/", "", "a/tools/")),
+    ({"package-lock.json": json.dumps({"lockfileVersion": 3, "packages": {"node_modules/lib": {"version": "1.0.0", "resolved": FORK + "#abc"}}})},
+     "1.0.0", {"node_modules/lib/package.json": '{"name": "lib", "version": "1.0.0"}'}, ("a/", "")),
+    ({"package-lock.json": json.dumps({"lockfileVersion": 1, "dependencies": {"lib": {"version": FORK + "#abc"}}})},
+     None, {"node_modules/lib/package.json": '{"name": "lib", "version": "1.0.0"}'}, ("a/", ""))])
+def test_another_projects_copy_says_nothing_of_a_package_from_a_repository(tmp_path, ours, version, theirs, own_places):
+    """Of two projects one uses a fork, and the other the registry's package of that name."""
+    def left_out(at, place):
+        files = {place + name: text for name, text in theirs.items()}
+        return scanned(at, {**files, **{f"a/{name}": text for name, text in ours.items()}})["outside_registry"]
+    assert [(p["package"], p["version"], len(p["locations"])) for p in left_out(tmp_path, "b/")] == [("lib", version, 1)]
+    for number, place in enumerate(own_places):
+        assert left_out(tmp_path / str(number), place) == [], place
+
+
+def test_a_version_one_project_states_is_not_said_of_anothers(tmp_path):
+    stated = json.dumps({"lockfileVersion": 3, "packages": {"node_modules/lib": {"version": "1.0.0", "resolved": FORK + "#abc"}}})
+    unstated = json.dumps({"lockfileVersion": 1, "dependencies": {"lib": {"version": FORK + "#abc"}}})
+    result = scanned(tmp_path, {"a/package-lock.json": stated, "b/package-lock.json": unstated})
+    assert [(p["version"], p["locations"]) for p in result["outside_registry"]] == [
+        (None, ["app/b/package-lock.json"]), ("1.0.0", ["app/a/package-lock.json"])]
+
+
+def test_a_system_wide_copy_in_an_image_answers_for_the_application_in_it(tmp_path):
+    result = scanned(tmp_path, {"image.tar": make_image([{
+        "app/requirements.txt": f"lib @ {FORK}\n", "usr/local/lib/python3.11/site-packages/lib-1.0.0.dist-info/METADATA": INSTALLED}])})
+    assert [c["name"] for c in result["components"]] == ["lib"] and result["outside_registry"] == []
+
+
+WHEEL = "https://files.pythonhosted.org/packages/aa/bb/Demo_Lib-1.0.2-py3-none-any.whl#sha256=ab"
+
+
+@pytest.mark.parametrize("name, text", [
+    ("Pipfile.lock", json.dumps({"_meta": {}, "default": {"demo-lib": {"file": WHEEL, "hashes": ["sha256:ab"]}}, "develop": {}})),
+    ("pylock.toml", f"lock-version = '1.0'\n[[packages]]\nname = 'demo-lib'\narchive = {{url = '{WHEEL}', hashes = {{sha256 = 'ab'}}}}\n"),
+    ("pylock.toml", "lock-version = '1.0'\n[[packages]]\nname = 'demo-lib'\narchive = {path = 'wheels/demo_lib-1.0.2-py3-none-any.whl'}\n")])
+def test_the_name_of_a_wheel_states_the_version_a_lock_file_does_not(name, text):
+    if name.endswith("toml") and pypi.toml("") is None:
+        pytest.skip("Python before 3.11 without tomli")
+    found = pypi.parse(name, text.encode())
+    assert ([(p.name, p.version) for p in found.packages], found.problem, found.left_out) == ([("demo-lib", "1.0.2")], None, [])

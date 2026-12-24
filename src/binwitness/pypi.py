@@ -1,7 +1,6 @@
 """Python packages from requirements files, lock files (poetry, uv, pdm, Pipenv, pylock.toml) and installed packages."""
 from __future__ import annotations
 
-import codecs
 import json
 import posixpath
 import re
@@ -10,9 +9,11 @@ from dataclasses import dataclass, field
 
 from binwitness import origins
 from binwitness.licenses import detect
-from binwitness.origins import ARCHIVE, FOLDER, REGISTRY, REPOSITORY, of_address
+from binwitness.origins import ARCHIVE, FOLDER, REGISTRY, REPOSITORY, of_address, problem_of, text_of
 from binwitness.versions import pypi_key
 
+# Folders whose files are requirements, whatever they are called.
+REQUIREMENTS_FOLDERS = {"requirements", "requirement", "reqs"}
 LOCKS = {"poetry.lock", "uv.lock", "pdm.lock", "pipfile.lock", "pylock.toml"}
 # What installs from the registry on somebody's behalf; anything else under /usr/lib is the distribution's package.
 INSTALLERS = {"pip", "uv", "poetry", "pdm", "conda"}
@@ -34,21 +35,46 @@ class PythonPackage:
 class Found(origins.Found):
     unpinned: list[str] = field(default_factory=list)   # requirements without an exact version
     includes: list[str] = field(default_factory=list)   # files a requirements file takes in (-r)
-    problem: str | None = None                          # why the file could not be read
+
+
+EGG_INFO = "egg-info"       # the folder of an egg's metadata, where another package's is <name>.egg-info
 
 
 def normalized(name: str) -> str:
     return re.sub(r"[-_.]+", "-", name).lower()
 
 
-def is_requirements(parts: list[str]) -> bool:
+def is_requirements(parts: list[str], suffix: str = ".txt") -> bool:
     name = parts[-1].lower()
-    return name.endswith(".txt") and (name.startswith("requirements") or name[:-4].endswith("requirements")
-                                      or [p.lower() for p in parts[-2:-1]] == ["requirements"])
+    return name.endswith(suffix) and (name.startswith("requirements") or name.removesuffix(suffix).endswith("requirements")
+                                      or [p.lower() for p in parts[-2:-1]] == ["requirements"]
+                                      or _is_short_for_requirements(parts))
+
+
+def _is_short_for_requirements(parts: list[str]) -> bool:
+    folder, name = parts[-2].lower() if len(parts) > 1 else "", parts[-1].lower()
+    return bool(re.match(r"requirement(?!s)|(?:.*[-_.])?reqs?[-_.]", name)) or folder in ("requirement", "reqs")
+
+
+def is_prose(location: str, data: bytes) -> bool:
+    """Whether a text file is only called what some call their requirements: a text about what is asked of a project is
+    under such a name as well."""
+    parts = location.split("/")
+    if not _is_short_for_requirements(parts) or parts[-1].lower().startswith("requirements"):
+        return False
+    lines = [re.sub(r"(^|\s)#.*$", "", line).strip() for line in re.sub(r"\\[ \t]*\r?\n", " ", text_of(data)).splitlines()]
+    return not all(re.match(r"-|$|[a-z+]+://|[\w.-]+\s*(\[[^\]]*\])?\s*($|[=<>!~;@(])", line, re.I) for line in lines)
 
 
 def is_lock(name: str) -> bool:
     return name in LOCKS or re.fullmatch(r"pylock\.[^.]+\.toml", name) is not None
+
+
+def folders_in_lock(data: bytes) -> list[str]:
+    """Where a lock file says that projects are that it has the packages of, from its own folder."""
+    text = text_of(data)
+    return [stated.rstrip("/") or "." for stated in re.findall(r'\bsource = \{ (?:editable|virtual|directory) = "([^"\n]+)"', text)
+            + re.findall(r'(?m)^type = "directory"\r?\nurl = "([^"\n]+)"', text) + re.findall(r'(?m)^path = "([^"\n]+)"', text)]
 
 
 def is_installed(parts: list[str]) -> bool:
@@ -56,6 +82,8 @@ def is_installed(parts: list[str]) -> bool:
     name, folder = parts[-1].lower(), parts[-2].lower() if len(parts) > 1 else ""
     if name == "metadata":
         return folder.endswith(".dist-info")
+    if name == "pkg-info" and folder == EGG_INFO:
+        return True
     in_site = {"site-packages", "dist-packages"} & set(parts[:-1])
     return bool(in_site) and (name.endswith(".egg-info") or (name == "pkg-info" and folder.endswith(".egg-info")))
 
@@ -87,24 +115,17 @@ def parse(filename: str, data: bytes) -> Found:
     return found
 
 
-def text_of(data: bytes) -> str:
-    # A Windows shell's ">" writes UTF-16; pip reads a requirements file by its byte order mark too.
-    for mark, encoding in ((codecs.BOM_UTF8, "utf-8-sig"), (codecs.BOM_UTF16_LE, "utf-16"), (codecs.BOM_UTF16_BE, "utf-16")):
-        if data.startswith(mark):
-            return data.decode(encoding, "replace")
-    return data.decode("utf-8", "replace")
-
-
+_INCLUDED = re.compile(r"""^(?:-r|--requirement|-c|--constraint)[\s=]*("[^"]+"|'[^']+'|\S+)$""")
 _REQUIREMENT = re.compile(r"^([A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?)\s*(?:\[[^\]]*\])?\s*(.*)$")
 
 
 def _requirements(text: str, base: str) -> Found:
-    found = Found()
+    found = Found(problem=problem_of(text))
     for line in re.sub(r"\\[ \t]*\r?\n", " ", text).splitlines():
         line = re.sub(r"(^|\s)#.*$", "", line).strip()
         # A constraints file (-c) states versions of what others require: read or not, it is part of what is installed.
-        if included := re.match(r"^(?:-r|--requirement|-c|--constraint)[\s=]*(\S+)$", line):
-            found.includes.append(included.group(1))
+        if included := _INCLUDED.match(line):
+            found.includes.append(included.group(1).strip("'\""))
         line = re.sub(r"^(-e|--editable)[\s=]+", "", line)
         if not line or line.startswith("-"):
             continue
@@ -114,6 +135,10 @@ def _requirements(text: str, base: str) -> Found:
         match = _REQUIREMENT.match(asked)
         name, wanted = match.groups() if match else ("", asked)
         wanted = wanted.strip().removeprefix("(").removesuffix(")").strip()
+        if re.fullmatch(r"[\w.-]+(\[[^\]]*\])?\s+[^\s@/\\=<>!~]+", asked):
+            # "django 3.2.0": pip refuses it, and nothing is installed by an address without a separator.
+            found.unpinned.append(stated)
+            continue
         if wanted and not re.match(r"[=<>!~]", wanted):
             # "name @ URL", or a URL or a path alone.
             by_name = wanted.startswith("@")
@@ -180,13 +205,18 @@ def _toml_lock(base: str, text: str) -> Found:
         return Found(problem=f"cannot be read as TOML ({error})")
     if document is None:
         return Found(problem=NO_TOML)
-    listed = document.get("packages" if base.startswith("pylock") else "package")
-    entries = [e for e in listed if isinstance(e, dict) and isinstance(e.get("name"), str)] if isinstance(listed, list) else []
+    key = "packages" if base.startswith("pylock") else "package"
+    listed = document.get(key, [])
+    # Some of these files leave the list out for a project that needs nothing. One under another name is another matter.
+    if not isinstance(listed, list) or key not in document and any(
+            isinstance(value, list) and any(isinstance(e, dict) for e in value) for value in document.values()):
+        return Found(problem=f"does not list packages the way {'the standard' if key == 'packages' else base[:-5]} does")
+    entries = [e for e in listed if isinstance(e, dict) and isinstance(e.get("name"), str)]
     scope = _uv_scopes(entries) if base == "uv.lock" else \
         {"poetry.lock": poetry_scope, "pdm.lock": pdm_scope}.get(base, lambda entry: "unknown")
-    found = Found()
+    found = Found(problem="has an entry that names no package" if len(entries) < len(listed) else None)
     for entry in entries:
-        version = entry["version"] if isinstance(entry.get("version"), str) else None
+        version = entry["version"] if isinstance(entry.get("version"), str) else _archive_version(entry)
         found.take(_origin(entry), PythonPackage(normalized(entry["name"]), version, scope(entry), f"listed in {base}"))
     return found
 
@@ -207,6 +237,14 @@ def _origin(entry: dict) -> str:
         return _of_archive(archive.get("url") if isinstance(archive, dict) else None)
     address = next((stated[k] for k in ("url", "file", "path") if isinstance(stated.get(k), str)), None)
     return of_address(address) if address else REGISTRY
+
+
+def _archive_version(entry: dict, name: str | None = None) -> str | None:
+    """The version of an entry that states none, by the name of the archive it is of."""
+    archive = entry.get("archive")
+    stated = {**entry, **(archive if isinstance(archive, dict) else {})}
+    address = next((stated[k] for k in ("url", "file", "path") if isinstance(stated.get(k), str)), None)
+    return _of_address(normalized(name or entry["name"]), address)[1] if address else None
 
 
 def _of_archive(address) -> str:
@@ -290,8 +328,10 @@ def _pipfile(text: str) -> Found:
         document = json.loads(text)
     except (ValueError, RecursionError) as error:
         return Found(problem=f"cannot be read as JSON ({error})")
+    if not isinstance(document, dict):
+        return Found(problem="holds no JSON object")
     found = Found()
-    for section, listed in document.items() if isinstance(document, dict) else ():
+    for section, listed in document.items():
         if section == "_meta" or not isinstance(listed, dict):
             continue
         # Categories of the user's own naming may ship or not.
@@ -299,7 +339,8 @@ def _pipfile(text: str) -> Found:
         for name, entry in listed.items():
             if isinstance(entry, dict):
                 version = entry.get("version")
-                pinned = version.lstrip("=").strip() if isinstance(version, str) and version.startswith("==") else None
+                pinned = version.lstrip("=").strip() if isinstance(version, str) and version.startswith("==") \
+                    else _archive_version(entry, name)
                 found.take(_origin(entry), PythonPackage(normalized(name), pinned, scope, "listed in pipfile.lock"))
     kept: dict[tuple[str, str], PythonPackage] = {}
     for package in found.packages:
@@ -344,7 +385,10 @@ def _installed(text: str, source: str) -> Found:
 
 
 def is_distributions(location: str) -> bool:
-    """Whether a package is where a Linux distribution puts its own: under ``/usr/lib``, not ``/usr/local/lib``."""
+    """Whether a package is where a Linux distribution puts its own: under ``/usr/lib``, not ``/usr/local/lib``. None
+    packs them as eggs."""
+    if posixpath.basename(posixpath.dirname(location)).lower() == EGG_INFO:
+        return False
     return re.search(r"(^|/)usr/lib(64)?/python3?[^/]*/(site|dist)-packages/", location) is not None
 
 

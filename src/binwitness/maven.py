@@ -14,9 +14,9 @@ import struct
 import urllib.parse
 from collections import Counter
 
-from binwitness.jar import split_name
+from binwitness.jar import own_stem, split_name
 from binwitness.licenses import detect, pom_licenses
-from binwitness.net import Net, NetError
+from binwitness.net import Kind, Net, NetError
 from binwitness.versions import compare
 
 DEPS_DEV = "https://api.deps.dev/v3"
@@ -34,6 +34,18 @@ GROUP_LIMIT = 200
 # flattens it), and vendors strip it from the jars they rename.
 PACKAGING = re.compile(r"META-INF/(MANIFEST\.MF|INDEX\.LIST|[^/]+\.(SF|RSA|DSA|EC)|maven/.+)$", re.I)
 PACKAGING_TEXT = "the manifest, index, signatures and Maven build metadata"
+SHA1 = re.compile(rb"\b[0-9a-fA-F]{40}\b")
+# Some checksum files name the file too ("SHA1(lib-1.0.jar)= ..."); a page may hold 40 hex digits by chance.
+CHECKSUM = Kind("a SHA-1 checksum", lambda body: bool(SHA1.search(body)) and len(body) < 1024 and b"<" not in body)
+POM = Kind("a POM", lambda body: bool(re.search(rb"<(?:[\w.-]+:)?project\b", body.replace(b"\0", b""))))
+ZIP = Kind("part of a jar", lambda body: body.startswith(b"PK"))
+ZIP_END = Kind("the end of a jar", lambda body: b"PK\x05\x06" in body)
+HASH_RESULTS = Kind("a list of results", lambda d: isinstance(d, dict) and isinstance(d.get("results"), list))
+SEARCH_RESULTS = Kind("a list of results", lambda d: isinstance(d, dict) and isinstance(d.get("response"), dict)
+                      and isinstance(d["response"].get("docs"), list)
+                      and all(isinstance(doc, dict) for doc in d["response"]["docs"]))
+DEPS_DEV_VERSION = Kind("a version of a package", lambda d: isinstance(d, dict) and ("versionKey" in d or "licenses" in d)
+                        and isinstance(d.get("licenses", []), list))
 
 
 def lookup_hash(net: Net, sha1: str, filename: str, db=None, declared: tuple[str, str, str] | None = None,
@@ -48,10 +60,12 @@ def lookup_hash(net: Net, sha1: str, filename: str, db=None, declared: tuple[str
     if db is not None and db.has("maven-hashes"):
         indexed = db.coordinates_for_sha1(sha1)
         if indexed:
-            own = _displaced(db, indexed, stem, declared, package)
-            pick = own[0] if own else _choose(indexed, stem, declared, package, db)
+            # A name that spells the indexed groupId too (com.github.java-json-tools.btf-1.3) leaves nothing to ask.
+            spelled = [c for c in indexed if own_stem(stem, c) != stem]
+            own = None if spelled else _displaced(db, indexed, _without_group(db, stem), declared, package)
+            pick = own[0] if own else _choose(spelled or indexed, stem, declared, package, db)
             hit = {"coordinate": pick, "source": "Maven Central index, local copy", "licenses": None,
-                   "alternatives": [c for c in indexed if c != pick]}
+                   "alternatives": [c for c in indexed if c != pick], "namesakes": _namesakes(db, [pick, *indexed], package)}
             if own:
                 hit["named_by"] = own[1]
             return hit
@@ -65,11 +79,44 @@ def lookup_hash(net: Net, sha1: str, filename: str, db=None, declared: tuple[str
         return None
     pick = _choose([c[:3] for c in candidates], stem, declared, package)
     return {"coordinate": pick, "source": source, "licenses": next(c[3] for c in candidates if c[:3] == pick),
-            "alternatives": list(dict.fromkeys(c[:3] for c in candidates if c[:3] != pick))}
+            "alternatives": list(dict.fromkeys(c[:3] for c in candidates if c[:3] != pick)), "namesakes": []}
+
+
+def _namesakes(db, known: list, package) -> list[tuple[str, str, str]]:
+    """The coordinates the same file may have besides, that the index, with its one coordinate per file, cannot tell:
+    hsqldb-1.8.0.10.jar is hsqldb:hsqldb there, and was published as org.hsqldb:hsqldb as well, which is what the
+    advisories are filed under. A groupId that the jar's packages are in, or that ends in the same name (org.dnsjava and
+    dnsjava), whose artifact of that name has no file in the index for the version. That it has the version is for an
+    advisory to say, by listing it."""
+    group, artifact, version = known[0]
+    groups = [g for g in db.maven_groups(artifact) if g not in {c[0] for c in known if c[1] == artifact}]
+    if not groups:
+        return []
+    namespace = package() or ""
+    if any(_shared(c[0], namespace) for c in known):
+        return []
+    # Old packages have no domain: org.freemarker's are in freemarker.
+    names = {group.rpartition(".")[2], namespace.partition(".")[0]}
+    return [(g, artifact, version) for g in groups if (_shared(g, namespace) or g.rpartition(".")[2] in names)
+            and version not in db.maven_versions(g, artifact)]
+
+
+def _without_group(db, stem: str) -> str:
+    """``commons-io-2.6`` for ``commons-io.commons-io-2.6``, where the index knows that groupId and artifactId."""
+    for dot in re.finditer(r"\.", stem):
+        artifact = re.match(r"(.+?)-\d", stem[dot.end():])
+        if artifact and stem[:dot.start()] in db.maven_groups(artifact[1]):
+            return stem[dot.end():]
+    return stem
 
 
 def _names(stem: str, coordinate) -> bool:
+    stem = own_stem(stem, coordinate)
     return stem == f"{coordinate[1]}-{coordinate[2]}" or stem.startswith(f"{coordinate[1]}-{coordinate[2]}-")
+
+
+def names_version(filename: str, coordinate) -> bool:
+    return _names(split_name(filename)[0], coordinate)
 
 
 def _shared(group: str, package: str | None) -> int:
@@ -111,16 +158,34 @@ def _displaced(db, indexed: list, stem: str, declared, package) -> tuple[tuple[s
     artifactId is related to the indexed one; for a file name, the groupId is the one the jar's packages are
     in, the one whose releases come before and after the version, the indexed one, or the one with the most
     releases, among those that lack the version and number their versions alike (1.38 is not of the 124-140
-    line), and only where the release is known to exist by more than the file's name."""
+    line), and only where the release is known to exist by more than the file's name.
+
+    It is the same with a jar that a project released again unchanged: the index has one of the versions."""
+    def surrounds(group, artifact, version) -> bool:
+        order = {compare("maven", v, version) for v in db.maven_versions(group, artifact)}
+        return -1 in order and 1 in order
+
     def missing(group, artifact, version) -> bool:
         versions = db.maven_versions(group, artifact)
-        return version not in versions and (not versions or _fields(version) in {_fields(v) for v in versions})
+        # A word none of its releases has is whoever renamed the file's: 5.3.18-custom.
+        words = set(re.findall(r"[a-z]+", version.lower())) - {w for v in versions for w in re.findall(r"[a-z]+", v.lower())}
+        if version in versions or versions and words:
+            return False
+        # The file is a release of this very artifact: whoever renamed it may have made the other version up
+        # (h2-2.2.999.jar), unless the project released something as that without changing this jar (0.7.1, between
+        # 0.6 and 0.8). Its modules need not share their numbers (log4j-api-scala 11.0).
+        if (group, artifact) in {c[:2] for c in indexed}:
+            return surrounds(group, artifact, version) and db.maven_released(group, version)
+        return not versions or _fields(version) in {_fields(v) for v in versions}
 
     if declared in indexed:
         return None
     # The project's own release whose pom.properties lacks the variant suffix (7.4.1 for 7.4.1.jre8) or names
     # the snapshot it was built from is no republication.
     if declared and declared[:2] in {c[:2] for c in indexed}:
+        return None
+    # Nor is a module that calls itself something else there (byteman's jar says byteman-agent).
+    if declared and any((declared[0], declared[2]) == (c[0], c[2]) for c in indexed):
         return None
     # A republisher's coordinate can fit the file name just as well (json-lib-2.4-jdk15 under a mirror's
     # groupId), so the pom.properties is asked first.
@@ -134,10 +199,6 @@ def _displaced(db, indexed: list, stem: str, declared, package) -> tuple[tuple[s
         artifact, version = stem[:split.start()], stem[split.end():]
         if not any(_related(artifact, c[1]) for c in indexed):
             continue
-        def surrounds(group) -> bool:
-            order = {compare("maven", v, version) for v in db.maven_versions(group, artifact)}
-            return -1 in order and 1 in order
-
         # A file name alone invents coordinates: ecj-4.18.jar is org.eclipse.jdt:ecj 3.24.0, and no groupId
         # ever published an ecj 4.18. The name is believed where something else says the release exists:
         # releases of that groupId before and after it, the indexed groupId itself, a republisher that
@@ -148,12 +209,12 @@ def _displaced(db, indexed: list, stem: str, declared, package) -> tuple[tuple[s
         digits = re.sub(r"\D", "", version)
         told = any(c[1] == stem or (c[1] == artifact and re.sub(r"\D", "", c[2]) == digits) for c in indexed)
         groups = [g for g in db.maven_groups(artifact) if missing(g, artifact, version)
-                  and (told or surrounds(g) or (g, artifact) in {c[:2] for c in indexed}
+                  and (told or surrounds(g, artifact, version) or (g, artifact) in {c[:2] for c in indexed}
                        or not db.maven_versions(g, artifact))]
         if groups:
             own, namespace = {c[:2] for c in indexed}, package()
 
-            group = min(groups, key=lambda g: (-_shared(g, namespace), not surrounds(g), (g, artifact) not in own,
+            group = min(groups, key=lambda g: (-_shared(g, namespace), not surrounds(g, artifact, version), (g, artifact) not in own,
                                                -len(db.maven_versions(g, artifact)), g))
             return (group, artifact, version), "file name"
     return None
@@ -191,14 +252,11 @@ def _behind_republication(db, fitting: list, package) -> tuple[tuple[str, str, s
 
 def _deps_dev(net: Net, sha1: str) -> list[tuple]:
     value = urllib.parse.quote(base64.b64encode(bytes.fromhex(sha1)).decode(), safe="")
-    found = net.get_json(f"{DEPS_DEV}/query?hash.type=SHA1&hash.value={value}", stable=True)
+    found = net.get_json(f"{DEPS_DEV}/query?hash.type=SHA1&hash.value={value}", stable=True, kind=HASH_RESULTS)
     if found is None:
         return []
-    results = found.get("results", []) if isinstance(found, dict) else None
-    if not isinstance(results, list):
-        raise NetError("deps.dev: the answer is not a list of results")
     hits = []
-    for result in results:
+    for result in found["results"]:
         version = result.get("version") if isinstance(result, dict) else None
         key = version.get("versionKey") if isinstance(version, dict) else None
         if not isinstance(key, dict) or not isinstance(key.get("system"), str):
@@ -213,19 +271,14 @@ def _deps_dev(net: Net, sha1: str) -> list[tuple]:
 
 
 def _search(net: Net, query: str, rows: int) -> list[dict]:
-    answer = net.get_json(f"{CENTRAL_SEARCH}?q={query}&rows={rows}&wt=json", stable=True)
-    if answer is None:
-        return []
-    response = answer.get("response") if isinstance(answer, dict) else None
-    docs = response.get("docs") if isinstance(response, dict) else None
-    if not isinstance(docs, list) or not all(isinstance(doc, dict) for doc in docs):
-        raise NetError("search.maven.org: the answer is not a list of results")
-    return docs
+    answer = net.get_json(f"{CENTRAL_SEARCH}?q={query}&rows={rows}&wt=json", stable=True, kind=SEARCH_RESULTS)
+    return [] if answer is None else answer["response"]["docs"]
 
 
 def _published_url(coordinate: tuple[str, str, str], filename: str, repository: str = CENTRAL) -> str:
     group, artifact, version = coordinate
     stem, extension = split_name(filename)
+    stem = own_stem(stem, coordinate)
     classifier = stem[len(f"{artifact}-{version}-"):] if stem.startswith(f"{artifact}-{version}-") else ""
     name = f"{artifact}-{version}-{classifier}{extension}" if classifier else f"{artifact}-{version}{extension}"
     # Coordinates are whatever a jar's pom.properties says: each part goes into the address as one path
@@ -251,12 +304,10 @@ def published_status(net: Net, coordinate: tuple[str, str, str], filename: str, 
         return "snapshot", None
     differing = None
     for repository in (CENTRAL, *repositories):
-        text = net.get(f"{_published_url(coordinate, filename, repository)}.sha1", stable=True)
+        text = net.get(f"{_published_url(coordinate, filename, repository)}.sha1", stable=True, kind=CHECKSUM)
         if text is None:
             continue
-        published = re.search(rb"\b[0-9a-fA-F]{40}\b", text)
-        if not published:
-            continue
+        published = SHA1.search(text)
         if published.group().decode("ascii").lower() == sha1.lower():
             return "identical", repository
         differing = differing or repository
@@ -270,7 +321,7 @@ def compare_with_published(net: Net, coordinate: tuple[str, str, str], filename:
     None when the published jar's directory cannot be read (absent, zip64, malformed).
     """
     url = _published_url(coordinate, filename, repository)
-    tail = net.get(url, stable=True, headers={"Range": f"bytes=-{TAIL}"})
+    tail = net.get(url, stable=True, headers={"Range": f"bytes=-{TAIL}"}, kind=ZIP_END)
     if tail is None:
         return None
     published = _central_directory(net, url, tail)
@@ -295,7 +346,7 @@ def published_entries(net: Net, name: str, version: str, repositories: tuple[str
     group, artifact = name.split(":", 1)
     for repository in (CENTRAL, *repositories):
         url = _published_url((group, artifact, version), f"{artifact}-{version}.jar", repository)
-        tail = net.get(url, stable=True, headers={"Range": f"bytes=-{TAIL}"})
+        tail = net.get(url, stable=True, headers={"Range": f"bytes=-{TAIL}"}, kind=ZIP_END)
         if tail is not None:
             directory = _central_directory(net, url, tail)
             return None if directory is None else frozenset(directory)
@@ -371,7 +422,8 @@ def _central_directory(net: Net, url: str, tail: bytes) -> dict[str, tuple[int, 
     if at >= size:
         directory = tail[at - size:at]
     else:
-        directory = net.get(url, stable=True, headers={"Range": f"bytes={offset}-{offset + size - 1}"})
+        directory = net.get(url, stable=True, headers={"Range": f"bytes={offset}-{offset + size - 1}"},
+                            kind=ZIP)
         if directory is not None and len(directory) > size:  # the server ignored the range
             directory = directory[offset:offset + size]
         if directory is None or len(directory) != size:
@@ -394,7 +446,7 @@ def registry_licenses(net: Net, coordinate: tuple[str, str, str]) -> list[str]:
     group, artifact, version = coordinate
     quote = urllib.parse.quote
     found = net.get_json(f"{DEPS_DEV}/systems/maven/packages/{quote(f'{group}:{artifact}', safe='')}"
-                         f"/versions/{quote(version, safe='')}", stable=True) or {}
+                         f"/versions/{quote(version, safe='')}", stable=True, kind=DEPS_DEV_VERSION) or {}
     return [e for e in found.get("licenses", []) if e and e.lower() != "non-standard"]
 
 
@@ -404,7 +456,7 @@ def published_pom(net: Net, coordinate: tuple[str, str, str], repositories: tupl
     group, artifact, version = coordinate
     for repository in (CENTRAL, *repositories):
         pom = net.get(f"{repository}/{group.replace('.', '/')}/{artifact}/{version}/{artifact}-{version}.pom",
-                      stable=True)
+                      stable=True, kind=POM)
         if pom:
             return pom.decode("utf-8", "replace"), repository
     return None

@@ -7,7 +7,7 @@ import re
 from collections.abc import Iterator
 from dataclasses import dataclass, field
 
-from binwitness.origins import ARCHIVE, FOLDER, REGISTRY, REPOSITORY, Found, of_address
+from binwitness.origins import ARCHIVE, FOLDER, REGISTRY, REPOSITORY, Found, of_address, problem_of, text_of
 
 
 @dataclass
@@ -22,13 +22,13 @@ class NpmPackage:
 
 def parse(filename: str, data: bytes) -> Found:
     base = posixpath.basename(filename).lower()
-    text = data.decode("utf-8", "replace")
+    text = text_of(data)
     reader = {"yarn.lock": _yarn, "pnpm-lock.yaml": _pnpm, "package.json": _installed}.get(base, _package_lock)
     try:
         found = reader(text)
     except RecursionError:
         # Nested deeper than any package manager writes: not a file to read packages from.
-        return Found()
+        return Found(problem="cannot be read as JSON (nested too deep)")
     found.drop_unwritable()
     return found
 
@@ -57,11 +57,17 @@ def _package_lock(text: str) -> Found:
     found = Found()
     try:
         lock = json.loads(text)
-    except ValueError:
-        return found
+    except ValueError as error:
+        return Found(problem=f"cannot be read as JSON ({error})")
     if not isinstance(lock, dict):
-        return found
+        return Found(problem="holds no JSON object")
     packages = lock.get("packages")
+    if lock and not lock.keys() & {"name", "version", "lockfileVersion", "packages", "dependencies"}:
+        return Found(problem="does not list packages the way npm does")     # an error that was saved in its place
+    # The first version leaves out the dependencies of a project without any; later ones always list the project itself.
+    if not isinstance(packages if packages is not None else lock.get("dependencies", {}), dict) or (
+            packages is None and "dependencies" not in lock and lock.get("lockfileVersion", 1) != 1):
+        return Found(problem="does not list packages the way npm does")
     if isinstance(packages, dict) and packages:
         for path, entry in packages.items():
             if not path or not isinstance(entry, dict) or entry.get("link") or "node_modules/" not in path:
@@ -134,11 +140,11 @@ def yarn_entries(text: str) -> list[YarnEntry]:
     """yarn classic (v1) and berry (v2+): a line of specs, then the entry's indented fields."""
     entries: list[YarnEntry] = []
     group = None
-    for line in text.splitlines():
+    for line in _yaml_lines(text):
         if not line.strip() or line.lstrip().startswith("#"):
             continue
-        if not line.startswith(" ") and line.rstrip().endswith(":"):
-            entries.append(YarnEntry([s.strip().strip('"') for s in line.rstrip()[:-1].split(",")]))
+        if not line.startswith(" ") and line.endswith(":"):
+            entries.append(YarnEntry([s.strip().strip('"') for s in line[:-1].strip('"').split(",")]))
             group = None
         elif not entries:
             continue
@@ -156,7 +162,9 @@ _NEEDS = ("dependencies:", "optionalDependencies:")
 
 
 def _yarn(text: str) -> Found:
-    found = Found()
+    # yarn starts a line at its beginning for nothing but what an entry is for, however long that is.
+    odd = next((line for line in _yaml_lines(text) if re.match(r"[^\s#]", line) and not line.endswith(":")), None)
+    found = Found(problem=problem_of(text) or (odd and "is not written as yarn writes it"))
     for entry in yarn_entries(text):
         if entry.specs != ["__metadata"]:
             found.take(entry.origin(), NpmPackage(*entry.stated(), "unknown", None, "yarn.lock"))
@@ -191,12 +199,16 @@ class PnpmLock:
     snapshots: dict[str, list[str]] = field(default_factory=dict)   # key with its peers -> keys it leads to (from 9)
     needs: dict[str, list[str]] = field(default_factory=dict)       # the same, stated under "packages:" (until 6)
     unread: set[tuple] = field(default_factory=set)     # what ships, or leads to more, not written as pnpm writes it
+    problem: str | None = None
 
 
 def _pnpm(text: str) -> Found:
     locks = pnpm_documents(text)
+    problem = problem_of(text) or next((lock.problem for lock in locks if lock.problem), None)
+    if text.strip() and not re.search(r"(?m)^['\"]?lockfileVersion['\"]?:", text):
+        problem = problem or "states no lockfileVersion, as pnpm's do"
     return Found([package for lock in locks for package in _pnpm_scoped(lock)],
-                 [stated for lock in locks for stated in lock.left_out])
+                 [stated for lock in locks for stated in lock.left_out], problem)
 
 
 def pnpm_documents(text: str) -> list[PnpmLock]:
@@ -204,12 +216,18 @@ def pnpm_documents(text: str) -> list[PnpmLock]:
     return [_pnpm_document(document) for document in re.split(r"(?m)^---[ \t]*\r?$", text)]
 
 
+def pnpm_projects(data: bytes) -> set[str]:
+    """The folders of the projects a pnpm-lock.yaml is for, from its own; none where it is for the one beside it alone."""
+    section = re.search(r"(?ms)^importers:[ \t]*$(.*?)(?=^\S|\Z)", text_of(data).replace("\r\n", "\n"))
+    return {_pnpm_unquoted(key) for key in re.findall(r"(?m)^  (\S.*?):(?: \{\})?[ \t]*$", section[1])} if section else set()
+
+
 _PNPM_HELD = re.compile(r"""^ +('[^']+'|"[^"]+"|[^\s:]+):\s+(\S.*)$""")
 
 
-def _pnpm_lines(text: str) -> Iterator[str]:
-    """The lines of a lock file, with each key on a line of its own: js-yaml, which pnpm writes with, puts one of more
-    than 1024 characters (a package with many peers) after "? ", and what it holds after ": "."""
+def _yaml_lines(text: str) -> Iterator[str]:
+    """The lines of a lock file, with each key on a line of its own: pnpm and yarn put one of more than 1024 characters
+    (a package with many peers, or asked for in many ranges) after "? ", and what it holds after ": "."""
     for line in map(str.rstrip, text.splitlines()):
         if explicit := re.match(r"^( *)\? +(\S.*)$", line):
             yield f"{explicit.group(1)}{explicit.group(2)}:"
@@ -226,7 +244,7 @@ def _pnpm_document(text: str) -> PnpmLock:
     specifiers: dict[str, str] = {}
     packages: dict[str, dict[str, str]] = {}
     section = group = name = entry = wanted = importer = None
-    for line in _pnpm_lines(text):
+    for line in _yaml_lines(text):
         # pnpm separates entries with blank lines; only a top-level key ends the section.
         if not line.strip() or line.lstrip().startswith("#"):
             continue
@@ -243,6 +261,8 @@ def _pnpm_document(text: str) -> PnpmLock:
                 name, group = _pnpm_unquoted(key.group(1)).lstrip("/") if key else None, None
                 if name:
                     packages[name] = {}
+                else:
+                    lock.problem = "lists packages in a way pnpm does not"
             elif name and indent == 4:
                 group = line.strip()
                 if held := _PNPM_HELD.match(line):
@@ -290,8 +310,11 @@ def _pnpm_document(text: str) -> PnpmLock:
         found.take(*_pnpm_package(key, fields))
         lock.listed += [(key, package) for package in found.packages]
         lock.left_out += found.left_out
+        lock.problem = lock.problem or found.problem
         if fields.get("dev") in ("true", "false"):
             lock.flagged[key] = "dev" if fields["dev"] == "true" else "runtime"
+    if lock.roots and not packages:
+        lock.problem = "names dependencies and lists no packages"
     return lock
 
 
@@ -371,6 +394,9 @@ def pnpm_key(key: str) -> tuple[str, str] | None:
     # v5: name/1.0.0_peer. Told first: its peer suffix (_react@18.2.0, _@babel+core@7.0.0) holds the "@"
     # the later form is told by.
     old = re.match(r"^((?:@[^/@]+/)?[^/@]+)/(\d[^_/]*)(?:_.*)?$", key)
+    # The host of a registry other than the one pnpm asks by default goes before the name.
+    if not old and (host := re.match(r"[^/@]+[.:][^/@]+/(?=(?:@[^/@]+/)?[^/@]+[/@]\d)", key)):
+        return pnpm_key(key[host.end():])
     if old:
         name, version = old.groups()
     elif "@" in key[1:]:
@@ -383,8 +409,8 @@ def pnpm_key(key: str) -> tuple[str, str] | None:
 def _installed(text: str) -> Found:
     try:
         manifest = json.loads(text)
-    except ValueError:
-        return Found()
+    except ValueError as error:
+        return Found(problem=f"cannot be read as JSON ({error})")
     if not isinstance(manifest, dict) or not isinstance(manifest.get("name"), str) or not manifest["name"] \
             or not _version(manifest.get("version")):
         return Found()

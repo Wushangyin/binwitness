@@ -125,6 +125,8 @@ def _of_python(variable: str, operator: str, value: str, environment: Environmen
     if variable == "python_full_version":
         # Of the patch versions of a minor one, which is not known.
         first, last = (*first, 0), (*last, 1000)
+    # 3.12 and 3.12.0 are one version.
+    first, last = (bound + (0,) * (len(wanted) - len(bound)) for bound in (first, last))
     count = len(first)
     if operator in ("==", "!=", "~=") and (stated[2] or operator == "~="):
         part = wanted if stated[2] else wanted[:-1]

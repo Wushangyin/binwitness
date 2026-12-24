@@ -18,8 +18,8 @@ matched by its CVE and package, whatever the version, and each gets one status w
 | `fixed` | the component is at another version that the finding does not affect, or is no longer delivered |
 | `remaining` | still found, at the same version or at the new one |
 | `new` | not in the old scan: a component or version that was not there, an advisory published since, or something the old scan had not checked |
-| `unconfirmed` | not found, but the new scan does not show why: its lookup failed, or the component is gone while its file (or the jar that held it) is there unidentified, a requirement or script names it without a version, some files were not read or not looked up, a project came without its build or lock file that the old scan did not name so, or the new scan was told to leave out more |
-| `no-longer-reported` | the same version is still delivered: the advisories changed, not the delivery |
+| `unconfirmed` | not found, but the new scan does not show why: its lookup failed, or the component is gone while its file (or the jar that held it) is there unidentified, a requirement or script names it without a version, a package of its name now comes from a repository or a Linux distribution instead of the registry, its lock file gave way to packed scripts, some files were not read or not looked up, its project came without its build or lock file, or the new scan was told to leave out more |
+| `no-longer-reported` | the same version is still delivered: the advisories changed, not the delivery. Or the very file is, and the new scan identifies it as another component (`identified-differently`) |
 
 Options of the two scans that decide what is found (`--exclude`, first-party prefixes, `--class-search` and so
 on) are compared as well, and a difference is named, since it can make a finding come or go.
@@ -32,8 +32,35 @@ another project, which can leave a fixed finding `unconfirmed`.
 A package can be at a newer version in one project while the project that had the affected version is one the new
 scan could not cover. The newer version says nothing of that project, so the finding is `unconfirmed`. It is `fixed`
 when the new scan still reads what had the affected version: the project's lock file or installed packages, or the
-jar. Two things can leave it `unconfirmed` all the same: a project without a lock file below one whose lock file no
-longer has the package, and, when a jar is gone, any Java project without its build, as the jar could be its own.
+jar. These can leave it `unconfirmed` all the same:
+
+- a project below the lock file that got its versions from there and is not covered any more, as the lock file has them no
+  longer or at versions that the project does not accept. A result of a version before 1.8.0 does not tell which projects
+  did, and any one below that is newly not covered counts;
+- a package that is gone from a Python environment, when the project that the environment is of is not covered any more;
+- when a jar is gone, any Java project without its build, as the jar could be its own.
+
+A project that came without its own lock file or installed packages can count as covered all the same, because a lock file
+or a Python environment above it happens to have all that it asks for (`taken_for_covered`). That one need not be the
+project's, so what its own had is `unconfirmed`, unless something says that the one above is for it: a workspace, the
+lock file itself, or the project being installed in the environment.
+
+A project that neither scan could cover may still have had a part of its versions stated, by a few jars beside its
+`pom.xml`, say. When that part is gone and nothing else is read in its place, what was in it is `unconfirmed` as well. For
+Python this holds even when the requirements or lock file that named a package is still read, but no longer names it.
+
+Packed front-end code (`bundled_scripts`) does not tell what is in it. When the lock file or `node_modules` that had an npm
+package is gone, and the new delivery has such code with no lock file or `node_modules` to go by, the finding is
+`unconfirmed` (`only-in-packed-scripts`). One in a folder above counts only if the code is not in the folder that lost its
+own, or in a new one, or if something says that it is for the project there.
+
+The same caution holds within one project. When a package that was in several places is still found in one of them, at a
+version that is not affected, the finding is `unconfirmed` as long as one of the other places may still hold the old
+one: a jar or script of its name is there that could not be identified, a requirement names it without a version, or the
+new scan left out or could not read files where the package was. A newer version beside a file that the new scan was
+told to `--exclude`, or could not read, does not make up for it either. This is told folder by folder: that another project
+states a version now, or no longer has such a jar, does not make up for it. What could not be read counts only against
+the packages that it can hold, so that a jar that was not looked up leaves no npm package open.
 
 When a component went but its vulnerability is still there in another package (new coordinates, for one), the
 row of the old package lists it in `same_vulnerability_in`, and the summary counts such rows. [NVD

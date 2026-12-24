@@ -288,6 +288,149 @@ def test_a_declared_jar_matching_the_published_checksum_is_exact(tmp_path):
     assert (component["files"][0]["confidence"], component["files"][0]["published"]) == ("exact", "identical")
 
 
+def published(data, name, version):
+    """The answer that says a registry publishes this very file."""
+    group, artifact = name.split(":")
+    return {**hash_route(data, name, version),
+            f"/{group.replace('.', '/')}/{artifact}/maven-metadata.xml": metadata(version)}
+
+
+def outer_with(inner_name, inner, classes="org/example/outer/Outer.class"):
+    return make_jar("org.example", "outer", "1.0", {classes: b"\xca\xfe\xba\xbe", inner_name: inner})
+
+
+def test_a_library_shaded_into_a_jar_known_by_its_hash_is_still_listed(tmp_path):
+    """guice's jar carries one pom.properties, cglib's."""
+    guice = make_zip({"META-INF/maven/org.example/lib/pom.properties": "groupId=org.example\nartifactId=lib\nversion=1.0\n",
+                      "META-INF/maven/org.example/lib/pom.xml": "<project><licenses><license><name>GNU General Public License v3"
+                      "</name></license></licenses><dependencies><dependency><groupId>x</groupId><artifactId>y</artifactId>"
+                      "<version>1</version></dependency></dependencies></project>",
+                      "com/google/inject/Guice.class": b"\xca\xfe\xba\xbe"})
+    result, _ = copies_scan(tmp_path, {"lib/guice-4.0.jar": guice}, published(guice, "com.google.inject:guice", "4.0"))
+    found = {c["name"]: c for c in result["components"]}
+    assert set(found) == {"com.google.inject:guice", "org.example:lib"}
+    assert found["org.example:lib"]["contained_in"] == ["pkg:maven/com.google.inject/guice@4.0"]
+    assert set(result["vulnerabilities"]) == {"CVE-2023-0001"}
+    # The pom.xml is the library's: neither its license nor its dependencies are guice's.
+    assert "declared_license" not in found["com.google.inject:guice"] and \
+        "GPL" not in str(found["com.google.inject:guice"]["license"])
+    assert "dependencies" not in found["com.google.inject:guice"]["files"][0]
+
+
+def test_a_jar_s_own_coordinates_under_another_groupid_or_version_are_not_a_library_in_it(tmp_path):
+    for declared in (("org.example", "agent", "2.0"), ("org.example", "tool", "2.0-SNAPSHOT")):
+        (tmp_path / declared[1]).mkdir()
+        jar = make_jar(*declared, {"org/example/T.class": b"\xca\xfe\xba\xbe" + declared[1].encode()})
+        result, _ = copies_scan(tmp_path / declared[1], {"lib/tool-2.0.jar": jar}, published(jar, "org.example:tool", "2.0"))
+        assert [c["name"] for c in result["components"]] == ["org.example:tool"]
+
+
+def test_a_library_shaded_into_an_unknown_jar_inside_a_known_one_is_still_listed(tmp_path):
+    shaded = make_zip({f"META-INF/maven/{g}/{a}/pom.properties": f"groupId={g}\nartifactId={a}\nversion=1.0\n"
+                       for g, a in [("org.example", "lib"), ("org.example", "other")]})
+    outer = outer_with("inner/agent.jar", shaded)
+    result, _ = copies_scan(tmp_path, {"lib/outer-1.0.jar": outer}, published(outer, "org.example:outer", "1.0"))
+    assert {c["name"] for c in result["components"]} == {"org.example:outer", "org.example:lib", "org.example:other"}
+    assert set(result["vulnerabilities"]["CVE-2023-0001"]["affects"]) == {"pkg:maven/org.example/lib@1.0"}
+    assert result["unidentified"] == [] and result["summary"]["jars"]["inside_identified_libraries"] == 1
+
+
+def test_an_unknown_jar_of_another_project_inside_a_known_one_is_named(tmp_path):
+    """Jenkins' antisamy plugin carries owasp-html-sanitizer-r88.jar, which no registry has."""
+    foreign, own, resources = (make_zip({path: b"\xca\xfe\xba\xbe" + path.encode()})
+                               for path in ("org/owasp/html/Sanitizer.class", "org/example/sizeof/Agent.class", "messages.txt"))
+    outer = make_jar("org.example", "outer", "1.0", {"org/example/outer/Outer.class": b"\xca\xfe\xba\xbe", "WEB-INF/lib/sanitizer-r88.jar": foreign,
+                                                     "sizeof-agent.jar": own, "data.jar": resources})
+    result, _ = copies_scan(tmp_path, {"lib/outer-1.0.jar": outer}, published(outer, "org.example:outer", "1.0"))
+    (unknown,) = result["unidentified"]
+    assert unknown["filename"] == "sanitizer-r88.jar" and result["summary"]["jars"]["inside_identified_libraries"] == 2
+
+
+def test_a_shared_namespace_does_not_make_a_nested_jar_its_hosts_own(tmp_path):
+    """Hundreds of projects are under org.apache; and a package of one name (ognl) is as much a project's."""
+    def jar(name):
+        return make_zip({name: b"\xca\xfe\xba\xbe" + name.encode()})
+    outer = make_jar("org.apache.camel", "camel-core", "3.20.0", {
+        "org/apache/camel/Camel.class": b"\xca\xfe\xba\xbe", "lib/log4j-custom.jar": jar("org/apache/logging/log4j/Logger.class"),
+        "lib/ognl-custom.jar": jar("ognl/Ognl.class"), "lib/agent.jar": jar("org/apache/camel/agent/Agent.class")})
+    result, _ = copies_scan(tmp_path, {"lib/camel-core-3.20.0.jar": outer}, published(outer, "org.apache.camel:camel-core", "3.20.0"))
+    assert {u["filename"] for u in result["unidentified"]} == {"log4j-custom.jar", "ognl-custom.jar"}
+
+
+def test_an_unknown_jar_inside_a_library_that_was_changed_is_named(tmp_path):
+    outer = outer_with("lib/agent.jar", make_zip({"org/example/Agent.class": b"\xca\xfe\xba\xbe"}))
+    table = {"/org/example/outer/1.0/outer-1.0.jar.sha1": b"0123456789abcdef0123456789abcdef01234567"}
+    result, _ = copies_scan(tmp_path, {"lib/outer-1.0.jar": outer}, table)
+    assert [c["files"][0]["published"] for c in result["components"]] == ["differs"]
+    assert [u["filename"] for u in result["unidentified"]] == ["agent.jar"]
+
+
+def test_a_failed_lookup_of_a_jar_inside_a_known_one_is_told(tmp_path):
+    inner = make_zip({"org/example/Agent.class": b"\xca\xfe\xba\xbe"})
+    outer = outer_with("lib/agent.jar", inner)
+    broken = {next(iter(hash_route(inner, "x:y", "1"))): lambda m, u, b: Served(b"", 500)}
+    result, _ = copies_scan(tmp_path, {"lib/outer-1.0.jar": outer}, {**published(outer, "org.example:outer", "1.0"), **broken})
+    (unknown,) = result["unidentified"]
+    assert unknown["reason"].startswith("registry lookup failed") and result["summary"]["incomplete"]["jars_not_looked_up"] == 1
+
+
+SIGN_IN = b"<html><body>Corporate Proxy Sign In</body></html>"
+
+
+@pytest.mark.parametrize("name, data, options", [
+    ("bundle.jar", make_zip({f"META-INF/maven/org.{a}/{a}/pom.properties": f"groupId=org.{a}\nartifactId={a}\nversion=1.0\n" for a in "xy"}), {}),
+    ("service-1.2.3.jar", make_zip({"org/unique/Service.class": b"\xca\xfe\xba\xbe"}), {"class_search": True})])
+def test_a_jar_whose_contents_could_not_be_compared_was_not_looked_up(tmp_path, name, data, options):
+    asked = {"q=fc": SIGN_IN, "repo1.maven.org": SIGN_IN}
+    result, _ = copies_scan(tmp_path / "a", {name: data}, asked, **options)
+    (unknown,) = result["unidentified"]
+    assert unknown["reason"].startswith("registry lookup failed") and result["summary"]["incomplete"]["jars_not_looked_up"] == 1
+    result, _ = copies_scan(tmp_path / "b", {name: data}, {}, **options)
+    (unknown,) = result["unidentified"]
+    assert unknown["reason"].startswith("no registry has this file") and "jars_not_looked_up" not in result["summary"]["incomplete"]
+
+
+def test_a_library_added_to_a_java_runtime_is_a_component(tmp_path):
+    home = "opt/jdk/jre/lib/"
+    nested = make_zip({f"META-INF/maven/org.example/{a}/pom.properties": f"groupId=org.example\nartifactId={a}\nversion=1.0\n"
+                       for a in ("other", "another")})
+    files = {home + "rt.jar": make_zip({"java/lang/Object.class": b"\xca\xfe\xba\xbe"}), home + "ext/lib-1.0.jar": PUBLISHED,
+             home + "ext/vendor.jar": make_zip({"sun/x/Vendor.class": b"\xca\xfe\xba\xbe"}), home + "ext/fat.jar": nested}
+    result, _ = copies_scan(tmp_path, files, {})
+    assert {c["name"] for c in result["components"]} == {"org.example:lib", "org.example:other", "org.example:another"}
+    assert set(result["vulnerabilities"]) == {"CVE-2023-0001"}
+    assert result["summary"]["jars"]["skipped_java_runtime"] == 2
+    assert [u["filename"] for u in result["unidentified"]] == ["fat.jar"]
+
+
+def test_a_jar_nothing_knows_in_a_java_runtime_is_the_runtimes_only_when_its_classes_are(tmp_path):
+    """A folder named jvm may be the application's own, and an agent somebody wrote may be in jre/lib/ext."""
+    def jar(*names):
+        return make_zip({name: b"\xca\xfe\xba\xbe" + name.encode() for name in names})
+    ext = "opt/jdk/jre/lib/ext/"
+    files = {ext + "ibmjce.jar": jar("com/ibm/crypto/provider/IBMJCE.class", "javax/crypto/A.class"), ext + "ssl.jar": jar("org/openjsse/A.class"),
+             ext + "agent.jar": jar("com/corp/Agent.class"), ext + "both.jar": jar("sun/x/A.class", "org/lib/B.class"),
+             ext + "notes.jar": jar("notes.txt"), ext + "mail.jar": jar("javax/mail/A.class", "com/sun/mail/B.class"), "deploy/jvm/java-service/app.jar": jar("com/corp/App.class"),
+             "usr/lib/jvm/java-8/lib/missioncontrol/plugins/org.example.jar": jar("org/example/ui/A.class")}
+    result, _ = copies_scan(tmp_path, files, {})
+    assert {u["filename"] for u in result["unidentified"]} == {"agent.jar", "both.jar", "notes.jar", "mail.jar", "app.jar"}
+    assert result["summary"]["jars"]["skipped_java_runtime"] == 3
+
+
+def test_a_library_shaded_into_a_jar_added_to_a_java_runtime_is_listed(tmp_path):
+    jar = make_jar("org.example", "lib", "1.0", {"com/corp/Agent.class": b"\xca\xfe\xba\xbe"})
+    table = {"/org/example/lib/1.0/lib-1.0.jar.sha1": hashlib.sha1(PUBLISHED).hexdigest().encode(), "/org/example/lib/1.0/lib-1.0.jar": PUBLISHED}
+    result, _ = copies_scan(tmp_path, {"opt/jre/lib/ext/agent.jar": jar}, table)
+    assert [c["name"] for c in result["components"]] == ["org.example:lib"] and [u["filename"] for u in result["unidentified"]] == ["agent.jar"]
+
+
+def test_a_copy_in_a_java_runtime_adds_its_place_to_the_library(tmp_path):
+    files = {"opt/jdk/jre/lib/rt.jar": make_zip({"a": "b"}), "opt/jdk/jre/lib/ext/lib-1.0.jar": PUBLISHED, "app/lib/lib-1.0.jar": PUBLISHED}
+    result, _ = copies_scan(tmp_path, files, {})
+    (component,) = result["components"]
+    assert len(component["files"][0]["locations"]) == 2 and result["summary"]["jars"]["distinct_files"] == 1
+
+
 POM = "groupId=org.example\nartifactId=rezipped\nversion=3.0\n"
 CONTENTS = {"org/example/Lib.class": b"\xca\xfe\xba\xbe" + bytes(range(256)) * 4, "org/example/messages.txt": "hello"}
 RELEASE = make_zip({"META-INF/": b"", "META-INF/MANIFEST.MF": "Manifest-Version: 1.0\r\nBundle-Version: 3.0\r\n\r\n",
@@ -458,14 +601,14 @@ TWIN = make_zip({"net/sf/json/JSONObject.class": b"\xca\xfe\xba\xbe"})
 TWIN_RECORD = advisory("GHSA-cccc", "CVE-2023-0003", "net.sf.json-lib:json-lib", "HIGH", "2.5")
 
 
-def twin_routes(*names):
+def twin_routes(*names, of=TWIN):
     def batch(method, url, body):
         return {"results": [{"vulns": [{"id": "GHSA-cccc", "modified": TWIN_RECORD["modified"]}]
                              if q["package"]["name"] == "net.sf.json-lib:json-lib" else []}
                             for q in json.loads(body)["queries"]]}
     hits = [{"version": {"versionKey": {"system": "MAVEN", "name": n, "version": "2.4"}, "licenses": []}}
             for n in names]
-    encoded = sha1_b64(TWIN).replace("+", "%2B").replace("/", "%2F").replace("=", "%3D")
+    encoded = sha1_b64(of).replace("+", "%2B").replace("/", "%2F").replace("=", "%3D")
     return {f"hash.value={encoded}": {"results": hits},
             **routes(querybatch=batch, **{"/v1/vulns/": lambda m, url, b: {**RECORDS, "GHSA-cccc": TWIN_RECORD}[
                 url.rsplit("/", 1)[1]]})}
@@ -476,6 +619,33 @@ def twin(tmp_path):
     path = tmp_path / "twin.zip"
     path.write_bytes(make_zip({"lib/json-lib-2.4.jar": TWIN}))
     return path
+
+
+@pytest.mark.parametrize("filename, stated, version, found", [
+    # The file name says which of the releases it came with, or its pom, and the advisory that this one is not affected.
+    ("json-lib-2.4.jar", None, "2.4", []), ("json-lib-2.3.jar", None, "2.3", ["CVE-2023-0003"]),
+    ("json.jar", "2.4", "2.4", []), ("json.jar", "2.3", "2.3", ["CVE-2023-0003"]),
+    # Nothing says it: what holds for either is told.
+    ("json.jar", None, "2.3", ["CVE-2023-0003"])])
+def test_one_file_in_two_releases_of_a_project(tmp_path, filename, stated, version, found):
+    jar = TWIN if stated is None else make_zip({
+        "net/sf/json/JSONObject.class": b"\xca\xfe\xba\xbe", "META-INF/maven/net.sf.json-lib/json-lib/pom.properties":
+        f"groupId=net.sf.json-lib\nartifactId=json-lib\nversion={stated}\n".encode()})
+
+    def batch(method, url, body):
+        return {"results": [{"vulns": [{"id": "GHSA-cccc", "modified": TWIN_RECORD["modified"]}] if q["version"] == "2.3" else []}
+                            for q in json.loads(body)["queries"]]}
+    answers = twin_routes(of=jar)
+    listed = [{"version": {"versionKey": {"system": "MAVEN", "name": "net.sf.json-lib:json-lib", "version": v}, "licenses": []}}
+              for v in ("2.3", "2.4")]
+    transport = ScriptedTransport({**answers, next(iter(answers)): {"results": listed}, **routes(querybatch=batch)})
+    transport.routes.update({"/v1/vulns/": lambda m, url, b: TWIN_RECORD})
+    (tmp_path / "in").mkdir()
+    (tmp_path / "in" / filename).write_bytes(jar)
+    [component] = run(tmp_path, tmp_path / "in", transport)[0]["components"]
+    assert (component["version"], component["vulnerabilities"]) == (version, found)
+    [other] = component["files"][0]["also_published_as"]
+    assert other == f"pkg:maven/net.sf.json-lib/json-lib@{'2.3' if version == '2.4' else '2.4'}"
 
 
 def test_advisory_filed_under_the_other_coordinate_of_the_same_file_counts(tmp_path, twin):
@@ -536,6 +706,7 @@ def hash_route(data, name, version):
 
 
 def copies_scan(tmp_path, files, table, **options):
+    tmp_path.mkdir(exist_ok=True)
     path = tmp_path / "delivery.zip"
     path.write_bytes(make_zip(files))
     transport = ScriptedTransport({**table, **routes()})
@@ -1136,7 +1307,7 @@ def test_backslash_zip_entries_use_the_same_paths_everywhere(tmp_path):
                       "groupId=org.example\nartifactId=app\nversion=1", r"BOOT-INF\classes\app\Main.class": "code"})
     path.write_bytes(make_zip({r"WEB-INF\lib\app-1.jar": inner,
                                r"node_modules\pkg\package.json": '{"name":"pkg","version":"1.0"}',
-                               r"jdk\release": "", r"jdk\lib\modules": "", r"jdk\lib\custom.jar": PUBLISHED}))
+                               r"jdk\release": "", r"jdk\lib\modules": "", r"jdk\lib\jrt-fs.jar": PUBLISHED}))
     result = offline_inventory(tmp_path, [path], first_party_jars=("app-",))
     assert [item["name"] for item in result["components"]] == ["pkg"]
     host, = result["first_party"]
@@ -1222,11 +1393,14 @@ def test_null_search_response_fails(tmp_path, lookup, arguments):
         lookup(net, *arguments)
 
 
-@pytest.mark.parametrize("body,status", [(b"SHA1(x.jar)= " + b"AB" * 20, "identical"),
-                                         (b"<html>error</html>", "not-on-central"), (b"a" * 41, "not-on-central")])
-def test_published_checksum_needs_a_digest(tmp_path, body, status):
-    net = Net(cache_dir=tmp_path, transport=ScriptedTransport({".sha1": body}))
-    assert maven.published_status(net, ("g", "x", "1"), "x.jar", "ab" * 20)[0] == status
+def test_published_checksum_needs_a_digest(tmp_path):
+    def status(body):
+        net = Net(cache_dir=tmp_path / hashlib.sha256(body).hexdigest(), transport=ScriptedTransport({".sha1": body}))
+        return maven.published_status(net, ("g", "x", "1"), "x.jar", "ab" * 20)[0]
+    assert status(b"SHA1(x.jar)= " + b"AB" * 20) == "identical"
+    for body in (b"<html>error</html>", b"a" * 41, b"<html>" + b"ab" * 20 + b"</html>"):
+        with pytest.raises(NetError, match="not a SHA-1 checksum"):
+            status(body)
 
 
 def test_null_cyclonedx_purl_is_reported(tmp_path):
@@ -1249,7 +1423,7 @@ def test_repeated_page_preserves_hits_and_marks_incomplete(tmp_path):
     pages = iter([{"results": [{"vulns": [{"id": "GHSA-test"}], "next_page_token": "again"}]},
                   {"next_page_token": "again"}])
     net = Net(cache_dir=tmp_path, transport=ScriptedTransport({"/vulns/": {"id": "GHSA-test"}}))
-    net.post_json = lambda *args: next(pages)
+    net.post_json = lambda *args, **kind: next(pages)
     package = ("maven", "g:a", "1")
     results, failures, incomplete = vulns.query(net, [package])
     assert results[package] == [{"id": "GHSA-test"}] and incomplete == {package}

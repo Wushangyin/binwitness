@@ -13,13 +13,32 @@ from binwitness.licenses import detect, expression_family, family, is_spdx_expre
 from binwitness.versions import compare, in_range, prerelease, variant
 from binwitness.vulns import cvss3_score
 
-from helpers import make_jar
+from helpers import make_jar, make_zip
 
 DATA = Path(__file__).parent / "data"
 
 
 def parse(filename, data):
     return npm.parse(filename, data).packages
+
+
+@pytest.mark.parametrize("text", [
+    "groupId: org.example\nartifactId: lib\nversion: 1.0\n", "groupId org.example\nartifactId\tlib\nversion   1.0\n",
+    "groupId = org.example\r\nartifactId = lib\r\nversion = 1.0\r\n", "! made by hand\n  groupId=org.example\nartifactId=lib\nversion=1\\\n   .0\n",
+    "groupId=org\\u002eexample\nartifactId=lib\nversion=1\\.0\n"])
+def test_pom_properties_are_read_as_java_reads_them(text):
+    """Leiningen writes ``groupId: honeysql`` in some of its jars."""
+    jar = make_zip({"META-INF/maven/org.example/lib/pom.properties": text})
+    assert jar_facts("lib-1.0.jar", jar).coordinate == ("org.example", "lib", "1.0")
+
+
+@pytest.mark.parametrize("name", ["org.example.lib-1.0.jar", "org.example.lib-1.0-jdk11.jar"])
+def test_a_file_named_with_the_groupid_as_well_is_named_after_its_coordinates(name):
+    """How Quarkus and WildFly's bootable jar call the libraries they pack."""
+    jar = make_zip({f"META-INF/maven/{g}/{a}/pom.properties": f"groupId={g}\nartifactId={a}\nversion={v}\n"
+                    for g, a, v in [("org.example", "lib", "1.0"), ("org.shaded", "lib", "1.0"), ("org.shaded", "a-much-longer-name", "1.0")]})
+    facts = jar_facts(name, jar)
+    assert facts.coordinate == ("org.example", "lib", "1.0") and facts.named_by_file
 
 
 def test_jar_picks_its_own_coordinates_and_lists_shaded_ones():
@@ -591,10 +610,55 @@ def test_maven_order_with_a_tag_s_v_and_padding_before_a_qualifier(left, right, 
     assert compare("maven", left, right) == expected and compare("maven", right, left) == -expected
 
 
+# The answers of Maven's own ComparableVersion (maven-artifact 3.9.11): OSV's Maven ranges are in its order.
+@pytest.mark.parametrize("left, right, expected", [
+    ("2025.1-10", "2025.1.6", -1), ("2.5-21-578c781", "2.5.13", -1), ("9.0.0.M3", "9.0.0-M11", -1),
+    ("1.0.0.beta3", "1.0.0-rc1", -1), ("1.0.0-beta10", "1.0.0-beta.6", -1), ("2.0_rc10", "2.0", 1),
+    ("2.0_rc10", "2.0.1", -1), ("7.3.0-1", "7.3.0-ga1", 1), ("1-1", "1", 1), ("1-1", "1.1", -1),
+    ("1-sp", "1-1", -1), ("1.0.Final.1", "1.0.1", -1), ("1.0.Final-1", "1.0-1", 0),
+    ("1.0.0-jre", "1.0.0-android", 1), ("1.0-SNAPSHOT", "1.0-rc1", 1), ("1.0..1", "1.0.0.1", 0),
+    ("1-0.1", "1.0.1", -1), ("1.0.RC2", "1.0-RC3", -1), ("1.x", "1.1", -1), ("1.0.0-alpha", "1.0.0-alpha-1", -1),
+    ("1-0-1", "1-1", -1), ("1.0.0.v2020", "1.0.0", 1), ("2.0.1-xyz", "2.0.1", 1), ("2.0.1.xyz", "2.0.1-1", -1),
+    ("1.0a", "1.0a1", 1), ("0.22-143-49b5a8d", "0.22.15", -1), ("12345678901234567890", "9", 1),
+    ("6.0.0rc2", "6.0.0", -1), ("6.0.0rc2", "6.0.0beta9", 1), ("", "0", 0), ("1.0-m1", "1.0-milestone-1", 0),
+    ("3.2.1.RELEASE", "3.2.1", 0), ("3.2.1.SEC01", "3.2.1.RELEASE", 1), ("1.0.0.Final-redhat-1", "1.0.0.Final", 1),
+])
+def test_versions_are_in_maven_s_own_order(left, right, expected):
+    assert compare("maven", left, right) == expected and compare("maven", right, left) == -expected
+
+
+# Maven 3.9 nests a qualifier before a hyphen or at the end, not one before a dot, so that 1.0.0.RC1 is before
+# 1.0.0.beta.2 to it. Projects that write their versions so publish them the other way round, as Maven 3.8 has it.
+@pytest.mark.parametrize("earlier, later", [
+    ("1.0.0.beta.2", "1.0.0.RC1"), ("1.0.0.beta.2", "1.0.0-RC1"), ("1.0.0.alpha.1", "1.0.0.sp1"), ("1.0.0.beta.2", "1.0.0"),
+    ("1.0.1.RC1", "1.0.1.redhat-00001"), ("1.0.0.beta.2", "1.0.0.beta.10"), ("1.0.0", "1.0.0.sp.1"),
+    ("4.1.42.Final-redhat-00001", "4.1.43.Final"), ("4.1.42.Final", "4.1.42.Final-redhat-00001")])
+def test_a_stage_with_its_number_behind_a_dot_is_in_the_order_it_is_published_in(earlier, later):
+    assert compare("maven", earlier, later) == -1 and compare("maven", later, earlier) == 1
+    assert compare("maven", "1.0.0-beta.2", "1.0.0.beta.2") == 0
+
+
+def test_a_version_of_any_length_can_be_compared():
+    for part in ("1-", "a1", "1.", "9"):
+        assert compare("maven", part * 9000, "1.0") in (-1, 0, 1)
+        assert compare("npm", part * 9000, "1.0.0") in (-1, 0, 1)
+        assert compare("pypi", part * 9000, "1.0") in (-1, 0, 1)
+
+
+@pytest.mark.parametrize("version", ["2.0_rc10", "6.0.0rc2", "1.0.0.beta3", "1.0.0_M2", "2.0.0-RC1-jre"])
+def test_a_release_candidate_is_one_however_it_is_joined_to_the_version(version):
+    assert prerelease("maven", version)
+
+
 @pytest.mark.parametrize("version", ["2.0.0-preview", "2.0.0-pre1", "3.0.0-dev", "21-ea", "2.0-EA2", "1.0-next",
                                      "1.0-nightly", "4.0.0-canary", "2.0.0-preview.1", "1.0-M1", "1.0-SNAPSHOT"])
 def test_a_preview_by_any_name_is_no_release_to_move_to(version):
     assert prerelease("maven", version) and variant("maven", version) is None
+
+
+@pytest.mark.parametrize("version", ["1.0-b", "1.0-a", "1.0-m"])
+def test_a_stage_in_a_letter_is_no_build_for_a_platform(version):
+    assert variant("maven", version) is None
 
 
 @pytest.mark.parametrize("version", ["31.1-jre", "1.2.83_noneautotype", "1.0-incubating", "5.2.8.RELEASE", "1.0-sp1"])
@@ -625,7 +689,7 @@ def test_exact_version_wins_over_a_classifier_for_the_same_artifact():
 
 @pytest.mark.parametrize("marker", ["Final", "GA", "release"])
 def test_internal_release_marker_is_padding(marker):
-    for suffix in ("-sp1", ".1"):
+    for suffix in ("-sp1", "-1"):
         assert compare("maven", f"1.0.0.{marker}{suffix}", "1.0.0" + suffix) == 0
 
 
@@ -704,3 +768,11 @@ def test_github_hash_hit_with_matching_banner_keeps_the_stated_version(tmp_path)
     result, _ = scan_tree(tmp_path, {"static/js/jquery.js": JQUERY}, routes)
     assert named(result) == {("jquery", "3.6.0")}
     assert result["components"][0]["confidence"] == "exact"
+
+
+@pytest.mark.parametrize("version", ["1.0.0rc1", "1.0.0beta.2", "v1.0.0a"])
+def test_an_npm_prerelease_without_its_hyphen_is_one(version):
+    """Packages published before npm asked for semver have them, and npm reads them so."""
+    assert prerelease("npm", version) and compare("npm", "0.9.9", version) < 0 < compare("npm", "1.0.0", version)
+    assert compare("npm", version, "1.0.0-" + version.lstrip("v")[5:]) == 0
+    assert not prerelease("npm", "1.0.0+rc1") and compare("npm", "1.0.0+rc1", "1.0.0") == 0

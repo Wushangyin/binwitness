@@ -26,6 +26,7 @@ from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import NamedTuple, NoReturn
 
 from binwitness import __version__
 
@@ -58,6 +59,13 @@ class NetError(Exception):
 
 class OfflineMiss(NetError):
     """Offline mode and the answer is not in the cache."""
+
+
+class Kind(NamedTuple):
+    """What a URL answers with. ``holds`` tells it, from the body or from the JSON document, from what else can come
+    as a success: a proxy's sign-in page, the text of an error."""
+    name: str
+    holds: Callable[[object], bool]
 
 
 Transport = Callable[[str, str, bytes | None, dict], tuple[int, bytes, dict]]
@@ -180,10 +188,14 @@ class Net:
     # ---- public helpers -------------------------------------------------------------------------------
 
     def get(self, url: str, *, stable: bool = False, headers: dict | None = None,
-            refresh: bool = False) -> bytes | None:
-        """Body of a GET, or None when the server says 404."""
+            refresh: bool = False, kind: Kind | None = None) -> bytes | None:
+        """Body of a GET, or None when the server says 404. A body that is not of its ``kind`` is a failed lookup."""
         status, body = self.request("GET", url, stable=stable, headers=headers, refresh=refresh)
-        return None if status == 404 else body
+        if status == 404:
+            return None
+        if kind and not kind.holds(body):
+            self._refuse("GET", url, None, headers, kind.name)
+        return body
 
     def get_digest(self, url: str, digest: Callable[[bytes], object], name: str, *, stable: bool = True,
                    cached_only: bool = False):
@@ -199,23 +211,30 @@ class Net:
         except ValueError:
             raise NetError(f"GET {url}: the cached digest cannot be read") from None
 
-    def get_json(self, url: str, *, stable: bool = False, headers: dict | None = None, refresh: bool = False):
+    def get_json(self, url: str, *, stable: bool = False, headers: dict | None = None, refresh: bool = False,
+                 kind: Kind | None = None):
         body = self.get(url, stable=stable, headers=headers, refresh=refresh)
-        return None if body is None else self._json("GET", url, None, headers, body)
+        return None if body is None else self._json("GET", url, None, headers, body, kind)
 
-    def post_json(self, url: str, payload, *, stable: bool = False):
+    def post_json(self, url: str, payload, *, stable: bool = False, kind: Kind | None = None):
         status, body = self.request("POST", url, payload, stable=stable)
-        return None if status == 404 else self._json("POST", url, payload, None, body)
+        return None if status == 404 else self._json("POST", url, payload, None, body, kind)
 
-    def _json(self, method, url, payload, headers, body: bytes):
-        """A 200 that is not JSON (a proxy's sign-in page, an error page served as a success) is a failed
-        lookup, and is not kept: cached, it would fail the same way until the entry expired."""
+    def _json(self, method, url, payload, headers, body: bytes, kind: Kind | None = None):
         try:
-            return json.loads(body)
+            document = json.loads(body)
         except (ValueError, RecursionError):
-            if not self.offline:
-                self._path(method, self.route(url), self._body(payload), headers).unlink(missing_ok=True)
-            raise NetError(f"{method} {self.route(url)}: the answer is not JSON") from None
+            self._refuse(method, url, payload, headers, "JSON")
+        if kind and not kind.holds(document):
+            self._refuse(method, url, payload, headers, kind.name)
+        return document
+
+    def _refuse(self, method, url, payload, headers, expected: str) -> NoReturn:
+        """A 200 that is something else (a proxy's sign-in page, an error served as a success) is a failed lookup,
+        and is not kept: cached, it would fail the same way until the entry expired."""
+        if not self.offline:
+            self._path(method, self.route(url), self._body(payload), headers).unlink(missing_ok=True)
+        raise NetError(f"{method} {self.route(url)}: the answer is not {expected}")
 
     def provenance(self) -> dict:
         def iso(epoch):
@@ -247,7 +266,8 @@ class Net:
         # otherwise stay unidentified for a month.
         lasting = stable and not (cached and cached["status"] == 404)
         max_age = STABLE_MAX_AGE if lasting else self.max_age_hours * 3600
-        if cached and (self.offline or cached_only or (not refresh and time.time() - cached["fetched"] <= max_age)):
+        # One from the future was kept while the clock was wrong: how old it is, nobody can tell.
+        if cached and (self.offline or cached_only or (not refresh and 0 <= time.time() - cached["fetched"] <= max_age)):
             self._note(url, cached["fetched"])
             return cached["status"], cached["body"]
         if cached_only and not self.offline:

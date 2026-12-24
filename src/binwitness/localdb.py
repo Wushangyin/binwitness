@@ -54,7 +54,7 @@ except ImportError:  # Windows
 
 from binwitness import cna, fixes, nvd
 from binwitness.net import RETRY_STATUSES, USER_AGENT, default_cache_dir, map_parallel, open_url
-from binwitness.vulns import KEV, OSV_ECOSYSTEM
+from binwitness.vulns import KEV, KEV_CATALOG, OSV_ECOSYSTEM
 
 OSV_BUCKET = "https://osv-vulnerabilities.storage.googleapis.com"
 GHCR = "https://ghcr.io"
@@ -777,6 +777,14 @@ class LocalDb:
                                "AND artifact_id = ?", (group, artifact), self._recent())
         return list(dict.fromkeys(version for (version,) in rows))
 
+    def maven_released(self, group: str, version: str) -> bool:
+        """Whether the hash index has a jar of any of a groupId's artifacts in that version."""
+        # CROSS JOIN: the groupId first, or SQLite goes through every file there is.
+        return bool(self._rows("maven-hashes", "SELECT 1 FROM artifacts a CROSS JOIN indices i ON i.artifact_id = a.id "
+                               "WHERE a.group_id = ? AND i.version = ? LIMIT 1", (group, version))
+                    or self._recent() and self._rows("maven-hashes", "SELECT 1 FROM hashes WHERE group_id = ? AND version = ? "
+                                                     "LIMIT 1", (group, version), self._recent()))
+
     def data_as_of(self, name: str) -> str | None:
         return (self.state.get(name) or {}).get("data_as_of")
 
@@ -1003,7 +1011,7 @@ class LocalDb:
                     entry, outcome = self._sync_fixes(fetcher, log)
                 else:
                     entry, outcome = self._sync_maven_hashes(full, hashes_every, fetcher, log)
-            except (SyncError, OSError, ValueError, KeyError, sqlite3.Error, zipfile.BadZipFile,
+            except (SyncError, OSError, ValueError, KeyError, TypeError, AttributeError, sqlite3.Error, zipfile.BadZipFile,
                     tarfile.TarError, EOFError, zlib.error, struct.error) as error:
                 outcomes[name] = f"failed: {error}"
                 continue
@@ -1116,6 +1124,8 @@ class LocalDb:
                     _put(connection, record, raw, folder)
                     newest = max(newest, _stamp(record.get("modified", "")))
                     count += 1
+            if not count:
+                raise SyncError(f"{url}: holds no record")
             # Built after the bulk insert: maintaining the indexes row by row would slow the load severalfold.
             connection.execute("CREATE INDEX affected_name ON affected(name)")
             connection.execute("CREATE INDEX affected_id ON affected(id)")
@@ -1148,10 +1158,10 @@ class LocalDb:
         """Records modified at or after ``since`` (id -> time), read from the newest end of OSV's change
         list; None when there are more than an incremental update should fetch."""
         url = f"{OSV_BUCKET}/{OSV_FOLDER[name]}/modified_id.csv"
-        changed, offset, pending = {}, 0, b""
+        changed, offset, pending, listed = {}, 0, b"", 0
         while True:
             status, body = fetcher.read(url, {"Range": f"bytes={offset}-{offset + CSV_CHUNK - 1}"})
-            if status == 416:
+            if status == 416 and offset:
                 break
             if status not in (200, 206):
                 raise SyncError(f"{url}: HTTP {status}")
@@ -1159,9 +1169,12 @@ class LocalDb:
             lines = (pending + body).split(b"\n")
             pending = b"" if last else lines.pop()
             for line in lines:
-                stamp, _, record_id = line.decode("utf-8").strip().partition(",")
-                if not record_id:
+                if not line.strip():
                     continue
+                stamp, _, record_id = line.decode("utf-8").strip().partition(",")
+                if not record_id or not re.match(r"\d{4}-\d\d-\d\dT", stamp):
+                    raise SyncError(f"{url}: the answer is not a list of changes")
+                listed += 1
                 # Listed newest first, so the first entry older than the copy ends the walk. Entries at the
                 # copy's own time are fetched again: harmless, and records written in the same instant as
                 # the newest one already held are not lost.
@@ -1173,6 +1186,8 @@ class LocalDb:
             if last:
                 break
             offset += len(body)
+        if not listed:
+            raise SyncError(f"{url}: lists no record")
         return changed
 
     def _osv_apply(self, name, changes, entry, fetcher, workers):
@@ -1185,6 +1200,8 @@ class LocalDb:
                     removed += _drop(connection, record_id)
                 elif status == 200:
                     record = json.loads(body)
+                    if not isinstance(record, dict) or record.get("id") != record_id:
+                        raise SyncError(f"OSV record {record_id}: the answer is not this record")
                     held = connection.execute("SELECT modified FROM records WHERE id = ?", (record_id,)).fetchone()
                     # The walk fetches the records at the copy's own time again; usually they are the ones held.
                     if held is None or held[0] != record.get("modified", ""):
@@ -1207,6 +1224,8 @@ class LocalDb:
         if status != 200:
             raise SyncError(f"{KEV}: HTTP {status}")
         data = json.loads(body)
+        if not KEV_CATALOG.holds(data) or not data["vulnerabilities"]:
+            raise SyncError(f"{KEV}: the answer is not a KEV catalog")
         count = len(data["vulnerabilities"])
         entry = {"data_as_of": data.get("dateReleased", ""), "records": count}
         held = self.state.get("kev", {}) if self.has("kev") else {}
@@ -1847,8 +1866,10 @@ class LocalDb:
             raise SyncError(f"{INDEX_PROPERTIES}: HTTP {status}")
         properties = dict(line.split("=", 1) for line in body.decode("utf-8", "replace").splitlines()
                           if "=" in line and not line.startswith("#"))
-        chain = properties.get("nexus.index.chain-id")
-        last = int(properties.get("nexus.index.last-incremental", "-1"))
+        if not {"nexus.index.chain-id", "nexus.index.last-incremental"} <= properties.keys():
+            raise SyncError(f"{INDEX_PROPERTIES}: the answer is not the index's properties")
+        chain = properties["nexus.index.chain-id"]
+        last = int(properties["nexus.index.last-incremental"])
         listed = sorted(int(v) for k, v in properties.items() if k.startswith("nexus.index.incremental-") and v.isdigit())
         base_as_of = installed.get("base_as_of") or installed["data_as_of"]
         base_records = installed.get("base_records") or installed.get("records") or 0

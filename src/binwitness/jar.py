@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import hashlib
-import io
 import lzma
 import posixpath
 import re
@@ -12,7 +11,7 @@ from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from binwitness.archive import listed_once
+from binwitness.archive import listed_once, open_zip
 from binwitness.dependencies import declared as declared_dependencies
 from binwitness.licenses import detect, manifest_value, pom_licenses
 
@@ -88,7 +87,7 @@ def jar_facts(filename: str, source: bytes | Path, digests: tuple[str, str, int]
     ``collect``: given every entry it ``wants(name, size)``, read anyway to check it (see reachability.Unit)."""
     facts = JarFacts(filename, *(digests or file_digests(source)))
     try:
-        archive = zipfile.ZipFile(source if isinstance(source, Path) else io.BytesIO(source))
+        archive = open_zip(source)
     except _ENTRY_ERRORS as error:
         facts.readable = False
         if collect is not None:
@@ -168,10 +167,17 @@ def _read_facts(facts: JarFacts, archive: zipfile.ZipFile, collect=None):
     _record_listing(facts, archive, listing, failed, collect)
 
 
+def own_stem(stem: str, coordinate: tuple[str, str, str]) -> str:
+    """A file name without the groupId some packagers put before it (Quarkus and WildFly's bootable jar:
+    ``org.example.lib-1.0``), when it is this coordinate's."""
+    group, artifact, version = coordinate
+    return stem[len(group) + 1:] if f"{stem}-".startswith(f"{group}.{artifact}-{version}-") else stem
+
+
 def filename_match(filename: str, coordinate: tuple[str, str, str]) -> tuple[int, ...]:
     """Prefer the longest artifactId, then the full version over a shorter one with a classifier."""
     _, artifact, version = coordinate
-    stem = split_name(filename)[0]
+    stem = own_stem(split_name(filename)[0], coordinate)
     base = f"{artifact}-{version}"
     if stem == base or (stem.startswith(base + "-") and len(stem) > len(base) + 1):
         return len(artifact), len(version)
@@ -247,11 +253,21 @@ def _record_listing(facts: JarFacts, archive: zipfile.ZipFile, listing, failed, 
         facts.listing = zlib.compress("\0".join(lines).encode("utf-8"))
 
 
+_PROPERTY = re.compile(r"((?:\\.|[^\\=:\s])+)\s*(?:[=:]\s*)?(.*)")
+
+
 def _properties(raw: bytes) -> dict[str, str]:
-    out = {}
+    """As java.util.Properties reads them: ``key=value``, ``key: value`` or ``key value``."""
+    out, begun = {}, ""
     for line in raw.decode("utf-8", "replace").splitlines():
-        line = line.strip()
-        if line and not line.startswith(("#", "!")) and "=" in line:
-            key, value = line.split("=", 1)
-            out[key.strip()] = value
+        line = begun + line.lstrip()
+        begun = ""
+        if line.startswith(("#", "!")):
+            continue
+        if re.search(r"(?<!\\)(?:\\\\)*\\$", line):
+            begun = line[:-1]
+        elif match := _PROPERTY.match(line):
+            key, value = (re.sub(r"\\(u[0-9a-fA-F]{4}|.)", lambda m: chr(int(m[1][1:], 16)) if len(m[1]) > 1 else m[1], part)
+                          for part in match.groups())
+            out[key] = value
     return out

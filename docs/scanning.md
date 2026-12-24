@@ -23,7 +23,7 @@ The name of the current directory stands for `.`. ZIP entry paths use `/` on eve
 | `--no-upgrades` | do not work out [upgrade advice](upgrades.md) (saves the advisory and version-list lookups of each vulnerable package) |
 | `--no-reachability` | do not search the findings' [reachability](reachability.md): every Java pair is annotated `not_analysed` (`turned_off`), class files are not parsed and no fix commit is fetched |
 | `--keep-code` | keep a local code store (`<out>/code/`) alongside the scan result for MCP code inspection (classes, application configuration resources, index and deterministic masking map; cannot be combined with `--no-reachability`) |
-| `--fail-on high` | exit with status 3 if anything at or above that severity is found, and with 4 if nothing is but the scan could not check everything (failed or offline lookups) or found nothing to check (for CI) |
+| `--fail-on high` | exit with status 3 if anything at or above that severity is found, and with 4 if nothing is but the scan could not check everything or found nothing to check (for CI); see [below](#the-exit-status-of---fail-on) |
 | `--fail-on-ignore-dev` | with `--fail-on`: do not count findings that affect development dependencies alone. They stay in every output, marked. A malicious package counts wherever it is: it runs when it is installed. A dependency whose scope is not known counts |
 | `--unpacker PROGRAM` | the rar/7z extractor to use (`unrar`, `7z` or `bsdtar`); by default the first one on `PATH` |
 | `--lookup auto\|local\|online` | where lookups are answered; see [Local datasets](datasets.md). Default `auto` |
@@ -31,6 +31,24 @@ The name of the current directory stands for `.`. ZIP entry paths use `/` on eve
 | `--offline` / `--max-age H` | no network: local datasets and the response cache only / refetch online vulnerability data older than H hours (default 12) |
 | `--workers N` | parallel lookups (default 16). Maven Central search gets at most two at a time |
 | `--cache-dir DIR` / `--db-dir DIR` | response cache (default `~/.cache/binwitness`, or `$BINWITNESS_CACHE`) / local datasets (see [Local datasets](datasets.md)) |
+
+### The exit status of `--fail-on`
+
+| Status | Meaning |
+|---|---|
+| 0 | nothing at or above the severity was found, and all that could be identified was looked up |
+| 3 | something at or above the severity was found |
+| 4 | nothing was, but a lookup failed, a file or a lock file could not be read, or there was nothing to check |
+
+A finding whose advisories state no severity (`UNKNOWN`) counts only with `--fail-on low`.
+
+Status 0 speaks of what was identified. What else is in the inputs is named on the error output and does not change
+the status, as it would fail every build of such a project: findings without a severity, project files that are [not
+read](#dependency-files-that-are-not-read), requirements without an exact version, jars that could not be identified,
+scripts whose version could not be told and [packages from elsewhere](#packages-from-elsewhere).
+
+A file that will never be read, such as a rar in a test directory on a machine without an extractor, keeps the status
+at 4. Leave it out with `--exclude`.
 
 ## Evidence
 
@@ -71,6 +89,9 @@ coordinates on Maven Central, then on the `--maven-repo` repositories: a matchin
 identification `exact`, matching entries make it `content`.
 
 A `.sha1` response counts only if it contains a 40-digit hexadecimal digest, including one in BSD format.
+
+Jars and archives inside a jar are opened too. A jar that nothing identifies, inside a jar that is, counts as part of
+that release when its packages are the outer jar's; otherwise it is listed as unidentified.
 
 ### Which `pom.properties` is the jar's own
 
@@ -166,11 +187,12 @@ that lists it, the scope is unknown.
 
 ### Requirements files
 
-Applies to `requirements*.txt`, `*requirements.txt` and `requirements/*.txt`.
+Applies to `requirements*.txt`, `*requirements.txt` and `requirements/*.txt`, and to those that go by a shorter name
+(`reqs.txt`, `dev-req.txt`, `requirement.txt`, `reqs/*.txt`) unless they turn out to be prose.
 
 The requirements with an exact version (`==`) are read, scope unknown. Those without one are counted in a
 warning and listed in `unpinned_requirements`: which version is installed is not known, so no component is
-made of them. One that gives an address (`name @ https://...`, a URL or a path alone) is read as described under
+made of them. One that pip would refuse (`django 3.2.0`, without `==`) is among them. One that gives an address (`name @ https://...`, a URL or a path alone) is read as described under
 [Packages from elsewhere](#packages-from-elsewhere).
 
 A file taken in with `-r` or `-c` that is not among the inputs, or whose name is none of these, is named in a
@@ -195,7 +217,8 @@ warning says the file was not read.
 
 ### Installed Python packages
 
-Applies to `*.dist-info/METADATA`, `*.egg-info` in `site-packages` or `dist-packages`, and `.whl` files.
+Applies to `*.dist-info/METADATA`, `*.egg-info` in `site-packages` or `dist-packages`, eggs (`.egg`, a directory or a
+zip), and `.whl` files.
 
 These are the installed Python packages, in a directory or an image, with the scope told by a lockfile beside
 or in their environment (`app/poetry.lock` for `app/.venv`), else unknown.
@@ -203,8 +226,8 @@ or in their environment (`app/poetry.lock` for `app/.venv`), else unknown.
 Python's own `ensurepip` holds wheels of pip and setuptools, which are listed too: only a newer Python
 replaces them.
 
-Those a Linux distribution installed under `/usr/lib` are not reported, and a warning counts them: the
-distribution patches them without changing the version that advisories go by.
+Those a Linux distribution installed under `/usr/lib` are not reported: the distribution patches them without changing
+the version that advisories go by. A warning counts them, and `distribution_packages` lists them.
 
 A version can be written in more than one way (`0.14` and `0.14.0`). It is one component, written as the
 installed package has it, else as a lock file does, else as the requirement does.
@@ -217,9 +240,13 @@ registry's.
 | Where the package is from | In the result |
 |---|---|
 | an archive at an address of its own or beside the project (`https://cdn.sheetjs.com/...tgz`, `file:lib-1.2.0.tgz`, a wheel), or attached to a GitHub release | a component like any other, looked up by the name and version stated |
-| a repository (`git+https://...`, `github:owner/lib`), or the archive that GitHub, GitLab or Bitbucket makes of one | not a component: a fork's name and version are its own saying, and the advisories of the registry's package may not hold for it. A warning names it |
-| an archive whose version is not stated (npm until 6 writes the address alone) | not a component. A warning names it |
+| a repository (`git+https://...`, `github:owner/lib`), or the archive that GitHub, GitLab or Bitbucket makes of one | not a component: a fork's name and version are its own saying, and the advisories of the registry's package may not hold for it. A warning names it, and `outside_registry` lists it |
+| an archive whose version is not stated (npm until 6 writes the address alone) | not a component. A warning names it, and `outside_registry` lists it |
 | a folder, a workspace or a link | nothing: it is part of the project |
+
+When an installed copy or another file of the project states the version that such an entry does not, that version is
+a component and no warning names the entry. `version_from_elsewhere` lists it, for [`compare`](comparing.md): the copy may
+not be the one that this file gets.
 
 A private registry or a mirror counts as a registry.
 
@@ -235,15 +262,21 @@ an npm release or a GitHub tag. For a tag, binwitness first verifies the file ag
 release.
 
 The index names one release even when many hold the same file, so the version is kept only when the releases
-before and after it hold a different file, or when a lockfile or `package.json` in the delivery declares a
-version whose release holds the file. Otherwise the file is listed in `scripts_without_version` with the
-releases found to hold it, and no component or vulnerability is made of it.
+before and after it hold a different file, or when a lockfile, an installed package or the nearest
+`package.json` above the file (that of `/opt/yarn-v1.22.19` in the Node.js images) states a version whose
+release holds it. Otherwise the file is listed in `scripts_without_version` with the releases found to hold it,
+and no component or vulnerability is made of it. The index names one package as well: a file that a fork has
+published unchanged can be listed under the fork's name, unless a banner in it says whose it is.
 
 A banner comment that names a release without a matching file gives a `declared` identification.
 
 Build configuration (`*.config.js`, `.eslintrc.js`) and plain sources under `src/`, `scripts/` or `tests/`
 (outside asset and library directories, with no license notice, UMD wrapper or minification) are the project's
 own and are not looked up (`project_scripts`).
+
+So is a file that matches a release of the very project it is in: the nearest `package.json` above it has the package's
+name and a version that npm does not have, and neither the file's name nor what is at the top of it says the release
+that it matches (`jquery-3.4.1.min.js` does, and is jQuery). No component is made of it.
 
 Of the files nothing matches, bundler output (webpack, Vite, Parcel chunks) is listed in `bundled_scripts`,
 the rest in `unmatched_scripts`.
@@ -252,26 +285,54 @@ the rest in `unmatched_scripts`.
 
 Applies to a file whose extension says nothing (`app.bin`, `plugin.dat`).
 
-Its first bytes decide: a zip with classes of its own is examined as a jar; other zips, tars (also gzip or xz
-compressed), rar and 7z archives are opened.
+Its first bytes decide: a zip with classes of its own is examined as a jar; other zips, tars (also compressed with gzip,
+bzip2, xz or lzma), rar and 7z archives, and Electron's `.asar` are opened. So is a program with a zip at its end: a
+Spring Boot jar that starts itself, a jar wrapped as an `.exe`.
+
+An archive compressed in another way (zstd, lz4, lzip, `compress`), or one that was compressed once more (`app.jar.gz`),
+is named in a warning and counted as a file not read.
+
+Extensions of browsers and editors (`.xpi`, `.crx`, `.vsix`) are opened as well.
+
+### Packages of a system, installers and disk images
+
+Applies to `.deb`, `.rpm`, `.msi`, `.msix`, `.cab`, `.iso`, `.dmg`, `.apk`, `.aab`, `.ipa`, `.appimage` and `.flatpak` files, to
+what is one by its first bytes, and to Windows installers made with NSIS, Inno Setup or 7-Zip.
+
+They are not opened. Each is named in a warning and counted as a file not read, which `--fail-on` answers with status 4.
+Unpack it (`dpkg-deb -x`, `rpm2cpio`, `7z x`), or install it, and scan the directory.
+
+The same goes for a program that PyInstaller packed into one file. Scan the environment it was built in.
+[Other programs in one file](limitations.md#programs-in-one-file) are not told apart from any other.
 
 ### Container images
 
 `docker save` tarballs and OCI image layouts are read, packed as a tar or unpacked into a directory; each
-platform of a multi-platform image is examined on its own. Layers are applied in order, whiteouts included, so
-only files present in the final image are examined. Jars belonging to a JDK/JRE installation (a directory with
-a `release` file beside `bin/java` or `lib/modules`) are skipped and counted.
+platform of a multi-platform image is examined on its own, as far as the tar holds it (`docker save` names platforms
+that it did not pack). Layers are applied in order, whiteouts included, so only files present in the final image are examined.
+
+The runtime's own jars (`rt.jar`, `tools.jar`) in a JDK/JRE installation (a directory with a `release` file beside
+`bin/java` or `lib/modules`, or one named like it) are skipped and counted. Any other jar in there is looked up, since
+libraries are added to it (`jre/lib/ext/bcprov-jdk15on-1.60.jar`). One that is not identified is listed as such, unless
+its classes are Java's own (`sun.*`, `com.sun.*` and the like): then it is counted with the runtime's.
 
 ### Directories and archives
 
 Directories are walked with their symbolic links followed; a link back into a directory already walked is not
 followed again.
 
+In an archive, a link to something that the archive holds needs no mention, as that is read where it is. A link that
+stands for a component and leads out of the archive (a jar, a lock file, a package in `node_modules`) is counted as a
+file not read; so is a broken one in a directory or in the final image of a container. All others that lead nowhere
+share one warning, those of an image none. A directory that is linked to as a `node_modules` or `site-packages`, or as a
+package in a `node_modules`, is read as one. In an archive or an image, a folder of the project itself that is linked to
+as a package (an npm workspace, or what `npm link` makes) is not.
+
 Entries larger than 16 MB are read from a temporary file rather than kept in memory, and one that expands more
 than a hundredfold is skipped as a decompression bomb.
 
-Whatever is skipped (a broken link, an archive that cannot be read, a bomb, a link inside an archive) is
-listed in the warnings.
+Whatever is skipped (a broken link, an archive that cannot be read, a bomb) is listed in the warnings. So is an archive that was cut short: of a tar what is before the cut is read, of a zip nothing
+is, as its directory is at its end.
 
 Build caches are skipped and listed in `skipped_build_caches`: directories tagged with `CACHEDIR.TAG` (Cargo's
 `target/`), `.next/cache`, `node_modules/.cache`, `.angular/cache`, `.parcel-cache` and the like. A Python virtual
@@ -279,17 +340,29 @@ environment is read even when it carries that tag, which uv puts in each one it 
 
 ### Dependency files that are not read
 
-Dependency files that binwitness does not read (`go.mod`, `Cargo.toml`, `Gemfile`, `composer.json` and others,
-and a `pyproject.toml`, `setup.py` or `Pipfile` with no lock or requirements file beside it) are named in a
-warning and in `not_covered`, so that a result without their dependencies is not taken for a clean one.
+Dependency files of other ecosystems (`go.mod`, `Cargo.toml`, `Gemfile`, `composer.json`, `*.csproj`, `conanfile.txt`
+and others) are named in a warning and in `not_covered`, so that a result without their dependencies is not taken for a
+clean one.
 
 So is a project that came without what binwitness reads its versions from:
 
-- a `pom.xml`, `build.gradle` or `build.gradle.kts` whose libraries are not among the jars of the inputs. Build the
+- a `pom.xml`, `build.gradle`, `build.gradle.kts` or `build.sbt` whose libraries are not among the jars of the inputs. Build the
   project first (`mvn package`, `gradle build`) and scan the war or the jar with its libraries in it. For a build that
   makes a jar without them, copy them beside it (`mvn dependency:copy-dependencies`).
 - a `package.json` with no `package-lock.json`, `yarn.lock` or `pnpm-lock.yaml`, its own or its workspace's, and no
-  `node_modules`. `npm install --package-lock-only` writes a lock file, with the versions of the day it runs.
+  `node_modules`. `npm install --package-lock-only` writes a lock file, with the versions of the day it runs. A lock file
+  or `node_modules` of a folder above counts when a `pnpm-lock.yaml` there names the project, or when all that the
+  project asks for is there at versions it accepts.
+- a `pyproject.toml`, `setup.py`, `setup.cfg`, `Pipfile`, `environment.yml`, `pixi.toml` or `requirements.in` with no lock file
+  made from it beside it, unless all the packages that it cannot do without are in the requirements files beside it (or in `requirements/`),
+  or in one environment or one lock file of its folder or one above. Optional and development dependencies are not asked for.
+  Where a file does not tell what it needs (a `setup.py` that works it out as it runs), a lock file or a requirements
+  file beside it is taken for it, one for tests or documentation excepted.
+
+A project that counts as covered only by a lock file or an environment of another folder is in `covered_from_elsewhere`,
+and in `taken_for_covered` as well when nothing says that the lock file or the environment is for it: it has all that the
+project asks for. An environment is for the project that is installed in it, and in an image for whatever is there.
+[`compare`](comparing.md) goes by them when a delivery has the project without its own.
 
 The summary names them on its `NOT COVERED` line, three of each ecosystem and how many more, those nearest the top
 first; `not_covered` has them all. They do not change the exit status: a repository's samples would fail every
@@ -333,12 +406,22 @@ gives way only if it is a one-off outside the jar's packages: the indexed groupI
 artifact and the packages are not in it, while a groupId they are in (`javax.activation`) published earlier
 versions and lists no file for this one.
 
+A project may release the same jar again under a new version, and the index then has one of the versions. The file
+name gives the version (`google-extensions-0.7.1.jar`, filed under 0.6) when the index has another artifact of that
+groupId in it. Without one, a file renamed to a version that the project never had stays the release its content is.
+
 A project that moved its groupId goes on releasing under the new one, so it stays; so does a coordinate whose
 packages' groupId began later (`dom4j:dom4j` 1.6.1, not `org.dom4j`).
+
+A file whose name stays may have been published under a second groupId that the index does not show: `hsqldb:hsqldb`
+1.8.0.10 is also `org.hsqldb:hsqldb`, which the advisories are filed under. An advisory filed under a groupId that the
+jar's packages are in, or that ends in the same name, counts for the component when it lists that version and the
+index has no file for it there. The finding is marked with the coordinate the advisory names (`via`).
 
 ### Copies of the same release
 
 A jar whose contents match several copies of the same release is named by the one whose packaging differs
 least from it: the original, not the `commons-collections` that `org.lucee` republishes. The rest are listed
 with the file (`also_published_as`), and advisories filed under any of them count for the component, marked
-with the coordinate they name.
+with the coordinate they name. Another version of the same artifact counts only when neither the `pom.properties` nor
+the file name says which version the file came with.

@@ -8,6 +8,8 @@ the input's own name so results never contain the scanning machine's absolute pa
 """
 from __future__ import annotations
 
+import bisect
+import bz2
 import contextlib
 import io
 import json
@@ -16,24 +18,27 @@ import os
 import posixpath
 import re
 import shutil
+import stat
 import subprocess
 import tarfile
 import tempfile
 import zipfile
 import zlib
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass, field
 from fnmatch import fnmatch
 from pathlib import Path
 from typing import BinaryIO
 
-from binwitness import pypi, pypitree
+from binwitness import pypi
 
 # Zip-based packages that a library or plugin is published as (Jenkins plugins, Android and NiFi archives,
 # Karaf features): each is identified as a whole, as a jar is, and the jars inside it as well.
 JAR_SUFFIXES = (".jar", ".hpi", ".jpi", ".aar", ".nar", ".kar")
-ZIP_SUFFIXES = (".zip", ".war", ".ear", ".sar", ".esa", ".eba", ".whl")
-TAR_SUFFIXES = (".tar", ".tgz", ".tar.gz", ".tar.bz2", ".tbz2", ".tar.xz", ".txz")
+ZIP_SUFFIXES = (".zip", ".war", ".ear", ".sar", ".esa", ".eba", ".whl", ".egg")
+TAR_SUFFIXES = (".tar", ".tgz", ".tar.gz", ".tar.bz2", ".tbz2", ".tbz", ".tb2", ".tar.xz", ".txz", ".tar.lzma", ".tlz")
+# What is read of a jar's entries: a server packed as one jar keeps its modules in a zip or a war in it.
+IN_A_JAR = (*JAR_SUFFIXES, *ZIP_SUFFIXES, *TAR_SUFFIXES, ".rar", ".7z", ".js")
 LOCKFILES = {"package-lock.json", "npm-shrinkwrap.json", ".package-lock.json", "yarn.lock", "pnpm-lock.yaml"}
 SKIP_DIRS = {".git", ".svn", ".hg", "__MACOSX"}
 # Build tools' caches: never deployed, and nothing in them is a published file (.next/cache runs to gigabytes).
@@ -42,19 +47,22 @@ CACHEDIR_SIGNATURE = b"Signature: 8a477f597d28d172789f06886806bc55"
 CACHE_DIRS = ((".next", "cache"), (".nuxt", "cache"), (".angular", "cache"), ("node_modules", ".cache"),
               ("node_modules", ".vite"), (".parcel-cache",), (".turbo",))
 # Manifests of ecosystems binwitness does not read: a delivery holding only these would otherwise look empty.
-# A Python project file states no installed versions: it counts when no lock or requirements file beside it was read.
-FOREIGN_MANIFESTS = {"pyproject.toml": "Python", "setup.py": "Python", "pipfile": "Python",
+# A Python project file states no installed versions: it counts when no file has those it asks for (see uncovered).
+FOREIGN_MANIFESTS = {"pyproject.toml": "Python", "setup.py": "Python", "setup.cfg": "Python", "pipfile": "Python",
+                     "environment.yml": "Python", "environment.yaml": "Python", "pixi.toml": "Python",
                      "go.mod": "Go", "cargo.toml": "Rust", "cargo.lock": "Rust", "gemfile": "Ruby",
                      "gemfile.lock": "Ruby", "composer.json": "PHP", "composer.lock": "PHP",
-                     "packages.config": ".NET", "pubspec.yaml": "Dart", "package.swift": "Swift",
+                     "packages.config": ".NET", "vcpkg.json": "C/C++", "conanfile.txt": "C/C++", "conanfile.py": "C/C++",
+                     "pubspec.yaml": "Dart", "package.swift": "Swift",
                      "podfile": "CocoaPods", "mix.exs": "Elixir"}
+FOREIGN_SUFFIXES = {".csproj": ".NET", ".fsproj": ".NET", ".vbproj": ".NET", ".deps.json": ".NET"}
 # What a Java project asks for; what it got is in the jars its build makes (see uncovered). Not those of other
 # projects among a project's sources: test data, templates, the build's own code.
-BUILD_FILES = {"pom.xml", "build.gradle", "build.gradle.kts"}
+BUILD_FILES = {"pom.xml", "build.gradle", "build.gradle.kts", "build.sbt"}
 _NOT_A_PROJECT = re.compile(r"(^|/)(src/(test|it|main|integration-?test|testFixtures|functional-?test)/|META-INF/maven/"
                             r"|archetype-resources/|buildSrc/|fixtures/|__fixtures__/|testdata/)", re.I)
 # Files with these extensions never hold anything this tool reads, so their content is not sniffed. Office
-# documents and browser extensions are zips too, but carry no component of an ecosystem read here.
+# documents are zips too, but carry no component of an ecosystem read here.
 NOT_ARCHIVES = frozenset("""
     class java kt kts scala groovy gradle py pyc pyo rb go rs c h cc cpp hpp cs php pl pm lua swift ts tsx jsx
     mjs cjs vue svelte json json5 map md markdown rst txt text log csv tsv xml xsd xsl xslt dtd wsdl tld html htm
@@ -62,8 +70,21 @@ NOT_ARCHIVES = frozenset("""
     zsh bat cmd ps1 mf sf rsa dsa ec pem crt cer der key p12 pfx jks keystore truststore csr pub asc sig lock
     gitignore gitattributes npmignore editorconfig license notice png jpg jpeg gif bmp ico svg webp tif tiff psd
     mp3 mp4 wav ogg webm avi mov flv woff woff2 ttf otf eot pdf so dll dylib exe o a lib obj node wasm docx xlsx
-    pptx doc xls ppt odt ods odp epub apk ipa xpi crx vsix nupkg egg jmod deb rpm dmg iso msi cab
+    pptx doc xls ppt odt ods odp epub nupkg jmod ko
 """.split())
+# What is installed or mounted rather than unpacked. A delivery may be nothing but one, so each is named.
+NOT_OPENED = frozenset("deb rpm msi msix cab iso dmg apk aab ipa appimage flatpak".split())
+_NOT_OPENED_MAGIC = (b"!<arch>\ndebian-binary", b"\xed\xab\xee\xdb", b"MSCF\0\0\0\0", b"xar!", b"hsqs", b"070701", b"070702", b"070707")
+# What is in a Windows installer made with NSIS (whose uninstallers have the first bit set), Inno Setup or 7-Zip. The
+# last is also in every program that opens such archives: one that is there has a header with the right checksum.
+_INSTALLER = re.compile(rb"[\x00\x02\x04\x06\x08\x0a\x0c\x0e]\0\0\0\xef\xbe\xad\xdeNullsoftInst"
+                        rb"|rDlPtS(?:0[2-7]\x87eVx|\xcd\xe6\xd7\x7b\x0b\x2a)"
+                        rb"|7z\xbc\xaf\x27\x1c..(?P<checksum>.{4})(?P<header>.{20})", re.S)
+_PACKAGE = "a package of the system, an installer or a disk image, not opened: unpack it and scan the directory"
+# What PyInstaller leaves at the end of a program that it packed in one file, a signature behind it. The mark alone is also
+# in a program that looks for it.
+_PYINSTALLER = re.compile(rb"MEI\x0c\x0b\x0a\x0b\x0e.{16}[^\0]{0,50}py(?:thon|py)", re.S | re.I)
+_PROGRAMS = (b"MZ", b"\x7fELF", b"\xcf\xfa\xed\xfe")         # of Windows, Linux and macOS
 # Files outside a jar that may name the classes a framework makes (Walker.code), and the folders they are in.
 CODE_RESOURCES = (".xml", ".properties", ".yml", ".yaml", ".factories", ".imports", ".ini", ".tld", ".conf",
                   ".cfg", ".handlers", ".schemas", ".mf")
@@ -74,6 +95,9 @@ CLASS_MAX_SIZE = 16 << 20
 # Vendored scripts below this size are almost never a library worth a registry lookup.
 JS_MIN_SIZE = 1024
 JS_MAX_SIZE = 16 * 1024 * 1024
+# A script or a program with a jar behind it is larger than this, one with a whole distribution larger than that.
+PROGRAM_MIN_SIZE = 16 * 1024
+PACKED_MIN_SIZE = 1024 ** 2
 MANIFEST_MAX_SIZE = 256 * 1024 ** 2
 IMAGE_METADATA_MAX_SIZE = 16 * 1024 ** 2
 ENTRY_MAX_SIZE = 4 * 1024 ** 3
@@ -84,16 +108,38 @@ SPOOL_SIZE = 16 * 1024 ** 2
 BOMB_RATIO = 100
 HEAD_SIZE = 4096
 ZSTD_MAGIC = b"\x28\xb5\x2f\xfd"
+# How a file compressed in a way that Python does not read begins; the third byte of compress's says with what options.
+_NOT_DECOMPRESSED = {"zstd": re.compile(re.escape(ZSTD_MAGIC)), "lz4": re.compile(rb"\x04\x22\x4d\x18"), "lzip": re.compile(rb"LZIP\x01"),
+                     "compress": re.compile(rb"\x1f\x9d[\x09-\x10\x89-\x90]")}
+# A block of bzip2's holds up to 900000 bytes, and nothing of it can be read before all of it is there.
+_BZIP2_BLOCK = 1_000_000
+# An Electron application's archive: four lengths, and a list of files in JSON.
+_ASAR_MAGIC = re.compile(rb"\x04\0\0\0.{12}\{\s*\"files\"\s*:", re.S)
 JDK_JARS = {"jrt-fs.jar", "rt.jar", "tools.jar", "charsets.jar", "jce.jar", "jsse.jar", "resources.jar",
             "dnsns.jar", "localedata.jar", "nashorn.jar", "sunec.jar", "sunjce_provider.jar", "sunpkcs11.jar",
             "zipfs.jar", "cldrdata.jar", "jaccess.jar", "jfr.jar", "management-agent.jar"}
+# What else a JDK or JRE brings itself, where it is known by its folder. Any other jar in there may be a library somebody
+# added (a cryptography provider in jre/lib/ext).
+RUNTIME_JARS = JDK_JARS | {
+    "dt.jar", "jconsole.jar", "sa-jdi.jar", "jfxrt.jar", "jfxswt.jar", "ant-javafx.jar", "javafx-mx.jar", "packager.jar",
+    "plugin.jar", "deploy.jar", "javaws.jar", "us_export_policy.jar", "local_policy.jar", "access-bridge.jar",
+    "access-bridge-32.jar", "access-bridge-64.jar", "alt-rt.jar", "alt-string.jar"}
 # A JDK or JRE installation has a ``release`` file next to one of these, whatever directory it is in.
+_JAVA_FOLDER = re.compile(r"/jre/lib/|/jmods/|/lib(32|64)?/jvm/[^/]+/|/jvm/[^/]*(jdk|jre|java|openj9|temurin|zulu|corretto|graalvm|"
+                          r"semeru)[^/]*/")
+# Folders of packages: a link under such a name, or in such a folder, stands for what is installed.
+_PACKAGE_FOLDERS = {"node_modules", "site-packages", "dist-packages"}
+_INSTALLED_KINDS = {"npm-package", "python-package", "python-note"}
+# Beside the package.json of a project, and not in what it publishes.
+_OF_A_PROJECT = ("node_modules", "package-lock.json", "yarn.lock", "pnpm-lock.yaml")
+# Where npm puts a package, or the folder of those of one owner.
+_INSTALLED_PACKAGE = re.compile(r"(?:^|/)node_modules/(?!node_modules$)(?:@[^/]+/)?[^/.][^/]*$")
 JAVA_HOME_MARKERS = ("bin/java", "bin/java.exe", "lib/modules", "lib/rt.jar", "jre/lib/rt.jar")
 
 
 @dataclass
 class Item:
-    # "jar" | "lockfile" | "npm-package" | "npm-project" | "python-lock" | "python-package" | "python-note" | "js" | "class" |
+    # "jar" | "runtime-jar" (in a JDK or JRE, though not known to be its own) | "lockfile" | "npm-package" | "npm-project" | "python-lock" | "python-package" | "python-note" | "js" | "class" |
     # "resource" (see Walker.code)
     kind: str
     location: str
@@ -122,6 +168,8 @@ class _Entry:
             return handle.read()
 
 
+# Kinds of Item that are read for what they say; the others are identified by their content.
+_READ_AS_TEXT = {"lockfile", "npm-package", "npm-project", "java-build", "python-lock", "python-package", "python-note", "foreign:Python"}
 EXTERNAL_TIMEOUT = 3600  # seconds an external extractor may take over one archive
 
 
@@ -141,6 +189,8 @@ class Walker:
     # Also yield .json files inside CODE_FOLDERS when building the code store (never set during the scan pass).
     json_resources: bool = False
     warnings: list[str] = field(default_factory=list)
+    # Where something is that could not be opened or read whole: what it holds is not in the result.
+    not_read: list[str] = field(default_factory=list)
     skipped_runtime_jars: int = 0
     skipped_caches: list[str] = field(default_factory=list)
     not_covered: dict[str, list[str]] = field(default_factory=dict)
@@ -157,20 +207,26 @@ class Walker:
         elif path.is_file():
             yield from self._file(label, path.name, _disk_entry(path), 0)
         else:
-            self.warnings.append(f"{label}: not found or not a regular file, skipped")
+            self._unread(label, "not found or not a regular file, skipped")
+
+    def _unread(self, location: str, why: str):
+        self.warnings.append(f"{location}: {why}")
+        self.not_read.append(location)
 
     # ---- containers -----------------------------------------------------------------------------------
 
     def _directory(self, root: Path, prefix: str, depth: int, follow_links: bool) -> Iterator[Item]:
         """``follow_links``: true for what the user named, false for what an archive unpacked, whose links
         could point anywhere on the scanning machine."""
-        visited = set()
+        visited: dict[object, str] = {}
         homes: list[str] = []
+        links: dict[str, str] = {}      # those of an archive, which are looked at when all of it was walked
+        again: list[tuple[str, str]] = []       # folders of packages that were walked under another name
         def unread(error: OSError):
             # os.walk passes over a directory it cannot list; what it holds would go unscanned and unsaid.
             inner = os.path.relpath(error.filename, root).replace(os.sep, "/") if error.filename else "."
-            self.warnings.append(f"{prefix}{'' if inner == '.' else inner}: directory cannot be read "
-                                 f"({error.strerror or error.__class__.__name__}), not scanned")
+            self._unread(f"{prefix}{'' if inner == '.' else inner}",
+                         f"directory cannot be read ({error.strerror or error.__class__.__name__}), not scanned")
 
         for current, dirs, files in os.walk(root, followlinks=follow_links, onerror=unread):
             here = Path(current)
@@ -182,13 +238,16 @@ class Walker:
                 identity = (status.st_dev, status.st_ino) if status.st_ino else here.resolve()
                 if identity in visited:
                     dirs[:] = []
+                    if here.name in _PACKAGE_FOLDERS:
+                        again.append((relative, visited[identity]))
                     continue
-                visited.add(identity)
+                visited[identity] = relative
             if refused := _refuses_entry(here, dirs + files):
-                self.warnings.append(f"{prefix}{relative.rstrip('/')}: directory cannot be entered ({refused}), "
-                                     "not scanned")
+                self._unread(f"{prefix}{relative.rstrip('/')}", f"directory cannot be entered ({refused}), not scanned")
                 dirs[:] = []
                 continue
+            if not follow_links:
+                links |= {relative + name: os.readlink(here / name) for name in dirs + files if (here / name).is_symlink()}
             kept = []
             for name in sorted(dirs):
                 if name in SKIP_DIRS or self._pruned(f"{prefix}{relative}{name}"):
@@ -216,43 +275,117 @@ class Walker:
                     continue
                 if full.is_symlink():
                     if not follow_links:
-                        self.warnings.append(f"{prefix}{rel}: symbolic link inside an archive, not followed")
                         continue
                     if not full.exists():
-                        self.warnings.append(f"{prefix}{rel}: broken symbolic link, skipped")
+                        why = "broken symbolic link, skipped"
+                        if self._stands_for_a_component(rel, os.readlink(full)):
+                            self._unread(prefix + rel, why)
+                        else:
+                            self.warnings.append(f"{prefix}{rel}: {why}")
                         continue
                 if not full.is_file():
                     continue
                 yield from self._file(prefix + rel, rel, _disk_entry(full), depth, tuple(homes))
+        def under(folder: str) -> Iterator[str]:
+            for at, _, names in os.walk(root / folder):
+                yield from (Path(at, name).relative_to(root).as_posix() for name in names if not Path(at, name).is_symlink())
+
+        for name, target in [*self._linked(links, lambda path: os.path.lexists(root / path), under, prefix),
+                             *(renamed for link, folder in again for renamed in self._made_packages(link, folder, under(folder)))]:
+            if (root / target).is_file():
+                yield from self._file(prefix + name, name, _disk_entry(root / target), depth, tuple(homes))
+
+    def _made_packages(self, link: str, folder: str, names: Iterable[str]) -> Iterator[tuple[str, str]]:
+        """What a folder holds that is an installed package by the name of a link to the folder, and not by its own."""
+        for name in names:
+            renamed = link.rstrip("/") + "/" + name[len(folder.rstrip("/")) + 1 if folder else 0:]
+            kind = self._kind(renamed, posixpath.basename(renamed).lower())
+            if kind in _INSTALLED_KINDS and kind != self._kind(name, posixpath.basename(name).lower()):
+                yield renamed, name
+
+    def _linked(self, links: dict[str, str], holds: Callable[[str], bool], under: Callable[[str], Iterable[str]], prefix: str,
+                whole_system: bool = False) -> Iterator[tuple[str, str]]:
+        """What the symbolic links of an archive lead to in it, where it is not read as what the link's name says. One
+        that leads out of it to a component or a lock file is named as not read: whoever unpacks it may have that. Of
+        a ``whole_system`` the others are not told of: they lead to what is there when it runs (/proc/mounts).
+        ``under``: the files in a folder of it."""
+        astray = []
+        # A folder may have nothing but links in it.
+        folders = _with_folders(map(posixpath.dirname, links))
+
+        def is_there(path: str) -> bool:
+            return path in folders or holds(path)
+
+        for name, target in links.items():
+            if any(fnmatch(prefix + name, pattern) for pattern in self.exclude):
+                continue
+            kind = self._kind(name, posixpath.basename(name).lower())
+            held = _resolved(name, links)
+            if held is None or not is_there(held):
+                held = next((path for path in _as_installed(name, target) if is_there(path)), None)
+            if held is None:
+                if self._stands_for_a_component(name, target):
+                    self._unread(prefix + name, f"a symbolic link to {target}, which the archive does not hold")
+                elif kind is not None and not whole_system:
+                    astray.append(name)
+            elif posixpath.basename(name) in _PACKAGE_FOLDERS or _INSTALLED_PACKAGE.search(name):
+                for place, folder in _installed_by(name, held, links):
+                    # A project itself (npm link), or one that it has in a folder of its own (npm's workspaces), is not from
+                    # a registry.
+                    if posixpath.basename(place) in _PACKAGE_FOLDERS or not (
+                            "node_modules" in folder.split("/") or any(is_there(posixpath.join(folder, name)) for name in _OF_A_PROJECT)
+                            or any(holds(posixpath.join(up, "package.json")) for up in _above(folder))):
+                        yield from self._made_packages(place, folder, under(folder))
+            elif kind not in (None, "sniff") and (kind in _READ_AS_TEXT or kind != self._kind(held, posixpath.basename(held).lower())):
+                yield name, held
+        if astray:
+            self.warnings.append(f"{prefix.removesuffix('!/')}: {len(astray)} symbolic link{'s lead' if len(astray) > 1 else ' leads'} to "
+                                 f"what it does not hold ({', '.join(astray[:3])}{f' and {len(astray) - 3} more' if astray[3:] else ''})")
+
+    def _stands_for_a_component(self, link: str, target: str) -> bool:
+        """Whether something that would have been read is where a link leads, going by their names."""
+        if _is_java_runtime(link) and posixpath.basename(link).lower() in RUNTIME_JARS | {"src.zip"}:
+            return False    # Debian's JDK links to its sources, which are in a package of their own
+        for path in (link, target.replace("\\", "/").rstrip("/")):
+            parts = path.split("/")
+            if (self._kind(path, parts[-1].lower()) not in (None, "sniff", "sniff-resource", "resource", "class", "js", "program")
+                    or parts[-1] in _PACKAGE_FOLDERS or parts[-2:] in (["WEB-INF", "lib"], ["BOOT-INF", "lib"])):
+                return True
+        # A package. One that a project links to where it would be installed is the lock file's to tell of.
+        parts = link.split("/")
+        return parts[-2:-1] == ["node_modules"] and parts[-1] != ".bin" or parts[-3:-2] == ["node_modules"] and parts[-2][:1] == "@"
 
     def _file(self, location: str, inner_name: str, entry: _Entry, depth: int,
               homes: tuple[str, ...] = ()) -> Iterator[Item]:
         if any(fnmatch(location, pattern) for pattern in self.exclude):
             return
         # macOS archivers add __MACOSX/ and ._name AppleDouble entries: metadata, never content.
-        if "__MACOSX/" in inner_name or posixpath.basename(inner_name).startswith("._"):
-            return
-        if _is_cache(inner_name.split("/")[:-1]):
+        # An image's layer marks a file as removed with an empty one, .wh.<name>.
+        *folders, name = inner_name.split("/")
+        if SKIP_DIRS & set(folders) or name.startswith(("._", ".wh.")) or _is_cache(folders):
             return
         kind = self._kind(inner_name, posixpath.basename(inner_name).lower(), homes)
         if kind is None:
             return
-        if kind == "runtime-jar":
+        if kind == "runtime-jar" and posixpath.basename(inner_name).lower() in RUNTIME_JARS:
             self.skipped_runtime_jars += 1
             return
         if kind.startswith("foreign:"):
             self.not_covered.setdefault(kind.split(":", 1)[1], []).append(location)
-            if posixpath.basename(inner_name).lower() not in pypitree.PROJECT_OF.values():
+            if kind != "foreign:Python":
                 return
             # It says what the project requires, though not in which versions.
             kind = "python-project"
         try:
-            if kind in ("sniff", "rar", "sniff-resource"):
+            if kind in ("sniff", "rar", "sniff-resource", "program"):
                 sniffed = self._sniffed_kind(entry, "sniff" if kind == "sniff-resource" else kind, location)
                 # A file under a name a resource may have (spring.factories) is one unless it is an archive.
                 kind = "resource" if sniffed is None and kind == "sniff-resource" else sniffed
                 if kind is None:
                     return
+            if kind == "package":
+                self._unread(location, _PACKAGE)
+                return
             if kind == "class":
                 if entry.size is not None and entry.size > CLASS_MAX_SIZE:
                     self.skipped_classes.append((location, f"larger than {CLASS_MAX_SIZE} bytes, not read"))
@@ -290,7 +423,7 @@ class Walker:
                 limit = JS_MAX_SIZE if kind == "js" else MANIFEST_MAX_SIZE
                 if entry.size is not None and entry.size > limit:
                     if kind != "js":
-                        self.warnings.append(f"{location}: larger than {limit} bytes, skipped")
+                        self._unread(location, f"larger than {limit} bytes, skipped")
                     return
                 if self._bomb(entry, location):
                     return
@@ -300,25 +433,27 @@ class Walker:
                 yield Item(kind, location, data)
                 return
             if depth >= self.max_depth:
-                self.warnings.append(f"{location}: nested deeper than {self.max_depth} archives, not opened")
+                self._unread(location, f"nested deeper than {self.max_depth} archives, not opened")
                 return
             if entry.path is None and entry.size is not None and entry.size > ENTRY_MAX_SIZE:
-                self.warnings.append(f"{location}: larger than {ENTRY_MAX_SIZE} bytes, skipped")
+                self._unread(location, f"larger than {ENTRY_MAX_SIZE} bytes, skipped")
                 return
             if self._bomb(entry, location):
                 return
-            if kind == "tar" and entry.head(4) == ZSTD_MAGIC:
-                raise _Unsupported("zstd compression is not supported")
+            if kind == "tar":
+                _refuse_compression(entry.head())
             with _materialized(entry) as source:
                 if kind == "zip-or-jar":
                     kind = "jar" if _holds_classes(source) else "zip"
-                if kind == "jar":
-                    yield Item("jar", location, source)
+                if kind in ("jar", "runtime-jar"):
+                    yield Item(kind, location, source)
                     yield from self._zip(source, location, depth + 1, inside_jar=True)
                 elif kind == "zip":
                     yield from self._zip(source, location, depth + 1)
                 elif kind == "tar":
                     yield from self._tar(source, location, depth + 1)
+                elif kind == "asar":
+                    yield from self._asar(source, location, depth + 1)
                 elif kind == "external":
                     yield from self._external(source, location, depth + 1)
         except (zipfile.BadZipFile, tarfile.TarError, OSError, EOFError, ValueError, RuntimeError,
@@ -326,12 +461,16 @@ class Walker:
             if kind == "sniff-resource":
                 self.skipped_resources.append((location, f"cannot be read ({error.__class__.__name__}: {error})"))
                 return
-            self.warnings.append(f"{location}: cannot open ({error.__class__.__name__}: {error})")
+            self._unread(location, f"cannot open ({error.__class__.__name__}: {error})")
 
     def _kind(self, inner_name: str, lower: str, homes: tuple[str, ...] = ()) -> str | None:
         parts = inner_name.split("/")
-        foreign = FOREIGN_MANIFESTS.get(lower)
-        installed_here = {"node_modules", "site-packages", "dist-packages", "vendor"} & set(parts[:-1])
+        foreign = FOREIGN_MANIFESTS.get(lower) or next(
+            (language for suffix, language in FOREIGN_SUFFIXES.items() if lower.endswith(suffix)), None)
+        if pypi.is_requirements(parts, ".in"):
+            foreign = "Python"
+        installed_here = ({"node_modules", "site-packages", "dist-packages", "vendor"} & set(parts[:-1])
+                          or any(part.endswith(".egg") for part in parts[:-1]))
         if foreign and not installed_here:
             return f"foreign:{foreign}"
         if lower in BUILD_FILES and not installed_here and not _NOT_A_PROJECT.search(inner_name):
@@ -358,10 +497,16 @@ class Walker:
             return "zip"
         if lower.endswith(TAR_SUFFIXES):
             return "tar"
+        if lower.endswith(".asar"):
+            return "asar"
         if lower.endswith(".js"):
             return ("js" if self.scan_js and "node_modules" not in parts
                     and not lower.endswith((".map.js", ".d.js")) else None)
         extension = posixpath.splitext(lower)[1][1:]
+        if extension in ("exe", "sh", "bash"):
+            return "program"
+        if extension in NOT_OPENED:
+            return "package"
         if self.code and not (_is_java_runtime(inner_name) or inner_name.startswith(homes)):
             if lower.endswith(".class"):
                 return None if lower == "module-info.class" else "class"
@@ -379,25 +524,62 @@ class Walker:
         return "sniff"
 
     def _sniffed_kind(self, entry: _Entry, kind: str, location: str) -> str | None:
-        found = _magic(entry.head())
+        head = entry.head()
+        if kind != "rar" and head.startswith((b"#!", b"MZ")):
+            return self._appended(entry, head, location)
+        if kind != "rar" and head.startswith(_PROGRAMS) and (entry.size is None or entry.size >= PACKED_MIN_SIZE):
+            with _materialized(entry) as source, open(source, "rb") if isinstance(source, Path) else io.BytesIO(source) as handle:
+                self._packed_python(handle, location)
+            return None
+        if kind == "program":
+            return None
+        found = _magic(entry.head(_BZIP2_BLOCK) if head.startswith(b"BZh") else head)
         if kind == "rar":
             if found == "zip":
                 return "jar"    # a resource adapter, published like a jar
             if found == "external":
                 return "external"
-            self.warnings.append(f"{location}: neither a RAR archive nor a resource adapter (zip), skipped")
+            self._unread(location, "neither a RAR archive nor a resource adapter (zip), skipped")
             return None
-        if found == "zstd":
-            raise _Unsupported("zstd compression is not supported")
+        # Of a log or a table (access.log.zst) it is known that it holds nothing to read.
+        if found is None and posixpath.splitext(posixpath.splitext(location.lower())[0])[1][1:] not in NOT_ARCHIVES:
+            _refuse_compression(head)
+        if found == "compressed":
+            raise _Unsupported("an archive that was compressed once more is not supported")
         return "zip-or-jar" if found == "zip" else found
+
+    def _appended(self, entry: _Entry, head: bytes, location: str) -> str | None:
+        """What is behind the script or the program a file begins with: Spring Boot's executable jars, launch4j's
+        programs and Python's zipapps are zips with something in front of them."""
+        if entry.size is not None and entry.size < PROGRAM_MIN_SIZE or self._bomb(entry, location, warn=False):
+            return None
+        with _materialized(entry) as source:
+            with open(source, "rb") if isinstance(source, Path) else io.BytesIO(source) as handle:
+                if zipfile.is_zipfile(handle):
+                    return "zip-or-jar"
+                size = handle.seek(0, os.SEEK_END)
+                handle.seek(max(size - HEAD_SIZE, 0))
+                if head.startswith(b"#!") and size >= PACKED_MIN_SIZE and b"\0" in handle.read():
+                    self._unread(location, "a script with packed data behind it (a self-extracting installer), not opened")
+                if head.startswith(b"MZ") and not self._packed_python(handle, location):
+                    handle.seek(0)
+                    return "package" if _is_installer(handle) else None
+        return None
+
+    def _packed_python(self, program: BinaryIO, location: str) -> bool:
+        program.seek(max(program.seek(0, os.SEEK_END) - PACKED_MIN_SIZE, 0))
+        found = _PYINSTALLER.search(program.read()) is not None
+        if found:
+            self._unread(location, "a program made with PyInstaller, not opened: the Python packages in it are not in this result")
+        return found
 
     def _bomb(self, entry: _Entry, location: str, warn: bool = True) -> bool:
         """``warn``: False for a file read only for reachability, which without it would not be read at all."""
         if (entry.compressed is not None and entry.size is not None and entry.size > SPOOL_SIZE
                 and entry.size > BOMB_RATIO * max(entry.compressed, 1)):
             if warn:
-                self.warnings.append(f"{location}: expands {entry.size // max(entry.compressed, 1)}:1 to "
-                                     f"{entry.size} bytes, skipped as a likely decompression bomb")
+                self._unread(location, f"expands {entry.size // max(entry.compressed, 1)}:1 to {entry.size} bytes, "
+                                       "skipped as a likely decompression bomb")
             return True
         return False
 
@@ -407,29 +589,74 @@ class Walker:
                    for pattern in self.exclude)
 
     def _zip(self, source: bytes | Path, location: str, depth: int, inside_jar: bool = False) -> Iterator[Item]:
-        with zipfile.ZipFile(source if isinstance(source, Path) else io.BytesIO(source)) as archive:
+        with open_zip(source) as archive:
             infos = [(name, info) for name, info in listed_once(archive) if not name.endswith("/")]
             # A jar's own lockfiles or package.json (webjars) describe the jar, which is identified itself.
             if inside_jar:
-                infos = [(name, info) for name, info in infos if name.lower().endswith(JAR_SUFFIXES + (".js",))]
+                infos = [(name, info) for name, info in infos if name.lower().endswith(IN_A_JAR)]
             homes = () if inside_jar else _java_homes(name for name, _ in infos)
-            # A wheel is what pip unpacks into site-packages: a requirements file in it is no more the project's there.
-            folder = "site-packages/" if location.lower().endswith(".whl") else ""
-            for name, info in infos:
-                yield from self._file(f"{location}!/{name}", folder + name,
-                                      _Entry(info.file_size, lambda info=info: archive.open(info),
-                                             compressed=info.compress_size), depth, homes)
+            # A wheel is what pip unpacks into site-packages, and an egg lies there: a requirements file in it is no
+            # more the project's.
+            folder = "site-packages/" if location.lower().endswith((".whl", ".egg")) else ""
+            links = {} if inside_jar else {
+                name: archive.read(info).decode("utf-8", "replace") for name, info in infos
+                if stat.S_ISLNK(info.external_attr >> 16) and info.file_size <= HEAD_SIZE and not info.flag_bits & 1}
+            entries = [(name, _Entry(info.file_size, lambda info=info: archive.open(info), compressed=info.compress_size))
+                       for name, info in infos if name not in links]
+            for name, entry in entries:
+                yield from self._file(f"{location}!/{name}", folder + name, entry, depth, homes)
+            files = dict(entries) if links else {}
+            held = _with_folders(files)
+            for name, target in self._linked(links, held.__contains__, _under(files), f"{location}!/"):
+                if target in files:
+                    yield from self._file(f"{location}!/{name}", folder + name, files[target], depth, homes)
+
+    def _asar(self, source: bytes | Path, location: str, depth: int) -> Iterator[Item]:
+        with open(source, "rb") if isinstance(source, Path) else io.BytesIO(source) as archive:
+            size = archive.seek(0, os.SEEK_END)
+            archive.seek(0)
+            begins, tree = _asar_list(archive, size)
+            files, links, damaged = {}, {}, 0
+            left = [("", tree)]
+            while left:
+                folder, listed = left.pop()
+                for name, about in listed.items():
+                    path = folder + name
+                    if not isinstance(about, dict):
+                        damaged += 1
+                    elif isinstance(about.get("files"), dict):
+                        left.append((path + "/", about["files"]))
+                    elif isinstance(about.get("link"), str):
+                        links[path] = "/" + about["link"]
+                    elif about.get("unpacked") is not True:     # else it is beside the archive, in <its name>.unpacked
+                        length, offset = about.get("size"), str(about.get("offset"))
+                        if (isinstance(length, int) and length >= 0 and re.fullmatch(r"[0-9]{1,18}", offset)
+                                and begins + int(offset) + length <= size):
+                            files[path] = _Entry(length, lambda at=begins + int(offset), length=length:
+                                                 io.BufferedReader(_Part(archive, at, length)))
+                        else:
+                            damaged += 1
+            if damaged:
+                self._unread(location, f"{damaged} of the files it lists are not whole in it: it is cut short or damaged")
+            homes = _java_homes(files)
+            for name, entry in files.items():
+                yield from self._file(f"{location}!/{name}", name, entry, depth, homes)
+            for name, target in self._linked(links, _with_folders(files).__contains__, _under(files), f"{location}!/"):
+                if target in files:
+                    yield from self._file(f"{location}!/{name}", name, files[target], depth, homes)
 
     def _tar(self, source: bytes | Path, location: str, depth: int) -> Iterator[Item]:
         stored = source.stat().st_size if isinstance(source, Path) else len(source)
         with _open_tar(source) as archive:
             members = archive.getmembers()
+            if not _is_whole(archive):
+                self._unread(location, f"{_ENDS_EARLY}, what is before it was read")
             named = {_clean(m.name): m for m in members}
             files = {name: m for name, m in named.items() if m.isfile() or m.islnk()}
             expanded = sum(m.size for m in files.values())
             if expanded > SPOOL_SIZE and expanded > BOMB_RATIO * max(stored, 1):
-                self.warnings.append(f"{location}: expands {expanded // max(stored, 1)}:1 to {expanded} bytes, "
-                                     f"skipped as a likely decompression bomb")
+                self._unread(location, f"expands {expanded // max(stored, 1)}:1 to {expanded} bytes, skipped as a "
+                                       "likely decompression bomb")
                 return
 
             unreadable = set()
@@ -443,7 +670,7 @@ class Walker:
                 except (tarfile.TarError, OSError, EOFError, ValueError, RuntimeError, zlib.error,
                         lzma.LZMAError, _Unsupported) as error:
                     unreadable.add(name)
-                    self.warnings.append(f"{location}!/{name}: cannot read image metadata ({error})")
+                    self._unread(f"{location}!/{name}", f"cannot read image metadata ({error})")
                     return None
 
             # Older ``docker save`` output links a layer that two images share instead of storing it twice.
@@ -461,6 +688,11 @@ class Walker:
                 # A name stored twice unpacks to its last member.
                 if name not in unreadable and named[name] is member and (member.isfile() or member.islnk()):
                     yield from self._file(f"{location}!/{name}", name, _tar_entry(archive, member), depth, homes)
+            links = {name: m.linkname for name, m in named.items() if m.issym() and name not in unreadable}
+            held = _with_folders(name for name, m in named.items() if not m.issym()) if links else set()
+            for name, target in self._linked(links, held.__contains__, _under(files), f"{location}!/"):
+                if target in files and target not in unreadable:
+                    yield from self._file(f"{location}!/{name}", name, _tar_entry(archive, files[target]), depth, homes)
 
     # ---- container images -----------------------------------------------------------------------------
 
@@ -469,14 +701,21 @@ class Walker:
         """(tag, layer paths) of each image a ``docker save`` tarball or an OCI image layout holds, or None
         when the container is not an image."""
         if has("manifest.json"):
-            images = _docker_images(read("manifest.json"), has)
+            images, broken = _docker_images(read("manifest.json"), has)
+            if broken and not (has("index.json") and has("oci-layout")):
+                self._unread(location, f"the image's manifest.json {broken}")
             if images:
+                if has("index.json") and has("oci-layout"):
+                    # Docker writes both, and names the image of one platform alone in the manifest.json.
+                    images += self._oci_images(read, has, location, [layers for _, layers in images])
                 return images
         if has("index.json") and has("oci-layout"):
             return self._oci_images(read, has, location)
         return None
 
-    def _oci_images(self, read, has, location: str) -> list[tuple[str, list[str]]]:
+    def _oci_images(self, read, has, location: str, known: Sequence[list[str]] = ()) -> list[tuple[str, list[str]]]:
+        """``known``: the layers of the images that are read already. What the index names beside them and the
+        container leaves out is the image of a platform that was not saved with them."""
         images: list[tuple[str, list[str]]] = []
         try:
             index = json.loads(read("index.json") or b"")
@@ -484,8 +723,9 @@ class Walker:
             index = None
         if not isinstance(index, dict):
             if has("index.json"):
-                self.warnings.append(f"{location}: OCI index.json cannot be read")
+                self._unread(location, "OCI index.json cannot be read")
             return images
+        absent = []
 
         def visit(descriptor, name: str | None, platform: str, nesting: int):
             if not isinstance(descriptor, dict) or nesting > 4:
@@ -503,14 +743,20 @@ class Walker:
                 platform = "/".join(str(described[k]) for k in ("os", "architecture", "variant") if described.get(k))
             path = _blob_path(descriptor)
             if path is None or not has(path):
-                self.warnings.append(f"{location}: manifest {descriptor.get('digest')} is missing from the "
-                                     f"layout, skipped")
+                absent.append(str(descriptor.get("digest")))
+                if not known:
+                    self.warnings.append(f"{location}: manifest {descriptor.get('digest')} is missing from the "
+                                         f"layout, skipped")
                 return
+            stated = read(path)
+            if stated is None:
+                return      # said already
             try:
-                document = json.loads(read(path) or b"")
+                document = json.loads(stated)
             except ValueError:
                 document = None
             if not isinstance(document, dict):
+                self._unread(location, f"manifest {descriptor.get('digest')} cannot be read, skipped")
                 return
             if isinstance(document.get("manifests"), list):
                 for child in document["manifests"]:
@@ -518,27 +764,36 @@ class Walker:
                 return
             layers = [_blob_path(layer) for layer in document.get("layers") or []
                       if isinstance(layer, dict) and "tar" in str(layer.get("mediaType") or "tar")]
+            if layers in known:
+                return
             tag = name or str(descriptor.get("digest", "image"))[:19]
             if platform:
                 tag = f"{tag} ({platform})"
             missing = [layer for layer in layers if layer is None or not has(layer)]
             if missing:
-                self.warnings.append(f"{location}: <{tag}> lacks {len(missing)} of its layers, skipped")
+                if not known:
+                    self._unread(location, f"<{tag}> lacks {len(missing)} of its layers, skipped")
                 return
             images.append((tag, layers))
 
         for descriptor in index.get("manifests") or []:
             visit(descriptor, None, "", 0)
+        if absent and not images and not known:
+            # An index names the image of every platform, and most often only one of them is delivered.
+            self.not_read.append(location)
         return images
 
     def _image(self, open_layer: Callable[[str], tarfile.TarFile], layers: list[str], location: str,
                depth: int) -> Iterator[Item]:
         """Apply the layers in order (whiteouts included) and walk only the files present in the final image."""
         final: dict[str, int] = {}
+        links: dict[str, str] = {}
+        folders: set[str] = set()
         try:
             for index, layer in enumerate(layers):
                 added: dict[str, int] = {}
-                gone, emptied = set(), set()
+                linked: dict[str, str] = {}
+                gone, emptied, entered = set(), set(), set()
                 with open_layer(layer) as layer_tar:
                     for member in layer_tar:
                         path = _clean(member.name)
@@ -547,23 +802,39 @@ class Walker:
                             emptied.add(head)
                         elif base.startswith(".wh."):
                             gone.add(posixpath.join(head, base[4:]))
-                        elif member.isfile() or member.islnk():
+                        elif member.isdir():
+                            entered.add(path)
+                        else:
+                            # A name stored twice in a layer unpacks to its last member.
                             gone.add(path)
-                            added[path] = index
-                        elif not member.isdir():
-                            gone.add(path)
+                            added.pop(path, None)
+                            linked.pop(path, None)
+                            if member.issym():
+                                linked[path] = member.linkname
+                            elif member.isfile() or member.islnk():
+                                added[path] = index
+                    if not _is_whole(layer_tar):
+                        self._unread(location, f"a layer {_ENDS_EARLY}, what is before it was read")
                 # Whiteouts hide what the layers below put there, never what their own layer adds.
-                if gone or emptied:
-                    for path in [p for p in final if _hidden(p, gone, emptied)]:
+                if gone or emptied or entered:
+                    for path in [p for p in final if p in entered or _hidden(p, gone, emptied)]:
                         del final[path]
+                    folders = {path for path in folders if not _hidden(path, gone, emptied)}
+                links = {path: target for path, target in links.items() if path not in entered and not _hidden(path, gone, emptied)}
                 final.update(added)
+                links.update(linked)
+                folders |= entered
         except (tarfile.TarError, OSError, EOFError, zlib.error, lzma.LZMAError, _Unsupported) as error:
-            self.warnings.append(f"{location}: a layer cannot be read ({error}), image skipped")
+            self._unread(location, f"a layer cannot be read ({error}), image skipped")
             return
         homes = _java_homes(final)
+        named_by_links: dict[str, list[str]] = {}
+        held = _with_folders([*final, *folders]) if links else set()
+        for name, target in self._linked(links, held.__contains__, _under(final), f"{location}/", whole_system=True):
+            named_by_links.setdefault(target, []).append(name)
         for index, layer in enumerate(layers):
-            wanted = {p for p, i in final.items()
-                      if i == index and self._kind(p, posixpath.basename(p).lower(), homes) is not None}
+            wanted = {p for p, i in final.items() if i == index and (
+                p in named_by_links or self._kind(p, posixpath.basename(p).lower(), homes) is not None)}
             if not wanted:
                 continue
             with open_layer(layer) as layer_tar:
@@ -571,13 +842,13 @@ class Walker:
                 last = {path: member for member in layer_tar for path in [_clean(member.name)] if path in wanted}
                 for path, member in last.items():
                     if member.isfile() or member.islnk():
-                        yield from self._file(f"{location}/{path}", path, _tar_entry(layer_tar, member), depth,
-                                              homes)
+                        for name in [path, *named_by_links.get(path, [])]:
+                            yield from self._file(f"{location}/{name}", name, _tar_entry(layer_tar, member), depth, homes)
 
     def _external(self, source: bytes | Path, location: str, depth: int) -> Iterator[Item]:
         tool = self.unpacker or next((t for t in ("unrar", "7zz", "7z", "bsdtar") if shutil.which(t)), None)
         if tool is None:
-            self.warnings.append(f"{location}: no rar/7z extractor found (install unrar, 7z or bsdtar), skipped")
+            self._unread(location, "no rar/7z extractor found (install unrar, 7z or bsdtar), skipped")
             return
         with tempfile.TemporaryDirectory(prefix="binwitness-") as work:
             archive_path = source if isinstance(source, Path) else Path(work) / "archive.bin"
@@ -599,12 +870,46 @@ class Walker:
                 done = subprocess.run(command, capture_output=True, stdin=subprocess.DEVNULL,
                                       timeout=EXTERNAL_TIMEOUT)
             except subprocess.TimeoutExpired:
-                self.warnings.append(f"{location}: {name} did not finish in {EXTERNAL_TIMEOUT // 60} minutes, "
-                                     f"skipped")
+                self._unread(location, f"{name} did not finish in {EXTERNAL_TIMEOUT // 60} minutes, skipped")
                 return
             if done.returncode != 0:
-                self.warnings.append(f"{location}: {name} failed ({done.stderr.decode(errors='replace')[:200]})")
+                self._unread(location, f"{name} failed ({done.stderr.decode(errors='replace')[:200]})")
             yield from self._directory(out, location + "!/", depth, follow_links=False)
+
+
+# The header in front of an entry's data, with a method of compression in use and a plausible length of the name.
+_ENTRY_HEADER = re.compile(rb"PK\x03\x04[\x00-\x3f]{2}..[\x00\x08\x09\x0c\x0e\x5d\x5f]\x00.{16}(?!\x00\x00).[\x00-\x0f]", re.S)
+
+
+def open_zip(source: bytes | Path) -> zipfile.ZipFile:
+    """The directory of a zip is at its end, and zipfile takes the last one it finds for it: in an archive that is cut
+    short this can be that of a jar stored in it, which would then be all there is."""
+    archive = zipfile.ZipFile(source if isinstance(source, Path) else io.BytesIO(source))
+    try:
+        if _is_of_one_inside(archive):
+            raise zipfile.BadZipFile("it is cut short: the directory it ends with is that of an archive inside it")
+    except BaseException:
+        archive.close()
+        raise
+    return archive
+
+
+def _is_of_one_inside(archive: zipfile.ZipFile) -> bool:
+    """Whether entries of another archive are in front of the one whose directory this is. A script or a program may be."""
+    entries, handle, begins = archive.infolist(), archive.fp, archive.start_dir
+    if entries:
+        handle.seek(archive.start_dir + 42)
+        stated = int.from_bytes(handle.read(4), "little")
+        # Where the entry is, less where its own archive says it is; the largest number stands for one kept elsewhere.
+        begins = 0 if stated == 0xFFFFFFFF else entries[0].header_offset - stated
+    handle.seek(0)
+    kept = b""
+    while begins > 0 and (chunk := handle.read(min(begins, 1 << 20))):
+        begins -= len(chunk)
+        if _ENTRY_HEADER.search(kept + chunk):
+            return True
+        kept = (kept + chunk)[-29:]
+    return False
 
 
 def listed_once(archive: zipfile.ZipFile) -> list[tuple[str, zipfile.ZipInfo]]:
@@ -678,13 +983,25 @@ def _materialized(entry: _Entry):
             os.unlink(name)
 
 
-def _magic(head: bytes) -> str | None:
-    if head.startswith((b"PK\x03\x04", b"PK\x05\x06")):
+def _is_installer(program: BinaryIO) -> bool:
+    before = b""
+    while block := program.read(1 << 20):
+        for found in _INSTALLER.finditer(before + block):
+            if found["header"] is None or zlib.crc32(found["header"]) == int.from_bytes(found["checksum"], "little"):
+                return True
+        before = block[-64:]
+    return False
+
+
+def _magic(head: bytes, inner_of_another: bool = False) -> str | None:
+    if head.startswith((b"PK\x03\x04", b"PK\x05\x06", b"Cr24")):      # the last: a browser extension, signed
         return "zip"
     if head.startswith((b"Rar!\x1a\x07", b"7z\xbc\xaf\x27\x1c")):
         return "external"
-    if head.startswith(ZSTD_MAGIC):
-        return "zstd"
+    if _ASAR_MAGIC.match(head):
+        return "asar"
+    if head.startswith(_NOT_OPENED_MAGIC):
+        return "package"
     if head[257:262] == b"ustar":
         return "tar"
     try:
@@ -692,24 +1009,163 @@ def _magic(head: bytes) -> str | None:
             inner = zlib.decompressobj(31).decompress(head, 512)
         elif head.startswith(b"\xfd7zXZ\x00"):
             inner = lzma.LZMADecompressor().decompress(head, 512)
+        elif head.startswith(b"\x5d\0\0"):
+            inner = lzma.LZMADecompressor(lzma.FORMAT_ALONE).decompress(head, 512)
+        elif head.startswith(b"BZh"):
+            inner = bz2.BZ2Decompressor().decompress(head, 512)
         else:
             return None
-    except (zlib.error, lzma.LZMAError, EOFError):
+    except (zlib.error, lzma.LZMAError, EOFError, OSError):
         return None
-    return "tar" if inner[257:262] == b"ustar" else None
+    if any(begins.match(inner) for begins in _NOT_DECOMPRESSED.values()):
+        return "compressed"
+    if inner.startswith((b"\x1f\x8b", b"\xfd7zXZ\x00", b"\x5d\0\0", b"BZh")):
+        # What is in bzip2's cannot be told from its beginning, and a file can be made that is in itself without end.
+        return "compressed" if inner_of_another or inner.startswith(b"BZh") or _magic(inner, True) else None
+    found = _magic(inner)
+    return "compressed" if found in ("zip", "external", "asar") else found
+
+
+def _refuse_compression(head: bytes):
+    for name, begins in _NOT_DECOMPRESSED.items():
+        if begins.match(head):
+            raise _Unsupported(f"{name} compression is not supported")
+
+
+def _resolved(link: str, links: dict[str, str]) -> str | None:
+    """Where a link in an archive leads to when it and those on the way are followed; None out of the archive or around
+    in circles."""
+    left, at, followed = link.split("/")[::-1], [], 0
+    while left:
+        part = left.pop()
+        if part == ".." and not at:
+            return None
+        if part == "..":
+            at.pop()
+        elif part not in ("", "."):
+            at.append(part)
+            target = links.get("/".join(at))
+            if target is not None:
+                followed += 1
+                if followed > 40:
+                    return None
+                at = [] if target.startswith("/") else at[:-1]
+                left += target.replace("\\", "/").split("/")[::-1]
+    return "/".join(at)
+
+
+def _installed_by(link: str, held: str, links: dict[str, str]) -> Iterator[tuple[str, str]]:
+    """The places that a link makes among the installed packages, each with the folder that is there: its own and, where
+    it is of a folder of packages, those of the links in what it leads to."""
+    yield link, held
+    if posixpath.basename(link) != "node_modules" and not posixpath.basename(link).startswith("@"):
+        return
+    for inner in links:
+        place = f"{link}/{inner[len(held) + 1:]}"
+        if inner.startswith(held + "/") and _INSTALLED_PACKAGE.search(place) and (folder := _resolved(inner, links)):
+            yield from _installed_by(place, folder, links)
+
+
+def _above(folder: str) -> Iterator[str]:
+    while folder:
+        folder = posixpath.dirname(folder)
+        yield folder
+
+
+def _as_installed(link: str, target: str) -> Iterator[str]:
+    """Where what a link leads to by its full path may be in an archive that is not of a whole system: the root of one is
+    in a folder of it (rootfs/), or its top folder is in one of the system it is for (/opt)."""
+    parts = [part for part in target.split("/") if part]
+    if target.startswith("/") and not {".", ".."} & set(parts):
+        folder = posixpath.dirname(link)
+        while folder:
+            yield posixpath.join(folder, *parts)
+            folder = posixpath.dirname(folder)
+        for first in range(1, len(parts) - 1):
+            yield "/".join(parts[first:])
+
+
+def _with_folders(names: Iterable[str]) -> set[str]:
+    out = set()
+    for name in names:
+        while name not in out:
+            out.add(name)
+            name = posixpath.dirname(name)
+    return out
+
+
+def _under(names: Iterable[str]) -> Callable[[str], list[str]]:
+    ordered: list[str] = []
+
+    def under(folder: str) -> list[str]:
+        if not ordered:
+            ordered.extend(sorted(names))
+        return ordered[bisect.bisect_left(ordered, folder + "/"):bisect.bisect_left(ordered, folder + "0")]     # what "/" is followed by
+    return under
+
+
+class _Part(io.RawIOBase):
+    """A part of a file, read as a file of its own."""
+
+    def __init__(self, whole: BinaryIO, begins: int, size: int):
+        self.whole, self.at, self.ends = whole, begins, begins + size
+
+    def readable(self) -> bool:
+        return True
+
+    def readinto(self, buffer) -> int:
+        self.whole.seek(self.at)
+        data = self.whole.read(min(len(buffer), self.ends - self.at))
+        buffer[:len(data)] = data
+        self.at += len(data)
+        return len(data)
+
+
+def _asar_list(archive: BinaryIO, size: int) -> tuple[int, dict]:
+    """Where the files of an Electron application's archive begin in it, and the list of them."""
+    head = archive.read(16)
+    if len(head) < 16:
+        raise _Unsupported("not an Electron archive")
+    before, length = int.from_bytes(head[4:8], "little") + 8, int.from_bytes(head[12:], "little")
+    if length > min(size - 16, MANIFEST_MAX_SIZE):
+        raise _Unsupported("the list of its files is not whole")
+    tree = json.loads(archive.read(length))
+    if not isinstance(tree, dict) or not isinstance(tree.get("files"), dict):
+        raise _Unsupported("it has no list of files")
+    return before, tree["files"]
 
 
 def _holds_classes(source: bytes | Path) -> bool:
     """A zip with classes of its own is a jar, whatever it is called; a war keeps them under WEB-INF/."""
-    with zipfile.ZipFile(source if isinstance(source, Path) else io.BytesIO(source)) as archive:
+    with open_zip(source) as archive:
         return any(name.endswith(".class") and not name.startswith(("WEB-INF/", "BOOT-INF/"))
                    for name, _ in listed_once(archive))
 
 
+_ENDS_EARLY = "ends without the mark a tar ends with: it is cut short or damaged"
+
+
+class _Member(tarfile.TarInfo):
+    """tarfile takes a header that is damaged, cut short or not there for the end of the tar, and says nothing of it."""
+
+    @classmethod
+    def fromtarfile(cls, tarfile_: tarfile.TarFile):
+        try:
+            return super().fromtarfile(tarfile_)
+        except tarfile.EOFHeaderError:      # the block of zeros that every tar ends with
+            setattr(tarfile_, "came_to_its_end", True)
+            raise
+
+
+def _is_whole(read: tarfile.TarFile) -> bool:
+    """Whether a tar whose members were all listed was listed to its end."""
+    return getattr(read, "came_to_its_end", False)
+
+
 def _open_tar(source: bytes | Path) -> tarfile.TarFile:
     if isinstance(source, Path):
-        return tarfile.open(source, mode="r:*")
-    return tarfile.open(fileobj=io.BytesIO(source), mode="r:*")
+        return tarfile.open(source, mode="r:*", tarinfo=_Member)
+    return tarfile.open(fileobj=io.BytesIO(source), mode="r:*", tarinfo=_Member)
 
 
 def _clean(name: str) -> str:
@@ -748,14 +1204,14 @@ def _open_layer(archive: tarfile.TarFile, member: tarfile.TarInfo) -> tarfile.Ta
     if handle.read(4) == ZSTD_MAGIC:
         raise _Unsupported("zstd-compressed layers are not supported")
     handle.seek(0)
-    return tarfile.open(fileobj=handle, mode="r:*")
+    return tarfile.open(fileobj=handle, mode="r:*", tarinfo=_Member)
 
 
 def _open_layer_file(path: Path) -> tarfile.TarFile:
     with open(path, "rb") as handle:
         if handle.read(4) == ZSTD_MAGIC:
             raise _Unsupported("zstd-compressed layers are not supported")
-    return tarfile.open(path, mode="r:*")
+    return tarfile.open(path, mode="r:*", tarinfo=_Member)
 
 
 def _tagged_cache(directory: Path) -> bool:
@@ -780,24 +1236,29 @@ def _blob_path(descriptor) -> str | None:
     return f"blobs/{algorithm}/{digest}"
 
 
-def _docker_images(manifest: bytes | None, has: Callable[[str], bool]) -> list[tuple[str, list[str]]]:
+def _docker_images(manifest: bytes | None, has: Callable[[str], bool]) -> tuple[list[tuple[str, list[str]]], str | None]:
+    """The images a ``docker save`` manifest lists, and what is wrong with it. Another program's manifest.json (a web
+    application's) is no image's, and nothing is wrong with it."""
     try:
         entries = json.loads(manifest or b"")
-    except ValueError:
-        return []
+    except (ValueError, RecursionError):
+        return [], "cannot be read" if has("repositories") else None
     if not isinstance(entries, list):
-        return []
+        return [], None
     images = []
     for entry in entries:
         layers = entry.get("Layers") if isinstance(entry, dict) else None
+        if not layers or not isinstance(layers, list) or not all(isinstance(layer, str) for layer in layers):
+            return [], None
         # A layer path leading out of the image would read a file of the scanning machine as part of it.
-        if not layers or not all(isinstance(layer, str) and ".." not in layer.replace("\\", "/").split("/")
-                                 and has(_clean(layer)) for layer in layers):
-            return []
+        missing = [layer for layer in layers if ".." in layer.replace("\\", "/").split("/") or not has(_clean(layer))]
+        if missing:
+            return [], f"names {len(missing)} layer{'' if len(missing) == 1 else 's'} that " \
+                       f"{'is' if len(missing) == 1 else 'are'} not there"
         tags = entry.get("RepoTags") or []
         tag = tags[0] if tags else (entry.get("Config") or "image").rsplit("/", 1)[-1][:19]
         images.append((tag, [_clean(layer) for layer in layers]))
-    return images
+    return images, None
 
 
 def _hidden(path: str, gone: set[str], emptied: set[str]) -> bool:
@@ -843,7 +1304,7 @@ def _is_node_module_manifest(parts: list[str]) -> bool:
 def _is_java_runtime(path: str) -> bool:
     """Jars that belong to a JDK/JRE installation inside an image or bundle, not to the application."""
     lowered = "/" + path.lower()
-    if any(marker in lowered for marker in ("/jre/lib/", "/jvm/", "/jmods/")):
+    if _JAVA_FOLDER.search(lowered):
         return True
     return (lowered.rsplit("/", 1)[-1] in JDK_JARS
             and re.search(r"/[^/]*(jdk|java|jre)[^/]*/lib/(ext/)?[^/]+$", lowered) is not None)

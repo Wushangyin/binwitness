@@ -74,7 +74,9 @@ def test_without_a_root_only_opening_a_result_works(tmp_path, result_dir):
     assert next(iter(overview)) == "coverage"
     coverage = overview["coverage"]
     assert coverage["not_identified"] == {"unidentified_jars": 1, "unmatched_scripts": 0, "bundled_scripts": 0,
-                                          "scripts_without_version": 0, "first_party_jars": 1}
+                                          "scripts_without_version": 0, "first_party_jars": 1,
+                                          "requirements_without_version": 0, "packages_outside_registries": 0,
+                                          "linux_distribution_python_packages": 0}
     assert coverage["not_covered"] == {}
     assert coverage["lookups_complete"] and coverage["statement"] == STATEMENT
     assert coverage["result"] == str((result_dir / "binwitness.json").resolve())
@@ -169,6 +171,25 @@ def test_an_answer_about_one_item_gives_coverage_in_brief(tmp_path, result_dir):
     answer = served.get_component(scan_id, clean)
     assert answer["coverage"]["data_sources"] == full["data_sources"]
     assert "data_sources" in answer["component"]["findings_note"]
+
+
+def test_the_worklist_says_what_the_scan_covered(tmp_path, result_dir):
+    """An empty one would read as nothing left to judge, when nothing had been looked up."""
+    served = service(tmp_path)
+    at = result_dir / "binwitness.json"
+    result = json.loads(at.read_text())
+    assert "turned_off" not in served.get_component(served.open_result(str(result_dir))["scan_id"], "org.example:lib")["coverage"]
+    result["options"]["vulnerabilities"], result["vulnerabilities"], result["candidates"] = False, {}, {}
+    result["not_covered"] = {"npm": ["app/package.json"]}
+    for component in result["components"]:
+        component["vulnerabilities"], component["vulnerabilities_checked"] = [], False
+    at.write_text(json.dumps(result))
+    whole = served.open_result(str(result_dir))
+    queue = served.review_queue(whole["scan_id"])
+    assert (next(iter(queue)), queue["total"]) == ("coverage", 0) and queue["coverage"] == whole["coverage"]
+    assert "vulnerability lookup" in queue["coverage"]["turned_off"] and queue["coverage"]["not_covered"] == {"npm": 1}
+    # An answer about one item names what was turned off as well.
+    assert served.get_component(whole["scan_id"], "org.example:lib")["coverage"]["turned_off"] == whole["coverage"]["turned_off"]
 
 
 def test_the_upgrade_plan_puts_the_worst_first_and_routes_bundled_components_to_their_host(tmp_path, result_dir):
