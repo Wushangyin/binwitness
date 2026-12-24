@@ -1,4 +1,4 @@
-"""Stored review records (SPEC section 9) and local disclosure logging (SPEC section 10).
+"""Stored review records (SPEC section 9), their export, and local disclosure logging (SPEC section 10).
 
 Both files live next to ``binwitness.json`` inside ``<scan dir>``:
 - ``reviews.json`` — append-only, atomically written, locked against concurrent calls.
@@ -16,6 +16,9 @@ from pathlib import Path
 import re
 import secrets
 import threading
+from collections import Counter
+from collections.abc import Callable
+from dataclasses import dataclass, field
 from typing import Any
 
 try:
@@ -23,15 +26,23 @@ try:
 except ImportError:  # pragma: no cover (non-POSIX)
     fcntl = None  # type: ignore[assignment]
 
-from . import codestore, facts, masking
+from . import codestore, evidence as checks, facts, masking, reachability
+from .nvd import flags_of
+from .output import _Sheet, brought_in
 
 REVIEWS_FORMAT = 1
+WRITTEN = ("id", "time", "vuln_id", "component", "aspect", "verdict", "reason")  # in every review, as text
 REVIEWS_FILENAME = "reviews.json"
 DISCLOSURES_FILENAME = "disclosures.jsonl"
 
-ASPECTS = ("call", "input", "configuration")
+# "applies" asks whether the record is about this component at this version at all: the question of a candidate, and
+# of a finding whose advisory gives no upper bound.
+ASPECTS = ("call", "input", "configuration", "applies")
 VERDICTS = ("yes", "no", "unsure")
 REASON_MAX_CHARS = 2000
+EVIDENCE_MAX_ITEMS = 50
+EVIDENCE_KINDS = ("{class, method[, descriptor, at]}, {fact}, {resource, line}, {file, line, text}, {absent[, in]}, "
+                  "{record, text}, or {flag}")
 
 _LOCKS_GUARD = threading.Lock()
 _PATH_LOCKS: dict[Path, threading.Lock] = {}
@@ -117,6 +128,18 @@ def resolve_reason_tokens(reason: str, masker: masking.Masker | None) -> str:
 
 # ---- evidence validation --------------------------------------------------------------------------------
 
+@dataclass
+class Judged:
+    """What a review is about, for the evidence that does not come from the code store."""
+    component: dict
+    aspect: str
+    project: checks.Project
+    texts: Callable[[str], list[str]]  # what the record of a finding says; asked for only when it is quoted
+    ids: dict[str, str]                # every id a finding goes by, in capitals, to its own
+    flags: list[str] = field(default_factory=list)  # those all of the findings have
+    caution: str | None = None         # what the evidence leaves open, set by the validation
+
+
 _ACCESS_ORDER = ("none", "library", "masked", "full")
 
 
@@ -132,6 +155,7 @@ def validate_and_resolve_evidence(
     scrub: bool,
     store: codestore.CodeStore | None,
     result: dict[str, Any],
+    judged: Judged,
 ) -> list[dict[str, Any]]:
     """Validate every evidence item against ``store`` and ``effective_access`` and return resolved real-name items.
 
@@ -144,19 +168,38 @@ def validate_and_resolve_evidence(
         raise ReviewError(f"verdict {verdict!r} requires at least one evidence item")
     if not evidence:
         return []
-    if store is None:
-        raise ReviewError(
-            "this scan has no code store, so evidence cannot be verified; rescan with --keep-code"
-        )
+    if len(evidence) > EVIDENCE_MAX_ITEMS:
+        raise ReviewError(f"evidence has {len(evidence)} items; maximum is {EVIDENCE_MAX_ITEMS}")
 
-    masker = store.masker if scrub else None
+    masker = store.masker if (scrub and store is not None) else None
     fact_ids: set[str] | None = None
     resolved: list[dict[str, Any]] = []
+    absences: list[int] = []
 
     for idx, item in enumerate(evidence):
         if not isinstance(item, dict) or not item:
             raise ReviewError(f"evidence[{idx}] must be a non-empty object")
         keys = set(item.keys())
+
+        if keys & {"file", "absent", "record", "flag"}:
+            if scrub and keys & {"file", "absent"}:
+                raise ReviewError(f"evidence[{idx}] names the project's own files, which masked access keeps from the "
+                                  f"client")
+            try:
+                if "absent" in keys:
+                    absences.append(idx)
+                    resolved.append(item)
+                else:
+                    resolved.append(judged.project.line(item) if "file" in keys
+                                    else checks.record(item, judged.texts, judged.ids) if "record" in keys
+                                    else checks.flag(item, judged.flags))
+            except checks.EvidenceError as error:
+                raise ReviewError(f"evidence[{idx}]: {error}") from None
+            continue
+        if store is None:
+            raise ReviewError("this scan has no code store, so evidence cannot be verified; rescan with --keep-code. "
+                              "A line of the project's files, a name absent from them, the record's text and the "
+                              "scan's flags can be cited without one")
 
         # 1. Fact evidence: {"fact": "F3"}
         if "fact" in keys:
@@ -287,12 +330,27 @@ def validate_and_resolve_evidence(
             resolved.append(out_item)
             continue
 
-        raise ReviewError(
-            f"evidence[{idx}] must be one of "
-            "{class, method[, descriptor, at]}, {fact}, or {resource, line}"
-        )
+        raise ReviewError(f"evidence[{idx}] must be one of {EVIDENCE_KINDS}")
 
+    # After the rest: a search reads the whole project, for all the names at once.
+    try:
+        if absences:
+            for idx, answer in zip(absences, judged.project.absent([evidence[i] for i in absences], judged.component,
+                                                                   effective_access == "full")):
+                resolved[idx] = answer
+        if verdict == "no" and judged.aspect == "call":
+            judged.caution = checks.left_open(resolved, judged.component, brought_in(judged.component), judged.project.names)
+    except checks.EvidenceError as error:
+        raise ReviewError(str(error)) from None
     return resolved
+
+
+def evidence_for(resolved: list[dict[str, Any]], vuln_id: str, verdict: str) -> list[dict[str, Any]]:
+    """The items that speak of one of the findings judged together: a record is evidence on its own finding only."""
+    mine = [item for item in resolved if item.get("record", vuln_id) == vuln_id]
+    if verdict in ("yes", "no") and not mine:
+        raise ReviewError(f"{vuln_id}: verdict {verdict!r} requires at least one evidence item about it")
+    return mine
 
 
 def _resolve_allowed_unit(store: codestore.CodeStore, real_internal: str, effective: str, idx: int) -> str:
@@ -337,19 +395,27 @@ def _read_reviews_unlocked(path: Path) -> list[dict[str, Any]]:
     except (OSError, ValueError) as error:
         raise ReviewError(f"cannot read {path.name}: {error}") from error
     if isinstance(data, dict) and data.get("format") == REVIEWS_FORMAT and isinstance(data.get("reviews"), list):
+        for number, stored in enumerate(data["reviews"], 1):
+            if not _is_review(stored):
+                raise ReviewError(f"entry {number} of {path.name} is not a review as binwitness writes them")
         return list(data["reviews"])
     raise ReviewError(f"unsupported {path.name} format")
 
 
-def append_review(scan_dir: Path, record_fields: dict[str, Any]) -> dict[str, Any]:
-    """Atomically append a review record to ``<scan_dir>/reviews.json`` and return the stored record."""
+def _is_review(stored: Any) -> bool:
+    return (isinstance(stored, dict) and all(isinstance(stored.get(k), str) for k in WRITTEN)
+            and isinstance(stored.get("evidence"), list) and all(isinstance(item, dict) for item in stored["evidence"]))
+
+
+def append_reviews(scan_dir: Path, records: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Atomically append review records to ``<scan_dir>/reviews.json``, all or none, and return them as stored."""
     path = scan_dir / REVIEWS_FILENAME
     lock_path = scan_dir / ".reviews.lock"
     with _locked_file(lock_path):
         existing = _read_reviews_unlocked(path)
-        next_id = f"R{len(existing) + 1}"
-        record = {"id": next_id, "time": _utc_now(), **record_fields}
-        existing.append(record)
+        stored = [{"id": f"R{number}", "time": _utc_now(), **fields}
+                  for number, fields in enumerate(records, len(existing) + 1)]
+        existing += stored
         payload = {"format": REVIEWS_FORMAT, "reviews": existing}
         tmp = path.with_suffix(f".{secrets.token_hex(8)}.tmp")
         try:
@@ -357,7 +423,7 @@ def append_review(scan_dir: Path, record_fields: dict[str, Any]) -> dict[str, An
             os.replace(tmp, path)
         finally:
             tmp.unlink(missing_ok=True)
-        return record
+        return stored
 
 
 def format_review_for_output(
@@ -368,19 +434,25 @@ def format_review_for_output(
 ) -> dict[str, Any]:
     """Format a stored review for an MCP response, scrubbing real names when ``scrub`` is True."""
     if not scrub:
-        return dict(record)
+        # The text of a line stays in the local file: a server that shows no code does not show it from a review.
+        return {**record, "evidence": [{k: v for k, v in item.items() if not ("file" in item and k == "text")}
+                                       for item in (record.get("evidence") or ())]}
 
     # At a masked server, NEVER expose reason_resolved or raw evidence names.
     out = {k: v for k, v in record.items() if k != "reason_resolved"}
     if masker is not None:
         out["component"] = masker.scrub_text(record.get("component", ""))
         out["reason"] = masker.scrub_text(record.get("reason", ""))
+        if "caution" in out:
+            out["caution"] = masker.scrub_text(out["caution"])
         out["evidence"] = [_scrub_evidence_item(item, masker) for item in (record.get("evidence") or ())]
     else:
         # No code store available on a masked server: withhold potentially identifying fields.
         out["reason"] = "<withheld: no code store>"
+        if "caution" in out:  # it names packages
+            out["caution"] = "<withheld: no code store>"
         out["evidence"] = [
-            {"fact": item["fact"]} if "fact" in item else {"withheld": "no code store"}
+            item if item.keys() & {"fact", "record", "flag"} else {"withheld": "no code store"}
             for item in (record.get("evidence") or ())
         ]
     return out
@@ -389,6 +461,8 @@ def format_review_for_output(
 def _scrub_evidence_item(item: dict[str, Any], masker: masking.Masker) -> dict[str, Any]:
     if "fact" in item:
         return {"fact": item["fact"]}
+    if "file" in item or "absent" in item:
+        return {"withheld": "names the project's own files"}
     if "resource" in item:
         return {"resource": masker.mask_resource_path(item["resource"]), "line": item["line"]}
     if "class" in item:
@@ -403,6 +477,96 @@ def _scrub_evidence_item(item: dict[str, Any], masker: masking.Masker) -> dict[s
             scrubbed["at"] = item["at"]
         return scrubbed
     return masker.scrub_value(item)
+
+
+# ---- export ---------------------------------------------------------------------------------------------
+
+COLUMNS = ["review", "time", "vulnerability", "kind", "severity", "component", "binwitness says", "question", "verdict",
+           "latest", "reason", "evidence", "caution", "recorded by"]
+
+
+def question(record: dict[str, Any]) -> tuple[str, str, str]:
+    return record.get("vuln_id") or "", record.get("component") or "", record.get("aspect") or ""
+
+
+def write_csv(result: dict[str, Any], stored: list[dict[str, Any]], out_dir: Path) -> Path:
+    """One row per review, beside what the scan itself says of the pair; an earlier answer to a question stays."""
+    last = {question(r): r["id"] for r in stored}
+    path = out_dir / "reviews.csv"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    with path.open("w", newline="", encoding="utf-8-sig") as handle:
+        writer = _Sheet(handle)
+        writer.writerow(COLUMNS)
+        for r in stored:
+            kind = r.get("kind", "finding")
+            entry, pair = _judged_pair(result, r)
+            says = ("not in this result" if pair is None else reachability.brief(pair.get("reachability"))
+                    if kind == "finding" else
+                    "NVD candidate, a lead for manual review" + "".join(f"; {f}" for f in flags_of(pair)).replace("_", " "))
+            client = r.get("client") or {}
+            writer.writerow([r["id"], r["time"], r["vuln_id"], kind, entry.get("severity", ""), r["component"], says,
+                             r["aspect"], r["verdict"], "yes" if last[question(r)] == r["id"] else "",
+                             r.get("reason_resolved") or r["reason"], "; ".join(map(_evidence_text, r["evidence"])),
+                             r.get("caution") or "", " ".join(filter(None, (client.get("name"), client.get("version"))))])
+    return path
+
+
+def _judged_pair(result: dict[str, Any], r: dict[str, Any]) -> tuple[dict, dict | None]:
+    """What the result has of the pair a review judges; no pair when a later scan into the directory lost it."""
+    entry = (result.get("vulnerabilities" if r.get("kind", "finding") == "finding" else "candidates") or {}).get(r["vuln_id"])
+    return entry or {}, ((entry or {}).get("affects") or {}).get(r["component"])
+
+
+def _evidence_text(item: dict[str, Any]) -> str:
+    try:
+        return _evidence_words(item)
+    except (KeyError, TypeError, AttributeError):  # not as this version writes it
+        return json.dumps(item, ensure_ascii=False)
+
+
+def _evidence_words(item: dict[str, Any]) -> str:
+    if "file" in item:
+        return f"{item['file']}:{item['line']} {item['text']}"
+    if "absent" in item:
+        unread = item.get("files_not_read", 0) + item.get("links_not_followed", 0)
+        return (f"{item['absent']} is in none of the {item['files_searched']} files searched in {item['in']}"
+                + (f" ({unread} not read)" if unread else ""))
+    if "record" in item:
+        return f"{item['record']} says: {item['text']}"
+    if "flag" in item:
+        return f"flagged {item['flag'].replace('_', ' ')}"
+    if "resource" in item:
+        return f"{item['resource']}:{item['line']}"
+    if "class" in item:
+        return f"{item['class']}.{item['method']}{item.get('descriptor', '')}" + (f" at {item['at']}" if "at" in item else "")
+    return f"fact {item.get('fact')}"
+
+
+def render(result: dict[str, Any], stored: list[dict[str, Any]]) -> str:
+    if not stored:
+        return "no reviews are recorded for this scan (record_review of the MCP server records them)"
+    asked = Counter(question(r) for r in stored)
+    last = {question(r): r for r in stored}
+    again = sum(1 for n in asked.values() if n > 1)
+    lines = [f"{_count(len(stored), 'review')} of {_count(len(asked), 'question')} on "
+             f"{_count(len({key[:2] for key in asked}), 'pair')} of a vulnerability and a component"]
+    for aspect in ASPECTS:
+        found = Counter(r["verdict"] for key, r in last.items() if key[2] == aspect)
+        if found:
+            lines.append(f"  {aspect:<14}" + ", ".join(f"{v} {found[v]}" for v in VERDICTS if found[v]))
+    if again:
+        lines.append(f"{_count(again, 'question')} {'was' if again == 1 else 'were'} answered more than once; the latest "
+                     f"answer counts here, and the table keeps them all")
+    if gone := sum(1 for r in stored if _judged_pair(result, r)[1] is None):
+        lines.append(f"{gone} of these reviews {'is' if gone == 1 else 'are'} of pairs that this result does not have (a later "
+                     f"scan was written over the one they judged)")
+    lines.append("These are the judgements of whoever recorded them, not binwitness's: its findings, counts and "
+                 "reachability stay as they are.")
+    return "\n".join(lines)
+
+
+def _count(number: int, noun: str) -> str:
+    return f"{number} {noun}{'' if number == 1 else 's'}"
 
 
 # ---- disclosure log (SPEC section 10) -------------------------------------------------------------------

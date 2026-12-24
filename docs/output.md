@@ -109,6 +109,11 @@ apostrophe.
 The [NVD candidates](candidates.md), one row per record and component. When candidates were not looked for, a
 single row says why.
 
+### `reviews.json` and `reviews.csv`
+
+A scan does not write these. An assistant's [reviews](mcp.md#reviews) are kept in `reviews.json` beside
+`binwitness.json`, and `binwitness reviews out -o DIR` makes a table of them.
+
 ## Incomplete results
 
 When a lookup fails (a service is down, or `--offline` finds nothing cached) or a lock file cannot be read,

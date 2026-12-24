@@ -84,6 +84,10 @@ SPDX 2.3 SBOM，包与 CycloneDX 相同：每个输入、每个文件一个，�
 
 [NVD 候选](candidates.md)，每条记录、每个组件一行。没有查候选时，只有一行写明原因。
 
+### `reviews.json` 和 `reviews.csv`
+
+扫描不写这两个文件。助手的[审阅记录](mcp.md#审阅记录)保存在 `binwitness.json` 旁边的 `reviews.json` 里，`binwitness reviews out -o DIR` 把它们做成表格。
+
 ## 结果不完整时
 
 查询失败时（服务宕机，或 `--offline` 时缓存里没有），或锁文件读不出来时，摘要中会有一行 `INCOMPLETE` 说明哪些没查，`binwitness.json` 的 `summary.incomplete` 给出计数，没查漏洞的组件标有 `vulnerabilities_checked: false`。这些组件漏洞为零的意思是「没查」，不是「没有」。

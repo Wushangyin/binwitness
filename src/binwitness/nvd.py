@@ -1456,3 +1456,23 @@ def _candidate(record: dict, kev_dates: dict) -> dict:
             "published": record.get("published"), "modified": record.get("modified"), "cwe": record["cwe"],
             "description": record["description"], "references": record["references"],
             "url": f"{NVD_CVE}/{record['id']}", "affects": {}}
+
+
+def flags_of(affected: dict) -> list[str]:
+    """The flags of a candidate's component pair (the MCP server's CANDIDATE_JUDGING explains them)."""
+    flags = []
+    if affected.get("related_findings"):
+        flags.append("same_flaw_as_a_finding")
+    if affected.get("other_language_only"):
+        flags.append("other_language_only")
+    if affected.get("classes_not_in_jar") and not affected.get("classes_in_jar"):
+        flags.append("named_classes_not_in_jar")
+    if affected.get("advisory_names_another_module"):
+        flags.append("advisory_names_another_module")
+    if affected.get("fixed_classes_not_in_jar"):
+        flags.append("fixed_classes_not_in_jar")
+    if affected.get("below_listed_lines"):
+        flags.append("below_listed_lines")
+    if affected.get("sibling_evidence") == "main_module":
+        flags.append("sibling_module_undetermined")
+    return flags

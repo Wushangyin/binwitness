@@ -22,7 +22,7 @@ FORBIDDEN = re.compile(r"\b(safe|safely|clean|secure)\b|no (known )?vulnerabilit
 TOOLS = {"start_scan", "scan_status", "open_result", "list_scans", "overview", "list_components",
          "list_unidentified", "get_component", "get_vulnerability", "upgrade_plan", "crosscheck", "list_candidates",
          "get_candidate", "get_chain", "get_class", "get_method", "list_resources", "read_resource", "get_facts",
-         "record_review", "list_reviews"}
+         "record_review", "list_reviews", "review_queue"}
 
 
 @pytest.fixture

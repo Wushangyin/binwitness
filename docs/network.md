@@ -30,8 +30,10 @@ nothing about your files.
 
 ## The MCP server
 
-The MCP server sends only what the scans and tools it runs send to public services: the code, resource, fact
-and review tools make no network requests and read only the local `<scan dir>/code/` store.
+The MCP server sends only what the scans and tools it runs send to public services: the code, resource and fact
+tools make no network requests and read only the local `<scan dir>/code/` store. A review is checked against
+the scan and the project's files locally; only when its evidence quotes an advisory that the local datasets
+lack is the advisory id sent to OSV, and never with `--lookup local`.
 
 What the MCP server returns **to the connected MCP client** (and therefore to whatever model provider that
 client calls) depends on `--code-access` (default `none`, which returns no bytecode or configuration); every

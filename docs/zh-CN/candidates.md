@@ -152,7 +152,7 @@ jar 里有其中一部分类的不标记：修复常常顺带改了各模块共�
 
 ## 怎样看候选
 
-候选是供人工复核的线索。CPE 指的是产品，产品可能比组件宽：一个 CPE 可能代表一个框架的所有模块（如上面的 netty），也可能代表某厂商多种语言的驱动。候选不计入发现，不参与 `--fail-on`，也不写进两份 SBOM 和 `vulnerabilities.csv`。
+候选是供人工复核的线索。CPE 指的是产品，产品可能比组件宽：一个 CPE 可能代表一个框架的所有模块（如上面的 netty），也可能代表某厂商多种语言的驱动。候选不计入发现，不参与 `--fail-on`，也不写进两份 SBOM 和 `vulnerabilities.csv`。助手对候选的判断可以记成[审阅记录](mcp.md#审阅记录)。
 
 它们写在 `binwitness.json`（`candidates`，每条关联的依据在 `candidate_links`）和 `candidates.csv` 中。
 

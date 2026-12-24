@@ -196,7 +196,9 @@ claude mcp add binwitness -- binwitness mcp --root /home/me/deliveries --lookup 
 
 The assistant can only scan files under `--root`. By default it gets no code: `--code-access` decides whether
 it may read disassembled classes and configuration files, and at the `masked` level names and strings of the
-application are replaced by tokens. See [MCP
+application are replaced by tokens. What the rules cannot settle, such as whether an npm or Python project uses
+the flawed part of a package, it can judge and record with evidence that binwitness checks; the findings and
+their counts stay as they are. See [MCP
 server](https://github.com/Wushangyin/binwitness/blob/main/docs/mcp.md) for other clients, the tools and the
 access levels.
 

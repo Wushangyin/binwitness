@@ -9,7 +9,7 @@ import threading
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from binwitness import __version__, codestore, comparison
+from binwitness import __version__, codestore, comparison, reviews
 from binwitness.crosscheck import CLASSES, crosscheck, load_other
 from binwitness.localdb import (DATASETS, GROUPS, HASHES_REFRESH_DAYS, STALE_DAYS, LocalDb, SyncError,
                                 default_db_dir, expand)
@@ -265,6 +265,11 @@ def _main(argv: list[str] | None) -> int:
     retest.add_argument("new", type=Path, help="the later scan: binwitness.json or its directory")
     retest.add_argument("-o", "--out", type=Path, help="also write comparison.json and comparison.csv to this directory")
 
+    judged = commands.add_parser("reviews", help="the reviews an assistant recorded for a scan: a summary, and a table "
+                                                 "beside what the scan says")
+    judged.add_argument("result", type=Path, help="binwitness.json from a scan, or its directory")
+    judged.add_argument("-o", "--out", type=Path, help="also write reviews.csv to this directory")
+
     database = commands.add_parser("db", help="local copies of public datasets: sync, status, remove")
     actions = database.add_subparsers(dest="action", required=True)
     choices = f"{', '.join(DATASETS)}, or a group ({', '.join(GROUPS)})"
@@ -322,6 +327,17 @@ def _main(argv: list[str] | None) -> int:
         for path in comparison.write(compared, args.out) if args.out else ():
             print(f"wrote {path}", file=sys.stderr)
         print(comparison.render(compared))
+        return 0
+    if args.command == "reviews":
+        try:
+            result = comparison.load(args.result)
+            stored = reviews.load_reviews(args.result if args.result.is_dir() else args.result.parent)
+        except (ValueError, OSError) as error:
+            parser.error(str(error))
+        if args.out and stored:
+            _output_directory(parser, args.out)
+            print(f"wrote {reviews.write_csv(result, stored, args.out)}", file=sys.stderr)
+        print(reviews.render(result, stored))
         return 0
     if args.command == "scan":
         missing = [str(p) for p in args.inputs if not p.exists()]

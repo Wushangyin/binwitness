@@ -17,16 +17,19 @@ import subprocess
 import sys
 import threading
 import time
+from collections import Counter
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 
-from binwitness import __version__, codestore, disassembly, facts, masking, reachability, reviews, upgrades, vulns
+from binwitness import (__version__, codestore, disassembly, evidence as checks, facts, masking, reachability, reviews,
+                        upgrades, vulns)
 from binwitness.crosscheck import CLASSES, crosscheck, load_other
 from binwitness.localdb import LocalDb
 from binwitness.maven import CENTRAL
 from binwitness.net import Net, NetError, default_cache_dir
-from binwitness.output import (INCOMPLETE, brought_in, families_of, finding_advice, reach_across, shown_component,
+from binwitness.nvd import flags_of
+from binwitness.output import (INCOMPLETE, brought_in, families_of, family_text, finding_advice, reach_across, shown_component,
                                upgrade_text, worst_findings)
 from binwitness.scan import dev_only, scopes_of
 from binwitness.vulns import SEVERITIES
@@ -49,6 +52,7 @@ DETAILS_SHOWN = 4000
 REFERENCES_SHOWN = 20
 DESCRIPTION_BRIEF = 300
 CHAIN_STEPS_SHOWN = 40
+QUEUE_FINDINGS_SHOWN = 20
 METHODS_PER_STEP = 30
 REFS_PER_METHOD = 20
 CLASS_FIELDS_SHOWN = 100
@@ -124,6 +128,20 @@ CANDIDATE_JUDGING = [
     "that published the record; disputed means the record says the CVE is disputed.",
     "Say which way you judged and why, that it is a first pass from the record's text, and that candidates are "
     "not counted in the findings.",
+]
+QUEUE_KINDS = ("potential_path", "not_analysed", "no_path_found", "candidate")
+QUEUE_JUDGING = [
+    "Where the upgrade clears a component's findings on the same line, upgrading is usually less work than judging them: "
+    "say so first.",
+    "Judge a component's findings together when one reason answers them all (record_review takes a list of ids), and "
+    "apart when the advisories name different functions: get_vulnerability has what each says.",
+    "call: is the flawed code called? For Java: get_chain, then get_method. For npm and Python: read the project's own "
+    "files with your own tools, find what imports the package, and compare with what the advisory names. A package that "
+    "others bring in (brought_in_by) is called by them: that the project does not name it settles nothing.",
+    "applies: is the record about this component at this version? The question for a candidate (get_candidate has "
+    "the points to check), and for a finding whose advisory gives no upper bound.",
+    "yes and no need evidence that binwitness can check; record unsure when there is none. A wrong no hides a flaw, a "
+    "wrong yes costs a look.",
 ]
 PLAN_NOTES = {
     "compatibility": "Each target is the nearest published version outside the package's advisories. Whether the "
@@ -525,7 +543,7 @@ class Service:
                                                                            "conditional", "basis", "single_cve_link",
                                                                            "below_listed_lines", "corroborated",
                                                                            "corroborated_by")},
-                                  "flags": _flags(c["affects"][ref])} for c in mine]
+                                  "flags": flags_of(c["affects"][ref])} for c in mine]
             out["candidates_note"] = (
                 "leads, not findings; get_candidate shows one" if mine else
                 "no candidate: " + ("no CPE could be learned for this package, so NVD was not checked"
@@ -560,16 +578,7 @@ class Service:
         payload = {"coverage": self._coverage(result, path),
                    "vulnerability": {k: v for k, v in entry.items() if k != "affects"}, "affects": affects,
                    "advisories": [self._advisory(osv_id, packages) for osv_id in entry.get("osv_ids") or [key]]}
-        try:
-            stored_reviews = [r for r in reviews.load_reviews(path.parent) if r.get("vuln_id") == key]
-        except reviews.ReviewError:
-            stored_reviews = []
-        if stored_reviews:
-            scrub_reviews = self.config.code_access == "masked"
-            payload["reviews"] = [
-                reviews.format_review_for_output(r, masker=masker, scrub=scrub_reviews)
-                for r in stored_reviews
-            ]
+        self._add_reviews(payload, path, key, masker)
         return masker.scrub_value(payload) if masker else payload
 
     def list_candidates(self, scan_id: str, text: str | None = None, min_severity: str | None = None,
@@ -593,7 +602,7 @@ class Service:
             if refs:
                 chosen.append((c, refs))
         # Leads without a flag first: a flag is a reason to look twice before spending time on one.
-        chosen.sort(key=lambda x: (all(_flags(x[0]["affects"][ref]) for ref in x[1]), _rank(x[0]["severity"]),
+        chosen.sort(key=lambda x: (all(flags_of(x[0]["affects"][ref]) for ref in x[1]), _rank(x[0]["severity"]),
                                    x[0]["id"]))
         shown, paging = _page(chosen, offset, limit)
         listed = []
@@ -607,8 +616,8 @@ class Service:
                 "cpes": sorted({a["cpe"] for a in affects if a["cpe"]}),
                 "components": refs[:5], "other_components": len(refs) - 5 if len(refs) > 5 else 0,
                 "only_single_cve_links": all(a["single_cve_link"] for a in affects),
-                "flags": sorted({f for a in affects for f in _flags(a)}),
-                "flagged_components": sum(1 for a in affects if _flags(a)),
+                "flags": sorted({f for a in affects for f in flags_of(a)}),
+                "flagged_components": sum(1 for a in affects if flags_of(a)),
                 "corroborated_components": sum(1 for a in affects if a.get("corroborated")),
                 "description": description if len(description) <= DESCRIPTION_BRIEF
                 else description[:DESCRIPTION_BRIEF].rsplit(" ", 1)[0] + " ..."})
@@ -646,13 +655,24 @@ class Service:
                             **{k: v for k, v in a.items() if k not in ("related_findings", "other_language_only")},
                             "same_flaw_as": a.get("related_findings") or [],
                             "other_language_only": bool(a.get("other_language_only")),
-                            "link": key if link else None, "flags": _flags(a)})
+                            "link": key if link else None, "flags": flags_of(a)})
         affects.sort(key=lambda a: (bool(a["flags"]), a["component"]))
         payload = {"coverage": self._coverage(result, path), "note": CANDIDATE_NOTE,
                    "candidate": {k: v for k, v in entry.items() if k != "affects"}, "affects": affects,
                    "links": list(learned.values()), "judging": CANDIDATE_JUDGING,
                    "data_as_of": state.get("data_as_of")}
+        self._add_reviews(payload, path, wanted, masker, "candidate")
         return masker.scrub_value(payload) if masker else payload
+
+    def _add_reviews(self, payload: dict, path: Path, key: str, masker: masking.Masker | None, kind: str = "finding"):
+        try:
+            stored = [r for r in reviews.load_reviews(path.parent)
+                      if r.get("vuln_id") == key and r.get("kind", "finding") == kind]
+        except reviews.ReviewError:
+            return
+        if stored:
+            payload["reviews"] = [reviews.format_review_for_output(r, masker=masker, scrub=self.config.code_access == "masked")
+                                  for r in stored]
 
     def upgrade_plan(self, scan_id: str, min_severity: str | None = None, offset: int = 0,
                      limit: int = PAGE) -> dict:
@@ -1164,7 +1184,7 @@ class Service:
     def record_review(
         self,
         scan_id: str,
-        vuln_id: str,
+        vuln_id: str | list[str],
         component: str,
         aspect: str,
         verdict: str,
@@ -1197,25 +1217,27 @@ class Service:
         store = self._try_store(scan_id)
         masker = store.masker if (scrub and store is not None) else None
 
-        real_vuln_arg = self._unscrub_text(vuln_id, masker) or ""
-        real_comp_arg = self._unscrub_text(component, masker) or ""
-
-        table = result["vulnerabilities"]
-        wanted = real_vuln_arg.strip().upper()
-        key = next((k for k, v in table.items() if wanted in {k.upper(), *map(str.upper, v["aliases"]),
-                                                              *map(str.upper, v.get("osv_ids", []))}), None)
-        if key is None:
-            raise Refused(f"{vuln_id} is not among this scan's findings")
-        affects = table[key].get("affects") or {}
-        if real_comp_arg in affects:
-            comp_purl = real_comp_arg
-        else:
-            found_comp = self._find(result, real_comp_arg)
-            comp_purl = found_comp["purl"]
-            if comp_purl not in affects:
+        asked = [vuln_id] if isinstance(vuln_id, str) else vuln_id
+        if not isinstance(asked, list) or not asked or len(asked) > MAX_PAGE or not all(isinstance(v, str) for v in asked):
+            raise Refused(f"vuln_id is one id, or a list of at least one and at most {MAX_PAGE}")
+        named = [self._findings_and_candidates(result, self._unscrub_text(v, masker) or "", v) for v in asked]
+        about = self._find(result, self._unscrub_text(component, masker) or "")
+        comp_purl = about["purl"]
+        table, kinds = {}, {}
+        for entries in named:
+            key, kind, entry = next((e for e in entries if comp_purl in e[2]["affects"]), entries[0])
+            if comp_purl not in entry["affects"]:
                 raise Refused(f"{key} does not affect {comp_purl}")
+            table[key], kinds[key] = entry, kind
 
         try:
+            judged = reviews.Judged(
+                component=about, aspect=aspect,
+                project=checks.Project(result, self.roots, self._started_with(scan_id)),
+                texts=functools.cache(lambda key: self._said(table[key], kinds[key], comp_purl, about)),
+                ids={i.upper(): k for k, e in table.items() for i in (k, *e.get("aliases", ()), *e.get("osv_ids", ()))},
+                flags=[f for f in self._flags_for(next(iter(table.values())), kinds[next(iter(table))], comp_purl, about)
+                       if all(f in self._flags_for(e, kinds[k], comp_purl, about) for k, e in table.items())])
             resolved_evidence = reviews.validate_and_resolve_evidence(
                 evidence,
                 verdict=verdict,
@@ -1223,31 +1245,36 @@ class Service:
                 scrub=scrub,
                 store=store,
                 result=result,
+                judged=judged,
             )
-            reason_resolved = reviews.resolve_reason_tokens(reason, store.masker if store is not None else None)
-            record_fields: dict = {
-                "vuln_id": key,
-                "component": comp_purl,
-                "aspect": aspect,
-                "verdict": verdict,
-                "reason": reason,
-                "reason_resolved": reason_resolved,
-                "evidence": resolved_evidence,
-                "access": effective,
-                "server_access": ceiling,
-            }
-            if client:
-                record_fields["client"] = client
-            stored = reviews.append_review(path.parent, record_fields)
+            records = []
+            for key in table:
+                record_fields: dict = {
+                    "vuln_id": key,
+                    **({"kind": kinds[key]} if kinds[key] != "finding" else {}),
+                    "component": comp_purl,
+                    "aspect": aspect,
+                    "verdict": verdict,
+                    "reason": reason,
+                    "reason_resolved": reviews.resolve_reason_tokens(reason, store.masker if store is not None else None),
+                    "evidence": reviews.evidence_for(resolved_evidence, key, verdict),
+                    "access": effective,
+                    "server_access": ceiling,
+                }
+                if judged.caution:
+                    record_fields["caution"] = judged.caution
+                if client:
+                    record_fields["client"] = client
+                records.append(record_fields)
+            stored = reviews.append_reviews(path.parent, records)
         except reviews.ReviewError as error:
             raise Refused(str(error)) from None
 
-        return {
-            "scan_id": scan_id,
-            "review": reviews.format_review_for_output(stored, masker=masker, scrub=scrub),
-        }
+        shown = [reviews.format_review_for_output(r, masker=masker, scrub=scrub) for r in stored]
+        return {"scan_id": scan_id, **({"review": shown[0]} if isinstance(vuln_id, str) else {"reviews": shown})}
 
-    def list_reviews(self, scan_id: str, vuln_id: str | None = None, offset: int = 0, limit: int = PAGE) -> dict:
+    def list_reviews(self, scan_id: str, vuln_id: str | None = None, offset: int = 0, limit: int = PAGE,
+                     component: str | None = None, aspect: str | None = None, verdict: str | None = None) -> dict:
         path, result = self._result(scan_id)
         masker, _ = self._masked_context(scan_id)
         scrub = self.config.code_access == "masked"
@@ -1263,8 +1290,16 @@ class Service:
             table = result["vulnerabilities"]
             key = next((k for k, v in table.items() if wanted in {k.upper(), *map(str.upper, v["aliases"]),
                                                                   *map(str.upper, v.get("osv_ids", []))}), None)
-            match_id = key.upper() if key else wanted
-            all_reviews = [r for r in all_reviews if (r.get("vuln_id") or "").upper() == match_id]
+            ids = {wanted, (key or wanted).upper()}
+            all_reviews = [r for r in all_reviews if (r.get("vuln_id") or "").upper() in ids]
+        for name, value, allowed in (("aspect", aspect, reviews.ASPECTS), ("verdict", verdict, reviews.VERDICTS)):
+            if value is not None:
+                if value not in allowed:
+                    raise Refused(f"{name} is one of {', '.join(allowed)}")
+                all_reviews = [r for r in all_reviews if r.get(name) == value]
+        if component is not None and component.strip():
+            purl = self._find(result, (self._unscrub_text(component, masker) or "").strip())["purl"]
+            all_reviews = [r for r in all_reviews if r.get("component") == purl]
 
         formatted = [
             reviews.format_review_for_output(r, masker=masker, scrub=scrub)
@@ -1277,7 +1312,120 @@ class Service:
             "reviews": shown,
         }
 
+    def review_queue(self, scan_id: str, kind: str | None = None, text: str | None = None,
+                     min_severity: str | None = None, offset: int = 0, limit: int = PAGE) -> dict:
+        path, result = self._result(scan_id)
+        masker, _ = self._masked_context(scan_id)
+        text = (self._unscrub_text(text, masker) or "").lower()
+        threshold = _threshold(self._unscrub_text(min_severity, masker))
+        if kind is not None and kind not in QUEUE_KINDS:
+            raise Refused(f"kind is one of {', '.join(QUEUE_KINDS)}")
+        try:
+            judged = {(r["vuln_id"], r["component"], r.get("kind", "finding")) for r in reviews.load_reviews(path.parent)}
+        except reviews.ReviewError as error:
+            raise Refused(str(error)) from None
+        named = {c["purl"]: c for c in result["components"]}
+        families = families_of(result)
+        counts = {k: {"pairs": 0, "reviewed": 0} for k in QUEUE_KINDS}
+        groups: dict[tuple[str, str], list[tuple[dict, dict]]] = {}
+        for candidate, table in ((False, result["vulnerabilities"]), (True, result.get("candidates") or {})):
+            for key, entry in table.items():
+                for ref, pair in (entry.get("affects") or {}).items():
+                    of = "candidate" if candidate else (pair.get("reachability") or {}).get("finding", "not_analysed")
+                    counts[of]["pairs"] += 1
+                    if (key, ref, "candidate" if candidate else "finding") in judged:
+                        counts[of]["reviewed"] += 1
+                    elif ((of == kind if kind else of != "no_path_found") and ref in named
+                          and any(text in name.lower() for name in
+                                  (ref, key, *(entry.get("aliases") or []), *(entry.get("osv_ids") or [])))
+                          and (min_severity is None or _rank(entry["severity"]) <= threshold)):
+                        groups.setdefault((ref, of), []).append((entry, pair))
+
+        def order(group):
+            (ref, of), found = group
+            urgent = any(e["kev_date_added"] or e.get("malicious") for e, _ in found)
+            flagged = of == "candidate" and all(flags_of(p) for _, p in found)
+            return (of == "candidate", flagged, named[ref]["scope"] == "dev", not urgent,
+                    min(_rank(e["severity"]) for e, _ in found), QUEUE_KINDS.index(of), ref)
+        shown, paging = _page(sorted(groups.items(), key=order), offset, limit)
+        queue = []
+        for (ref, of), found in shown:
+            component = named[ref]
+            found.sort(key=lambda x: (not (x[0]["kev_date_added"] or x[0].get("malicious")), _rank(x[0]["severity"]),
+                                      x[0]["id"]))
+            listed = []
+            for entry, pair in found[:QUEUE_FINDINGS_SHOWN]:
+                row = {"id": entry["id"], "severity": entry["severity"]}
+                if entry["kev_date_added"]:
+                    row["known_exploited_since"] = entry["kev_date_added"]
+                if entry.get("malicious"):
+                    row["malicious"] = True
+                if of == "candidate":
+                    row |= {"versions": pair["versions"], "flags": flags_of(pair), "corroborated": bool(pair.get("corroborated"))}
+                else:
+                    row |= {"summary": entry.get("summary"), "fixed": pair.get("fixed") or []}
+                listed.append(row)
+            entry_out = {"component": ref, "kind": of, "scope": component["scope"], "findings": listed,
+                         "findings_not_shown": len(found) - len(listed)}
+            if of == "not_analysed":
+                why = Counter((pair.get("reachability") or {}).get("reason_code") for _, pair in found)
+                entry_out["not_analysed_because"] = {
+                    reachability.NOT_ANALYSED.get(code, code) if code else "the result says nothing of reachability": n
+                    for code, n in why.items()}
+            if of != "candidate" and component.get("upgrade"):
+                family = families.get(component.get("upgrade_family"))
+                entry_out["upgrade"] = family_text(family) if family else upgrade_text(component["upgrade"])
+            ways = brought_in(component)
+            if ways["direct"] or ways["paths"]:
+                others = [way for way in ways["paths"] if len(way) > 1]  # a path of one is what "direct" says
+                entry_out["brought_in_by"] = {"direct": ways["direct"], "paths": [" > ".join(way) for way in others[:3]],
+                                              "total": ways["total"] - len(ways["paths"]) + len(others)}
+            queue.append(entry_out)
+        payload = {"scan_id": scan_id, "counts": counts, **paging, "queue": queue, "judging": QUEUE_JUDGING,
+                   "statement": "What the rules leave open, not a list of false alarms: every finding here is of an "
+                                "affected version. no_path_found is left out unless asked for by kind; it is not proof "
+                                "that the flaw cannot be used."}
+        return masker.scrub_value(payload) if masker else payload
+
     # ---- internals ----------------------------------------------------------------------------------
+
+    @staticmethod
+    def _findings_and_candidates(result: dict, wanted: str, given: str) -> list[tuple[str, str, dict]]:
+        """What an id stands for: one CVE may be a finding of one component and a candidate of another."""
+        wanted = wanted.strip().upper()
+        found = [(key, "finding", entry) for key, entry in result["vulnerabilities"].items()
+                 if wanted in {i.upper() for i in (key, *entry["aliases"], *entry.get("osv_ids", ()))}]
+        if wanted in (result.get("candidates") or {}):
+            found.append((wanted, "candidate", result["candidates"][wanted]))
+        if not found:
+            raise Refused(f"{given} is not among this scan's findings or candidates")
+        return found
+
+    def _started_with(self, scan_id: str) -> list[str]:
+        """The full paths of what start_scan was given: the result has only their names."""
+        if scan_id in self._opened:
+            return []
+        inputs = self._state(scan_id, self._directory(scan_id))[2].get("inputs")
+        return [i for i in inputs if isinstance(i, str)] if isinstance(inputs, list) else []
+
+    def _said(self, entry: dict, kind: str, ref: str, component: dict) -> list[str]:
+        """The texts of a record that a client was shown, to check a quote against."""
+        if kind == "candidate":
+            pair = entry["affects"][ref]
+            return [entry["description"], pair.get("versions") or "", pair.get("cna_product") or "", pair.get("cpe") or "",
+                    *entry["references"], *entry["cwe"]]
+        texts = [entry.get("summary") or "", *(entry["affects"][ref].get("fixed") or [])]
+        for osv_id in entry.get("osv_ids") or [entry["id"]]:
+            advisory = self._advisory(osv_id, {(component["ecosystem"], component["name"])})
+            texts += [advisory.get("summary") or "", advisory.get("details") or "",
+                      *(r for r in advisory.get("references") or () if r)]
+        return texts
+
+    @staticmethod
+    def _flags_for(entry: dict, kind: str, ref: str, component: dict) -> list[str]:
+        pair = entry["affects"][ref]
+        flags = [*flags_of(pair), *(["corroborated"] if pair.get("corroborated") else [])] if kind == "candidate" else []
+        return flags + (["dev_only"] if component.get("scope") == "dev" else [])
 
     def _log_disclosure(self, scan_dir: Path, *, tool: str, access: str, items: list[dict], response: dict):
         reviews.log_disclosure(
@@ -1860,6 +2008,15 @@ def _scrub_withheld_error(message: str, result: dict) -> str:
     return out
 
 
+EVIDENCE_HELP = (
+    "evidence items. From the code store: {class, method[, descriptor, at]}, {fact}, {resource, line}. From the "
+    "project's files under --root (not on a masked server), paths starting at the scanned directory's name (app/src/x.js) "
+    "or absolute: {file, line, text}, text being the whole line; {absent[, in]}, one name as code writes it (the module's: "
+    "yaml, not PyYAML) that no file has as a whole word, comments and built files included, dependency folders, lock files "
+    "and dependency tables aside, in being a directory. From the scan: {record, text}, a quote of the "
+    "advisory or CVE record word for word; {flag}, one of a candidate's flags, corroborated or dev_only")
+
+
 def _wrap_service_tools(cls):
     """Wrap every public tool method on ``Service`` so refusals and errors are scrubbed centrally."""
     for name, attr in list(vars(cls).items()):
@@ -1925,27 +2082,9 @@ not cover (coverage.reachability.not_covered).
 - An upgrade target's compatibility with the application is not checked; say so when recommending it.
 - Candidates are leads, not findings: keep them out of finding counts, and when you judge one, say it is a \
 first pass from the NVD record and why (get_candidate lists what to check).
+- review_queue lists what the rules leave open; record_review stores a judgement of one with evidence that is \
+checked. A review is yours, not binwitness's: report it as such, and never take a finding out of the counts for it.
 """
-
-
-def _flags(affected: dict) -> list[str]:
-    """The flags of a candidate's component pair (see CANDIDATE_JUDGING)."""
-    flags = []
-    if affected.get("related_findings"):
-        flags.append("same_flaw_as_a_finding")
-    if affected.get("other_language_only"):
-        flags.append("other_language_only")
-    if affected.get("classes_not_in_jar") and not affected.get("classes_in_jar"):
-        flags.append("named_classes_not_in_jar")
-    if affected.get("advisory_names_another_module"):
-        flags.append("advisory_names_another_module")
-    if affected.get("fixed_classes_not_in_jar"):
-        flags.append("fixed_classes_not_in_jar")
-    if affected.get("below_listed_lines"):
-        flags.append("below_listed_lines")
-    if affected.get("sibling_evidence") == "main_module":
-        flags.append("sibling_module_undetermined")
-    return flags
 
 
 def build_server(service: Service):
@@ -2219,23 +2358,31 @@ def build_server(service: Service):
 
     @server.tool(title="Record a finding review", structured_output=True,
                  annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=False,
-                                             openWorldHint=False),
-                 description="Record a model review verdict (yes, no, or unsure) on one aspect (call, input, or "
-                             "configuration) of a finding, backed by verified code, resource, or fact evidence. "
-                             "Stored locally in reviews.json next to binwitness.json; never alters reachability "
-                             f"labels. {access_note} Sends nothing.")
+                                             openWorldHint=service.config.lookup != "local"),
+                 description="Record a model review verdict (yes, no, or unsure) on one aspect of a finding or a "
+                             "candidate, or of several of one component at once, backed by evidence that binwitness "
+                             "checks. Stored locally in reviews.json next to binwitness.json; never alters "
+                             "reachability labels or counts. Evidence from the project's files and from records "
+                             f"needs no code access. {access_note} Sends " +
+                             ("nothing." if service.config.lookup == "local" else
+                              "nothing, except the advisory id to OSV when evidence quotes a record that the local "
+                              "datasets lack."))
     async def record_review(
             scan_id: ScanId,
-            vuln_id: Annotated[str, Field(description="CVE, GHSA or OSV id of a finding of this scan")],
+            vuln_id: Annotated[str | list[str],
+                               Field(description="CVE, GHSA or OSV id of a finding or candidate of this scan, or a "
+                                                 "list of ids that the same judgement answers for the component")],
             component: Annotated[str, Field(description="affected component purl or name")],
-            aspect: Annotated[Literal["call", "input", "configuration"],
-                              Field(description="which question the review judges: call, input, or configuration")],
+            aspect: Annotated[Literal["call", "input", "configuration", "applies"],
+                              Field(description="which question the review judges: call (is the flawed code called), "
+                                                "input (does an attacker's input reach it), configuration (does the "
+                                                "configuration allow it), applies (is the record about this component "
+                                                "at this version)")],
             verdict: Annotated[Literal["yes", "no", "unsure"],
                                Field(description="verdict: yes, no, or unsure (yes/no require evidence)")],
             reason: Annotated[str, Field(description=f"concise explanation (up to {reviews.REASON_MAX_CHARS} chars)")],
             evidence: Annotated[list[dict[str, Any]],
-                                Field(description="evidence items: {class, method[, descriptor, at]}, {fact}, or "
-                                                  "{resource, line}")],
+                                Field(description=EVIDENCE_HELP)],
             access: Access = None,
             ctx: Context | None = None,
     ) -> dict[str, Any]:
@@ -2255,15 +2402,37 @@ def build_server(service: Service):
                           evidence, access, client_info)
 
     @server.tool(title="List stored reviews", structured_output=True, annotations=reading,
-                 description="List stored model reviews from reviews.json for a scan (optionally filtered to one "
-                             "vulnerability id), scrubbed when the server runs at masked code access. Sends nothing.")
+                 description="List stored model reviews from reviews.json for a scan, filtered by vulnerability, "
+                             "component, aspect or verdict, scrubbed when the server runs at masked code access. "
+                             "Sends nothing.")
     async def list_reviews(
             scan_id: ScanId,
             vuln_id: Annotated[str | None, Field(description="optional vulnerability id to filter reviews")] = None,
             offset: Annotated[int, Field(description="start at this item", ge=0)] = 0,
             limit: Annotated[int, Field(description="page size, up to 100", ge=1)] = PAGE,
+            component: Annotated[str | None, Field(description="only reviews of this component (purl or name)")] = None,
+            aspect: Annotated[Literal["call", "input", "configuration", "applies"] | None,
+                              Field(description="only reviews of this question")] = None,
+            verdict: Annotated[Literal["yes", "no", "unsure"] | None,
+                               Field(description="only reviews with this verdict")] = None,
     ) -> dict[str, Any]:
-        return await call(service.list_reviews, scan_id, vuln_id, offset, limit)
+        return await call(service.list_reviews, scan_id, vuln_id, offset, limit, component, aspect, verdict)
+
+    @server.tool(title="List what is left to judge", structured_output=True, annotations=reading,
+                 description="What the rules leave open and no review has judged yet, one entry per component: "
+                             "findings with a potential path, findings whose reachability is not analysed (all npm "
+                             "and Python ones), and NVD candidates. What ships comes before development "
+                             "dependencies, known exploited and severe first, candidates last. Sends nothing.")
+    async def review_queue(
+            scan_id: ScanId,
+            kind: Annotated[Literal["potential_path", "not_analysed", "no_path_found", "candidate"] | None,
+                            Field(description="only this kind; no_path_found is listed only when asked for")] = None,
+            text: Annotated[str | None, Field(description="only components whose purl, or findings whose id, contains this")] = None,
+            min_severity: Severity = None,
+            offset: Offset = 0,
+            limit: Limit = PAGE,
+    ) -> dict[str, Any]:
+        return await call(service.review_queue, scan_id, kind, text, min_severity, offset, limit)
 
     return server
 

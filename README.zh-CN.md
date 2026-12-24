@@ -144,7 +144,7 @@ binwitness crosscheck out/binwitness.json other-tool.csv -o crosscheck.json
 claude mcp add binwitness -- binwitness mcp --root /home/me/deliveries --lookup local
 ```
 
-助手只能扫描 `--root` 之下的文件。默认不返回任何代码：能否读反汇编的类和配置文件由 `--code-access` 决定，其中 `masked` 级别会把应用的名称和字符串换成代号。其他客户端的配置、全部工具和各访问级别，见 [MCP 服务](https://github.com/Wushangyin/binwitness/blob/main/docs/zh-CN/mcp.md)。
+助手只能扫描 `--root` 之下的文件。默认不返回任何代码：能否读反汇编的类和配置文件由 `--code-access` 决定，其中 `masked` 级别会把应用的名称和字符串换成代号。规则定不下来的问题，例如 npm 或 Python 项目有没有用到包里有缺陷的部分，助手可以给出判断，连同 binwitness 核对过的证据一起记录；发现及其数量不变。其他客户端的配置、全部工具和各访问级别，见 [MCP 服务](https://github.com/Wushangyin/binwitness/blob/main/docs/zh-CN/mcp.md)。
 
 ## 哪些信息会离开你的机器
 

@@ -259,7 +259,8 @@ in three deliveries, the 39 on a module the fix did not change were flagged, and
 Candidates are leads for manual review. A CPE names a product, and a product can be wider than the component:
 one CPE may stand for every module of a framework, as with netty above, or for a vendor's drivers in several
 languages. They are not counted with the findings, do not take part in `--fail-on`, and are left out of the
-SBOMs and `vulnerabilities.csv`.
+SBOMs and `vulnerabilities.csv`. An assistant's judgement of one can be recorded as a
+[review](mcp.md#reviews).
 
 They are written to `binwitness.json` (`candidates`, and the evidence of each link in `candidate_links`) and
 to `candidates.csv`.

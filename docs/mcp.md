@@ -65,7 +65,8 @@ Claude Desktop, Cursor and other clients configured with an `mcpServers` JSON fi
 | `list_resources` | application configuration files captured in the code store (`masked` and `full` only; non-well-known paths are masked at `masked`) | nothing |
 | `read_resource` | read one configuration file from the code store (structure and allowlisted values at `masked`, raw at `full`) | nothing |
 | `get_facts` | run fixed local predicates over the code store and return boolean verdicts with stable ids (`F1`, `F2`, …) — never raw keys or accepted prefixes | nothing |
-| `record_review` | append a model-authored review (`call`, `input`, `config` or `other`; `yes`, `no` or `unsure`) with verified evidence to `<scan dir>/reviews.json` | nothing |
+| `review_queue` | what the rules leave open and no review has judged yet, one entry per component: findings with a potential path, findings whose reachability is not analysed, candidates; filtered by kind, text or severity | nothing |
+| `record_review` | append a model-authored [review](#reviews) of a finding or a candidate, or of several of one component at once (`call`, `input`, `configuration` or `applies`; `yes`, `no` or `unsure`), with verified evidence, to `<scan dir>/reviews.json` | the advisory id to OSV, when evidence quotes a record that the local datasets lack and lookups are allowed |
 | `list_reviews` | list recorded reviews for a scan, filtered by finding, component, aspect or verdict | nothing |
 
 ## What every answer states
@@ -133,13 +134,54 @@ rather than risking an unmasked leak.
 
 ## Reviews
 
-Reviews (`record_review`, `list_reviews`) are appended atomically to `<scan dir>/reviews.json` (`format: 1`).
-Every `yes` or `no` verdict must cite at least one evidence item (`{class, method[, descriptor, at]}`,
-`{fact}` or `{resource, line}`) that exists in the scan and is permitted at the call's effective access level.
+binwitness reports a finding whenever the version is affected, and does not drop one because its rules cannot
+tell whether the flaw matters in this delivery. That judgement can be left to an assistant, which records it as
+a review. `review_queue` lists what is open: what ships before development dependencies, known exploited and
+severe first, candidates last. What has a review leaves the list. A finding with no path found is listed only
+when `kind` asks for it.
 
-Reviews are stored locally with resolved real names (and scrubbed again when served by a `masked` server).
-They never modify binwitness's reachability labels or finding counts; `list_reviews` and `get_vulnerability`
-show them alongside the finding.
+A review answers one question (`aspect`) with `yes`, `no` or `unsure`:
+
+| Aspect | Question |
+|---|---|
+| `call` | is the flawed code called? |
+| `input` | does an attacker's input reach it? |
+| `configuration` | does the configuration allow it? |
+| `applies` | is the record about this component at this version at all? The question of a candidate |
+
+Every `yes` or `no` must cite evidence, and binwitness checks each item before it stores the review:
+
+| Evidence | What is checked |
+|---|---|
+| `{class, method[, descriptor, at]}`, `{fact}`, `{resource, line}` | it is in the scan's code store and permitted at the call's access level |
+| `{file, line, text}` | `text` is the whole of that line of a file of the scanned directory, spacing aside. `file` starts at that directory's name (`app/src/find.js`) or is a full path. Files under `node_modules` can be cited too |
+| `{absent[, in]}` | no file has the name as a whole word; one in a comment or a built file counts. Not searched: dependency folders, lock files, the dependency tables of `package.json`, files such as `pyproject.toml`, `setup.cfg` and `pom.xml` as a whole, binary files and files over 20 MB. The review keeps how many there were. `in` narrows the search to a directory |
+| `{record, text}` | the advisory or CVE record says so, word for word |
+| `{flag}` | the scan gave the candidate this flag (or `corroborated`), or the component is for development alone (`dev_only`) |
+
+`file` and `absent` need no `--keep-code` and work for npm and Python packages. They need the project to lie
+under a `--root`, unpacked as it was scanned, and are refused on a `masked` server. binwitness answers only
+whether the text or the name is there: the assistant reads the files with its own tools. It checks that what is
+cited is so, not that it answers the question: a misspelled name is absent too. The reason and the evidence are
+kept for a person to go through.
+
+A result opened by its path does not say where the project lay. When a directory of that name lies deeper below
+a `--root`, or there are several copies, give the full path of the one that was scanned.
+
+The project's own files show little about a package that another one brings in. A `no` on `call` that rests only
+on names missing from them is refused then, until the evidence shows how that other package uses it, or that it is
+not used either. One that cites the project's own code instead is stored with a `caution`. So is a `no` where the scan does
+not know what brings the package in (always so for Python), knows others that do beside the project itself, or
+where only a part of the project was searched. Read these first when going through what an assistant judged.
+
+Reviews are appended atomically to `<scan dir>/reviews.json` (`format: 1`), locally and with real names (they
+are scrubbed when a `masked` server shows them). They never modify binwitness's reachability labels or finding
+counts; `get_vulnerability` and `get_candidate` show them alongside. The text of a cited line is kept in that
+file and not returned to the client.
+
+`binwitness reviews out` sums them up, and with `-o DIR` writes `reviews.csv`: one row per review, beside what
+the scan itself says of the finding, or `not in this result` when a later scan was written over the one that was
+judged. A question answered again keeps its earlier answers; `latest` marks the one that counts.
 
 ## Disclosure log
 

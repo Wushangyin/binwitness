@@ -63,7 +63,8 @@ Claude Desktop、Cursor 等用 `mcpServers` JSON 文件配置的客户端填同�
 | `list_resources` | 列出代码库中收集的应用配置文件（仅 `masked` 与 `full` 可用；`masked` 时非常见路径按代号替换） | 无 |
 | `read_resource` | 读取代码库中的单个配置文件（`masked` 下保留结构与白名单值，`full` 下给原文） | 无 |
 | `get_facts` | 在本地对代码库运行固定规则检查，返回布尔判断与稳定编号（`F1`、`F2`…），绝不返回原始密钥或配置前缀 | 无 |
-| `record_review` | 追加一条由助手给出的审阅记录（`call`、`input`、`config`、`other`；`yes`、`no`、`unsure`）到 `<scan dir>/reviews.json`，并核验所引证据 | 无 |
+| `review_queue` | 规则定不下来、又还没有审阅过的，每个组件一条：有潜在路径的发现、可达性未分析的发现、候选；可按种类、文本或严重度筛选 | 无 |
+| `record_review` | 对一条发现或候选、或同一组件的几条一起，追加由助手给出的[审阅记录](#审阅记录)（`call`、`input`、`configuration`、`applies`；`yes`、`no`、`unsure`）到 `<scan dir>/reviews.json`，并核验所引证据 | 证据引用公告原文、本地数据集没有该记录且允许联网时，向 OSV 发送公告编号 |
 | `list_reviews` | 列出本次扫描已记录的审阅，可按发现编号、组件、维度或结论筛选 | 无 |
 
 ## 每个回答都写明什么
@@ -108,9 +109,36 @@ Claude Desktop、Cursor 等用 `mcpServers` JSON 文件配置的客户端填同�
 
 ## 审阅记录
 
-审阅记录（`record_review`、`list_reviews`）以原子追加的方式存放在 `<scan dir>/reviews.json`（`format: 1`）。结论为 `yes` 或 `no` 时，必须至少提供一条在本次扫描中存在、且当前访问级别允许查看的证据（`{class, method[, descriptor, at]}`、`{fact}` 或 `{resource, line}`）。
+只要版本在受影响范围内，binwitness 就会报告，不会因为规则判断不了缺陷在这份交付物里是否要紧就把它去掉。这一步判断可以交给助手，由它记成审阅。`review_queue` 列出还没定的：随产品发布的在仅供开发的之前，已知被利用的和严重的在前，候选在最后。审阅过的不再列出；未发现路径的发现，只有用 `kind` 指明时才列。
 
-磁盘上保存还原后的真实名称，在 `masked` 服务返回时重新脱敏并隐藏还原后的说明文字。审阅从不改动 binwitness 的可达性标签或发现计数，`list_reviews` 和 `get_vulnerability` 都会将审阅单独列出。
+一条审阅用 `yes`、`no` 或 `unsure` 回答一个问题（`aspect`）：
+
+| 维度 | 问题 |
+|---|---|
+| `call` | 有缺陷的代码是否被调用？ |
+| `input` | 攻击者的输入能否到达？ |
+| `configuration` | 配置是否允许？ |
+| `applies` | 这条记录说的到底是不是这个组件的这个版本？候选要回答的就是它 |
+
+`yes` 和 `no` 必须引用证据，binwitness 逐条核对后才保存：
+
+| 证据 | 核对什么 |
+|---|---|
+| `{class, method[, descriptor, at]}`、`{fact}`、`{resource, line}` | 在本次扫描的代码库里，且在本次调用的访问级别允许范围内 |
+| `{file, line, text}` | `text` 是被扫描目录中该文件这一行的全部内容（空白多少不计）。`file` 从该目录的名字写起（`app/src/find.js`），或写完整路径。`node_modules` 下的文件也可以引用 |
+| `{absent[, in]}` | 没有任何文件以完整单词的形式出现这个名字，出现在注释或构建产物里也算出现。不搜的有：依赖目录、锁文件、`package.json` 的依赖表、`pyproject.toml` / `setup.cfg` / `pom.xml` 一类文件的全部内容、二进制文件和超过 20 MB 的文件，审阅里会记下各有多少。`in` 把搜索限定在某个目录 |
+| `{record, text}` | 公告或 CVE 记录里确有这句原文 |
+| `{flag}` | 扫描给该候选打过这个标记（或 `corroborated`），或该组件仅供开发（`dev_only`） |
+
+`file` 和 `absent` 不需要 `--keep-code`，npm 和 Python 包都能用。它们要求项目位于某个 `--root` 之下、保持扫描时的目录形式，`masked` 服务上不接受。binwitness 只回答这段文字或这个名字在不在，文件由助手用自己的工具读。它核对的是所引内容属实，不判断这些内容够不够回答问题：拼错的名字同样「不存在」。理由和证据都会保留，供人复查。
+
+按路径打开的扫描结果不记录项目原来放在哪里。如果同名目录在 `--root` 下更深的位置，或者有好几份副本，请写出当时所扫描那一份的完整路径。
+
+如果一个包是由别的包带入的，项目自己的文件说明不了多少。这种情况下，对 `call` 给 `no` 时如果只引用「名字不存在」，会被拒绝，直到证据写明带入它的包怎样使用它，或者那个包同样没被使用；如果引用了项目自己的代码，则保存下来并附上 `caution`。以下情况的 `no` 也会附上 `caution`：扫描不知道这个包由谁带入（Python 一律如此）、除项目自己外还有别的包带入它、只搜了项目的一部分。复查助手的判断时，先看带 `caution` 的。
+
+审阅以原子方式追加到本地的 `<scan dir>/reviews.json`（`format: 1`），保存真实名称（`masked` 服务展示时重新脱敏），不改变 binwitness 的可达性标签和发现数量；`get_vulnerability` 和 `get_candidate` 会一并展示。所引那一行的原文只留在这个文件里，不返回给客户端。
+
+`binwitness reviews out` 给出汇总，加 `-o DIR` 则写出 `reviews.csv`：每条审阅一行，旁边是扫描自己对该发现的结论；如果后来的扫描覆盖了当时审阅的那一次，则写 `not in this result`。同一问题再次回答时，先前的答案保留，`latest` 标出以哪一条为准。
 
 ## 披露日志
 

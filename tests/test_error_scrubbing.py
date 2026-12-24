@@ -311,6 +311,14 @@ def test_every_tool_string_arg_scrubs_every_token_kind_in_answers_and_refusals(t
                    [{"class": toks["class"], "method": t, "descriptor": "(I)V"}],
                ))
         invoke("list_reviews", f"vuln_id={kind}", lambda t=tok: srv.list_reviews(sid, vuln_id=t))
+        for name in ("component", "aspect", "verdict"):
+            invoke("list_reviews", f"{name}={kind}", lambda t=tok, n=name: srv.list_reviews(sid, **{n: t}))
+        for name in ("kind", "text", "min_severity"):
+            invoke("review_queue", f"{name}={kind}", lambda t=tok, n=name: srv.review_queue(sid, **{n: t}))
+        for item in ({"file": tok, "line": 1, "text": tok}, {"absent": tok, "in": tok}, {"record": tok, "text": tok},
+                     {"flag": tok}, {tok: tok}):
+            invoke("record_review", f"evidence={kind}", lambda i=item: srv.record_review(
+                sid, ["CVE-2099-7777"], "pkg:maven/org.vulnlib/vulnlib@1.0.0", "call", "no", "note", [i]))
 
     assert exercised == public_tools
 
@@ -612,6 +620,10 @@ def test_dotless_config_key_with_L_scrubs_every_substring_across_all_tools(tmp_p
                [{"class": toks["class"], "method": k_tok, "descriptor": "(I)V"}],
            ))
     invoke("list_reviews", "vuln_id", lambda: srv.list_reviews(sid, vuln_id=k_tok))
+    for name in ("component", "aspect", "verdict"):
+        invoke("list_reviews", name, lambda n=name: srv.list_reviews(sid, **{n: k_tok}))
+    for name in ("kind", "text", "min_severity"):
+        invoke("review_queue", name, lambda n=name: srv.review_queue(sid, **{n: k_tok}))
 
     assert exercised == public_tools
 

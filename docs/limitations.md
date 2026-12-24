@@ -190,6 +190,13 @@ is not evidence that the key is protected.
 
 ### Reviews are the model's opinion, not binwitness's
 
-Even when backed by verified bytecode, resource or fact references, a review recorded via `record_review`
-reflects the assistant's judgment and can be wrong. Reviews never alter binwitness's finding counts or
-reachability labels.
+Even when backed by verified evidence, a review recorded via `record_review` reflects the assistant's judgment
+and can be wrong: binwitness checks that a cited line, name or sentence is there, not that it proves the point.
+Reviews never alter binwitness's finding counts or reachability labels.
+
+### A name absent from the project's files does not prove that a package is unused
+
+`absent` looks for a name as a whole word. A name put together at run time, a command that is called
+differently from its package, a file that generates code, or a module with another name than its package (known
+for some thirty Python packages) escapes it. Binary files, files over 20 MB and
+links that lead out of the project are not read; the evidence counts them.
