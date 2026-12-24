@@ -1,8 +1,9 @@
 """Two scans of a delivery compared, for a retest: which findings the new one fixed, left and brought.
 
 A finding that is gone is called fixed only when the new scan shows why: the component is at another version, or
-is not there. One whose version is still delivered was dropped by the advisories, not by the supplier, and one the
-new scan could not check is not confirmed either way."""
+is not there, and no project that may have it came without what states its versions. One whose version is still
+delivered was dropped by the advisories, not by the supplier, and one the new scan could not check is not confirmed
+either way."""
 from __future__ import annotations
 
 import json
@@ -34,7 +35,7 @@ REASONS = {
     "file-unidentified": "component gone, but its file, or the one that held it, is there unidentified",
     "version-not-stated": "component gone, but the new delivery names it without a version",
     "scanned-differently": "component gone, but the new scan was told to leave out more",
-    "files-not-looked-up": "component gone, but some files were not read or not looked up",
+    "files-not-looked-up": "not found, but some files were not read or not looked up",
     "new-component": "new component", "published-since": "advisory published since",
     "not-checked-before": "not checked in the old scan", "advisory-data-changed": "advisory data changed since",
 }
@@ -53,6 +54,8 @@ VERSION_IN_NAME = re.compile(r"""
     | (?:^|[-_:]) g? (?=[a-f]*\d) [0-9a-f]{7,40} (?![0-9a-z])
     | \d{4}-\d\d-\d\d | \d{6,}
     | (?:\.(?:7z|bz2|ear|gz|jar|rar|tar|tgz|war|xz|zip|zst)){0,2} !$""", re.VERBOSE)
+# What a package manager installs into: what is in there is the project's above it.
+INSTALLED_INTO = re.compile(r"(?:^|/)(?:node_modules|site-packages|dist-packages)(?:/.*)?$")
 COLUMNS = ["status", "reason", "id", "aliases", "severity", "package", "ecosystem", "old versions", "new versions",
            "known exploited (CISA KEV)", "malicious package", "only in development dependencies",
            "same vulnerability also in", "summary"]
@@ -111,6 +114,7 @@ def compare_results(old: dict, new: dict) -> dict:
     same_folders = _same_folders(new, old)
     lost = _not_covered_only_in(new, old, same_folders)
     gained = _not_covered_only_in(old, new, {there: here for here, there in same_folders.items()})
+    hidden = _Hidden(before, after, lost, same_folders)
     findings, matched = [], set()
     for (key, package), versions in before.affected.items():
         now = {(k, package) for k in same.get(key, ())} & after.affected.keys()
@@ -122,7 +126,7 @@ def compare_results(old: dict, new: dict) -> dict:
                       else "still-affected-at-new-version")
             scan, finding = after, new["vulnerabilities"][min(now)[0]]
         else:
-            status, reason = _gone(package, versions, before, after, lost)
+            status, reason = _gone(package, versions, before, after, hidden)
             scan, finding = before, old["vulnerabilities"][key]
             left = set(after.components.get(package, ()))
         elsewhere = {ref for k in same.get(key, ()) for ref in new["vulnerabilities"][k]["affects"]} - {
@@ -170,14 +174,71 @@ def _ids(key: str, finding: dict) -> set[str]:
                    if not (i.startswith("CVE-") and key.startswith("CVE-")))}
 
 
-def _gone(package: tuple[str, str], versions: set[str], before: _Scan, after: _Scan,
-          lost: dict[str, list[str]]) -> tuple[str, str]:
+class _Hidden:
+    """The projects that only the new scan did not cover, and what may be in them."""
+
+    def __init__(self, before: _Scan, after: _Scan, lost: dict[str, list[str]], same_folders: dict[str, str]):
+        self.before, self.lost = before, lost
+        self.now_at = {there: here for here, there in same_folders.items()}
+        self.shown, self.shown_there = set(), set()
+        for package, versions in after.components.items():
+            for at in {at for item in versions.values() for at in item["locations"]}:
+                self.shown |= {(package[0], *_place(after.result, at, unpacked)) for unpacked in (False, True)}
+                self.shown_there.add((package, _place(after.result, at)[0]))
+        self.holding = Counter(at for (ecosystem, _), versions in before.components.items() if ecosystem == "maven"
+                               for at in {at for item in versions.values() for at in item["locations"]})
+        self.folders = {kind: {_folder(after.result, at) for at in found_at} for kind, found_at in lost.items()}
+        self.above_now = {("npm", up) for folder in self.folders.get("npm", ()) for up in _and_above(folder)}
+        # Where they were in the old scan; None for one that was not there, or not there under that name. What a Java
+        # project's build made can be anywhere, so that its build file was there says nothing.
+        self.were = {kind: {None if kind == "Java" else same_folders.get(folder) for folder in folders}
+                     for kind, folders in self.folders.items()}
+        self.above = {kind: {up for folder in were if folder is not None for up in _and_above(folder)}
+                      for kind, were in self.were.items()}
+
+    def may_hold(self, package: tuple[str, str], versions: set[str]) -> bool:
+        """Whether one of the versions may still be delivered in such a project, though the package is seen elsewhere at
+        another: where it was is one, or shows nothing now and one is above it, below it or at a new place."""
+        kind = NOT_COVERED.get(package[0])
+        if kind not in self.lost:
+            return False
+        for folder, part in {_place(self.before.result, at, self.holding[at] > 1) for version in versions
+                             for at in self.before.components[package][version]["locations"]}:
+            here = self.now_at.get(folder)
+            if here in self.folders[kind]:
+                return True
+            if (package[0], here, part) in self.shown:
+                # A lock file has the versions of the projects below it too, until they are taken out of it.
+                if not part and (package[0], here) in self.above_now and (package, here) not in self.shown_there:
+                    return True
+            elif None in self.were[kind] or folder in self.above[kind] or not self.were[kind].isdisjoint(_and_above(folder)):
+                return True
+        return False
+
+
+def _place(result: dict, location: str, unpacked: bool = False) -> tuple[str, str]:
+    """The folder of the project that has a component at the location, and the file in it when that speaks for itself
+    alone: a script lying there, or a jar with libraries unpacked into it."""
+    part = "a script" if location.lower().endswith(".js") else f"in {_stem(location)}" if unpacked else ""
+    return INSTALLED_INTO.sub("", _folder(result, location)), part
+
+
+def _and_above(folder: str) -> list[str]:
+    folders = [folder]
+    while (above := posixpath.dirname(folders[-1])) != folders[-1]:
+        folders.append(above)
+    return folders
+
+
+def _gone(package: tuple[str, str], versions: set[str], before: _Scan, after: _Scan, hidden: _Hidden) -> tuple[str, str]:
     delivered = after.components.get(package)
     if delivered:
         if any(item.get("vulnerabilities_checked") is False for item in delivered.values()):
             return "unconfirmed", "not-checked"
         if after.delivers(package, versions):
             return "no-longer-reported", "same-version"
+        if hidden.may_hold(package, versions):
+            return "unconfirmed", "files-not-looked-up"
         return "fixed", "version-changed"
     # The file itself, or for a library inside another's jar the file that holds it.
     names = {_stem(location) for version in versions for item in [before.components[package][version]]
@@ -188,7 +249,7 @@ def _gone(package: tuple[str, str], versions: set[str], before: _Scan, after: _S
         return "unconfirmed", "version-not-stated"
     if _leaves_out_more(package[0], before.result["options"], after.result["options"]):
         return "unconfirmed", "scanned-differently"
-    if NOT_COVERED.get(package[0]) in lost or _unread(package[0], after.result):
+    if NOT_COVERED.get(package[0]) in hidden.lost or _unread(package[0], after.result):
         return "unconfirmed", "files-not-looked-up"
     return "fixed", "component-removed"
 

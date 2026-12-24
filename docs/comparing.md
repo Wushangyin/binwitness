@@ -29,6 +29,12 @@ too. A project is told by its folder below the input. A folder or archive that d
 or a commit (`shop-1.0/web`, then `shop-1.1/web`) is the same one; one moved or renamed otherwise counts as
 another project, which can leave a fixed finding `unconfirmed`.
 
+A package can be at a newer version in one project while the project that had the affected version is one the new
+scan could not cover. The newer version says nothing of that project, so the finding is `unconfirmed`. It is `fixed`
+when the new scan still reads what had the affected version: the project's lock file or installed packages, or the
+jar. Two things can leave it `unconfirmed` all the same: a project without a lock file below one whose lock file no
+longer has the package, and, when a jar is gone, any Java project without its build, as the jar could be its own.
+
 When a component went but its vulnerability is still there in another package (new coordinates, for one), the
 row of the old package lists it in `same_vulnerability_in`, and the summary counts such rows. [NVD
 candidates](candidates.md) are not compared.

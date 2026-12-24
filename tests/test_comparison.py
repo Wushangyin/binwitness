@@ -265,6 +265,83 @@ def test_a_project_not_covered_as_before_is_one_whatever_file_names_it():
     assert told(python(old), python(new)) == {("CVE-2026-1", "a"): ("fixed", "component-removed")}
 
 
+def upgraded(old_at, new_at, lost, kind="npm", beside=((), ()), inputs=("release", "release"), lost_kind=None):
+    """What is said of a component that the new scan found at another version, in the places ``new_at``. ``old_at`` is
+    where the versions with the finding were, ``beside`` is where either scan found another component, ``lost`` are the
+    projects that the new scan did not cover."""
+    versions = [f"npm:a@1.{n}.0" for n in range(len(old_at))]
+    old = result([*versions, "npm:b@1.0.0"], [("CVE-2026-1", "HIGH", versions)])
+    new = result(["npm:a@2.0.0", "npm:b@1.0.0"])
+    for document, name, places in ((old, inputs[0], [*([at] for at in old_at), beside[0]]), (new, inputs[1], [new_at, beside[1]])):
+        document["inputs"][0]["name"] = name
+        for item, found_at in zip(document["components"], places, strict=True):
+            item["ecosystem"] = {"npm": "npm", "Java": "maven", "Python": "pypi"}[kind]
+            item["locations"] = [f"{name}/{at}" for at in found_at]
+    new["not_covered"] = {lost_kind or kind: [f"{inputs[1]}/{at}" for at in lost]} if lost else {}
+    return told(old, new)["CVE-2026-1", "a"][1]
+
+
+WEB, API = "web/package-lock.json", "api/package-lock.json"
+JAR = "app/target/app.jar!/BOOT-INF/lib/a-1.0.0.jar"
+ENVIRONMENT = "venv/lib/python3.12/site-packages/"
+
+
+@pytest.mark.parametrize("old_at, new_at, lost, more", [
+    ([WEB], [API], ["web/package.json"], {}), ([API, WEB], [API], ["web/package.json"], {}),
+    ([WEB, API], [API], ["web/package.json"], {}),
+    ([WEB], [API], ["web/package.json"], {"inputs": ("first", "retest")}),
+    (["shop-1.0/" + WEB], ["shop-1.1/" + API], ["shop-1.1/web/package.json"], {}),
+    # Something else of the project is seen, not what its lock file had.
+    ([WEB], [API, "web/node_modules/a/package.json"], ["web/package.json"], {}),
+    (["shop-1.0/" + WEB], ["shop-1.1/web/node_modules/a/package.json"], ["shop-1.1/web/package.json"], {}),
+    (["web/node_modules/a/package.json"], [API], ["web/package.json"], {}),
+    # One lock file for the projects below it, and a script beside it, which does not speak for it.
+    (["yarn.lock"], [API], ["packages/one/package.json"], {}),
+    (["yarn.lock"], [API, "a.js", "A.JS"], ["packages/one/package.json"], {}),
+    (["yarn.lock"], [API], ["packages/one/package.json"], {"beside": (["packages/one/b.js"], [])}),
+    # The project may be the one before at another place.
+    ([WEB], [API], ["frontend/package.json"], {}), ([WEB], [API], ["web/app/package.json"], {}),
+    (["web/app/package-lock.json"], [API], ["web/package.json"], {"beside": (["web/b.js"], ["web/b.js"])}),
+    ([JAR], ["other/target/other.jar!/BOOT-INF/lib/a-2.0.0.jar"], ["app/pom.xml"], {"kind": "Java", "beside": (["app/b.jar"], [])}),
+    # Projects below that had the versions of a lock file above them, which is still there without the package.
+    (["yarn.lock"], [API], ["packages/web/package.json"], {"beside": (["yarn.lock"], ["yarn.lock"])}),
+    (["node_modules/a/package.json"], [API], ["docs/package.json"], {"beside": ([], ["node_modules/b/package.json"])}),
+    (["web/yarn.lock"], [API], ["web/packages/one/package.json"], {"beside": (["web/yarn.lock"], ["web/yarn.lock"])}),
+    # What a Java project's build made can be anywhere, whatever else its folder has.
+    (["deploy/app.jar!/BOOT-INF/lib/a-1.0.0.jar"], ["api/target/api.jar!/BOOT-INF/lib/a-2.0.0.jar"], ["src/app/pom.xml"],
+     {"kind": "Java", "beside": (["src/app/tools/b.jar"], ["src/app/tools/b.jar"])}),
+    # Libraries unpacked into a jar are in that jar, not in what else is in its folder.
+    (["dist/web.jar"], ["dist/api.jar"], ["web/pom.xml"], {"kind": "Java", "beside": (["dist/web.jar"], ["dist/api.jar"])}),
+    (["web/requirements.txt"], ["api/requirements.txt"], ["web/pyproject.toml"], {"kind": "Python"})])
+def test_another_version_elsewhere_does_not_speak_for_a_project_that_is_not_covered(old_at, new_at, lost, more):
+    assert upgraded(old_at, new_at, lost, **more) == NOT_KNOWN
+
+
+@pytest.mark.parametrize("old_at, new_at, lost, more", [
+    ([WEB], [WEB], [], {}), ([WEB], [API], [], {}), ([WEB], [API], ["web/setup.py"], {"lost_kind": "Python"}),
+    ([WEB], [WEB], ["docs/package.json"], {}), ([WEB], ["web/pnpm-lock.yaml"], ["docs/package.json"], {}),
+    ([WEB], [WEB], ["docs/package.json"], {"inputs": ("first", "retest")}),
+    (["shop-1.0/" + WEB], ["shop-1.1/" + WEB], ["shop-1.1/docs/package.json"], {}),
+    (["yarn.lock"], ["yarn.lock"], ["packages/new/package.json"], {}), (["a.js"], ["a.js"], ["web/package.json"], {}),
+    # It is not in the project any more, which the new scan covers.
+    ([WEB], [API], ["docs/package.json"], {"beside": ([], [WEB])}),
+    (["web/node_modules/b/node_modules/a/package.json"], ["web/node_modules/a/package.json"], ["docs/package.json"], {}),
+    (["node_modules/a/package.json"], [API, "node_modules/b/node_modules/a/package.json"], ["docs/package.json"], {}),
+    ([ENVIRONMENT + "a-1.0.0.dist-info/METADATA"], ["api/uv.lock"], ["docs/setup.py"],
+     {"kind": "Python", "beside": ([], [ENVIRONMENT + "b-1.0.0.egg-info"])}),
+    (["usr/lib/python3/dist-packages/a/METADATA"], ["api/uv.lock"], ["docs/setup.py"],
+     {"kind": "Python", "beside": ([], ["usr/lib/python3/dist-packages/b/METADATA"])}),
+    ([JAR], [JAR.replace("1.0.0", "2.0.0")], ["source/pom.xml"], {"kind": "Java"}),
+    (["dist/web-1.0.jar"], ["api/api.jar"], ["source/pom.xml"], {"kind": "Java", "beside": (["dist/web-1.0.jar"], ["dist/web-1.1.jar"])}),
+    # A library that is a file by itself is gone from the folder of the others.
+    (["lib/a-1.0.0.jar"], ["api/lib/a-2.0.0.jar"], ["lib/source/pom.xml"], {"kind": "Java", "beside": (["lib/b.jar"], ["lib/b.jar"])}),
+    (["a.js"], ["web/a.js"], ["web/app/package.json"], {"beside": (["b.js"], ["b.js"])}),
+    # The project was deleted; the one that came without its lock file was there beside it.
+    ([WEB], [API], ["docs/package.json"], {"beside": (["docs/package-lock.json"], [])})])
+def test_an_upgrade_that_the_new_scan_shows_is_fixed_whatever_else_is_not_covered(old_at, new_at, lost, more):
+    assert upgraded(old_at, new_at, lost, **more) == "version-changed"
+
+
 def test_projects_covered_by_one_of_the_scans_only_are_named():
     _, notes = retest(["release/admin/package.json", "release/docs/package.json"],
                       ["release/docs/package.json", "release/web/package.json"])
