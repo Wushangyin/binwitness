@@ -109,9 +109,9 @@ severities, duplicate advisories and licenses are handled.
 
 ### Dependency graph
 
-Jars are linked by the dependencies their POMs declare, and both SBOMs carry the graph. For an npm package
-with findings, the result says [what brings it
-in](https://github.com/Wushangyin/binwitness/blob/main/docs/output.md#what-brings-an-npm-package-in): which
+Jars are linked by the dependencies their POMs declare, and both SBOMs carry the graph. For an npm or
+Python package with findings, the result says [what brings it
+in](https://github.com/Wushangyin/binwitness/blob/main/docs/output.md#what-brings-a-package-in): which
 packages require it, by which range, and whether the proposed version fits. See [Dependency
 graph](https://github.com/Wushangyin/binwitness/blob/main/docs/output.md#dependency-graph).
 

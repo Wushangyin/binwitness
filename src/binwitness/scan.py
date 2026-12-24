@@ -15,8 +15,8 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 
-from binwitness import (__version__, codestore, dependencies, maven, npmtree, nvd, origins, pypi, reachability, staticjs,
-                        upgrades, vulns)
+from binwitness import (__version__, codestore, dependencies, maven, npmtree, nvd, origins, pypi, pypitree, reachability,
+                        staticjs, upgrades, vulns)
 from binwitness.archive import Walker
 from binwitness.dependencies import containers, declared as declared_dependencies
 from binwitness.jar import (JarFacts, entries, file_digests, filename_match, jar_facts, name_hints,
@@ -24,6 +24,7 @@ from binwitness.jar import (JarFacts, entries, file_digests, filename_match, jar
 from binwitness.licenses import FAMILIES, UNKNOWN, expression_family, family
 from binwitness.localdb import CANDIDATE_DATASETS, OSV_DATASET
 from binwitness.net import Net, NetError, OfflineMiss, map_parallel
+from binwitness.npm import NpmPackage
 from binwitness.npm import parse as parse_npm
 from binwitness.versions import identity
 # The local index lacks some public jars (it keeps one coordinate per file, and Google's repository is not
@@ -196,6 +197,14 @@ class _NpmProjects:
             upgrades.note_ranges(item, all(any(self.is_for(lock, copy) for lock in locks)
                                            for copy in item["locations"] if copy not in self.locks))
 
+    def settle_yarn(self, sightings: list[tuple[NpmPackage, str]]):
+        """What of a yarn.lock is for development, which only the package.json files tell."""
+        scopes = {location: npmtree.yarn_scopes(data, self._manifests(posixpath.dirname(location)))
+                  for location, data in self.locks.items() if posixpath.basename(location).lower() == "yarn.lock"}
+        for package, location in sightings:
+            if location in scopes:
+                package.scope = scopes[location].get(f"{package.name}@{package.version}", "unknown")
+
     def _manifest(self, folder: str):
         """What a folder's package.json holds; None without one that can be read."""
         if folder not in self._read:
@@ -205,10 +214,9 @@ class _NpmProjects:
                 self._read[folder] = None
         return self._read[folder]
 
-    def _manifests(self, folder: str) -> dict[str, dict]:
+    def _manifests(self, folder: str) -> dict[str, dict | None]:
         above = f"{folder}/" if folder else ""
-        found = {at[len(above):]: self._manifest(at) for at in self.manifests if at == folder or at.startswith(above)}
-        return {at: manifest for at, manifest in found.items() if manifest is not None}
+        return {at[len(above):]: self._manifest(at) for at in self.manifests if at == folder or at.startswith(above)}
 
 
 # app/.venv/lib/python3.12/site-packages/, app/venv/Lib/site-packages/
@@ -219,6 +227,101 @@ def _environment_is_for(lock: str, copy: str) -> bool:
     """Whether a Python package is in an environment that is beside a lock file, or that the lock file is in."""
     folder, environment = posixpath.dirname(lock), _ENVIRONMENT.match(copy)
     return bool(folder and environment) and folder in (environment[1], posixpath.dirname(environment[1]))
+
+
+class _PythonProjects:
+    """The lock files, project files and environments of the inputs' Python projects, kept until the findings are
+    known."""
+
+    def __init__(self):
+        self.locks: dict[str, bytes] = {}
+        self.projects: dict[str, bytes] = {}        # by path, its last part in lower case
+        self.taken_in: dict[tuple[str, str], str] = {}      # (requirements file, what it names) -> that file
+        # By folder: (package, where, whether it was asked for by name, whether it is the project itself)
+        self.environments: dict[str, list[tuple[pypi.PythonPackage, str, bool | None, bool]]] = {}
+
+    def add_installed(self, package: pypi.PythonPackage, location: str, asked: bool | None, own: bool):
+        folder = posixpath.dirname(location)
+        if folder.lower().endswith((".dist-info", ".egg-info")):
+            folder = posixpath.dirname(folder)
+        if folder.lower().endswith(".whl!"):
+            # Wheels side by side are installed together.
+            folder = posixpath.dirname(folder)
+        self.environments.setdefault(folder, []).append((package, location, asked, own))
+
+    def attach(self, items: list[dict], ask: Callable[[list[tuple[str, str]]], dict]):
+        """What brings each Python package with findings into the project, and whether its fix is within the ranges of
+        what requires it. ``ask``: see :func:`pypitree.published_requirements`, of several, as far as it can be told."""
+        found = [item for item in items if item["ecosystem"] == "pypi" and item["vulnerabilities"]]
+        for item in found:
+            item["introduced_by"] = []
+        projects = [({"lockfile": location}, there, self._lock(location, set())) for location in sorted(self.locks)
+                    if (there := [item for item in found if location in item["locations"]])]
+        for folder, packages, lock in self._installed():
+            copies = {location for _, location, _, _ in packages}
+            there = [item for item in found if any(copy in copies and not any(
+                _environment_is_for(at, copy) for at in item["locations"] if at in self.locks) for copy in item["locations"])]
+            if there:
+                projects.append(({"environment": folder}, there, lock))
+        known = {_python_key(package.name, package.version): package.requires for packages in self.environments.values()
+                 for package, *_ in packages if package.requires is not None}
+        listed = {_python_key(item["name"], item["version"]) for item in items if item["ecosystem"] == "pypi"}
+        questions = {_python_key(*package): package for _, there, lock in projects
+                     for package in lock.questions({item["name"] for item in there})}
+        # Only of what the advisories were asked about: another package's name may be nobody's business.
+        answers = ask([package for key, package in sorted(questions.items(), key=lambda q: q[1])
+                       if key in listed and key not in known])
+        known |= {key: stated for key, (stated, _) in answers.items() if stated is not None}
+        for place, there, lock in projects:
+            pythons = {answers.get(_python_key(p.name, p.version), (None, None))[1] for p in lock.packages if p.version}
+            tree = pypitree.with_requirements(lock, lambda name, version: known.get(_python_key(name, version)), pythons - {None})
+            for item in there:
+                item["introduced_by"].append({**place, **pypitree.introduced(tree, item["name"], item["version"])})
+        for item in found:
+            upgrades.note_ranges(item, True)
+
+    def _lock(self, location: str, seen: set[str]) -> pypitree.Lock:
+        """A lock file, or a requirements file with those it takes in."""
+        seen.add(location)
+        folder, name = posixpath.split(location)
+        project = pypitree.PROJECT_OF.get(name.lower())
+        lock = pypitree.read(name, self.locks[location], self.projects.get(posixpath.join(folder, project)) if project else None)
+        missing = []
+        for wanted in lock.takes_in:
+            at = self.taken_in.get((location, wanted))
+            if at not in self.locks:
+                missing.append(wanted)
+            elif at not in seen:
+                other = self._lock(at, seen)
+                lock.packages += other.packages
+                lock.others += other.others
+                lock.pythons |= other.pythons
+                missing += other.takes_in
+        lock.takes_in = missing
+        return lock
+
+    def _installed(self):
+        """The environments, each with the copies that packages in it ship of others."""
+        inner: dict[str, list[tuple[str, list]]] = {}
+        for folder, packages in self.environments.items():
+            above = [at for at in self.environments if at and folder.startswith(at + "/")]
+            site = re.match(r"(.*?/(?:site|dist)-packages)/.", folder)
+            if above or site:
+                outer = min(above, key=len) if above else site[1]
+                inner.setdefault(outer, []).append((folder[len(outer) + 1:], packages))
+            else:
+                inner.setdefault(folder, [])
+        for folder, shipped in sorted(inner.items()):
+            packages = self.environments.get(folder, [])
+            lock = pypitree.installed([(package, asked, own) for package, _, asked, own in packages], folder)
+            for below, copies in shipped:
+                within = re.sub(r"^[^/]*\.whl!/", "", below, flags=re.I).partition("/")[0]
+                lock.packages += [pypitree.Package(package.name, package.version, within=within) for package, *_ in copies]
+            yield folder, packages + [copy for _, copies in shipped for copy in copies], lock
+
+
+def _python_key(name: str, version: str) -> tuple:
+    return name, identity("pypi", version)
 
 
 class _PythonFiles:
@@ -235,11 +338,15 @@ class _PythonFiles:
         self._includes: list[tuple[str, str]] = []
         self._problems: list[str] = []
         self.locks_not_read = 0
+        self.projects = _PythonProjects()
 
     def take(self, kind: str, location: str, data: bytes):
         folder, name = posixpath.split(location)
         if kind == "python-note":
             self._notes.setdefault(folder, {})[name] = data
+            return
+        if kind == "python-project":
+            self.projects.projects[posixpath.join(folder, name.lower())] = data
             return
         self.read.add(location)
         found = pypi.parse(name, data)
@@ -249,12 +356,17 @@ class _PythonFiles:
         if kind == "python-package":
             self._installed.setdefault(folder, []).extend((package, location) for package in found.packages)
             return
+        if not found.problem:
+            self.projects.locks[location] = data
         self.packages += [(package, location) for package in found.packages]
         self.left_out += [(*stated, location) for stated in found.left_out]
         if found.unpinned:
             self.unpinned.append({"file": location, "requirements": found.unpinned})
-        self._includes += [(location, posixpath.normpath(posixpath.join(folder, name.replace("\\", "/"))))
-                           for name in found.includes if "://" not in name]
+        for named in found.includes:
+            if "://" not in named:
+                at = posixpath.normpath(posixpath.join(folder, named.replace("\\", "/")))
+                self._includes.append((location, at))
+                self.projects.taken_in[location, named] = at
 
     def settle(self, not_covered: dict[str, list[str]]) -> list[str]:
         """Adds the installed packages, drops from ``not_covered`` the project files a lock beside them speaks for,
@@ -269,6 +381,9 @@ class _PythonFiles:
                     distribution.append(location)
                     continue
                 origin = pypi.installed_from(notes)
+                # uv leaves the same note at every package.
+                self.projects.add_installed(package, location, "REQUESTED" in notes if installer == "pip" else None,
+                                            origin == origins.FOLDER)
                 if origin == origins.REPOSITORY:
                     self.left_out.append((package.name, package.version, location))
                 elif origin != origins.FOLDER:
@@ -437,6 +552,7 @@ def scan(inputs: list[Path], net: Net, options: Options, log=None, db=None, cand
     for location, why in walker.skipped_resources:
         loose_unit(location).unreadable_resources[location] = why
     python_warnings = python.settle(walker.not_covered)
+    npm_projects.settle_yarn(npm_sightings)
     log(f"walked {len(inputs)} input(s): {len(jars)} distinct jars, {len(npm_sightings)} npm package entries, "
         f"{len(python.packages)} Python package entries, "
         f"{len(scripts)} distinct scripts")
@@ -928,6 +1044,23 @@ def scan(inputs: list[Path], net: Net, options: Options, log=None, db=None, cand
                     return None
             upgrades.note_license_changes(items, families, target_license, options.workers)
     npm_projects.attach(items)
+
+    def python_requirements(packages: list[tuple[str, str]]) -> dict:
+        if not (options.vulnerabilities and options.upgrades):
+            return {}
+
+        def ask(package):
+            try:
+                return pypitree.published_requirements(net, *package)
+            except NetError as error:
+                return error
+        answers = dict(zip(packages, map_parallel(ask, packages, options.workers)))
+        failed = [error for error in answers.values() if isinstance(error, NetError) and not isinstance(error, OfflineMiss)]
+        if failed:
+            warnings.append(f"what {len(failed)} Python package{' requires' if len(failed) == 1 else 's require'} could not "
+                            f"be read from PyPI, so what brings in the vulnerable ones may be incomplete: {failed[0]}")
+        return {_python_key(*package): answer for package, answer in answers.items() if isinstance(answer, tuple)}
+    python.projects.attach(items, python_requirements)
     if not (jars or npm_sightings or npm_left_out or scripts or python.read):
         warnings.append("nothing to identify: the inputs hold no jar, npm or Python lockfile, installed npm or Python "
                         "package or JavaScript file that binwitness reads")

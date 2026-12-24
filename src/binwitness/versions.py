@@ -174,6 +174,71 @@ def pypi_key(version: str) -> tuple | None:
     return int(epoch or 0), tuple(numbers), rank, after, (0, int(dev_number or 0)) if dev else (1,)
 
 
+_PYPI_COMPARATOR = re.compile(r"[\s,]*(~=|={2,3}|[!<>]=|[<>^~=]?)\s*(\*|v?\d[^\s,]*)(?=[\s,]|$)")
+
+
+def pypi_accepts(wanted: str | None, version: str) -> bool | None:
+    """Whether an installer takes ``version`` for a dependency declared as ``wanted``, by PEP 440 and poetry's
+    additions to it (^1.2, ~1.2, 1.2.*, "||"); None when that is not a range of versions or not one read here."""
+    key = pypi_key(version)
+    if not isinstance(wanted, str) or key is None:
+        return None
+    alternatives = re.split(r"\|\|?", wanted.strip().removeprefix("(").removesuffix(")"))
+    answers = {_pypi_within(key, version, part) for part in alternatives}
+    return True if True in answers else None if None in answers else False
+
+
+def _pypi_within(key: tuple, version: str, part: str) -> bool | None:
+    held, at, part = [], 0, part.strip()
+    early = _pypi_early(key)
+    while at < len(part):
+        found = _PYPI_COMPARATOR.match(part, at)
+        if not found:
+            return None
+        operator, stated = found.groups()
+        bound = pypi_key(stated.removesuffix(".*")) if stated != "*" else None
+        if operator == "===":
+            held.append(version.strip().lower() == stated.lower())
+        elif bound is not None:
+            held.append(_pypi_compares(key, operator, bound, stated))
+            early = early and not _pypi_early(bound)
+        elif stated != "*":
+            return None
+        at = found.end()
+    if False in held:
+        return False
+    # Installers take a pre-release where they are told to, or where the range itself names one.
+    return None if None in held or early else True
+
+
+def _pypi_early(key: tuple) -> bool:
+    return key[2] != (1,) or key[4] != (1,)
+
+
+def _pypi_compares(key: tuple, operator: str, bound: tuple, stated: str) -> bool | None:
+    numbers = [int(n) for n in re.match(r"v?(?:\d+!)?(\d+(?:\.\d+)*)", stated).group(1).split(".")]
+
+    def shares(count: int) -> bool:
+        """Whether the version begins with the same numbers."""
+        own = [*key[1], *[0] * count][:count]
+        return key[0] == bound[0] and own == numbers[:count]
+
+    if operator in ("", "=", "==", "!="):
+        equal = shares(len(numbers)) if stated.endswith(".*") else key == bound
+        return equal is (operator != "!=")
+    if operator == "<":
+        return key < bound and not (key[:2] == bound[:2] and key[3] == bound[3] and _pypi_early(key) and not _pypi_early(bound))
+    if operator == ">":
+        return key > bound and not (key[:3] == bound[:3] and key[3] >= 0 > bound[3])
+    if operator in ("<=", ">="):
+        return key <= bound if operator == "<=" else key >= bound
+    if operator == "~=" and len(numbers) < 2:
+        return None
+    kept = {"~=": len(numbers) - 1, "~": min(2, len(numbers)),
+            "^": next((i for i, n in enumerate(numbers) if n), len(numbers) - 1) + 1}[operator]
+    return key >= bound and shares(kept)
+
+
 _KEYS = {"npm": npm_key, "pypi": pypi_key}
 
 

@@ -13,17 +13,17 @@ from __future__ import annotations
 
 import functools
 import itertools
+import posixpath
 import re
 import urllib.parse
 from dataclasses import dataclass, field
 
-from binwitness import vulns
+from binwitness import pypi, vulns
 from binwitness.licenses import FAMILIES, UNKNOWN
 from binwitness.localdb import OSV_DATASET
 from binwitness.maven import CENTRAL
 from binwitness.net import Net, NetError, OfflineMiss, map_parallel
-from binwitness.pypi import file_version
-from binwitness.versions import compare, npm_accepts, prerelease, pypi_key, variant, without_variant
+from binwitness.versions import compare, npm_accepts, prerelease, pypi_accepts, pypi_key, variant, without_variant
 
 NPM_REGISTRY = "https://registry.npmjs.org"
 PYPI_SIMPLE = "https://pypi.org/simple"
@@ -73,6 +73,16 @@ CAVEATS = {
                    "{latest}), so a version they all share is no later than their last release",
 }
 
+# What differs where Python's tools are told what npm's are.
+PYTHON_CAVEATS = {
+    "held-by-range": "{target} is outside the range declared by {requirers}: change the range where it is the project's "
+                     "own, else upgrade what requires it; uv and pdm can also be told to install {target} all the same "
+                     "(override-dependencies, resolution.overrides)",
+    "within-ranges": "{target} is within the range of everything that requires it, so it can be updated alone: {how}",
+}
+PYTHON_UPDATES = {"uv.lock": "uv lock --upgrade-package {package}", "poetry.lock": "poetry update {package}",
+                  "pdm.lock": "pdm update {package}", "pipfile.lock": "pipenv update {package}"}
+
 
 @dataclass
 class Listing:
@@ -83,8 +93,8 @@ class Listing:
     error: str | None = None
 
 
-def caveat(code: str, **values) -> dict:
-    return {"code": code, "text": CAVEATS[code].format(**values), **values}
+def caveat(code: str, texts: dict[str, str] = CAVEATS, /, **values) -> dict:
+    return {"code": code, "text": texts[code].format(**values), **values}
 
 
 def line_of(ecosystem: str, version: str):
@@ -388,29 +398,50 @@ def context_caveats(item: dict, table: dict) -> list[dict]:
 
 
 def note_ranges(item: dict, from_locks: bool):
-    """Says of an npm package's target whether what requires the package takes it, as far as the lock files tell.
-    ``from_locks``: whether every copy of the package is one that a lock file is for."""
+    """Says of a target whether what requires the package takes it, as far as the lock files tell. ``from_locks``:
+    whether every copy of the package is one that ``introduced_by`` covers."""
+    python = item["ecosystem"] == "pypi"
     required_by = [r for entry in item["introduced_by"] for r in entry["required_by"]]
     hosts = sorted({r["bundled_in"] for r in required_by if "bundled_in" in r})
     if hosts and item.get("upgrade"):
         item["upgrade"]["caveats"].append(caveat("embedded-in-host", hosts=", ".join(hosts)))
     target = (item.get("upgrade") or {}).get("target")
     # No range decides about a copy that came in another package's archive.
-    requirers = {(r["package"], r["range"]) for r in required_by if "bundled_in" not in r}
+    requirers = {(r["package"], r["range"], r.get("when")) for r in required_by if "bundled_in" not in r}
     # What the project sets a package to counts in the place of what the others declare.
     overrides = {(f"the project's {'resolutions' if entry['lockfile'].lower().endswith('yarn.lock') else 'overrides'}",
-                  value) for entry in item["introduced_by"] for value in entry.get("overrides", ())}
+                  value, None) for entry in item["introduced_by"] for value in entry.get("overrides", ())}
     if not target or not requirers | overrides:
         return
-    accepted = {pair: npm_accepts(pair[1], target) for pair in requirers | overrides}
-    refused = {pair for pair, taken in accepted.items() if taken is False}
-    held = sorted(f"{by or 'the project itself'} ({wanted})" for by, wanted in refused & overrides or refused)
+    accepts, texts = (pypi_accepts, PYTHON_CAVEATS) if python else (npm_accepts, CAVEATS)
+    accepted = {need: accepts(need[1], target) for need in requirers | overrides}
+    refused = {need for need, taken in accepted.items() if taken is False}
+    held = sorted(f"{by or 'the project itself'} ({wanted}{f' when {when}' if when else ''})"
+                  for by, wanted, when in refused & overrides or refused)
     if held:
         shown = ", ".join(held[:3]) + (f" and {len(held) - 3} more" if len(held) > 3 else "")
-        item["upgrade"]["caveats"].append(caveat("held-by-range", target=target, requirers=shown))
+        item["upgrade"]["caveats"].append(caveat("held-by-range", texts, target=target, requirers=shown))
     elif from_locks and not hosts and all(accepted.values()) \
             and all(entry["required_by"] for entry in item["introduced_by"]):
-        item["upgrade"]["caveats"].append(caveat("within-ranges", target=target, package=item["name"]))
+        if not python:
+            item["upgrade"]["caveats"].append(caveat("within-ranges", target=target, package=item["name"]))
+        elif how := _python_updates(item):
+            item["upgrade"]["caveats"].append(caveat("within-ranges", texts, target=target, package=item["name"], how=how))
+
+
+def _python_updates(item: dict) -> str | None:
+    """How to update a Python package alone; None when something that requires it may not be known."""
+    ways = []
+    for entry in item["introduced_by"]:
+        file = posixpath.basename(entry.get("lockfile", ""))
+        pinned = file and not pypi.is_lock(file.lower())
+        # A list of versions or an environment has no range of the project's own; a lock file without its project's file
+        # does not tell it.
+        if entry.get("requirements_unknown") or (entry["direct"] is None and file and not pinned):
+            return None
+        command = PYTHON_UPDATES.get(file.lower(), "pip install --upgrade {package}")
+        ways.append(f"change the version in {file}" if pinned else command.format(package=item["name"]))
+    return ", ".join(dict.fromkeys(ways))
 
 
 def alias_findings(item: dict, table: dict) -> list[dict]:
@@ -470,7 +501,7 @@ def _pypi_versions(net: Net, name: str) -> Listing:
     kept: dict[tuple | str, bool] = {}
     for file in files:
         filename = file.get("filename") if isinstance(file, dict) else None
-        stated = file_version(name, filename) if isinstance(filename, str) else None
+        stated = pypi.file_version(name, filename) if isinstance(filename, str) else None
         if stated:
             key = pypi_key(stated) or stated
             kept[key] = kept.get(key, False) or not file.get("yanked")

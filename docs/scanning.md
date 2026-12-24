@@ -134,8 +134,17 @@ Advisories are filed against the modules, so scanning `netty-all` by its own nam
 
 Applies to `package-lock.json` (v1-v3), `yarn.lock` (classic and berry), `pnpm-lock.yaml`.
 
-The packages listed are read, with dev/runtime scope where the lockfile records it (npm, pnpm; yarn's does
-not).
+The packages listed are read, with dev/runtime scope where the lockfile records it (npm, pnpm).
+
+yarn's records none. It is worked out from the `package.json` beside the lock file and those of its workspaces:
+what their `dependencies` and `optionalDependencies` lead to is runtime, what only `devDependencies` lead to is
+dev. `peerDependencies` lead to nothing, since yarn does not install them: a library's peer that is also among its
+`devDependencies` is dev. The `resolutions` of the root `package.json` are followed, those for one package
+(`express/qs`) as well. A package is called dev only when the whole project was seen. The scope stays unknown without the root
+`package.json`, for what cannot be told apart, and for every package but the runtime ones when a workspace is
+missing or the lock file no longer matches the `package.json` files. Yarn 2 and later adds requirements of its own to
+some packages (`packageExtensions`), which the lock file does not mark: a package needed for one of those alone can
+be called dev.
 
 pnpm 9 and later state no scope per package: it is what the importers' dependencies lead to, and what pnpm
 installs to run itself counts as dev.
@@ -214,7 +223,7 @@ registry's.
 
 A private registry or a mirror counts as a registry.
 
-Of the addresses, warnings show nothing, and [`introduced_by`](output.md#what-brings-an-npm-package-in) leaves
+Of the addresses, warnings show nothing, and [`introduced_by`](output.md#what-brings-a-package-in) leaves
 out the user, the password and the query.
 
 ### Vendored JavaScript files
@@ -265,7 +274,8 @@ Whatever is skipped (a broken link, an archive that cannot be read, a bomb, a li
 listed in the warnings.
 
 Build caches are skipped and listed in `skipped_build_caches`: directories tagged with `CACHEDIR.TAG` (Cargo's
-`target/`), `.next/cache`, `node_modules/.cache`, `.angular/cache`, `.parcel-cache` and the like.
+`target/`), `.next/cache`, `node_modules/.cache`, `.angular/cache`, `.parcel-cache` and the like. A Python virtual
+environment is read even when it carries that tag, which uv puts in each one it makes.
 
 ### Dependency files that are not read
 

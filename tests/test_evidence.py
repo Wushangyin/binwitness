@@ -195,13 +195,15 @@ def test_the_name_python_imports_a_package_by_is_the_one_to_look_for(project):
         record(serve(project), [{"absent": "PyYAML"}, {"absent": "yaml"}], component="pkg:pypi/pyyaml@1.0.0", verdict="no")
 
 
-def brought_in_by(project, *paths, direct=False, total=None):
-    """Says of globber how the lock file brings it in."""
+def brought_in_by(project, *paths, direct=False, total=None, component=GLOB, **more):
+    """Says of a package how the lock file brings it in."""
     file = project / "out" / "binwitness.json"
     result = json.loads(file.read_text("utf-8"))
-    ways = [{"path": path, "scope": "runtime"} for path in ([[GLOB[8:]]] if direct else []) + list(paths)]
-    next(c for c in result["components"] if c["purl"] == GLOB)["introduced_by"] = [
-        {"lock_file": "app/package-lock.json", "direct": direct, "paths": ways, "paths_total": total or len(ways)}]
+    itself = [[component.partition("/")[2]]] if direct else []
+    ways = [{"path": path, "scope": "runtime"} for path in itself + list(paths)]
+    next(c for c in result["components"] if c["purl"] == component)["introduced_by"] = [
+        {"lockfile": "app/package-lock.json", "direct": direct, "required_by": [], "paths": ways,
+         "paths_total": total or len(ways), **more}]
     file.write_text(json.dumps(result), "utf-8")
 
 
@@ -488,6 +490,86 @@ def test_a_python_package_is_found_however_its_name_is_spelled(project, package,
     for name in asked:
         with pytest.raises(Refused, match="occurs in 1 file"):
             record(serve(project), [{"absent": name}], component=purl, verdict="no")
+
+
+def test_a_python_package_others_bring_in_is_judged_as_an_npm_one(project):
+    purl = as_python(project, "idna", "import json\n")
+    brought_in_by(project, ["requests@2.0.0", "idna@1.0.0"], component=purl)
+    with pytest.raises(Refused, match="brought in by requests, .*a line under site-packages"):
+        record(serve(project), [{"absent": "idna"}], component=purl, verdict="no")
+    record(serve(project), [{"absent": "idna"}, {"absent": "requests"}], component=purl, verdict="no")
+    assert "brought in" not in stored(project)[0]["caution"]
+
+
+@pytest.mark.parametrize("owner, code, absent, answer", [
+    ("typing-extensions", "import typing_extensions\n", ["typing-extensions"], "typing-extensions occurs in 1 file"),
+    ("beautifulsoup4", "import bs4\n", ["beautifulsoup4"], "beautifulsoup4 is imported as bs4"),
+    ("beautifulsoup4", "import bs4\n", ["beautifulsoup4", "bs4"], "bs4 occurs in 1 file"),
+])
+def test_what_brings_a_python_package_in_is_looked_for_as_it_is_imported(project, owner, code, absent, answer):
+    purl = as_python(project, "idna", code)
+    brought_in_by(project, [f"{owner}@1.0.0", "idna@1.0.0"], component=purl)
+    with pytest.raises(Refused, match=answer):
+        record(serve(project), [{"absent": name} for name in ["idna", *absent]], component=purl, verdict="no")
+
+
+def test_the_module_shows_a_python_package_unused_and_so_does_its_name_in_any_spelling(project):
+    purl = as_python(project, "idna", "import json\n")
+    brought_in_by(project, ["beautifulsoup4@1.0.0", "idna@1.0.0"], ["typing-extensions@1.0.0", "idna@1.0.0"], component=purl)
+    record(serve(project), [{"absent": "idna"}, {"absent": "bs4"}, {"absent": "typing_extensions"}], component=purl,
+           verdict="no")
+    assert "brought in" not in stored(project)[0]["caution"]
+
+
+def test_the_module_is_looked_for_wherever_the_package_is(project):
+    purl = as_python(project, "idna", "import bs4\n")
+    (project / "app" / "test").mkdir()
+    (project / "app" / "test" / "test_a.py").write_text("assert True\n")
+    brought_in_by(project, ["beautifulsoup4@1.0.0", "idna@1.0.0"], component=purl)
+    names = [{"absent": "idna"}, {"absent": "beautifulsoup4"}]
+    with pytest.raises(Refused, match="beautifulsoup4 is imported as bs4: look for that name in app too"):
+        record(serve(project), [*names, {"absent": "bs4", "in": "app/test"}], component=purl, verdict="no")
+    (project / "app" / "src" / "load.py").write_text("import json\n")
+    record(serve(project), [*names, {"absent": "bs4", "in": "app"}], component=purl, verdict="no")
+    # For a part of the project, a search of that part or of the whole will do.
+    part = {"absent": "beautifulsoup4", "in": "app/test"}
+    brought_in_by(project, ["beautifulsoup4@1.0.0", "idna@1.0.0"], component=purl, direct=True)
+    for module in ({"absent": "bs4", "in": "app/test"}, {"absent": "bs4"}):
+        record(serve(project), [{"absent": "idna"}, part, module], component=purl, verdict="no")
+
+
+def test_a_python_package_looked_for_in_two_spellings_is_looked_for_everywhere():
+    component = {"ecosystem": "pypi", "name": "idna"}
+    ways = {"direct": False, "paths": [["typing-extensions@4.0.0", "idna@1.0.0"]], "total": 1, "silent": 0}
+    found = [{"absent": "idna", "in": "one, two"}, {"absent": "typing-extensions", "in": "one"},
+             {"absent": "typing_extensions", "in": "two"}]
+    assert "was searched" not in (evidence.left_open(found, component, ways, ["one", "two"]) or "")
+    with pytest.raises(evidence.EvidenceError, match="brought in by typing-extensions"):
+        evidence.left_open(found[:2], component, ways, ["one", "two"])
+    # "YAML" is not the module's name, which is looked for as it is written.
+    ways["paths"] = [["pyyaml@6.0", "idna@1.0.0"]]
+    with pytest.raises(evidence.EvidenceError, match="brought in by pyyaml"):
+        evidence.left_open([found[0], {"absent": "YAML", "in": "one, two"}], component, ways, ["one", "two"])
+
+
+def test_what_is_not_known_of_a_python_package_is_kept_with_the_review(project):
+    purl = as_python(project, "idna", "import json\n")
+    # On a list of versions it may be the project's own, or what an extra brought in.
+    brought_in_by(project, component=purl, direct=None)
+    record(serve(project), [{"absent": "idna"}], component=purl, verdict="no")
+    assert "does not know what brings this package in" in stored(project)[0]["caution"]
+    brought_in_by(project, component=purl, direct=True, requirements_unknown=2)
+    record(serve(project), [{"absent": "idna"}], component=purl, verdict="no")
+    assert "what 2 of the other packages require is not known" in stored(project)[1]["caution"]
+    brought_in_by(project, ["djangorestframework-simplejwt@5.0", "idna@1.0.0"], ["beautifulsoup4@4.0", "idna@1.0.0"],
+                  component=purl, direct=True)
+    record(serve(project), [{"absent": "idna"}, {"absent": "djangorestframework-simplejwt"}, {"absent": "bs4"}],
+           component=purl, verdict="no")
+    assert stored(project)[2]["caution"] == ("the code may name a module that is not called as its package is: "
+                                             "djangorestframework-simplejwt, idna")
+    brought_in_by(project, component=purl, direct=True)
+    own = {"file": "app/src/load.py", "line": 1, "text": "import json"}
+    assert "caution" not in record(serve(project), [own], component=purl, verdict="no")["review"]
 
 
 @pytest.mark.parametrize("encoding", ["utf-16", "utf-8-sig"])

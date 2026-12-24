@@ -89,7 +89,7 @@ binwitness scan INPUT... -o OUTDIR [options]
 
 ### 依赖关系图
 
-jar 之间按各自 POM 声明的依赖相连，两份 SBOM 都带这张图。对有发现的 npm 包，结果还写明它[由谁带入](https://github.com/Wushangyin/binwitness/blob/main/docs/zh-CN/output.md#npm-包由谁带入)：哪些包要求它、要求的范围是什么、建议的版本是否在范围之内。见[依赖关系图](https://github.com/Wushangyin/binwitness/blob/main/docs/zh-CN/output.md#依赖关系图)。
+jar 之间按各自 POM 声明的依赖相连，两份 SBOM 都带这张图。对有发现的 npm 包和 Python 包，结果还写明它[由谁带入](https://github.com/Wushangyin/binwitness/blob/main/docs/zh-CN/output.md#包由谁带入)：哪些包要求它、要求的范围是什么、建议的版本是否在范围之内。见[依赖关系图](https://github.com/Wushangyin/binwitness/blob/main/docs/zh-CN/output.md#依赖关系图)。
 
 ### NVD 候选
 

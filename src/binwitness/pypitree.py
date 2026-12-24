@@ -1,0 +1,522 @@
+"""What brings a Python package into a project, read from its lock files or from what is installed.
+
+poetry, uv, pdm and pip-compile write in their files which package leads to which; Pipenv, a list of pinned versions and
+an environment do not, and there the packages themselves tell what they require. Those tell the ranges too where a file
+leaves them out (uv, pip-compile). See :func:`with_requirements`."""
+from __future__ import annotations
+
+import posixpath
+import re
+import urllib.parse
+from collections import defaultdict
+from collections.abc import Callable, Iterable
+from dataclasses import dataclass, field, replace
+from typing import NamedTuple
+
+from binwitness import pypi
+from binwitness import tree as tree_of
+from binwitness.conditions import Environment, applies, requirement
+from binwitness.net import Net
+from binwitness.tree import Tree
+from binwitness.versions import identity, pypi_accepts
+from binwitness.vulns import public
+
+# The file beside a lock file that states what the project itself requires. uv repeats it in the lock file.
+PROJECT_OF = {"poetry.lock": "pyproject.toml", "pdm.lock": "pyproject.toml", "pipfile.lock": "pipfile"}
+PYPI_JSON, PYPI_FILES = "https://pypi.org/pypi", "https://files.pythonhosted.org/"
+# Folders of a package that has another name.
+FOLDER_OF = {"pkg-resources": "setuptools"}
+
+
+class Need(NamedTuple):
+    name: str
+    extras: tuple[str, ...] = ()
+    range: str | None = None            # "*" for any version, None where it is not stated
+    condition: str | None = None
+    version: str | None = None          # the one it got, where the file says so
+
+
+@dataclass
+class Package:
+    name: str
+    version: str | None
+    needs: list[Need] | None = None     # None: the file does not say
+    scope: str = "unknown"
+    asked: bool | None = None           # whether somebody installed it by name, where that is recorded
+    within: str | None = None           # the folder of the package that ships this copy
+
+
+@dataclass
+class Lock:
+    packages: list[Package] = field(default_factory=list)
+    project: list[tuple[Need, str]] | None = None       # what the project itself requires, by scope
+    whole: bool = True      # whether that is all it requires
+    environment: Environment = Environment()
+    overrides: dict[str, list[str]] = field(default_factory=dict)
+    others: int = 0         # what else is installed that is not among the packages, and may require some of them
+    takes_in: list[str] = field(default_factory=list)   # files that belong to it
+    pythons: bool = False   # whether some of the packages are for one Python and some for another
+
+    def questions(self, names: set[str]) -> set[tuple[str, str]]:
+        """The packages (name, version) whose own word on what they require is needed to tell what brings in those
+        named."""
+        return {(p.name, p.version) for p in self.packages
+                if p.version and not p.within
+                and (p.needs is None or any(n.name in names and n.range is None for n in p.needs))}
+
+
+@dataclass
+class PythonTree(Tree):
+    conditions: dict[tuple[str, str | None, str | None], str] = field(default_factory=dict)  # (key, by, range) -> when
+    silent: int = 0         # how many packages there are of which it is not known what they require
+    not_asked: set[str] = field(default_factory=set)    # keys of what was installed for another package's sake
+
+
+def read(filename: str, data: bytes, project: bytes | None = None) -> Lock:
+    """``project``: the file of :data:`PROJECT_OF`, when there is one."""
+    base = posixpath.basename(filename).lower()
+    text = pypi.text_of(data)
+    try:
+        if base == "pipfile.lock":
+            lock = _listed(base, data)
+            lock.environment = _pipenv_python(text)
+        elif pypi.is_lock(base):
+            document = pypi.toml(text) or {}
+            lock = {"poetry.lock": _poetry, "uv.lock": _uv, "pdm.lock": _pdm}.get(base, _pylock)(document)
+        else:
+            lock = _compiled(text) or _listed(base, data)
+        if project is not None and lock.project is None:
+            stated = pypi.toml(pypi.text_of(project)) or {}
+            needs, overrides = _of_pipfile(stated) if base == "pipfile.lock" else _of_pyproject(stated)
+            lock.project, lock.overrides = needs or None, overrides
+    except (ValueError, RecursionError):
+        return Lock()
+    return lock
+
+
+def published_requirements(net: Net, name: str, version: str) -> tuple[list[str] | None, str | None]:
+    """What a version on PyPI requires, None when PyPI does not have it or does not know, and the Pythons it is for."""
+    document = net.get_json(f"{PYPI_JSON}/{urllib.parse.quote(name, safe='')}/"
+                            f"{urllib.parse.quote(public('pypi', version), safe='')}/json", stable=True)
+    info = _table(_table(document).get("info"))
+    stated, python = info.get("requires_dist"), _text(info.get("requires_python"))
+    if isinstance(stated, list):
+        return [one for one in stated if isinstance(one, str)], python
+    # Null is for no requirements, and for those that PyPI did not read: a wheel's own metadata tells which.
+    wheels = [file["url"] for file in _entries(_table(document).get("urls"))
+              if file.get("packagetype") == "bdist_wheel" and str(file.get("url")).startswith(PYPI_FILES)]
+    metadata = net.get(f"{wheels[0]}.metadata", stable=True) if wheels else None
+    packages = pypi.parse("METADATA", metadata).packages if metadata else []
+    return packages[0].requires if packages else None, python
+
+
+def installed(packages: Iterable[tuple[pypi.PythonPackage, bool | None, bool]], folder: str) -> Lock:
+    """An environment: its packages, each with whether it was asked for by name, and whether it is the project itself,
+    installed from its folder. ``folder``: its site-packages."""
+    packages = list(packages)
+    recorded = {asked for _, asked, _ in packages} - {None}
+    python = re.search(r"(?:^|/)lib(?:64)?/python(\d+)\.(\d+)/", folder + "/")
+    version = (int(python[1]), int(python[2])) if python else None
+    windows = False if python else True if re.search(r"(^|/)Lib/site-packages$", folder) else None
+    lock = Lock(environment=Environment(version, version, windows), whole=False)
+    for package, asked, own in packages:
+        needs = None if package.requires is None else _needs(package.requires)
+        if own:
+            # Which of its extras it was installed with is not recorded: one that is there was asked for with them.
+            lock.project = (lock.project or []) + [
+                (need if not _extras_of(need.condition) else need._replace(condition=None),
+                 "unknown" if _extras_of(need.condition) else "runtime") for need in needs or ()]
+        else:
+            # Installed from a list of everything, all were asked for; by a pip that keeps no such record, none.
+            lock.packages.append(Package(package.name, package.version, needs, asked=asked if len(recorded) > 1 else None))
+    return lock
+
+
+def with_requirements(lock: Lock, declared: Callable[[str, str], list[str] | None],
+                      pythons: Iterable[str] = ()) -> PythonTree:
+    """``declared``: what a published version requires, as its metadata has it; None when that is not known.
+    ``pythons``: the ranges of Python that the packages are for, which count where the file does not state its own."""
+    if lock.environment.first is None and not lock.pythons and (ranges := [Environment.of_range(python) for python in pythons]):
+        # What is installed together runs on one Python.
+        lock.environment = replace(lock.environment, first=max((r.first for r in ranges if r.first), default=None))
+    tree = PythonTree(rooted=lock.project is not None and lock.whole, overrides=lock.overrides)
+    by_name: dict[str, list[int]] = defaultdict(list)
+    needs: list[list[Need]] = []
+    tree.silent = lock.others + len(lock.takes_in)
+    for number, package in enumerate(lock.packages):
+        tree.labels[str(number)] = f"{package.name}@{package.version}" if package.version else package.name
+        if package.within:
+            needs.append([])
+            continue
+        by_name[package.name].append(number)
+        own = package.needs
+        if own is None:
+            stated = declared(package.name, package.version) if package.version else None
+            tree.silent += stated is None
+            own = _needs(stated or ())
+        needs.append(own)
+    extras = _extras_asked_for(lock, needs)
+
+    def leads_to(need: Need, environment: Environment) -> tuple[bool | None, list[int]]:
+        """Whether the requirement counts, and the packages it got."""
+        held = applies(need.condition, environment)
+        there = [] if held is False else [n for n in by_name.get(need.name, ())
+                                          if need.version in (None, lock.packages[n].version)]
+        taken = [n for n in there if pypi_accepts(need.range, lock.packages[n].version or "") is not False]
+        # Of one that may not count, a range that leaves out the version in use says that it does not. Of one that
+        # does, the version was forced.
+        return held, taken or (there if held and len(there) == 1 else [])
+
+    def add(number: int, by: str | None, need: Need, held: bool | None):
+        key = str(number), by, need.range
+        if by is not None:
+            tree.needs.append((str(number), by, need.range))
+        if held is None and need.condition:
+            tree.conditions.setdefault(key, need.condition)
+        else:
+            tree.conditions[key] = ""       # it counts under no condition as well
+
+    for number, package in enumerate(lock.packages):
+        environment = replace(lock.environment, extras=frozenset(extras[package.name]))
+        for need in needs[number]:
+            held, targets = leads_to(need, environment)
+            for target in targets if need.name != package.name else ():
+                known = [need]
+                if need.range is None and package.version:
+                    known = _as_declared(need, lock.packages[target].version, environment,
+                                         declared(package.name, package.version)) or known
+                for one in known:
+                    add(target, str(number), one, held if one is need else applies(one.condition, environment))
+    for need, scope in lock.project or ():
+        held, targets = leads_to(need, lock.environment)
+        for target in targets:
+            tree.project.append((str(target), need.range, scope))
+            add(target, None, need, held)
+    for number, package in enumerate(lock.packages):
+        folder = pypi.normalized(package.within or "")
+        for host in by_name.get(folder) or by_name.get(FOLDER_OF.get(folder, ""), ()) if folder else ():
+            tree.needs.append((str(number), str(host), None))
+            tree.bundled[str(number)] = str(host)
+    _find_starts(lock, needs, tree)
+    return tree
+
+
+def _extras_asked_for(lock: Lock, needs: list[list[Need]]) -> dict[str, set[str]]:
+    """By package, the extras that the project or other packages ask for: what those need is installed as well."""
+    extras: dict[str, set[str]] = defaultdict(set)
+    for need, _ in lock.project or ():
+        extras[need.name].update(need.extras)
+    asking = [(package.name, need) for package, own in zip(lock.packages, needs) for need in own if need.extras]
+    grown = True
+    while grown:
+        grown = False
+        for by, need in asking:
+            if not extras[need.name].issuperset(need.extras) and \
+                    applies(need.condition, replace(lock.environment, extras=frozenset(extras[by]))) is not False:
+                extras[need.name].update(need.extras)
+                grown = True
+    return extras
+
+
+def _as_declared(need: Need, version: str | None, environment: Environment, declared: list[str] | None) -> list[Need]:
+    """The ranges in which a package declares a requirement that the file states without one."""
+    found = []
+    for stated in _needs(declared or ()):
+        named = _extras_of(stated.condition)
+        if stated.name == need.name and pypi_accepts(stated.range, version or "") is not False and \
+                applies(stated.condition, replace(environment, extras=environment.extras | named)) is not False:
+            found.append((bool(named), stated))
+    # One that an extra asks for once more says less than the package's own.
+    return list(dict.fromkeys(stated for of_extra, stated in found if not of_extra or all(o for o, _ in found)))
+
+
+def _find_starts(lock: Lock, needs: list[list[Need]], tree: PythonTree):
+    """Where the ways to a package begin when nothing says what the project itself requires: at what no other package
+    requires. With the requirements of every package known, somebody asked for that by name, unless it came with an
+    extra of another one: which extras were asked for is not kept."""
+    of_extras = {need.name for package, own in zip(lock.packages, needs) for need in own
+                 if need.name != package.name and _extras_of(need.condition)}
+    required = {key for key, _, _ in tree.needs}
+    own = {key for key, _, _ in tree.project}
+    for number, package in enumerate(lock.packages):
+        key = str(number)
+        if key in own:
+            continue
+        if package.within:
+            if key in tree.bundled:
+                tree.not_asked.add(key)
+        elif package.asked:
+            tree.project.append((key, None, package.scope))
+        elif package.asked is False:
+            tree.not_asked.add(key)
+            if key not in required:
+                _add_by_extra(lock, needs, tree, number)
+        elif key not in required and not tree.rooted:
+            if tree.silent or package.name in of_extras:
+                tree.starts.add(key)
+            else:
+                tree.project.append((key, None, package.scope))
+
+
+def _add_by_extra(lock: Lock, needs: list[list[Need]], tree: PythonTree, number: int):
+    """Of a package that nobody asked for and nothing requires: an extra that somebody installed another one with."""
+    package = lock.packages[number]
+    for by, own in enumerate(needs):
+        for need in own if by != number else ():
+            named = _extras_of(need.condition)
+            if need.name == package.name and named and pypi_accepts(need.range, package.version or "") is not False \
+                    and applies(need.condition, replace(lock.environment, extras=named)) is not False:
+                tree.needs.append((str(number), str(by), need.range))
+                tree.conditions[str(number), str(by), need.range] = need.condition or ""
+
+
+def introduced(tree: PythonTree, name: str, version: str) -> dict:
+    # Files spell one version in several ways.
+    wanted = name, identity("pypi", version)
+    copies = {key for key, label in tree.labels.items()
+              if (label.partition("@")[0], identity("pypi", label.partition("@")[2])) == wanted}
+    found = tree_of.introduced(tree, copies, name, version, pypi_accepts)
+    if found["direct"] is None and copies and copies <= tree.not_asked:
+        found["direct"] = False
+    when: dict[tuple, set[str]] = defaultdict(set)
+    for (key, by, stated), condition in tree.conditions.items():
+        if key in copies:
+            when[by and tree.labels[by], stated].add(condition)
+    for need in found["required_by"]:
+        conditions = when.get((need["package"], need["range"]), {""})
+        if "" not in conditions:
+            need["when"] = " or ".join(sorted(conditions)) if len(conditions) == 1 else \
+                " or ".join(f"({c})" for c in sorted(conditions))
+    if tree.silent:
+        found["requirements_unknown"] = tree.silent
+    return found
+
+
+def _needs(stated: Iterable) -> list[Need]:
+    return [Need(*read) for read in map(requirement, stated) if read]
+
+
+def _extras_of(condition: str | None) -> frozenset[str]:
+    return frozenset(pypi.normalized(name) for name in
+                     re.findall(r"""\bextra\s*==\s*["']([^"']+)["']""", condition or ""))
+
+
+def _entries(value) -> list[dict]:
+    return [entry for entry in value if isinstance(entry, dict)] if isinstance(value, list) else []
+
+
+def _table(value) -> dict:
+    return value if isinstance(value, dict) else {}
+
+
+def _text(value) -> str | None:
+    return value if isinstance(value, str) else None
+
+
+def _packages(document: dict, key: str = "package") -> list[dict]:
+    return [entry for entry in _entries(document.get(key)) if isinstance(entry.get("name"), str)]
+
+
+def _of_poetry(name: str, stated) -> list[Need]:
+    """What poetry and Pipenv write for one name: a range, a table with one, or several under conditions."""
+    if isinstance(stated, list):
+        return [need for one in stated if not isinstance(one, list) for need in _of_poetry(name, one)]
+    if isinstance(stated, str):
+        return [Need(pypi.normalized(name), (), re.sub(r"\s+", " ", stated.strip()))]
+    if not isinstance(stated, dict):
+        return []
+    extras = [e for e in stated.get("extras") or () if isinstance(e, str)] if isinstance(stated.get("extras"), list) else []
+    conditions = [c for c in (_text(stated.get("markers")),) if c]
+    if isinstance(limits := stated.get("python"), str):
+        # Of the forms poetry takes for it, those that are conditions as they stand.
+        conditions += [f"python_version {limit}" for limit in _python_limits(limits)]
+    joined = " and ".join(f"({c})" for c in conditions) if len(conditions) > 1 else "".join(conditions)
+    return [Need(pypi.normalized(name), tuple(pypi.normalized(e) for e in extras), _text(stated.get("version")), joined or None)]
+
+
+def _python_limits(stated: str) -> list[str]:
+    limits = [re.fullmatch(r"\s*([<>]=?|==|!=)\s*(\d+(?:\.\d+)*)\s*", part) for part in stated.split(",")]
+    return [f'{limit[1]} "{limit[2]}"' for limit in limits if limit] if all(limits) else []
+
+
+def _poetry(document: dict) -> Lock:
+    packages = []
+    for entry in _packages(document):
+        needs = [need for name, stated in _table(entry.get("dependencies")).items() for need in _of_poetry(name, stated)]
+        packages.append(Package(pypi.normalized(entry["name"]), _text(entry.get("version")), needs, pypi.poetry_scope(entry)))
+    return Lock(packages, environment=Environment.of_range(_text(_table(document.get("metadata")).get("python-versions"))))
+
+
+def _pdm(document: dict) -> Lock:
+    packages: dict[tuple, Package] = {}
+    for entry in _packages(document):
+        # A package that is asked for with extras is listed once more, with what those add.
+        key = pypi.normalized(entry["name"]), _text(entry.get("version"))
+        package = packages.setdefault(key, Package(*key, needs=[], scope=pypi.pdm_scope(entry)))
+        listed = entry.get("dependencies")
+        needs = _needs(listed if isinstance(listed, list) else ())
+        package.needs = (package.needs or []) + needs
+    metadata = _table(document.get("metadata"))
+    targets = [_text(target.get("requires_python")) for target in _entries(metadata.get("targets"))]
+    python = targets[0] if len(targets) == 1 else _text(metadata.get("requires_python"))
+    return Lock(list(packages.values()), environment=Environment.of_range(python))
+
+
+def _pylock(document: dict) -> Lock:
+    packages = []
+    for entry in _packages(document, "packages"):
+        # What a package leads to is optional there, and most writers leave it out.
+        stated = entry.get("dependencies")
+        needs = [Need(pypi.normalized(need["name"]), version=_text(need.get("version")))
+                 for need in _entries(stated) if isinstance(need.get("name"), str)] if stated is not None else None
+        packages.append(Package(pypi.normalized(entry["name"]), _text(entry.get("version")), needs))
+    if any(package.needs for package in packages):
+        for package in packages:
+            package.needs = package.needs or []
+    return Lock(packages, environment=Environment.of_range(_text(document.get("requires-python"))))
+
+
+def _uv(document: dict) -> Lock:
+    def needs(listed, extra: str | None = None) -> list[Need]:
+        found = []
+        for need in _entries(listed):
+            if isinstance(need.get("name"), str):
+                condition = _text(need.get("marker"))
+                if condition and re.search(r"\bextra\b", condition):
+                    # Of uv's own making, for groups that exclude each other.
+                    condition = None
+                if extra is not None:
+                    of_extra = f'extra == "{extra}"'
+                    condition = f"({condition}) and {of_extra}" if condition else of_extra
+                asked = need.get("extra", need.get("extras"))
+                found.append(Need(pypi.normalized(need["name"]),
+                                  tuple(pypi.normalized(e) for e in asked if isinstance(e, str)) if isinstance(asked, list) else (),
+                                  _text(need.get("specifier")), condition, _text(need.get("version"))))
+        return found
+
+    lock = Lock(environment=Environment.of_range(_text(document.get("requires-python"))))
+    for entry in _packages(document):
+        name, metadata = pypi.normalized(entry["name"]), _table(entry.get("metadata"))
+        optional, groups = _table(entry.get("optional-dependencies")), _table(entry.get("dev-dependencies"))
+        if not pypi.is_uv_project(entry):
+            lock.packages.append(Package(name, _text(entry.get("version")), needs(entry.get("dependencies")) + [
+                need for extra, listed in optional.items() for need in needs(listed, extra)]))
+            continue
+        lock.project = lock.project or []
+        shipped = needs(entry.get("dependencies")) + [need for listed in optional.values() for need in needs(listed)]
+        lock.project += _with_ranges(shipped, needs(metadata.get("requires-dist")), "runtime")
+        declared = _table(metadata.get("requires-dev"))
+        for group, listed in groups.items():
+            lock.project += _with_ranges(needs(listed), needs(declared.get(group)), "dev")
+    for need in needs(_table(document.get("manifest")).get("overrides")):
+        if need.range:
+            lock.overrides.setdefault(need.name, []).append(need.range)
+    return lock
+
+
+def _with_ranges(got: list[Need], declared: list[Need], scope: str) -> list[tuple[Need, str]]:
+    """uv lists what a project got apart from what it asked for."""
+    out = []
+    for need in got:
+        asked = [other for other in declared if other.name == need.name and
+                 (need.version is None or pypi_accepts(other.range or "*", need.version) is not False)]
+        out += [(need._replace(range=other.range or "*"), scope) for other in asked] or [(need, scope)]
+    return list(dict.fromkeys(out))
+
+
+def _of_pyproject(document: dict) -> tuple[list[tuple[Need, str]], dict[str, list[str]]]:
+    project, tool = _table(document.get("project")), _table(document.get("tool"))
+    poetry, pdm = _table(tool.get("poetry")), _table(tool.get("pdm"))
+
+    def lists(value) -> list[Need]:
+        return [need for listed in _table(value).values() if isinstance(listed, list) for need in _needs(listed)]
+
+    def tables(value) -> list[Need]:
+        return [need for name, stated in _table(value).items() for need in _of_poetry(name, stated)]
+
+    stated = project.get("dependencies")
+    shipped = _needs(stated if isinstance(stated, list) else ()) + lists(project.get("optional-dependencies"))
+    named = {need.name for need in shipped}
+    # Beside [project], poetry's own table adds where to get a package from.
+    shipped += [need for need in tables(poetry.get("dependencies"))
+                if need.name != "python" and not (need.range is None and need.name in named)]
+    development = lists(document.get("dependency-groups")) + lists(pdm.get("dev-dependencies")) \
+        + tables(poetry.get("dev-dependencies")) \
+        + [need for group in _table(poetry.get("group")).values() for need in tables(_table(group).get("dependencies"))]
+    overrides = {pypi.normalized(name): [value] for name, value in
+                 _table(_table(pdm.get("resolution")).get("overrides")).items() if isinstance(value, str)}
+    return [(need, "runtime") for need in shipped] + [(need, "dev") for need in development], overrides
+
+
+def _of_pipfile(document: dict) -> tuple[list[tuple[Need, str]], dict[str, list[str]]]:
+    scopes = {"packages": "runtime", "dev-packages": "dev"}
+    return [(need, scopes.get(section, "unknown")) for section, listed in document.items()
+            if section not in ("source", "requires", "scripts", "pipenv", "pipfile")
+            for name, stated in _table(listed).items() for need in _of_poetry(name, stated)], {}
+
+
+def _pipenv_python(text: str) -> Environment:
+    stated = re.search(r'"python_(?:full_)?version":\s*"(\d+)\.(\d+)', text.partition('"default"')[0])
+    version = (int(stated[1]), int(stated[2])) if stated else None
+    return Environment(version, version)
+
+
+def _listed(base: str, data: bytes) -> Lock:
+    """A file that lists versions and nothing of what leads to them."""
+    found = pypi.parse(base, data)
+    return Lock([Package(package.name, package.version, scope=package.scope or "unknown") for package in found.packages],
+                others=len(found.left_out) + len(found.unpinned), takes_in=found.includes,
+                pythons=base != "pipfile.lock" and re.search(rb"python_(full_)?version", data) is not None)
+
+
+_COMMENT = re.compile(r"(?:^|\s)#(.*)$")
+
+
+def _compiled(text: str) -> Lock | None:
+    """A requirements file by pip-compile or uv, which note at each package what it is there for ("# via flask"); None
+    for one without such notes."""
+    packages: list[Package] = []
+    notes: list[tuple[int, str]] = []
+    inside = False
+    for line in text.splitlines():
+        comment = _COMMENT.search(line)
+        stated = line[:comment.start()] if comment else line
+        if stated.strip() and not stated.strip().startswith("--hash"):
+            inside = False
+            read_ = None if stated.lstrip().startswith("-") else requirement(re.split(r"\s--?[a-z]|\\\s*$", stated, maxsplit=1)[0])
+            exact = re.search(r"===?([^,]+)", read_[2] or "") if read_ else None
+            packages.append(Package(read_[0], exact[1] if exact else None, []) if read_ else Package("", None, []))
+        if not comment:
+            continue
+        noted = re.match(r"\s*via\b(.*)", comment[1])
+        if noted or (inside and line[:1].isspace()):
+            inside = True
+            notes += [(len(packages) - 1, by.strip()) for by in (noted[1] if noted else comment[1]).split(",") if by.strip()]
+        else:
+            inside = False
+    notes = [(number, by) for number, by in notes if number >= 0 and packages[number].name]
+    if not notes:
+        return None
+    by_name = defaultdict(list)
+    for package in packages:
+        by_name[package.name].append(package)
+    lock = Lock([package for package in packages if package.name], project=[], environment=_compiled_for(text))
+    for number, by in notes:
+        need = Need(packages[number].name, version=packages[number].version)
+        named = None if by.startswith("-") or by.endswith(")") else requirement(by)
+        requirers = by_name.get(named[0]) if named else None
+        if requirers:
+            for package in requirers:
+                package.needs = [*(package.needs or ()), need]
+        elif not re.match(r"-c\b|--constraint\b", by):
+            # A file of requirements, or the project by its name.
+            lock.project = [*(lock.project or ()), (need, "unknown")]
+    return lock
+
+
+def _compiled_for(text: str) -> Environment:
+    """The Python that the first lines, which repeat the command, say the file is for."""
+    header = "\n".join(line for line in text.splitlines()[:12] if line.startswith("#"))
+    stated = re.search(r"--python-version[ =](\d+)\.(\d+)", header) or re.search(r"(?i)with python (\d+)\.(\d+)", header)
+    version = (int(stated[1]), int(stated[2])) if stated else None
+    return Environment(version, version)

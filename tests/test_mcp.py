@@ -148,6 +148,29 @@ def test_a_vulnerability_by_any_alias_with_its_record_unless_lookups_are_local(t
         local.get_vulnerability(scan_id, "CVE-1999-0001")
 
 
+def test_an_answer_about_one_item_gives_coverage_in_brief(tmp_path, result_dir):
+    """An assistant asks for tens of them: what the whole scan covered is said in full by the overview."""
+    served = service(tmp_path)
+    at = result_dir / "binwitness.json"
+    result = json.loads(at.read_text())
+    result["summary"]["incomplete"] = {"vulnerabilities": 2}
+    at.write_text(json.dumps(result))
+    whole = served.open_result(str(result_dir))
+    scan_id, full = whole["scan_id"], whole["coverage"]
+    assert not full["lookups_complete"] and full["not_checked"]["vulnerabilities"]["count"] == 2
+    brief = {"lookups_complete": False, "not_checked": {"vulnerabilities": 2},
+             "reachability_complete": full["reachability"]["completeness"]["complete"]}
+    for answer in (served.get_vulnerability(scan_id, "CVE-2023-0001"), served.get_component(scan_id, "org.example:lib")):
+        assert next(iter(answer)) == "coverage"
+        assert "overview" in answer["coverage"].pop("in_full")
+        assert answer["coverage"] == brief
+    # Of what has no finding, the data's date is part of the answer.
+    clean = next(c["purl"] for c in result["components"] if not c["vulnerabilities"])
+    answer = served.get_component(scan_id, clean)
+    assert answer["coverage"]["data_sources"] == full["data_sources"]
+    assert "data_sources" in answer["component"]["findings_note"]
+
+
 def test_the_upgrade_plan_puts_the_worst_first_and_routes_bundled_components_to_their_host(tmp_path, result_dir):
     served = service(tmp_path)
     scan_id = served.open_result(str(result_dir))["scan_id"]

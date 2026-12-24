@@ -333,13 +333,14 @@ def validate_and_resolve_evidence(
         raise ReviewError(f"evidence[{idx}] must be one of {EVIDENCE_KINDS}")
 
     # After the rest: a search reads the whole project, for all the names at once.
+    ways = brought_in(judged.component)
     try:
         if absences:
             for idx, answer in zip(absences, judged.project.absent([evidence[i] for i in absences], judged.component,
-                                                                   effective_access == "full")):
+                                                                   effective_access == "full", checks.owners_of(ways))):
                 resolved[idx] = answer
         if verdict == "no" and judged.aspect == "call":
-            judged.caution = checks.left_open(resolved, judged.component, brought_in(judged.component), judged.project.names)
+            judged.caution = checks.left_open(resolved, judged.component, ways, judged.project.names)
     except checks.EvidenceError as error:
         raise ReviewError(str(error)) from None
     return resolved

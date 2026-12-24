@@ -267,6 +267,20 @@ def test_build_caches_are_skipped_and_named(tmp_path):
     assert walker.skipped_caches == ["web/.next/cache", "web/node_modules/.cache", "web/rust/target"]
 
 
+def test_a_virtual_environment_marked_as_a_cache_is_read(tmp_path):
+    # uv and newer virtualenv put the tag in every environment they make, to keep it out of backups.
+    tag = "Signature: 8a477f597d28d172789f06886806bc55\n"
+    metadata = "lib/python3.12/site-packages/idna-3.3.dist-info/METADATA"
+    for name, content in {".venv/CACHEDIR.TAG": tag, ".venv/pyvenv.cfg": "uv = 0.9.3\n",
+                          f".venv/{metadata}": "Name: idna\nVersion: 3.3\n",
+                          "target/CACHEDIR.TAG": tag, f"target/{metadata}": "Name: idna\nVersion: 3.2\n"}.items():
+        (tmp_path / "app" / name).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / "app" / name).write_text(content)
+    walker = Walker()
+    assert [i.location for i in walker.walk(tmp_path / "app")] == [f"app/.venv/{metadata}"]
+    assert walker.skipped_caches == ["app/target"]
+
+
 def test_an_excluded_directory_is_not_walked(tmp_path, monkeypatch):
     project = tmp_path / "app"
     (project / "target" / "debug").mkdir(parents=True)

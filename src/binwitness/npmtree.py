@@ -6,26 +6,15 @@ import json
 import posixpath
 import re
 from collections import defaultdict
-from dataclasses import dataclass, field
+from collections.abc import Iterable
 from fnmatch import fnmatchcase
+from urllib.parse import unquote
 
+from binwitness import tree as tree_of
 from binwitness.npm import pnpm_documents, pnpm_key, spec_name, yarn_entries
 from binwitness.origins import without_credentials
+from binwitness.tree import Tree
 from binwitness.versions import npm_accepts
-
-PATHS_KEPT = 10
-SCOPE_ORDER = ("runtime", "unknown", "dev")
-
-
-@dataclass
-class Tree:
-    labels: dict[str, str] = field(default_factory=dict)        # an installed copy's key -> name@version
-    # (key of the package required, who requires it, the range it declares), the project's own requirements apart
-    needs: list[tuple[str, str, str | None]] = field(default_factory=list)
-    project: list[tuple[str, str | None, str]] = field(default_factory=list)    # (key, range, scope)
-    bundled: dict[str, str] = field(default_factory=dict)       # key -> that of the package whose archive it came in
-    rooted: bool = False        # whether what the project itself requires is stated anywhere
-    overrides: dict[str, list[str]] = field(default_factory=dict)   # name -> what the project sets it to, whoever asks
 
 
 def read(filename: str, data: bytes, manifests: dict[str, dict]) -> Tree:
@@ -34,7 +23,7 @@ def read(filename: str, data: bytes, manifests: dict[str, dict]) -> Tree:
     text = data.decode("utf-8", "replace")
     reader = {"yarn.lock": _yarn, "pnpm-lock.yaml": _pnpm}.get(posixpath.basename(filename).lower(), _npm)
     try:
-        tree = reader(text, _of_project(manifests))
+        tree = reader(text, _of_project({folder: manifest for folder, manifest in manifests.items() if manifest is not None}))
     except RecursionError:
         return Tree()
     # A package can be required by the address of its archive or repository.
@@ -46,44 +35,8 @@ def read(filename: str, data: bytes, manifests: dict[str, dict]) -> Tree:
 
 
 def introduced(tree: Tree, name: str, version: str) -> dict:
-    wanted = f"{name}@{version}"
-    copies = {key for key, label in tree.labels.items() if label == wanted}
-    requirers = defaultdict(list)
-    for key, by, stated in tree.needs:
-        requirers[key].append((by, stated))
-    own = defaultdict(set)
-    for key, _, scope in tree.project:
-        own[key].add(scope)
-    # From the package up, breadth first: the way back down from each package met is a shortest one.
-    toward: dict[str, str | None] = dict.fromkeys(sorted(copies))
-    waiting = list(toward)
-    for key in waiting:
-        for by, _ in requirers[key]:
-            if by not in toward:
-                toward[by] = key
-                waiting.append(by)
-    paths = set()
-    for key in toward:
-        for scope in own.get(key, ()):
-            way, at = [], key
-            while at is not None:
-                way.append(tree.labels[at])
-                at = toward[at]
-            paths.add((SCOPE_ORDER.index(scope), len(way), tuple(way)))
-    hosts = {key: tree.labels.get(tree.bundled.get(key)) for key in copies}
-    required_by = {(tree.labels[by], stated, hosts[key]) for key in copies for by, stated in requirers[key]}
-    # A package can ship one that nothing in the lock file asks for.
-    required_by |= {(host, None, host) for key, host in hosts.items() if host and not requirers[key]}
-    by_project = {(None, stated, None) for key, stated, _ in tree.project if key in copies}
-    # An override for another place in the tree leaves this version as it is.
-    set_to = sorted({value for value in tree.overrides.get(name, ()) if npm_accepts(value, version) is not False})
-    return {"direct": True if by_project else False if tree.rooted else None,
-            "required_by": [{"package": by, "range": stated, **({"bundled_in": host} if host else {})}
-                            for by, stated, host in
-                            sorted(by_project | required_by, key=lambda need: tuple(part or "" for part in need))],
-            **({"overrides": set_to} if set_to else {}),
-            "paths": [{"scope": SCOPE_ORDER[scope], "path": list(way)} for scope, _, way in sorted(paths)[:PATHS_KEPT]],
-            "paths_total": len(paths)}
+    copies = {key for key, label in tree.labels.items() if label == f"{name}@{version}"}
+    return tree_of.introduced(tree, copies, name, version, npm_accepts)
 
 
 def _mapping(value) -> dict:
@@ -107,14 +60,18 @@ def _of_project(manifests: dict[str, dict]) -> dict[str, dict]:
 
 def in_project(root, folder: str) -> bool:
     """Whether a folder below that of a package.json is one of its workspaces, or the project itself ("")."""
-    patterns = _mapping(root).get("workspaces")
-    patterns = patterns.get("packages") if isinstance(patterns, dict) else patterns
     inside = folder == ""
-    for pattern in patterns if folder and isinstance(patterns, list) else ():
+    for pattern in _workspace_patterns(root) if folder else ():
         # The last pattern that speaks of the folder decides: "!packages/old" takes it out again.
-        if isinstance(pattern, str) and _under(folder, pattern.removeprefix("!")):
+        if _under(folder, pattern.removeprefix("!")):
             inside = not pattern.startswith("!")
     return inside
+
+
+def _workspace_patterns(root) -> list[str]:
+    patterns = _mapping(root).get("workspaces")
+    patterns = patterns.get("packages") if isinstance(patterns, dict) else patterns
+    return [pattern for pattern in patterns if isinstance(pattern, str)] if isinstance(patterns, list) else []
 
 
 def _under(folder: str, pattern: str) -> bool:
@@ -153,6 +110,18 @@ def _yarn_resolutions(root: dict) -> dict[str, list[str]]:
     for key, value in _mapping(root.get("resolutions")).items():
         if isinstance(value, str) and (named := _RESOLUTION.search(key)):
             out[named.group(1)].append(value)
+    return out
+
+
+def _set_for_one(root: dict) -> dict[str, list[tuple[str | None, bool, str]]]:
+    """Of the resolutions, those for what one package requires: (it, whether nothing narrows that further, value). In
+    "express/**/qs" it is any package that express leads to, None."""
+    out = defaultdict(list)
+    for key, value in _mapping(root.get("resolutions")).items():
+        if isinstance(value, str) and (named := _RESOLUTION.search(key)) and named.start(1):
+            above = _RESOLUTION.search(key[:named.start(1) - 1])
+            if above and key != f"**/{named[1]}":
+                out[named[1]].append((None if above[1] == "**" else above[1], key == f"{above[1]}/{named[1]}", value))
     return out
 
 
@@ -220,48 +189,150 @@ def _as_packages(lock: dict) -> dict[str, dict]:
     return out
 
 
+class _YarnLock:
+    """A yarn.lock beside the package.json files of its project: the entry that each requirement got."""
+
+    def __init__(self, text: str, manifests: dict[str, dict]):
+        self.entries = yarn_entries(text)
+        self.overrides = _yarn_resolutions(_mapping(manifests.get("")))
+        self.set_for_one = _set_for_one(_mapping(manifests.get("")))
+        # yarn 1 does not list the workspaces, which can go by the name of a published package.
+        self.workspace_names = {name for manifest in manifests.values() if isinstance(name := manifest.get("name"), str)}
+        self.workspaces: dict[int, str] = {}        # key -> its folder
+        self.labels: dict[int, str] = {}
+        self.by_spec, self.by_name = defaultdict(list), defaultdict(set)
+        for key, entry in enumerate(self.entries):
+            if at := re.search(r"@workspace:(.*)$", entry.fields.get("resolution", "")):
+                self.workspaces[key] = "" if at[1] == "." else at[1]
+            elif entry.specs != ["__metadata"]:
+                name, version = entry.stated()
+                if version and version != "0.0.0-use.local":
+                    self.labels[key] = f"{name}@{version}"
+            for spec in entry.specs:
+                self.by_spec[_unbound(spec)].append(key)
+                if key in self.labels:
+                    self.by_name[spec_name(spec)].add(key)
+
+    def listed(self, name: str, stated: str | None) -> list[int]:
+        return next((self.by_spec[spec] for spec in _specs(name, stated) if spec in self.by_spec), [])
+
+    def unasked(self, declared: Iterable[tuple]) -> list[int]:
+        """The entries with a range that neither the project, which ``declared`` these, nor a listed package asks for."""
+        # What a patch is put on has an entry of its own: "lib@patch:lib@npm%3A1.0.0#~/fix.patch".
+        bases = [unquote(spec.partition("@patch:")[2].partition("#")[0]) for spec in self.by_spec if "@patch:" in spec]
+        asked = {spec for name, stated in (
+            *(need[:2] for need in declared), *(need for entry in self.entries for need in entry.needs),
+            *((name, stated) for name, values in self.overrides.items() for stated in values),
+            *((spec_name(base), base[len(spec_name(base)) + 1:]) for base in bases)) for spec in _specs(name, stated)}
+        # yarn puts patches of its own on some, and can write a path as seen from another folder.
+        return [key for spec, keys in self.by_spec.items() for key in keys if key in self.labels and spec not in asked
+                and not re.search(r"builtin<|@(file|link|portal):", spec)]
+
+    def got(self, name: str, stated: str | None, by: int | None = None) -> tuple[list[int], bool]:
+        """The entries that a requirement, of the project or of the entry ``by``, can have been given, and whether they
+        are all of one package."""
+        keys = set(self.listed(name, stated))
+        # "resolutions" in package.json put another version in the place of the one declared: for one package alone,
+        # the range stays in the lock file for the others.
+        for above, plain, value in self.set_for_one.get(name, ()):
+            if above in self.workspace_names if by is None else above in (None, self.entries[by].stated()[0]):
+                put = self.listed(name, value)
+                if put and plain and by is not None and self.workspaces:    # yarn 1 goes by the way to the package
+                    return put, True
+                keys.update(put)
+        keys = keys or {key for value in self.overrides.get(name, ()) for key in self.listed(name, value)}
+        if not keys:
+            if name in self.workspace_names:
+                return [], True
+            keys = self.by_name[name]
+        return sorted(keys), len({self.labels.get(key, key) for key in keys}) <= 1
+
+
+def _specs(name: str, stated: str | None) -> tuple[str, str]:
+    return _unbound(f"{name}@{stated}"), f"{name}@npm:{stated}"
+
+
+def _unbound(spec: str) -> str:
+    """Without the workspace that berry says a relative path starts from: "lib@file:./lib::locator=app%40workspace%3A."."""
+    return spec.partition("::")[0]
+
+
 def _yarn(text: str, manifests: dict[str, dict]) -> Tree:
-    tree = Tree(overrides=_yarn_resolutions(manifests.get("", {})))
-    entries = yarn_entries(text)
-    by_spec = {spec: key for key, entry in enumerate(entries) for spec in entry.specs}
-    for key, entry in enumerate(entries):
-        if package := entry.package():
-            tree.labels[str(key)] = "@".join(package)
-    by_name = defaultdict(set)
-    for spec, key in by_spec.items():
-        if str(key) in tree.labels:
-            by_name[spec_name(spec)].add(key)
-    # yarn 1 does not list the workspaces, which can go by the name of a published package.
-    workspace_names = {name for manifest in manifests.values() if isinstance(name := manifest.get("name"), str)}
+    lock = _YarnLock(text, manifests)
+    tree = Tree(labels={str(key): label for key, label in lock.labels.items()}, overrides=lock.overrides)
 
-    def listed(name: str, stated: str | None) -> list[int]:
-        return [by_spec[spec] for spec in (f"{name}@{stated}", f"{name}@npm:{stated}") if spec in by_spec]
-
-    def installed(name: str, stated: str | None) -> str | None:
-        keys = set(listed(name, stated)[:1])
-        if not keys and name not in workspace_names:
-            # "resolutions" in package.json put another version in the place of the one declared.
-            keys = {key for value in tree.overrides.get(name, ()) for key in listed(name, value)} & by_name[name] \
-                or by_name[name]
-        return str(min(keys)) if len(keys) == 1 and str(min(keys)) in tree.labels else None
+    def installed(name: str, stated: str | None, by: int | None = None) -> str | None:
+        keys, sure = lock.got(name, stated, by)
+        return next((str(key) for key in keys if sure and key in lock.labels), None)
 
     def plain(stated: str | None) -> str | None:
         return stated[4:] if stated and stated.startswith("npm:") and "@" not in stated else stated
 
-    workspaces = [entry for entry in entries if any("@workspace:" in spec for spec in entry.specs)]
     # Berry lists a workspace's development dependencies among the others: its package.json tells them apart.
     required = [r for manifest in manifests.values() for r in _declared(manifest, *_REQUIRED[:2], "devDependencies")] \
-        if manifests else [(name, stated, "unknown") for entry in workspaces for name, stated in entry.needs]
-    tree.rooted = bool(manifests or workspaces)
+        if manifests else [(name, stated, "unknown") for key in lock.workspaces for name, stated in lock.entries[key].needs]
+    tree.rooted = bool(manifests or lock.workspaces)
     for name, stated, scope in required:
         if at := installed(name, stated):
             tree.project.append((at, plain(stated), scope))
-    for key, entry in enumerate(entries):
-        if str(key) in tree.labels:
-            for name, stated in entry.needs:
-                if at := installed(name, stated):
-                    tree.needs.append((at, str(key), plain(stated)))
+    for key in lock.labels:
+        for name, stated in lock.entries[key].needs:
+            if at := installed(name, stated, key):
+                tree.needs.append((at, str(key), plain(stated)))
     return tree
+
+
+def yarn_scopes(data: bytes, manifests: dict[str, dict]) -> dict[str, str]:
+    """name@version -> "runtime" or "dev", as far as that is known, for what a yarn.lock lists. It does not say so itself:
+    the package.json files of the project tell what it requires, and a package is for development only if all of the
+    project was seen and nothing that ships leads to it. ``manifests``: as :func:`read` takes them."""
+    try:
+        return _yarn_scopes(data.decode("utf-8", "replace"), manifests)
+    except RecursionError:
+        return {}
+
+
+def _yarn_scopes(text: str, manifests: dict[str, dict]) -> dict[str, str]:
+    root = manifests.get("")
+    listed = _YarnLock(text, {}).workspaces.values()
+    own = {folder: manifests.get(folder) for folder in listed} if listed else \
+        {folder: manifests[folder] for folder in _of_project(manifests)}
+    lock = _YarnLock(text, {"": _mapping(root), **{folder: _mapping(manifest) for folder, manifest in own.items()}})
+    if not isinstance(root, dict):
+        return {}
+    # Of yarn 1's workspaces the lock file says nothing, so one that was not seen shows by its pattern alone.
+    complete = all(isinstance(manifest, dict) for manifest in own.values()) and (bool(listed) or all(
+        any(_under(folder, pattern) for folder in own) for pattern in _workspace_patterns(root) if pattern[:1] != "!"))
+    declared = [need for manifest in own.values() for need in _declared(_mapping(manifest), *_REQUIRED[:2], "devDependencies")]
+    met, unsure, scopes = set(lock.workspaces), [], {}
+
+    def lead_on(keys: list[int], scope: str):
+        for key in keys:
+            if key not in met:
+                met.add(key)
+                waiting.extend((*need, key) for need in lock.entries[key].needs)
+                if key in lock.labels:
+                    scopes.setdefault(lock.labels[key], scope)
+
+    for scope in ("runtime", "unknown", "dev"):
+        waiting = [(name, stated, None) for name, stated, stated_scope in declared if stated_scope == scope]
+        if scope == "unknown":
+            # What ships got one of the first, and may have got the others: a range that nobody asks for is one that
+            # yarn 2 and later added to a package's own (packageExtensions), which the lock file does not say.
+            lead_on([*unsure, *(lock.unasked(declared) if listed else ())], scope)
+        while waiting:
+            name, stated, by = waiting.pop()
+            keys, sure = lock.got(name, stated, by)
+            if scope == "runtime" and not sure:
+                unsure += keys
+                continue
+            if scope == "runtime" and not keys and name not in lock.workspace_names and not (stated or "").startswith("link:"):
+                complete = False
+            lead_on(keys, scope)
+    if not listed:
+        # A range that nobody seen asks for is of a workspace that was not seen.
+        complete = complete and not lock.unasked(declared) and scopes.keys() >= set(lock.labels.values())
+    return {name: scope for name, scope in scopes.items() if scope == "runtime" or scope == "dev" and complete}
 
 
 def _pnpm(text: str, manifests: dict[str, dict]) -> Tree:

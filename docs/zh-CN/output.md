@@ -74,7 +74,7 @@ SPDX 2.3 SBOM，包与 CycloneDX 相同：每个输入、每个文件一个，�
 
 组件和漏洞的表格形式，UTF-8 带字节顺序标记，Excel 打开非 ASCII 路径不会乱码。
 
-`components.csv` 的最后三列是升级建议、发布族和 [npm 包由谁带入](#npm-包由谁带入)；发布族成员的升级建议写族的目标，自己单独升级的目标放在括号里。
+`components.csv` 的最后三列是升级建议、发布族和 [包由谁带入](#包由谁带入)；发布族成员的升级建议写族的目标，自己单独升级的目标放在括号里。
 
 `vulnerabilities.csv` 的最后两列是每个受影响组件的可达性（一行写完），以及该发现是否只影响开发依赖。
 
@@ -124,22 +124,42 @@ OSV 重复返回翻页令牌时，扫描保留已读到的发现，并标记查�
 
 `summary.dependencies` 统计各依赖取自何处。两份 SBOM 带的是同一张图：CycloneDX 的 `dependencies`，SPDX 的 `DEPENDS_ON`。不知道依赖的 jar 在图中没有条目；每个输入依赖于其中没有被其他 jar 依赖的那些 jar。
 
-## npm 包由谁带入
+<a id="npm-包由谁带入"></a>
 
-有漏洞的 npm 包多数不是项目自己的依赖，而是依赖的依赖，要改的版本在别人手里。对每个有发现的 npm 包，binwitness 从锁文件里读出谁要求它、要求的范围是什么，以及从项目自己的依赖经过哪条路走到它：
+## 包由谁带入
+
+有漏洞的 npm 包和 Python 包多数不是项目自己的依赖，而是依赖的依赖，要改的版本在别人手里。对每个有发现的包，binwitness 从锁文件（Python 还包括已安装的环境）里读出谁要求它、要求的范围是什么，以及从项目自己的依赖经过哪条路走到它：
 
 ```
   high     CVE-2022-24999       qs 6.7.0, upgrade to 6.16.1, brought in by express@4.17.1
 ```
 
-`binwitness.json` 里组件的 `introduced_by` 每个锁文件一项：`direct`（项目自己是否直接要求它，文件里看不出来时为 `null`）、`required_by`（要求它的每个包及其声明的范围，`package: null` 表示项目自己）、`paths`（从每个能走到它的项目依赖出发的一条最短路径，运行时依赖在前，最多十条，总数见 `paths_total`）。范围是地址的，去掉其中的用户名、密码和查询串。升级建议据此说明目标版本能不能装上：
+`binwitness.json` 里组件的 `introduced_by` 每个锁文件（`lockfile`）或环境（`environment`）一项：`direct`（项目自己是否直接要求它，文件里看不出来时为 `null`）、`required_by`（要求它的每个包及其声明的范围，`package: null` 表示项目自己）、`paths`（从每个能走到它的项目依赖出发的一条最短路径，运行时依赖在前，最多十条，总数见 `paths_total`）。范围是地址的，去掉其中的用户名、密码和查询串。升级建议据此说明目标版本能不能装上：
 
 | 注意事项 | 含义 |
 |---|---|
-| `within-ranges` | 要求它的各方都接受目标版本，而且找到的每一份都来自锁文件：更新锁文件即可（`npm update qs`） |
-| `held-by-range` | 有一方声明的范围不含目标版本，文中写明是谁：升级那一方，或用 `overrides`、`resolutions` 固定目标版本。卡住它的就是项目自己的 `overrides` 或 `resolutions` 时，文中写明 |
+| `within-ranges` | 要求它的各方都接受目标版本，而且找到的每一份都在 `introduced_by` 的范围内：单独更新它即可，文中给出命令（`npm update qs`、`uv lock --upgrade-package jinja2`） |
+| `held-by-range` | 有一方声明的范围不含目标版本，文中写明是谁：升级那一方，或用 `overrides`、`resolutions` 固定目标版本（uv 和 pdm 各有自己的设置）。卡住它的就是项目自己的 `overrides` 或 `resolutions` 时，文中写明 |
 | `embedded-in-host` | 这一份装在另一个包的发布包里（`npm` 自己的依赖就是这样）：只有那个包发新版才会变 |
+
+### npm
 
 npm 第 2、3 版锁文件、pnpm 的和 yarn 2 以后的都写明了项目自己要求什么；npm 第 1 版和 yarn 1 的要读旁边的 `package.json` 以及它列出的各工作区的。没有 `package.json` 时仍给出 `required_by`。项目用 `overrides`（npm）或 `resolutions`（yarn）给某个包定的版本只写在根 `package.json` 里，读到时列在该项的 `overrides` 中。
 
-pnpm 不记录各包声明的范围，所以隔着别的包的，两条范围注意事项都不给。中间那个包的新版本是否接受目标版本，不去查。
+pnpm 不记录各包声明的范围，所以隔着别的包的，两条范围注意事项都不给。
+
+### Python
+
+| 来源 | 写明了什么 |
+|---|---|
+| `poetry.lock`、`pdm.lock` | 谁要求谁，带范围；项目自己要求什么，看旁边的 `pyproject.toml` |
+| `uv.lock` | 谁要求谁，包括项目自己；各包声明的范围取自包的元数据 |
+| pip-compile 或 uv 生成的 `requirements*.txt` | `# via` 注释里写的谁要求谁；范围同 uv |
+| `Pipfile.lock`、`pylock.toml`、其他 `requirements*.txt` | 只有版本；谁要求谁取自包的元数据 |
+| 已安装的包 | 随包安装的元数据；pip 有记录时，还有每个包是不是点名安装的 |
+
+已发布版本的元数据从 PyPI 读取，只在计算升级建议时读。有的包查不到要求了什么（只发布了源码包、PyPI 上没有，或用了 `--offline`），这样的包计入 `requirements_unknown`：其中可能还有要求它的，所以不给 `within-ranges`。
+
+只在某个条件下才算数、而文件又定不了的要求（例如限定操作系统），条件写在 `when` 里。环境，或旁边没有项目文件的版本清单里，没有别的包要求的包视为项目自己要的；只要有包查不到要求了什么，`direct` 就为 `null`。
+
+两个生态都不去查中间那个包的新版本是否接受目标版本。

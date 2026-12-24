@@ -77,67 +77,108 @@ CANDIDATE_NOTE = ("Candidates are CVE records that no advisory in the local OSV 
                   "They are leads for manual review: they are not findings, are not counted with them, and a "
                   "product name can stand for something (a server, a driver for another language) wider than the "
                   "component.")
+CANDIDATE_LEAD = ("A lead for manual review, not a finding and not counted with them: no advisory in the local OSV data "
+                  "attributes this CVE to the package. list_candidates says how candidates are matched.")
+# What to check of a candidate, each with the terms it explains: a field that is set, or a field and its value.
+# None: for every candidate.
 CANDIDATE_JUDGING = [
-    "Read the description: does it name this library or a module of it, or another product of the vendor, a "
-    "binding for another language, or software that only bundles it?",
-    "versions is the affected range, and versions_from says whose it is: NVD's for the CPE, the CNA's record's, "
-    "or the vendor's advisory's. conditional means NVD lists the CPE only together with another product (a "
-    "platform), and the record applies only there. below_listed_lines means the version is affected only by a "
-    "range from the first version up, on a release line older than the lines the vendor lists: one it no longer "
-    "supports and did not look at, so the range may be wider than the flaw. A line a record does not list is not "
-    "thereby safe either.",
-    "links show how each CPE was learned. single_cve means one CVE of the package carries it: a weak link. "
-    "packages above 1 means the CPE stands for several packages, so the record may concern another of them. "
-    "basis named means the record names this module (groupId:artifactId, or an artifactId with a build such as "
-    "-fips or -jdk18on, in any build), and the CPE was learned for others of its project. basis advisory means "
-    "the vendor's own advisory of the CVE names this module (advisory_modules lists the modules it names). "
-    "For a record NVD has given no CPE yet (record_from cna): basis cna_package means the CNA's record names the "
-    "package (or another build of its module), cna_cpe a CPE in it that is linked with the package, cna_learned "
-    "its product name (cna_product), linked with the package the way CPEs are; advisory_direct means the "
-    "vendor's advisory names the module, with versions of its own. basis sibling means OSV attributes the CVE to "
-    "another module of the project (attributed_to) whose advisory lists this version, and the CVE reaches this "
-    "package through its own CPE link: sibling aggregate means that module publishes a jar and this one holds its "
-    "code (sibling_evidence: fixed_classes, named_classes, or listing for at least half its classes); sibling "
-    "umbrella means it publishes no jar at this version (the project's release as a whole), and the CVE is put on "
-    "one module: the one the record names (modules_named), holds the classes (fixed_classes, named_classes), or "
-    "else the project's main module (main_module, flagged sibling_module_undetermined).",
-    "flags are facts for the reviewer, not verdicts: same_flaw_as lists findings of the component whose record "
-    "refers to this CVE or the other way round (a copy of a flaw in another product gets its own CVE); "
-    "other_language_only means the record names bindings for other languages and not the component's; "
-    "classes_in_jar and classes_not_in_jar compare the classes the record names with the component's jar (a "
-    "deserialization record names other libraries' classes, and a class added in a later version is missing from "
-    "an earlier one); classes_not_in_jar is empty when the jar holds, or may hold, any of them, since a record also "
-    "names the JDK's classes a flaw goes through; advisory_names_another_module means the vendor's advisory names other modules of the "
-    "project and not this one. A vendor may name the module a feature is used through while the flaw is in a "
-    "shared module it depends on, so the pair is kept: check which module holds the code the fix changed.",
-    "fixed_classes are the classes changed by the GitHub commits the record cites as its fix (fix_commits; those "
-    "NVD tagged as the patch when it tagged any, fixed_classes_from says which), by their names before the fix; "
-    "classes_added_by_fix were new in it, and an affected version does not hold them. fixed_classes_not_in_jar "
-    "means the component's jar holds none of them (fixed_classes_in_jar lists those it holds): the flaw is likely "
-    "in another module. It is not certain: a class may have had another name in an older version, one commit may "
-    "change several modules, and a commit a record cites is not always the fix. fix_source_directories names "
-    "where the changed sources were (java, or a build variant's own such as jdk1.4); fix_commits_elsewhere are "
-    "commits of other projects the record cites, not read.",
-    "corroborated means the pair stands on more than the learned link: a record (NVD's, the advisory its versions "
-    "are from, or the CNA's own when it is about one product) states where the affected versions begin, on the "
-    "component's own major line; no flag points elsewhere; and, as corroborated_by tells, either the jar holds "
-    "classes that the commits tagged as the fix changed (fixed_classes; for basis sibling, classes of the module "
-    "OSV names) or the vendor's own advisory names this module (vendor_advisory). It is still not a reviewed "
-    "advisory on the package, and class members are not compared: say so when reporting one.",
-    "status is NVD's analysis state (Not in NVD when NVD does not have the record yet); cna is the organisation "
-    "that published the record; disputed means the record says the CVE is disputed.",
-    "Say which way you judged and why, that it is a first pass from the record's text, and that candidates are "
-    "not counted in the findings.",
+    (None, "Read the description: does it name this library or a module of it, or another product of the vendor, a "
+           "binding for another language, or software that only bundles it?"),
+    (None, "versions is the affected range, and versions_from says whose it is: nvd, NVD's for the CPE; cna, that of the "
+           "CNA's record; advisory, that of the vendor's advisory; osv, OSV's for another module of the project. A line "
+           "that a record does not list is not thereby safe."),
+    ("conditional", "conditional means NVD lists the CPE only together with another product (a platform), and the record "
+                    "applies only there."),
+    ("below_listed_lines", "below_listed_lines means the version is affected only by a range from the first version up, "
+                           "on a release line older than the lines the vendor lists: one it no longer supports and did "
+                           "not look at, so the range may be wider than the flaw."),
+    ("links", "links show how each CPE was learned. packages above 1 means the CPE stands for several packages, so the "
+              "record may concern another of them."),
+    (("single_cve", "single_cve_link"), "single_cve (single_cve_link) means one CVE of the package carries the CPE: a weak "
+                                        "link."),
+    ("basis named", "basis named means the record names this module (groupId:artifactId, or an artifactId with a build "
+                    "such as -fips or -jdk18on, in any build), and the CPE was learned for others of its project."),
+    ("basis advisory", "basis advisory means the vendor's own advisory of the CVE names this module (advisory_modules "
+                       "lists the modules it names)."),
+    ("basis cna_package", "basis cna_package means NVD has given the record no CPE yet, and the CNA's record names the "
+                          "package or another build of its module."),
+    ("basis cna_cpe", "basis cna_cpe means NVD has given the record no CPE yet, and the CNA's record has one that is "
+                      "linked with the package."),
+    ("basis cna_learned", "basis cna_learned means NVD has given the record no CPE yet, and the product name of the CNA's "
+                          "record (cna_product) is linked with the package the way CPEs are."),
+    ("basis advisory_direct", "basis advisory_direct means NVD has given the record no CPE yet, and the vendor's advisory "
+                              "names the module, with versions of its own."),
+    ("basis sibling", "basis sibling means OSV attributes the CVE to another module of the project (attributed_to) whose "
+                      "advisory lists this version, and the CVE reaches this package through its own CPE link."),
+    ("sibling aggregate", "sibling aggregate means that module publishes a jar and this one holds its code "
+                          "(sibling_evidence: fixed_classes, named_classes, or listing for at least half its classes)."),
+    ("sibling umbrella", "sibling umbrella means that module publishes no jar at this version (it is the project's release "
+                         "as a whole), and the CVE is put on one module: the one the record names (modules_named), the one "
+                         "that holds the classes (fixed_classes, named_classes), or else the project's main module "
+                         "(main_module)."),
+    ("flags", "flags are facts for the reviewer, not verdicts."),
+    ("same_flaw_as_a_finding", "same_flaw_as_a_finding: same_flaw_as lists findings of the component whose record refers to "
+                               "this CVE or the other way round (a copy of a flaw in another product gets its own CVE)."),
+    ("other_language_only", "other_language_only means the record names bindings for other languages and not the "
+                            "component's."),
+    (("classes_in_jar", "classes_not_in_jar", "named_classes_not_in_jar"),
+     "classes_in_jar and classes_not_in_jar compare the classes the record names with the component's jar (a "
+     "deserialization record names other libraries' classes, and a class added in a later version is missing from an "
+     "earlier one). classes_not_in_jar is empty when the jar holds, or may hold, any of them, since a record also names the "
+     "JDK's classes a flaw goes through; named_classes_not_in_jar flags that it holds none."),
+    ("advisory_names_another_module", "advisory_names_another_module means the vendor's advisory names other modules of "
+                                      "the project and not this one. A vendor may name the module a feature is used "
+                                      "through while the flaw is in a shared module it depends on, so the pair is kept: "
+                                      "check which module holds the code the fix changed."),
+    ("sibling_module_undetermined", "sibling_module_undetermined means nothing tells which module of the project holds the "
+                                    "flaw: it is put on the main one."),
+    ("fixed_classes", "fixed_classes are the classes changed by the GitHub commits the record cites as its fix "
+                      "(fix_commits; those NVD tagged as the patch when it tagged any, fixed_classes_from says which), by "
+                      "their names before the fix."),
+    ("classes_added_by_fix", "classes_added_by_fix were new in the fix, and an affected version does not hold them."),
+    ("fixed_classes_not_in_jar", "fixed_classes_not_in_jar means the component's jar holds none of the classes the fix "
+                                 "changed: the flaw is likely in another module. It is not certain: a class may have had "
+                                 "another name in an older version, one commit may change several modules, and a commit a "
+                                 "record cites is not always the fix."),
+    ("fix_source_directories", "fix_source_directories names where the changed sources were (java, or a build variant's own "
+                               "such as jdk1.4)."),
+    ("fix_commits_elsewhere", "fix_commits_elsewhere are commits of other projects the record cites, not read."),
+    ("corroborated", "corroborated means the pair stands on more than the learned link: a record (NVD's, the advisory its "
+                     "versions are from, or the CNA's own when it is about one product) states where the affected versions "
+                     "begin, on the component's own major line; no flag points elsewhere; and, as corroborated_by tells, "
+                     "either the jar holds classes that the commits tagged as the fix changed (fixed_classes; for basis "
+                     "sibling, classes of the module OSV names) or the vendor's own advisory names this module "
+                     "(vendor_advisory). It is still not a reviewed advisory on the package, and class members are not "
+                     "compared: say so when reporting one."),
+    (None, "status is NVD's analysis state (Not in NVD when NVD does not have the record yet); cna is the organisation that "
+           "published the record."),
+    ("disputed", "disputed means the record says the CVE is disputed."),
+    (None, "Say which way you judged and why, that it is a first pass from the record's text, and that candidates are not "
+           "counted in the findings."),
 ]
+
+
+def candidate_judging(answer: dict) -> list[str]:
+    """What to check of the candidate in an answer: it explains the terms that this one has, not all there are."""
+    held = {key for key, value in answer.items() if value}
+    for part in (answer["candidate"], *answer["affects"], *answer["links"]):
+        held |= {key for key, value in part.items() if value}
+        held |= {f"{key} {value}" for key, value in part.items() if isinstance(value, str)}
+        held.update(part.get("flags") or ())
+    return [text for terms, text in CANDIDATE_JUDGING
+            if terms is None or not held.isdisjoint((terms,) if isinstance(terms, str) else terms)]
+
+
 QUEUE_KINDS = ("potential_path", "not_analysed", "no_path_found", "candidate")
 QUEUE_JUDGING = [
     "Where the upgrade clears a component's findings on the same line, upgrading is usually less work than judging them: "
     "say so first.",
     "Judge a component's findings together when one reason answers them all (record_review takes a list of ids), and "
     "apart when the advisories name different functions: get_vulnerability has what each says.",
-    "call: is the flawed code called? For Java: get_chain, then get_method. For npm and Python: read the project's own "
-    "files with your own tools, find what imports the package, and compare with what the advisory names. A package that "
-    "others bring in (brought_in_by) is called by them: that the project does not name it settles nothing.",
+    "call: is the flawed code called, in the way the advisory describes? For Java: get_chain, then get_method. For npm "
+    "and Python: read the project's own files with your own tools, find what imports the package, and compare with what "
+    "the advisory names. A package that others bring in (brought_in_by) is called by them: that the project does not name "
+    "it settles nothing.",
     "applies: is the record about this component at this version? The question for a candidate (get_candidate has "
     "the points to check), and for a finding whose advisory gives no upper bound.",
     "yes and no need evidence that binwitness can check; record unsure when there is none. A wrong no hides a flaw, a "
@@ -156,8 +197,9 @@ PLAN_NOTES = {
               "artifact would need alone.",
     "transitive-npm": "An npm package may be a dependency of a dependency: upgrade the package that requires it, "
                       "or pin it with overrides (npm) or resolutions (yarn).",
-    "transitive-pypi": "A Python package may be a dependency of a dependency: check that the packages requiring it "
-                       "accept the target version (uv lock --upgrade-package, poetry update, pip check).",
+    "transitive-pypi": "A Python package may be a dependency of a dependency: the caveats within-ranges and held-by-range "
+                       "say whether the packages requiring it accept the target version. With neither, check it (uv lock "
+                       "--upgrade-package, poetry update, pip check).",
 }
 SENDS_SCAN = ("Network use follows the lookup level: local sends nothing; auto asks public services only what the "
               "local datasets (binwitness db sync) lack; online asks them everything. What is sent: SHA-1 hashes of "
@@ -505,7 +547,7 @@ class Service:
             out["locations_not_shown"] = max(0, len(locations) - LOCATIONS_SHOWN)
         if component.get("introduced_by"):
             out["introduced_by"] = [
-                {**{k: v for k, v in entry.items() if k != "lockfile" or include_locations},
+                {**{k: v for k, v in entry.items() if k not in ("lockfile", "environment") or include_locations},
                  "required_by": entry["required_by"][:PAGE], "required_by_total": len(entry["required_by"])}
                 for entry in component["introduced_by"][:LOCATIONS_SHOWN]]
             out["introduced_by_not_shown"] = max(0, len(component["introduced_by"]) - LOCATIONS_SHOWN)
@@ -549,7 +591,7 @@ class Service:
                 "no candidate: " + ("no CPE could be learned for this package, so NVD was not checked"
                                     if ref not in (result.get("candidate_links") or {}) else
                                     "NVD has no unattributed record for its CPE at this version"))
-        payload = {"coverage": self._coverage(result, path), "component": out}
+        payload = {"coverage": self._coverage_in_brief(result, findings), "component": out}
         return masker.scrub_value(payload) if masker else payload
 
     def get_vulnerability(self, scan_id: str, vuln_id: str) -> dict:
@@ -575,7 +617,7 @@ class Service:
                     "reachability": _prepare_reachability(x.get("reachability"), masker=masker, withhold=withhold)}
                    for ref, x in entry["affects"].items()]
         packages = {(named[ref]["ecosystem"], named[ref]["name"]) for ref in entry["affects"] if ref in named}
-        payload = {"coverage": self._coverage(result, path),
+        payload = {"coverage": self._coverage_in_brief(result, affects),
                    "vulnerability": {k: v for k, v in entry.items() if k != "affects"}, "affects": affects,
                    "advisories": [self._advisory(osv_id, packages) for osv_id in entry.get("osv_ids") or [key]]}
         self._add_reviews(payload, path, key, masker)
@@ -657,10 +699,10 @@ class Service:
                             "other_language_only": bool(a.get("other_language_only")),
                             "link": key if link else None, "flags": flags_of(a)})
         affects.sort(key=lambda a: (bool(a["flags"]), a["component"]))
-        payload = {"coverage": self._coverage(result, path), "note": CANDIDATE_NOTE,
+        payload = {"coverage": self._coverage_in_brief(result), "note": CANDIDATE_LEAD,
                    "candidate": {k: v for k, v in entry.items() if k != "affects"}, "affects": affects,
-                   "links": list(learned.values()), "judging": CANDIDATE_JUDGING,
-                   "data_as_of": state.get("data_as_of")}
+                   "links": list(learned.values()), "data_as_of": state.get("data_as_of")}
+        payload["judging"] = candidate_judging(payload)
         self._add_reviews(payload, path, wanted, masker, "candidate")
         return masker.scrub_value(payload) if masker else payload
 
@@ -1730,6 +1772,21 @@ class Service:
             "result": str(path),
         }
 
+    def _coverage_in_brief(self, result: dict, findings: list[dict] | None = None) -> dict:
+        """For an answer about one item, of which a client asks for tens. ``findings``: those the answer gives; what
+        their reachability cannot say, or as of when there are none, stays part of it."""
+        incomplete = result["summary"].get("incomplete") or {}
+        reach = self._reach_coverage(result)
+        brief = {"lookups_complete": not incomplete, "not_checked": dict(incomplete),
+                 "reachability_complete": reach["completeness"]["complete"],
+                 "in_full": "overview has it: what was not identified or not covered, the data's dates, what the result "
+                            "cannot say"}
+        if any((f.get("reachability") or {}).get("finding") == "no_path_found" for f in findings or ()):
+            brief["reachability_not_covered"] = reach.get("not_covered")
+        if findings == []:
+            brief["data_sources"] = result.get("data_sources")
+        return brief
+
     @staticmethod
     def _reach_coverage(result: dict) -> dict:
         """What the reachability annotations rest on and leave out, once for every answer; in the same shape when
@@ -2011,7 +2068,7 @@ def _scrub_withheld_error(message: str, result: dict) -> str:
 EVIDENCE_HELP = (
     "evidence items. From the code store: {class, method[, descriptor, at]}, {fact}, {resource, line}. From the "
     "project's files under --root (not on a masked server), paths starting at the scanned directory's name (app/src/x.js) "
-    "or absolute: {file, line, text}, text being the whole line; {absent[, in]}, one name as code writes it (the module's: "
+    "or absolute: {file, line, text}, text being the whole line, of an installed dependency's file as well; {absent[, in]}, one name as code writes it (the module's: "
     "yaml, not PyYAML) that no file has as a whole word, comments and built files included, dependency folders, lock files "
     "and dependency tables aside, in being a directory. From the scan: {record, text}, a quote of the "
     "advisory or CVE record word for word; {flag}, one of a candidate's flags, corroborated or dev_only")
@@ -2078,7 +2135,7 @@ level of classes: can the application's code call the classes the fix changed or
 (potential_path, with the chain and how strong its evidence is; no_path_found; not_analysed, with why). Whether \
 attacker input reaches that code, and whether configuration or environment allow the flaw, is not judged. Never \
 present no_path_found as "not exploitable" or use it to drop or downgrade a finding; name what the search does \
-not cover (coverage.reachability.not_covered).
+not cover (coverage.reachability.not_covered in overview).
 - An upgrade target's compatibility with the application is not checked; say so when recommending it.
 - Candidates are leads, not findings: keep them out of finding counts, and when you judge one, say it is a \
 first pass from the NVD record and why (get_candidate lists what to check).
@@ -2363,7 +2420,7 @@ def build_server(service: Service):
                              "candidate, or of several of one component at once, backed by evidence that binwitness "
                              "checks. Stored locally in reviews.json next to binwitness.json; never alters "
                              "reachability labels or counts. Evidence from the project's files and from records "
-                             f"needs no code access. {access_note} Sends " +
+                             f"needs no code access, evidence from the code store does. {access_note} Sends " +
                              ("nothing." if service.config.lookup == "local" else
                               "nothing, except the advisory id to OSV when evidence quotes a record that the local "
                               "datasets lack."))
@@ -2374,7 +2431,8 @@ def build_server(service: Service):
                                                  "list of ids that the same judgement answers for the component")],
             component: Annotated[str, Field(description="affected component purl or name")],
             aspect: Annotated[Literal["call", "input", "configuration", "applies"],
-                              Field(description="which question the review judges: call (is the flawed code called), "
+                              Field(description="which question the review judges: call (is the flawed code called, in the way "
+                                                "the advisory describes: with the arguments it names), "
                                                 "input (does an attacker's input reach it), configuration (does the "
                                                 "configuration allow it), applies (is the record about this component "
                                                 "at this version)")],

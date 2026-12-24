@@ -4,9 +4,10 @@ import json
 
 import pytest
 
-from binwitness import npmtree
+from binwitness import npmtree, tree
 from binwitness.mcp_server import Config, Service
 from binwitness.net import Net
+from binwitness.npm import yarn_entries
 from binwitness.output import render_summary, write_all
 from binwitness.scan import Options, scan
 from binwitness.versions import npm_accepts
@@ -336,7 +337,7 @@ def test_a_cycle_ends_and_many_paths_are_counted():
         "version": "6.7.0", "dependencies": {"d00": "*"}}}
     packages |= {f"node_modules/d{i:02}": {"version": "1.0.0", "dependencies": {"qs": "*"}} for i in range(30)}
     found = introduced("package-lock.json", {"packages": packages})
-    assert (len(found["paths"]), found["paths_total"]) == (npmtree.PATHS_KEPT, 30)
+    assert (len(found["paths"]), found["paths_total"]) == (tree.PATHS_KEPT, 30)
     assert found["paths"][0]["path"] == ["d00@1.0.0", "qs@6.7.0"] and len(found["required_by"]) == 30
 
 
@@ -761,3 +762,306 @@ def test_the_plan_does_not_say_that_a_dependency_of_the_project_brings_itself_in
     plan = served.upgrade_plan(served.open_result(str(tmp_path / "results" / "one"))["scan_id"])["plan"]
     step, = [s for s in plan if s["component"] == "pkg:npm/express@4.17.1"]
     assert step["brought_in_by"] == {"direct": True, "paths": [], "total": 0}
+
+
+# ---- which packages of a yarn.lock are for development only --------------------------------------------------
+
+def lock1(**entries):
+    """A yarn 1 lock file: "name@range" (several with ", ") -> (version, what it requires)."""
+    return "# yarn lockfile v1\n\n\n" + "\n".join(
+        ", ".join(f'"{spec}"' for spec in specs.split(", ")) + f':\n  version "{version}"\n'
+        + ("  dependencies:\n" + "".join(f'    {name} "{stated}"\n' for name, stated in needs.items()) if needs else "")
+        for specs, (version, needs) in entries.items())
+
+
+def berry(entries, workspaces):
+    """The same as yarn 2 and later write it, with the folders of the workspaces and what each requires."""
+    def written(specs, version, resolution, needs):
+        return f'"{specs}":\n  version: {version}\n  resolution: "{resolution}"\n' + (
+            "  dependencies:\n" + "".join(f'    {name}: "{stated}"\n' for name, stated in needs.items()) if needs else "")
+    return "\n".join(["__metadata:\n  version: 8\n"] + [
+        written(specs, version, f"{specs[:specs.index('@', 1)]}@npm:{version}", needs)
+        for specs, (version, needs) in entries.items()] + [
+        written(f"{name}@workspace:{folder}", "0.0.0-use.local", f"{name}@workspace:{folder}", needs)
+        for folder, (name, needs) in workspaces.items()])
+
+
+SHIPS_AND_TESTS = {"web@^1.0": ("1.1.0", {"shared": "^3.0"}), "test@^2.0": ("2.2.0", {"shared": "^3.0", "only": "^4.0"}),
+                   "shared@^3.0": ("3.3.0", {}), "only@^4.0": ("4.4.0", {})}
+BOTH = {"dependencies": {"web": "^1.0"}, "devDependencies": {"test": "^2.0"}}
+SCOPES = {"web@1.1.0": "runtime", "shared@3.3.0": "runtime", "test@2.2.0": "dev", "only@4.4.0": "dev"}
+
+
+def scopes(text, manifests):
+    listed = [package.package() for package in yarn_entries(text)]
+    found = npmtree.yarn_scopes(text.encode(), manifests)
+    return {"@".join(package): found.get("@".join(package), "unknown") for package in listed if package}
+
+
+def as_berry(**more):
+    entries = {specs.replace("@^", "@npm:^"): (version, {name: f"npm:{stated}" for name, stated in needs.items()})
+               for specs, (version, needs) in {**SHIPS_AND_TESTS, **more}.items()}
+    return berry(entries, {".": ("shop", {"web": "npm:^1.0", "test": "npm:^2.0"})})
+
+
+@pytest.mark.parametrize("text", [lock1(**SHIPS_AND_TESTS), as_berry()], ids=["yarn1", "berry"])
+def test_what_only_development_dependencies_lead_to_is_for_development(text):
+    assert scopes(text, {"": BOTH}) == SCOPES
+    # Asked for both ways, it ships.
+    both = {**BOTH, "optionalDependencies": {"test": "^2.0"}}
+    assert set(scopes(text, {"": both}).values()) == {"runtime"}
+
+
+@pytest.mark.parametrize("text", [lock1(**SHIPS_AND_TESTS), as_berry()], ids=["yarn1", "berry"])
+def test_without_the_projects_package_json_nothing_is_known_of_what_ships(text):
+    for manifests in ({}, {"other": BOTH}):
+        assert set(scopes(text, manifests).values()) == {"unknown"}
+
+
+@pytest.mark.parametrize("why, text, manifests", [
+    ("an entry that nothing seen asks for", lock1(**SHIPS_AND_TESTS, **{"left@^5.0": ("5.0.0", {})}), {"": BOTH}),
+    ("a range that nothing seen asks for", lock1(**{**SHIPS_AND_TESTS, "only@^4.0": ("4.4.0", {}), "test@^2.0, test@2": (
+        "2.2.0", {"shared": "^3.0", "only": "^4.0"})}), {"": BOTH}),
+    ("a workspace whose package.json was not seen", lock1(**SHIPS_AND_TESTS),
+     {"": {**BOTH, "workspaces": ["packages/*"]}}),
+    ("one of several patterns that match nothing", lock1(**SHIPS_AND_TESTS),
+     {"": {**BOTH, "workspaces": {"packages": ["packages/*", "site"]}}, "packages/a": {"name": "a"}}),
+    ("a dependency the lock file lacks", lock1(**SHIPS_AND_TESTS),
+     {"": {**BOTH, "dependencies": {"web": "^1.0", "added": "^1.0"}}}),
+    ("one that ships and requires what the lock file lacks", lock1(**{
+        **SHIPS_AND_TESTS, "web@^1.0": ("1.1.0", {"shared": "^3.0", "gone": "^1.0"})}), {"": BOTH}),
+], ids=lambda value: value if isinstance(value, str) and "\n" not in value else "")
+def test_where_something_of_the_project_is_missing_nothing_is_called_for_development(why, text, manifests):
+    found = scopes(text, manifests)
+    assert {name: found[name] for name in SCOPES} == {
+        name: "runtime" if scope == "runtime" else "unknown" for name, scope in SCOPES.items()}
+
+
+def test_berry_names_its_workspaces_so_one_not_seen_is_missed():
+    entries = {"web@npm:^1.0": ("1.1.0", {}), "test@npm:^2.0": ("2.2.0", {})}
+    text = berry(entries, {".": ("shop", {"test": "npm:^2.0"}), "packages/a": ("a", {"web": "npm:^1.0", "test": "npm:^2.0"})})
+    root = {"workspaces": ["packages/*"], "devDependencies": {"test": "^2.0"}}
+    assert scopes(text, {"": root}) == {"web@1.1.0": "unknown", "test@2.2.0": "unknown"}
+    assert scopes(text, {"": root, "packages/a": {"name": "a", "dependencies": {"web": "^1.0"}, "devDependencies": {
+        "test": "^2.0"}}}) == {"web@1.1.0": "runtime", "test@2.2.0": "dev"}
+    # A package.json that is no workspace of the project says nothing of it.
+    assert scopes(text, {"": root, "packages/a": {"dependencies": {"web": "^1.0"}, "devDependencies": {"test": "^2.0"}},
+                         "examples/b": {"dependencies": {"test": "^2.0"}}})["test@2.2.0"] == "dev"
+
+
+def test_what_newer_yarn_adds_to_a_package_is_not_called_for_development():
+    """It lists every workspace, and so all who can ask; but not what its packageExtensions, its own ones included,
+    add to the requirements of a package. A range that nobody asks for tells that there is one."""
+    text = as_berry(**{"added@^5.0": ("5.0.0", {"only": "^4.0"})})
+    assert scopes(text, {"": BOTH}) == {**SCOPES, "added@5.0.0": "unknown", "only@4.4.0": "unknown"}
+    # Nor is it by the name of another entry that installs the same.
+    text = as_berry(**{"added@^5.0": ("5.0.0", {"alias": "alias-of-only"})}).replace(
+        "npm:alias-of-only", "npm:only@^4.0") + ('\n"alias@npm:only@^4.0":\n  version: 4.4.0\n  resolution: "only@npm:4.4.0"\n')
+    assert scopes(text, {"": BOTH})["only@4.4.0"] == "unknown"
+
+
+@pytest.mark.parametrize("resolutions, scope", [
+    ({"web/shared": "link:./none"}, "dev"), ({"web/shared": "3.9.0", "test/shared": "3.3.0"}, "dev"),
+    # The range is not in the lock file: this web got what is set for it.
+    ({"web@npm:1.1.0/shared": "3.9.0", "test/shared": "3.3.0"}, "dev"), ({"a/shared": "3.9.0", "b/shared": "3.3.0"}, "unknown")])
+def test_what_a_resolution_for_one_package_sets_is_not_guessed(resolutions, scope):
+    """Where it is not plain which version a package that ships got, none of them is called for development."""
+    entries = {"web@npm:^1.0": ("1.1.0", {"shared": "npm:^3.0"}), "test@npm:^2.0": ("2.2.0", {"shared": "npm:3.3.0"}),
+               "shared@npm:3.3.0": ("3.3.0", {"only": "npm:^4.0"}), "only@npm:^4.0": ("4.4.0", {})}
+    text = berry(entries, {".": ("shop", {})})
+    if "link:./none" in resolutions.values():
+        text += ('\n"shared@link:./none::locator=shop%40workspace%3A.":\n  version: 0.0.0-use.local\n'
+                 '  resolution: "shared@link:./none::locator=shop%40workspace%3A."\n')
+    else:
+        text += '\n"shared@npm:3.9.0":\n  version: 3.9.0\n  resolution: "shared@npm:3.9.0"\n'
+    found = scopes(text, {"": {**BOTH, "resolutions": resolutions}})
+    assert (found["web@1.1.0"], found["test@2.2.0"]) == ("runtime", "dev")
+    assert {found["shared@3.3.0"], found["only@4.4.0"]} == {scope}
+
+
+# As yarn 4.12 writes it for chalk 2.4.2 with "chalk/supports-color": "5.4.0", which that chalk is then installed with.
+SET_FOR_ONE = {"web@npm:^1.0": ("1.1.0", {"shared": "npm:^3.0"}), "test@npm:^2.0": ("2.2.0", {"shared": "npm:^3.0"}),
+               "shared@npm:^3.0": ("3.3.0", {"only": "npm:^4.0"}), "shared@npm:3.9.0": ("3.9.0", {}),
+               "only@npm:^4.0": ("4.4.0", {})}
+
+
+@pytest.mark.parametrize("key, range_got, value_got", [
+    ("web/shared", "dev", "runtime"), ("@npm/web/shared", "runtime", "dev"), ("test/shared", "runtime", "dev"),
+    # Whether it is for this version of the package, or this range, is not looked into.
+    ("web@npm:1.1.0/shared", "unknown", "unknown"), ("web/shared@npm:^3.0", "unknown", "unknown")])
+def test_a_resolution_for_one_package_leaves_the_range_to_the_others(key, range_got, value_got):
+    manifest = {**BOTH, "devDependencies": {"test": "^2.0", "shared": "3.9.0"}, "resolutions": {key: "3.9.0"}}
+    text = berry(SET_FOR_ONE, {".": ("shop", {"web": "npm:^1.0", "test": "npm:^2.0", "shared": "npm:3.9.0"})})
+    found = scopes(text, {"": manifest})
+    assert (found["shared@3.3.0"], found["shared@3.9.0"]) == (range_got, value_got)
+    assert (found["web@1.1.0"], found["test@2.2.0"]) == ("runtime", "dev")
+
+
+def test_a_resolution_for_one_package_leaves_what_the_project_requires_itself():
+    text = berry({**SET_FOR_ONE, "shared@link:./none::locator=shop%40workspace%3A.": ("0.0.0-use.local", {})},
+                 {".": ("shop", {"web": "npm:^1.0", "test": "npm:^2.0", "shared": "npm:3.9.0"})})
+    manifest = {**BOTH, "dependencies": {"web": "^1.0", "shared": "3.9.0"}, "resolutions": {"test/shared": "link:./none"}}
+    found = scopes(text, {"": manifest})
+    assert (found["shared@3.9.0"], found["shared@3.3.0"]) == ("runtime", "runtime")
+    # Unless it is for the project, or one of its workspaces, by name.
+    found = scopes(text, {"": {**manifest, "name": "shop", "resolutions": {"shop/shared": "^3.0"}}})
+    assert (found["shared@3.9.0"], found["shared@3.3.0"]) == ("unknown", "runtime")
+
+
+@pytest.mark.parametrize("key", ["web/shared", "web/**/shared"])
+def test_yarn_1_sets_a_resolution_by_the_way_to_the_package(key):
+    """ "web/shared" is for the project's own web, and not for one that another package brings in."""
+    text = lock1(**{"web@^1.0": ("1.1.0", {"shared": "^3.0"}), "test@^2.0": ("2.2.0", {"shared": "^3.0"}),
+                    "shared@^3.0": ("3.3.0", {}), "shared@4.0.0": ("4.0.0", {})})
+    manifest = {**BOTH, "devDependencies": {"test": "^2.0", "shared": "4.0.0"}, "resolutions": {key: "4.0.0"}}
+    found = scopes(text, {"": manifest})
+    assert found == {"web@1.1.0": "runtime", "test@2.2.0": "dev", "shared@3.3.0": "unknown", "shared@4.0.0": "unknown"}
+
+
+@pytest.mark.parametrize("key", ["web/shared", "shared"])
+def test_a_resolution_for_a_package_named_as_a_workspace_is_followed(key):
+    entries = {name: entry for name, entry in SET_FOR_ONE.items() if name != "shared@npm:^3.0"}
+    text = berry(entries, {".": ("shop", {}), "packages/shared": ("shared", {})})
+    manifest = {"workspaces": ["packages/*"], "dependencies": {"web": "^1.0"}, "resolutions": {key: "3.9.0"},
+                "devDependencies": {"shared": "3.9.0", "test": "^2.0", "only": "^4.0"}}
+    found = scopes(text, {"": manifest, "packages/shared": {"name": "shared", "version": "1.0.0"}})
+    assert (found["shared@3.9.0"], found["only@4.4.0"]) == ("runtime", "dev")
+
+
+def test_what_brings_in_a_version_that_a_resolution_sets_for_one_package():
+    text = berry(SET_FOR_ONE, {".": ("shop", {"web": "npm:^1.0", "test": "npm:^2.0"})}).encode()
+    tree = npmtree.read("yarn.lock", text, {"": {**BOTH, "resolutions": {"web/shared": "3.9.0"}}})
+    assert [n["package"] for n in npmtree.introduced(tree, "shared", "3.9.0")["required_by"]] == ["web@1.1.0"]
+    assert [n["package"] for n in npmtree.introduced(tree, "shared", "3.3.0")["required_by"]] == ["test@2.2.0"]
+
+
+def test_a_workspace_that_another_one_requires_is_the_projects_own():
+    manifests = {"": {"workspaces": ["packages/*"], "devDependencies": {"test": "^2.0"}},
+                 "packages/a": {"name": "a", "dependencies": {"b": "^1.0", "web": "^1.0"}}, "packages/b": {"name": "b"}}
+    assert scopes(lock1(**SHIPS_AND_TESTS), manifests) == SCOPES
+    text = as_berry().replace('"shop@workspace:.":', '"shop@workspace:.":', 1) + "\n" + berry({}, {
+        "packages/a": ("a", {"b": "workspace:^", "web": "npm:^1.0"}), "packages/b": ("b", {})}).partition("\n\n")[2]
+    manifests["packages/a"]["dependencies"]["b"] = "workspace:^"
+    assert scopes(text, manifests) == SCOPES
+
+
+def test_what_a_resolution_sets_is_followed_to_what_ships():
+    entries = {**SHIPS_AND_TESTS, "shared@3.9.0, shared@^3.0": ("3.9.0", {})}
+    del entries["shared@^3.0"]
+    manifest = {"": {**BOTH, "resolutions": {"shared": "3.9.0"}}}
+    wanted = {"web@1.1.0": "runtime", "shared@3.9.0": "runtime", "test@2.2.0": "dev", "only@4.4.0": "dev"}
+    assert scopes(lock1(**entries), manifest) == wanted
+    entries = {**SHIPS_AND_TESTS, "shared@npm:3.9.0": ("3.9.0", {})}
+    del entries["shared@^3.0"]
+    text = berry({k.replace("@^", "@npm:^"): (v, {n: f"npm:{s}" for n, s in needs.items()})
+                  for k, (v, needs) in entries.items()}, {".": ("shop", {})})
+    assert scopes(text, manifest) == wanted
+
+
+PATCHED = """__metadata:
+  version: 8
+
+"lib@npm:1.0.0":
+  version: 1.0.0
+  resolution: "lib@npm:1.0.0"
+  dependencies:
+    deep: "npm:^1.0"
+
+"lib@patch:lib@npm%3A1.0.0#~/.yarn/patches/lib-npm-1.0.0-aa.patch":
+  version: 1.0.0
+  resolution: "lib@patch:lib@npm%3A1.0.0#~/.yarn/patches/lib-npm-1.0.0-aa.patch::version=1.0.0&hash=bb"
+  dependencies:
+    deep: "npm:^1.0"
+
+"deep@npm:^1.0":
+  version: 1.5.0
+  resolution: "deep@npm:1.5.0"
+
+"typescript@npm:^5.0":
+  version: 5.9.0
+  resolution: "typescript@npm:5.9.0"
+
+"typescript@patch:typescript@npm%3A^5.0#optional!builtin<compat/typescript>":
+  version: 5.9.0
+  resolution: "typescript@patch:typescript@npm%3A5.9.0#optional!builtin<compat/typescript>::version=5.9.0&hash=cc"
+
+"shop@workspace:.":
+  version: 0.0.0-use.local
+  resolution: "shop@workspace:."
+  dependencies:
+    lib: "patch:lib@npm%3A1.0.0#~/.yarn/patches/lib-npm-1.0.0-aa.patch"
+    typescript: "npm:^5.0"
+"""
+PATCHING = {"": {"dependencies": {"lib": "patch:lib@npm%3A1.0.0#~/.yarn/patches/lib-npm-1.0.0-aa.patch"},
+                 "devDependencies": {"typescript": "^5.0"}}}
+
+
+def test_a_patched_package_is_the_one_it_patches():
+    assert scopes(PATCHED, PATCHING) == {"lib@1.0.0": "runtime", "deep@1.5.0": "runtime", "typescript@5.9.0": "dev"}
+    for_tests = {"": {"devDependencies": {**PATCHING[""]["dependencies"], "typescript": "^5.0"}}}
+    assert set(scopes(PATCHED, for_tests).values()) == {"dev"}
+    assert introduced("yarn.lock", PATCHED, "lib", "1.0.0", manifests=PATCHING)["direct"] is True
+    found = introduced("yarn.lock", PATCHED, "deep", "1.5.0", manifests=PATCHING)
+    assert [p["path"] for p in found["paths"]] == [["lib@1.0.0", "deep@1.5.0"]]
+
+
+@pytest.mark.parametrize("text, stated", [("""# yarn lockfile v1
+
+
+deep@^1.0:
+  version "1.5.0"
+
+"lib@https://github.com/shop/lib.git#v1":
+  version "1.0.0"
+  resolved "https://github.com/shop/lib.git#0123456789012345678901234567890123456789"
+  dependencies:
+    deep "^1.0"
+""", "https://github.com/shop/lib.git#v1"), ("""__metadata:
+  version: 8
+
+"deep@npm:^1.0":
+  version: 1.5.0
+  resolution: "deep@npm:1.5.0"
+
+"lib@file:./lib::locator=shop%40workspace%3A.":
+  version: 1.0.0
+  resolution: "lib@file:./lib#./lib::hash=9797c2&locator=shop%40workspace%3A."
+  dependencies:
+    deep: "npm:^1.0"
+
+"shop@workspace:.":
+  version: 0.0.0-use.local
+  resolution: "shop@workspace:."
+  dependencies:
+    lib: "file:./lib"
+""", "file:./lib")], ids=["yarn1-repository", "berry-folder"])
+def test_a_package_from_elsewhere_leads_on_to_what_it_requires(text, stated):
+    for kind, scope in (("dependencies", "runtime"), ("devDependencies", "dev")):
+        assert scopes(text, {"": {kind: {"lib": stated}}})["deep@1.5.0"] == scope
+    found = introduced("yarn.lock", text, "deep", "1.5.0", manifests={"": {"dependencies": {"lib": stated}}})
+    assert [p["path"] for p in found["paths"]] == [["lib@1.0.0", "deep@1.5.0"]]
+
+
+def test_a_scan_tells_what_of_a_yarn_project_is_for_development(tmp_path):
+    result = scanned(tmp_path, {"yarn.lock": YARN, "package.json": MANIFEST})
+    assert {c["name"]: c["scope"] for c in result["components"]}["tool"] == "dev"
+    assert {c["scope"] for c in result["components"] if c["name"] in ("express", "qs")} == {"runtime"}
+    # One lock file's saying is not another's.
+    result = scanned(tmp_path / "2", {"a/yarn.lock": YARN, "a/package.json": MANIFEST, "b/yarn.lock": YARN})
+    assert {c["name"]: c["scope"] for c in result["components"]}["tool"] == "unknown"
+
+
+@pytest.mark.parametrize("damaged", ['{"dependencies": {"tool"', "[]"])
+def test_a_workspace_whose_package_json_cannot_be_read_leaves_development_open(tmp_path, damaged):
+    files = {"yarn.lock": YARN, "package.json": {**MANIFEST, "workspaces": ["packages/*"]}, "packages/a/package.json": {"name": "a"}}
+    result = scanned(tmp_path / "1", {**files, "packages/b/package.json": {"name": "b"}, "examples/c/package.json": damaged})
+    assert {c["name"]: c["scope"] for c in result["components"]}["tool"] == "dev"
+    result = scanned(tmp_path / "2", {**files, "packages/b/package.json": damaged})
+    assert {c["name"]: c["scope"] for c in result["components"]}["tool"] == "unknown"
+
+
+@pytest.mark.parametrize("text, manifests", [
+    ("", {"": BOTH}), ("a b c\n    d\n", {"": BOTH}), (lock1(**SHIPS_AND_TESTS), {"": []}),
+    (lock1(**SHIPS_AND_TESTS), {"": {"dependencies": 3, "devDependencies": ["test"], "workspaces": 7}})])
+def test_a_damaged_yarn_project_calls_nothing_for_development(text, manifests):
+    assert "dev" not in scopes(text, manifests).values()

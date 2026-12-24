@@ -53,9 +53,9 @@ Claude Desktop, Cursor and other clients configured with an `mcpServers` JSON fi
 | `overview` | counts, the worst findings with advice, upgrade verdicts, license families and candidate counts by evidence and corroboration | nothing |
 | `list_components` | one line per component, filtered by text, severity, ecosystem, license family or verdict; 20 per page, at most 100 | nothing |
 | `list_unidentified` | unidentified jars with the reason, manifest `hint` (also in `declared`), `embedded_coordinates` and any `same_content_as` matches | nothing |
-| `get_component` | one component by purl or by its full name: evidence, files, findings with fixed versions and advice, upgrade advice, what brings an npm package in; locations on request. A part of a name gets the names that contain it, never one of them as the answer | nothing |
+| `get_component` | one component by purl or by its full name: evidence, files, findings with fixed versions and advice, upgrade advice, what brings an npm or Python package in; locations on request. A part of a name gets the names that contain it, never one of them as the answer | nothing |
 | `get_vulnerability` | one finding with its OSV record: details, ranges, references, plus any recorded `reviews` | the advisory id to OSV, when the local datasets lack the record and lookups are allowed |
-| `upgrade_plan` | steps, worst first: remove, upgrade, replace, or change the host of bundled components; each says what it clears, what remains, its caveats and, for an npm package, what brings it in. A release family is one step; its `per_member` lists the members with a target of their own or findings left | nothing |
+| `upgrade_plan` | steps, worst first: remove, upgrade, replace, or change the host of bundled components; each says what it clears, what remains, its caveats and, for an npm or Python package, what brings it in. A release family is one step; its `per_member` lists the members with a target of their own or findings left | nothing |
 | `list_candidates` | the scan's [NVD candidates](candidates.md), those with an unflagged component first, then worst first, filtered by text (component, CPE or the product a CNA's record names), severity, or without the disputed ones | nothing |
 | `get_candidate` | one candidate: the NVD record as of the last sync, or the CNA's where NVD has given no CPE (status, description, CVSS, CWE, references, the CNA and its dates), the components it reaches with the version range and whose it is, each one's flags, how each CPE was learned, and what to check before taking it as a finding | nothing |
 | `crosscheck` | classifies another scanner's export against a scan and saves the full report | what `crosscheck` sends; not offered with `--lookup local` |
@@ -75,7 +75,12 @@ Every answer about a result starts with `coverage`: whether every lookup succeed
 not checked, which lookups were off, the data sources and their dates, the binwitness version that scanned and
 the one serving.
 
-It also states what the result cannot say: a component without findings has no advisory in the data used as of
+`get_component`, `get_vulnerability` and `get_candidate`, which an assistant calls once per item, give it in brief:
+whether every lookup succeeded, what failed, whether the reachability analysis was complete, and that `overview` has
+the rest. A component without findings still comes with the dates of the data, and an answer with a
+`no_path_found` with what that search does not cover.
+
+In full it also states what the result cannot say: a component without findings has no advisory in the data used as of
 its date, which is not evidence that it has no flaws, and that a finding's reachability annotation answers
 only whether application classes can call the affected classes, with what it rests on and leaves out
 (`coverage.reachability`, whose `completeness` counts the pairs not analysed, those whose fix commits were
@@ -88,7 +93,7 @@ a Maven dependency's version is often set by a BOM or parent POM, and that an np
 of a dependency.
 
 Candidates are presented as leads for review, kept out of finding counts, with the points to check when an
-assistant gives a first judgment of one.
+assistant gives a first judgment of one: those that concern the fields this candidate has.
 
 Lists are paged and file locations are counted, not listed, unless asked for, so that answers fit an
 assistant's context.
@@ -144,7 +149,7 @@ A review answers one question (`aspect`) with `yes`, `no` or `unsure`:
 
 | Aspect | Question |
 |---|---|
-| `call` | is the flawed code called? |
+| `call` | is the flawed code called, in the way the advisory describes (with the arguments it names)? |
 | `input` | does an attacker's input reach it? |
 | `configuration` | does the configuration allow it? |
 | `applies` | is the record about this component at this version at all? The question of a candidate |
@@ -154,7 +159,7 @@ Every `yes` or `no` must cite evidence, and binwitness checks each item before i
 | Evidence | What is checked |
 |---|---|
 | `{class, method[, descriptor, at]}`, `{fact}`, `{resource, line}` | it is in the scan's code store and permitted at the call's access level |
-| `{file, line, text}` | `text` is the whole of that line of a file of the scanned directory, spacing aside. `file` starts at that directory's name (`app/src/find.js`) or is a full path. Files under `node_modules` can be cited too |
+| `{file, line, text}` | `text` is the whole of that line of a file of the scanned directory, spacing aside. `file` starts at that directory's name (`app/src/find.js`) or is a full path. Files under `node_modules` or `site-packages` can be cited too |
 | `{absent[, in]}` | no file has the name as a whole word; one in a comment or a built file counts. Not searched: dependency folders, lock files, the dependency tables of `package.json`, files such as `pyproject.toml`, `setup.cfg` and `pom.xml` as a whole, binary files and files over 20 MB. The review keeps how many there were. `in` narrows the search to a directory |
 | `{record, text}` | the advisory or CVE record says so, word for word |
 | `{flag}` | the scan gave the candidate this flag (or `corroborated`), or the component is for development alone (`dev_only`) |
@@ -170,8 +175,8 @@ a `--root`, or there are several copies, give the full path of the one that was 
 
 The project's own files show little about a package that another one brings in. A `no` on `call` that rests only
 on names missing from them is refused then, until the evidence shows how that other package uses it, or that it is
-not used either. One that cites the project's own code instead is stored with a `caution`. So is a `no` where the scan does
-not know what brings the package in (always so for Python), knows others that do beside the project itself, or
+not used either. A Python package is looked for by the name it is imported by too (`beautifulsoup4` as `bs4`). One that cites the project's own code instead is stored with a `caution`. So is a `no` where the scan does
+not know all that may bring the package in, knows others that do beside the project itself, or
 where only a part of the project was searched. Read these first when going through what an assistant judged.
 
 Reviews are appended atomically to `<scan dir>/reviews.json` (`format: 1`), locally and with real names (they

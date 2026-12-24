@@ -94,8 +94,8 @@ exceptions. Unrecognized declarations use a `LicenseRef-` that carries the origi
 The components and the vulnerabilities in spreadsheet form, UTF-8 with a byte order mark so that Excel reads
 non-ASCII paths correctly.
 
-The last three columns of `components.csv` are the upgrade advice, the release family and [what brings an npm
-package in](#what-brings-an-npm-package-in); for a family member the advice is the family's, with its own in
+The last three columns of `components.csv` are the upgrade advice, the release family and [what brings a
+package in](#what-brings-a-package-in); for a family member the advice is the family's, with its own in
 parentheses.
 
 The last two columns of `vulnerabilities.csv` are the reachability of each affected component, in one line,
@@ -177,28 +177,33 @@ that they are not known.
 CycloneDX, `DEPENDS_ON` in SPDX. A jar whose dependencies are not known has no entry there, and each input
 depends on the jars in it that no other jar there depends on.
 
-## What brings an npm package in
+<a id="what-brings-an-npm-package-in"></a>
 
-Most vulnerable npm packages are not dependencies of the project but of its dependencies, so the version to
-change is somebody else's. For each npm package with findings, binwitness reads from the lock file who
-requires it, in which range, and by which way the project's own dependencies lead to it:
+## What brings a package in
+
+Most vulnerable npm and Python packages are not dependencies of the project but of its dependencies, so the
+version to change is somebody else's. For each of them with findings, binwitness reads from the lock file, or for
+Python from the environment, who requires it, in which range, and by which way the project's own dependencies
+lead to it:
 
 ```
   high     CVE-2022-24999       qs 6.7.0, upgrade to 6.16.1, brought in by express@4.17.1
 ```
 
-`introduced_by` on the component in `binwitness.json` has one entry per lock file: `direct` (whether the
-project requires the package itself; `null` when the files do not tell), `required_by` (each package that
-requires it and the range it declares, `package: null` for the project), and `paths`, a shortest way from each
+`introduced_by` on the component in `binwitness.json` has one entry per lock file (`lockfile`) or environment
+(`environment`): `direct` (whether the project requires the package itself; `null` when the files do not tell),
+`required_by` (each package that requires it and the range it declares, `package: null` for the project), and `paths`, a shortest way from each
 of the project's dependencies that leads to it, those of runtime dependencies first: ten at most, with their
 number in `paths_total`. A range that is an address is shown without its user, password and query. The upgrade
 advice says what follows for its target:
 
 | Caveat | Meaning |
 |---|---|
-| `within-ranges` | everything that requires the package takes the target, and every copy found comes from a lock file: updating the lock file is enough (`npm update qs`) |
-| `held-by-range` | something declares a range that leaves the target out, and the caveat names it: upgrade that, or pin the target with `overrides` or `resolutions`. When the project's own `overrides` or `resolutions` hold the package back, the caveat names those |
+| `within-ranges` | everything that requires the package takes the target, and every copy found is one that `introduced_by` covers: the package can be updated alone, with the command given (`npm update qs`, `uv lock --upgrade-package jinja2`) |
+| `held-by-range` | something declares a range that leaves the target out, and the caveat names it: upgrade that, or pin the target with `overrides` or `resolutions` (uv and pdm have settings of their own for it). When the project's own `overrides` or `resolutions` hold the package back, the caveat names those |
 | `embedded-in-host` | the copy came inside another package's archive (`npm` itself ships its dependencies so): only a release of that package changes it |
+
+### npm
 
 npm lock files of version 2 and 3, pnpm's and those of yarn 2 and later state what the project requires; for
 npm's version 1 and yarn 1 it is read from the `package.json` beside them and in the workspaces it names.
@@ -206,4 +211,25 @@ Without one, `required_by` is still given. What the project sets a package to in
 `resolutions` (yarn) is in the root `package.json` alone, and in `overrides` of the entry.
 
 pnpm does not record the ranges its packages declare, so for a package behind another one neither range caveat
-is given. Whether a later release of the package in between takes the target is not looked up.
+is given.
+
+### Python
+
+| Read from | What it states |
+|---|---|
+| `poetry.lock`, `pdm.lock` | who requires what, with ranges; what the project requires is in the `pyproject.toml` beside it |
+| `uv.lock` | who requires what, the project included; the ranges of the packages come from their metadata |
+| `requirements*.txt` written by pip-compile or uv | who requires what, in its `# via` comments; ranges as for uv |
+| `Pipfile.lock`, `pylock.toml`, other `requirements*.txt` | versions alone; who requires what comes from the packages' metadata |
+| installed packages | the metadata installed with them, and whether each was asked for by name when pip recorded it |
+
+The metadata of a published version is read from PyPI, for the upgrade advice only. A package whose requirements
+could not be had, because it is published as source alone, is not on PyPI or was scanned with `--offline`, is
+counted in `requirements_unknown`: one more of them may require the package, so `within-ranges` is not given.
+
+A requirement that counts only under a condition the files do not settle, such as an operating system, has the
+condition in `when`. In an environment, or a list without its project's file, a package that nothing else there
+requires is taken for one the project asked for, unless the requirements of some are not known: `direct` is then
+`null`.
+
+In both ecosystems, whether a later release of the package in between takes the target is not looked up.

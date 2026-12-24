@@ -107,7 +107,9 @@ Jar 里多出的 `pom.properties` 成为包含在该 jar 中的组件（`contain
 
 适用于：`package-lock.json`（v1-v3）、`yarn.lock`（classic 和 berry）、`pnpm-lock.yaml`。
 
-读取锁文件列出的包；锁文件记录了 dev/runtime 范围的，一并保留（npm、pnpm 有，yarn 没有）。
+读取锁文件列出的包；锁文件记录了 dev/runtime 范围的，一并保留（npm、pnpm）。
+
+yarn 的锁文件不记录范围，改为从旁边的 `package.json` 和各工作区的 `package.json` 推出：`dependencies` 和 `optionalDependencies` 通向的包算 runtime，只有 `devDependencies` 通向的算 dev。`peerDependencies` 不算通向，因为 yarn 不会安装它们：库的 peer 若同时列在 `devDependencies` 里，算 dev。根 `package.json` 的 `resolutions` 会照着走，只针对某个包的（`express/qs`）也一样。整个项目都读到了，才会把包判为 dev。以下情况范围仍为不明：没有根 `package.json`；分不清是哪一份的包；缺了某个工作区，或锁文件与 `package.json` 已经对不上时，除 runtime 以外的所有包。yarn 2 以后会给某些包另加要求（`packageExtensions`），锁文件里不作标记，只因此才需要的包可能被判为 dev。
 
 pnpm 9 起不再逐包写明范围，改为从各 importer 的依赖一路推出；pnpm 为运行自身而安装的包算 dev。
 
@@ -171,7 +173,7 @@ Linux 发行版装在 `/usr/lib` 下的不报告，只在警告里计数：发�
 
 私有包仓库和镜像也算包仓库。
 
-警告里不出现任何地址；[`introduced_by`](output.md#npm-包由谁带入) 里的地址去掉用户名、密码和查询串。
+警告里不出现任何地址；[`introduced_by`](output.md#包由谁带入) 里的地址去掉用户名、密码和查询串。
 
 ### 随项目拷入的 JavaScript 文件
 
@@ -205,7 +207,7 @@ Linux 发行版装在 `/usr/lib` 下的不报告，只在警告里计数：发�
 
 所有被跳过的内容（失效的链接、读不了的压缩包、解压炸弹、压缩包内的链接）都会列在警告中。
 
-构建缓存会跳过，并列入 `skipped_build_caches`：带 `CACHEDIR.TAG` 标记的目录（Cargo 的 `target/`）、`.next/cache`、`node_modules/.cache`、`.angular/cache`、`.parcel-cache` 等。
+构建缓存会跳过，并列入 `skipped_build_caches`：带 `CACHEDIR.TAG` 标记的目录（Cargo 的 `target/`）、`.next/cache`、`node_modules/.cache`、`.angular/cache`、`.parcel-cache` 等。Python 虚拟环境即使带有这个标记也会读取：uv 会给它建的每个环境都加上。
 
 ### 不读取的依赖文件
 

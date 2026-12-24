@@ -8,6 +8,7 @@ binwitness 会向公共服务发送以下内容：
 - 组件坐标和版本
 - CVE 编号
 - 计算升级建议时，有漏洞的包的名称：发给 OSV 以取其全部公告，发给 Maven Central、`--maven-repo` 仓库、npm registry 或 PyPI 以取其已发布版本
+- 同样为计算升级建议，有 Python 包存在发现时：同一锁文件、清单或环境里其他包的名称和版本，发给 PyPI 以取各自要求了什么（文件里已写明的不查）
 - 计算[可达性](reachability.md)时，发现的公告所引用的 GitHub 提交和拉取请求，用来读出每个修复改动了哪些类，本地 `fixes` 数据集里有本版本读法的除外。这些是取自公告的公开地址，不发送交付物的任何代码。`--no-reachability` 可关闭
 - 仅在开启 `--class-search` 时：为其他方式都认不出的每个 jar 发送一个完整类名，并查询其文件名和 manifest 提示的坐标。`--first-party-group` 前缀下的类从不发送。未识别的 jar 可能是私有代码，其类名可能暴露包名，介意的话不要开启这个选项。
 
@@ -36,7 +37,8 @@ MCP 服务对外发往公共服务的，只是它所运行的扫描和工具发�
 | 用 `--maven-repo` 指定的仓库 | 中央仓没有的版本的校验和、jar 目录、POM 中的许可证和依赖、版本列表 |
 | [OSV.dev](https://osv.dev) | 漏洞（GitHub 安全公告及其他来源）；升级建议所需的有漏洞的包的全部公告 |
 | [npm registry](https://www.npmjs.com) | 升级建议所需的有漏洞的 npm 包的已发布版本；JavaScript 文件匹配到的包的已发布版本 |
-| [PyPI](https://pypi.org) | 升级建议所需的有漏洞的 Python 包的已发布版本 |
+| [PyPI](https://pypi.org) | 升级建议所需的有漏洞的 Python 包的已发布版本，以及同一项目里其他包各自的要求 |
+| files.pythonhosted.org | PyPI 的文件服务器：PyPI 的回答没写该版本要求什么时，读取其 wheel 的元数据 |
 | [jsDelivr](https://www.jsdelivr.com) | JavaScript 文件哈希；匹配版本前后相邻版本的文件列表 |
 | [CISA KEV](https://www.cisa.gov/known-exploited-vulnerabilities-catalog) | 已知被利用标记 |
 | [OSV 数据存储桶](https://google.github.io/osv.dev/data/) | OSV 数据集的 `db sync` |

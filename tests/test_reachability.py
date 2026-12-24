@@ -1179,6 +1179,20 @@ def test_every_output_carries_the_annotation_and_none_reads_as_a_verdict(tmp_pat
     assert paths
 
 
+def test_an_mcp_answer_that_no_path_was_found_says_what_the_search_does_not_cover(tmp_path, application):
+    from binwitness.output import write_all
+    from test_mcp import service
+    result = scanned(tmp_path, application, ScriptedTransport(application_routes()))
+    for entry in result["vulnerabilities"].values():
+        for affected in entry["affects"].values():
+            affected["reachability"] = annotated(library_graph(), {"text": "A flaw in UnusedCodec."})[0]
+    write_all(result, tmp_path / "out")
+    served = service(tmp_path / "mcp")
+    scan_id = served.open_result(str(tmp_path / "out"))["scan_id"]
+    for answer in (served.get_vulnerability(scan_id, "CVE-2023-0001"), served.get_component(scan_id, "org.example:lib@1.0")):
+        assert answer["coverage"]["reachability_not_covered"] == list(reachability.NOT_COVERED)
+
+
 def test_mcp_answers_carry_the_annotation_with_what_it_rests_on(tmp_path, application):
     from binwitness.output import write_all
     from test_mcp import service
@@ -1188,8 +1202,9 @@ def test_mcp_answers_carry_the_annotation_with_what_it_rests_on(tmp_path, applic
     finding = served.get_component(scan_id, "org.example:lib@1.0")["component"]["findings"][0]["reachability"]
     assert finding["finding"] == "potential_path" and "chain" not in finding
     assert finding["text"] == "potential path (bytecode): " + PATH_TEXT
-    affected = served.get_vulnerability(scan_id, "CVE-2023-0001")["affects"][0]["reachability"]
-    assert len(affected["chain"]) == 3
+    detail = served.get_vulnerability(scan_id, "CVE-2023-0001")
+    affected = detail["affects"][0]["reachability"]
+    assert len(affected["chain"]) == 3 and "reachability_not_covered" not in detail["coverage"]
     overview = served.overview(scan_id)
     assert overview["reachability"]["potential_path"] == 1
     assert overview["reachability"]["meaning"]["no_path_found"].startswith("no chain was found")

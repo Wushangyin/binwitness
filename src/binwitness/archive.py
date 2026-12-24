@@ -27,7 +27,7 @@ from fnmatch import fnmatch
 from pathlib import Path
 from typing import BinaryIO
 
-from binwitness import pypi
+from binwitness import pypi, pypitree
 
 # Zip-based packages that a library or plugin is published as (Jenkins plugins, Android and NiFi archives,
 # Karaf features): each is identified as a whole, as a jar is, and the jars inside it as well.
@@ -237,7 +237,10 @@ class Walker:
             return
         if kind.startswith("foreign:"):
             self.not_covered.setdefault(kind.split(":", 1)[1], []).append(location)
-            return
+            if posixpath.basename(inner_name).lower() not in pypitree.PROJECT_OF.values():
+                return
+            # It says what the project requires, though not in which versions.
+            kind = "python-project"
         try:
             if kind in ("sniff", "rar", "sniff-resource"):
                 sniffed = self._sniffed_kind(entry, "sniff" if kind == "sniff-resource" else kind, location)
@@ -750,6 +753,9 @@ def _open_layer_file(path: Path) -> tarfile.TarFile:
 
 def _tagged_cache(directory: Path) -> bool:
     try:
+        # uv tags each virtual environment it makes to keep it out of backups: what is installed there is in use.
+        if (directory / "pyvenv.cfg").is_file():
+            return False
         with open(directory / "CACHEDIR.TAG", "rb") as handle:
             return handle.read(len(CACHEDIR_SIGNATURE)) == CACHEDIR_SIGNATURE
     except OSError:

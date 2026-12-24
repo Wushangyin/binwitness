@@ -11,7 +11,7 @@ import os
 import re
 import stat
 from collections import Counter
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Collection, Iterable
 from pathlib import Path
 
 from binwitness import pypi
@@ -107,8 +107,9 @@ class Project:
                                 + (f"it is line {at}" if at else "quote the line in full, as the file has it"))
         return {"file": shown, "line": number, "text": text}
 
-    def absent(self, items: list[dict], component: dict, show_files: bool) -> list[dict]:
-        """Names that no file of the project holds as whole words. Each directory is read once for all of them."""
+    def absent(self, items: list[dict], component: dict, show_files: bool, owners: Iterable[str] = ()) -> list[dict]:
+        """Names that no file of the project holds as whole words. Each directory is read once for all of them.
+        ``owners``: the packages that bring the component in, which may be looked for too."""
         names = []
         for item in items:
             _only(item, "absent", "in")
@@ -119,14 +120,20 @@ class Project:
             if "in" in item and (not isinstance(item["in"], str) or not item["in"].strip()):
                 raise EvidenceError("in must be a directory of the project")
             names.append(match[0])
-        self._as_imported(names, component)
-        package = pypi.normalized(component["name"]) if component["ecosystem"] == "pypi" else None
-        patterns = {name: _pattern(name, package) for name in names}
+        python = component["ecosystem"] == "pypi"
+        packages = {pypi.normalized(name) for name in (component["name"], *owners)} if python else set()
+        where = [self._directories(item.get("in")) for item in items]
+        whole = ", ".join(self.names)
+        for name, (shown, _) in zip(names, where):
+            # A search for "PyYAML" finds nothing in code that says ``import yaml``.
+            module = IMPORTED_AS.get(pypi.normalized(name)) if pypi.normalized(name) in packages else None
+            if module and not any(other == module and at in (shown, whole) for other, (at, _) in zip(names, where)):
+                raise EvidenceError(f"{name} is imported as {module}: look for that name in {shown} too")
+        patterns = {name: _pattern(name, packages) for name in names}
         sources = SOURCES.get(component["ecosystem"], set())
         answers: list[dict] = [{} for _ in items]
         places: dict[str, tuple[list, list[int]]] = {}
-        for n, item in enumerate(items):
-            shown, directories = self._directories(item.get("in"))
+        for n, (shown, directories) in enumerate(where):
             places.setdefault(shown, (directories, []))[1].append(n)
         for shown, (directories, chosen) in places.items():
             held, counts, left_out = self._search(directories, {names[n]: patterns[names[n]] for n in chosen}, sources)
@@ -146,14 +153,6 @@ class Project:
                               **({"links_not_followed": counts["links"]} if counts["links"] else {}),
                               **({"left_out": dict(sorted(left_out.items()))} if left_out else {})}
         return answers
-
-    @staticmethod
-    def _as_imported(names: list[str], component: dict):
-        """A search for "PyYAML" finds nothing in code that says ``import yaml``."""
-        package = pypi.normalized(component["name"])
-        module = IMPORTED_AS.get(package) if component["ecosystem"] == "pypi" else None
-        if module and module not in names and any(pypi.normalized(name) == package for name in names):
-            raise EvidenceError(f"{component['name']} is imported as {module}: look for that name too")
 
     def _locate(self, given: str) -> tuple[str, Path]:
         """The path as the scan names it, and where it is. Raises when it is not in a directory the scan read."""
@@ -297,46 +296,55 @@ def flag(item: dict, flags: list[str]) -> dict:
     return {"flag": item["flag"]}
 
 
+def owners_of(ways: dict) -> list[str]:
+    """The project's own dependencies that bring a package in, as output.brought_in has it."""
+    return sorted({path[0].rsplit("@", 1)[0] for path in ways["paths"] if len(path) > 1})
+
+
 def left_open(resolved: list[dict], component: dict, ways: dict, directories: list[str]) -> str | None:
     """What the evidence for a package not being called leaves open: a search of a part of the project, and what other
     packages do with it, which the project's own files do not show. Raises when nothing but names missing from those
     files is cited, and they would not name it anyway."""
+    python = component["ecosystem"] == "pypi"
+    owners = owners_of(ways)
+    packages = {pypi.normalized(name) for name in (component["name"], *owners)} if python else set()
     searched: dict[str, set[str]] = {}
     for item in resolved:
         if "absent" in item:
             whole = item["in"] == ", ".join(directories)
-            searched.setdefault(item["absent"], set()).update(directories if whole else [item["in"]])
+            # Any spelling of a Python package's name finds all the others.
+            name = spelled if (spelled := pypi.normalized(item["absent"])) in packages else item["absent"]
+            searched.setdefault(name, set()).update(directories if whole else [item["in"]])
     everywhere = {name for name, places in searched.items() if places >= set(directories)}
     parts = sorted({place for name in searched.keys() - everywhere for place in searched[name]})
     notes = [f"only {', '.join(parts)} was searched, not the whole project"] if parts else []
     own = any("file" in item and not _of_a_dependency(item["file"]) for item in resolved)
     elsewhere = any(item.keys() & {"class", "fact", "resource"} or _of_a_dependency(item.get("file", "")) for item in resolved)
     if (searched or own) and not elsewhere:
-        owners = sorted({path[0].rsplit("@", 1)[0] for path in ways["paths"] if len(path) > 1})
-        left = [name for name in owners if name not in everywhere]
+        left = [name for name in owners if name not in everywhere and not (python and IMPORTED_AS.get(name) in everywhere)]
         named = ", ".join(left[:SHOWN]) + (", ..." if len(left) > SHOWN else "") if left else "more packages than the scan lists"
         if not ways["direct"] and not ways["paths"]:
-            notes.append("the scan does not know what brings this package in: another package may call it, and no code of "
-                         "one is cited" + _unsure_module(component))
+            notes.append("the scan does not know what brings this package in: another package may call it, and no code "
+                         "of one is cited")
         elif left or ways["total"] > len(ways["paths"]):
             if not ways["direct"] and not own:
                 raise EvidenceError(
                     f"{component['name']} is brought in by {named}, so the project's own files need not name it for it to "
-                    f"be called. Cite how it is used there (a line under node_modules), show that what brings it in is not "
-                    f"used either, or record unsure")
+                    f"be called. Cite how it is used there (a line under {'site-packages' if python else 'node_modules'}), "
+                    f"show that what brings it in is not used either, or record unsure")
             notes.append(f"it is {'also ' if ways['direct'] else ''}brought in by {named}, which may call it: no code of "
                          f"theirs is cited")
+        elif ways["silent"]:
+            notes.append(f"what {ways['silent']} of the other packages require is not known: one of them may call it")
+        relied_on = {*(set(owners) - set(left)), *(() if own else (pypi.normalized(component["name"]),))} & everywhere
+        if python and (unsure := sorted(relied_on - IMPORTED_AS.keys())):
+            notes.append(f"the code may name a module that is not called as its package is: {', '.join(unsure[:SHOWN])}"
+                         + (", ..." if len(unsure) > SHOWN else ""))
     return "; ".join(notes) or None
 
 
 def _of_a_dependency(file: str) -> bool:
     return not DEPENDENCY_FOLDERS.isdisjoint(file.split("/"))
-
-
-def _unsure_module(component: dict) -> str:
-    if component["ecosystem"] != "pypi" or pypi.normalized(component["name"]) in IMPORTED_AS:
-        return ""
-    return "; nor whether its module is named as the package is"
 
 
 def _only(item: dict, *keys: str):
@@ -371,10 +379,10 @@ def _brought_in(folder: Path) -> bool:
     return (folder.name in DEPENDENCY_FOLDERS or _exists(folder / "pyvenv.cfg") or _exists(folder / "binwitness.json"))
 
 
-def _pattern(name: str, package: str | None = None) -> re.Pattern:
-    """The name as a whole word: "glob" is in "glob(p)" and in "'glob/lib'", not in "globber". The name of the Python
-    ``package`` in any of its spellings: "zope-interface" is in "import zope.interface", "pyqt5" in "import PyQt5"."""
-    if package and pypi.normalized(name) == package:
+def _pattern(name: str, packages: Collection[str] = ()) -> re.Pattern:
+    """The name as a whole word: "glob" is in "glob(p)" and in "'glob/lib'", not in "globber". The name of one of the
+    Python ``packages`` in any of its spellings: "zope-interface" is in "import zope.interface", "pyqt5" in "import PyQt5"."""
+    if (package := pypi.normalized(name)) in packages:
         return re.compile((r"(?<!\w)" + r"[-_.]+".join(map(re.escape, package.split("-"))) + r"(?!\w)").encode(), re.IGNORECASE)
     return re.compile(((r"(?<!\w)" if name[0] not in "@$" else "") + re.escape(name) + r"(?!\w)").encode())
 

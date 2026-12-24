@@ -27,6 +27,7 @@ class PythonPackage:
     source: str         # how the file states it
     license: dict | None = None
     archive: bool | None = None
+    requires: list[str] | None = None   # of an installed one, as it declares them; None when it does not say
 
 
 @dataclass
@@ -60,10 +61,10 @@ def is_installed(parts: list[str]) -> bool:
 
 
 def is_note(parts: list[str]) -> bool:
-    """A file beside a package's metadata that says who installed it. pip's older way, for a source package without a
-    wheel, leaves only the list of its files; a distribution's package has none."""
+    """A file beside a package's metadata that says who installed it, or that somebody asked for it by name. pip's older
+    way, for a source package without a wheel, leaves only the list of its files; a distribution's package has none."""
     folder = parts[-2].lower() if len(parts) > 1 else ""
-    return (folder.endswith(".dist-info") and parts[-1] in ("INSTALLER", "direct_url.json")) or (
+    return (folder.endswith(".dist-info") and parts[-1] in ("INSTALLER", "REQUESTED", "direct_url.json")) or (
         folder.endswith(".egg-info") and parts[-1] == "installed-files.txt")
 
 
@@ -75,18 +76,18 @@ def requirement_name(text: str) -> str | None:
 def parse(filename: str, data: bytes) -> Found:
     base = posixpath.basename(filename).lower()
     if base in ("metadata", "pkg-info") or base.endswith(".egg-info"):
-        found = _installed(_text(data), "dist-info METADATA" if base == "metadata" else "egg-info")
+        found = _installed(text_of(data), "dist-info METADATA" if base == "metadata" else "egg-info")
     elif base == "pipfile.lock":
-        found = _pipfile(_text(data))
+        found = _pipfile(text_of(data))
     elif is_lock(base):
-        found = _toml_lock(base, _text(data))
+        found = _toml_lock(base, text_of(data))
     else:
-        found = _requirements(_text(data), base)
+        found = _requirements(text_of(data), base)
     found.drop_unwritable()
     return found
 
 
-def _text(data: bytes) -> str:
+def text_of(data: bytes) -> str:
     # A Windows shell's ">" writes UTF-16; pip reads a requirements file by its byte order mark too.
     for mark, encoding in ((codecs.BOM_UTF8, "utf-8-sig"), (codecs.BOM_UTF16_LE, "utf-16"), (codecs.BOM_UTF16_BE, "utf-16")):
         if data.startswith(mark):
@@ -161,7 +162,7 @@ def file_version(name: str, filename: str) -> str | None:
     return None
 
 
-def _toml(text: str):
+def toml(text: str):
     try:
         import tomllib
     except ImportError:
@@ -174,7 +175,7 @@ def _toml(text: str):
 
 def _toml_lock(base: str, text: str) -> Found:
     try:
-        document = _toml(text)
+        document = toml(text)
     except (ValueError, RecursionError) as error:
         return Found(problem=f"cannot be read as TOML ({error})")
     if document is None:
@@ -182,7 +183,7 @@ def _toml_lock(base: str, text: str) -> Found:
     listed = document.get("packages" if base.startswith("pylock") else "package")
     entries = [e for e in listed if isinstance(e, dict) and isinstance(e.get("name"), str)] if isinstance(listed, list) else []
     scope = _uv_scopes(entries) if base == "uv.lock" else \
-        {"poetry.lock": _poetry_scope, "pdm.lock": _pdm_scope}.get(base, lambda entry: "unknown")
+        {"poetry.lock": poetry_scope, "pdm.lock": pdm_scope}.get(base, lambda entry: "unknown")
     found = Found()
     for entry in entries:
         version = entry["version"] if isinstance(entry.get("version"), str) else None
@@ -214,7 +215,7 @@ def _of_archive(address) -> str:
     return ARCHIVE if origin == FOLDER else origin
 
 
-def _poetry_scope(entry: dict) -> str:
+def poetry_scope(entry: dict) -> str:
     groups = entry.get("groups")
     if isinstance(groups, list) and groups:
         # Poetry's groups other than main are for development only: installing the project leaves them out.
@@ -223,11 +224,16 @@ def _poetry_scope(entry: dict) -> str:
     return "runtime" if category == "main" else "dev" if category == "dev" else "unknown"
 
 
-def _pdm_scope(entry: dict) -> str:
+def pdm_scope(entry: dict) -> str:
     # A group may be an extra that ships as well as a development one: only pdm's own name for the latter tells.
     groups = entry.get("groups")
     return "unknown" if not isinstance(groups, list) else \
         "runtime" if "default" in groups else "dev" if groups == ["dev"] else "unknown"
+
+
+def is_uv_project(entry: dict) -> bool:
+    """Whether an entry of a uv.lock is the project itself, or a member of its workspace."""
+    return isinstance(entry.get("source"), dict) and bool(entry["source"].keys() & {"editable", "virtual"})
 
 
 def _uv_scopes(entries: list[dict]):
@@ -264,7 +270,7 @@ def _uv_scopes(entries: list[dict]):
                         waiting += lines(groups(entry, "optional-dependencies").get(extra))
         return seen
 
-    own = [e for e in entries if isinstance(e.get("source"), dict) and e["source"].keys() & {"editable", "virtual"}]
+    own = [e for e in entries if is_uv_project(e)]
     shipped = reached([d for e in own for part in (e.get("dependencies"), *groups(e, "optional-dependencies").values())
                        for d in lines(part)])
     development = reached([d for e in own for part in groups(e, "dev-dependencies").values() for d in lines(part)])
@@ -308,8 +314,9 @@ def _pipfile(text: str) -> Found:
 def _installed(text: str, source: str) -> Found:
     fields: dict[str, list[str]] = {}
     last = None
-    for line in text.splitlines():
-        if not line.strip():
+    # Not splitlines, which also ends a line at the form feeds of a license's text.
+    for line in re.split(r"\r\n|\r|\n", text):
+        if not line:
             break
         if line[0] in " \t":
             # The lines after a field's first: of a license, its whole text.
@@ -329,9 +336,11 @@ def _installed(text: str, source: str) -> Found:
         [v for v in fields.get("license", []) if v and "\n" not in v and len(v) <= 100 and v.upper() != "UNKNOWN"]
     names = list(dict.fromkeys(known for stated in names for known in detect(stated) or [stated]))
     stated = {"expressions": expressions} if expressions else {"names": names} if names else None
+    # The metadata of old source packages leaves out what they require.
+    requires = fields.get("requires-dist", None if source == "egg-info" else [])
     # An installed copy says nothing about whether the package is for development.
     return Found([PythonPackage(normalized(name), version, None, f"installed package ({source})",
-                                {**stated, "source": "package METADATA"} if stated else None)])
+                                {**stated, "source": "package METADATA"} if stated else None, requires=requires)])
 
 
 def is_distributions(location: str) -> bool:

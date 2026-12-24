@@ -5,6 +5,7 @@ import gzip
 import hashlib
 import io
 import json
+import re
 import sqlite3
 import threading
 from contextlib import closing
@@ -16,7 +17,7 @@ from binwitness import cna, fixes, localdb, nvd, output
 from binwitness.cli import main
 from binwitness.crosscheck import crosscheck, load_other
 from binwitness.localdb import LocalDb
-from binwitness.mcp_server import Config, Refused, Service
+from binwitness.mcp_server import Config, Refused, Service, candidate_judging
 from binwitness.net import Net, NetError
 from binwitness.nvd import Match, matches, split_cpe
 from binwitness.output import render_summary, write_all
@@ -1365,6 +1366,46 @@ def test_crosscheck_marks_the_other_tools_findings_that_are_candidates(tmp_path,
     assert marked == {"CVE-2025-0004": "example:lib", "CVE-2099-0001": None}
     assert sum(report["summary"]["only_theirs_among_candidates"].values()) == 1
     assert report["summary"]["candidates_checked"] is True
+
+
+PLAIN = {"candidate": {"id": "CVE-2025-0004", "disputed": False, "fix_commits_elsewhere": []},
+         "affects": [{"basis": "learned", "versions_from": "nvd", "conditional": False, "flags": []}],
+         "links": [{"cpe": "example:lib", "packages": 1, "single_cve": False}]}
+
+
+def test_what_to_check_of_a_candidate_explains_what_its_record_holds():
+    plain = candidate_judging(PLAIN)
+    assert "does it name this library" in plain[0] and "first pass" in plain[-1]
+    assert not re.search(r"sibling|below_listed_lines|conditional|corroborated|fixed_classes|flags are", " ".join(plain))
+    assert len(json.dumps(plain)) < 1700
+
+
+@pytest.mark.parametrize("field, value, flag", [
+    ("related_findings", ["CVE-2024-1"], "same_flaw_as_a_finding"), ("other_language_only", True, "other_language_only"),
+    ("classes_not_in_jar", ["a.B"], "named_classes_not_in_jar"),
+    ("advisory_names_another_module", True, "advisory_names_another_module"),
+    ("fixed_classes_not_in_jar", True, "fixed_classes_not_in_jar"), ("below_listed_lines", True, "below_listed_lines"),
+    ("sibling_evidence", "main_module", "sibling_module_undetermined")])
+def test_every_flag_of_a_candidate_is_explained(field, value, flag):
+    assert nvd.flags_of({field: value}) == [flag]
+    said = " ".join(candidate_judging({**PLAIN, "affects": [{**PLAIN["affects"][0], "flags": [flag]}]}))
+    assert "not verdicts" in said and flag in said
+
+
+@pytest.mark.parametrize("where, field, value", [
+    ("affects", "conditional", True), ("affects", "corroborated", True), ("links", "single_cve", True),
+    ("affects", "single_cve_link", True), ("candidate", "disputed", True), ("candidate", "fixed_classes", ["a.B"]),
+    ("candidate", "classes_added_by_fix", ["a.C"]), ("candidate", "fix_source_directories", ["java"]),
+    ("candidate", "fix_commits_elsewhere", ["https://example.org/c"]), ("affects", "classes_in_jar", ["a.B"]),
+    *(("affects", "basis", basis) for basis in ("named", "advisory", "cna_package", "cna_cpe", "cna_learned",
+                                                "advisory_direct", "sibling")),
+    ("affects", "sibling", "aggregate"), ("affects", "sibling", "umbrella"),
+    *(("affects", "versions_from", whose) for whose in ("cna", "advisory", "osv"))])
+def test_every_term_of_a_candidate_is_explained(where, field, value):
+    held = PLAIN[where] if where == "candidate" else PLAIN[where][0]
+    changed = {**held, field: value}
+    said = " ".join(candidate_judging({**PLAIN, where: changed if where == "candidate" else [changed]}))
+    assert field in said and (not isinstance(value, str) or value in said.lower())
 
 
 def test_mcp_lists_candidates_and_gives_what_to_check(tmp_path, delivery, world):  # noqa: F811

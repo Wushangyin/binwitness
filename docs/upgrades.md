@@ -52,8 +52,8 @@ Caveats state what the advice does not know:
 - declared coordinates are unverified
 - a finding that came through another coordinate of the same file has its fixed versions listed separately
 - a development dependency may not ship
-- what requires an npm package may not take the target (see [What brings an npm package
-  in](output.md#what-brings-an-npm-package-in))
+- what requires an npm or Python package may not take the target (see [What brings a package
+  in](output.md#what-brings-a-package-in))
 - a target whose license is more restrictive than the version in use, or not one binwitness classifies, is
   named with both (`license-changes`: Elasticsearch 7.11 went from Apache-2.0 to Elastic-2.0 or SSPL-1.0).
   Both sides are read from the registry, only when licenses are looked up.

@@ -263,6 +263,10 @@ def test_an_installed_package_states_its_name_version_and_license():
     assert read("Classifier: License :: OSI Approved :: GNU General Public License v3 or later (GPLv3+)\n"
                 "Classifier: License :: OSI Approved :: Zope Public License").license["names"] == [
                     "GPL-3.0", "Zope Public License"]
+    # A line of blanks belongs to the text it is in (jupyter-server); the header ends at an empty one.
+    whole = read("License: BSD 3-Clause License\n        \n        \x0c\n        All rights reserved.\n"
+                 "Classifier: License :: OSI Approved :: MIT License\nRequires-Dist: anyio>=3.1.0\n\nRequires-Dist: text")
+    assert whole.license["names"] == ["MIT"] and whole.requires == ["anyio>=3.1.0"]
     # A license's whole text is no name.
     assert read("License: Copyright (c) 2020 Example\n        Permission is hereby granted").license is None
 

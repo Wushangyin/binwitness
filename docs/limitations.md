@@ -95,8 +95,8 @@ when one jar delivered with it has that artifactId. Jars loose in a scanned dire
 so a directory holding several applications is linked across them.
 
 With `--lookup local` or `--offline`, published POMs are read only from the cache. npm and Python packages
-have no edges; for npm packages with findings, [what brings them in](output.md#what-brings-an-npm-package-in)
-is told apart from the graph.
+have no edges; for those with findings, [what brings them in](output.md#what-brings-a-package-in) is told apart from
+the graph.
 
 ### Unusual licenses need a human
 

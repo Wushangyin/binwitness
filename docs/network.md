@@ -10,6 +10,8 @@ binwitness sends the following to public services:
 - CVE identifiers
 - for upgrade advice, the names of vulnerable packages: to OSV for all of their advisories, and to Maven
   Central, the `--maven-repo` repositories, the npm registry or PyPI for their published versions
+- also for upgrade advice, when a Python package has findings: the names and versions of the other packages of the same
+  lock file, list or environment, to PyPI, for what each requires, where the files do not say it
 - for [reachability](reachability.md), the GitHub commits and pull requests that the findings' advisories
   cite, to read which classes each fix changed, unless the local `fixes` dataset holds them as this version
   reads them. These are public URLs taken from the advisories; nothing of the delivery's code is sent.
@@ -53,7 +55,8 @@ To scan a machine with no internet access, copy the dataset directory and, optio
 | repositories given with `--maven-repo` | checksums, jar directories, POM licenses and dependencies, and version lists of releases Central does not have |
 | [OSV.dev](https://osv.dev) | vulnerabilities (GitHub Security Advisories and others); all advisories of a vulnerable package, for upgrade advice |
 | [npm registry](https://www.npmjs.com) | published versions of vulnerable npm packages, for upgrade advice, and of packages a JavaScript file matched |
-| [PyPI](https://pypi.org) | published versions of vulnerable Python packages, for upgrade advice |
+| [PyPI](https://pypi.org) | published versions of vulnerable Python packages, for upgrade advice, and what the packages beside them require |
+| files.pythonhosted.org | PyPI's file host: the metadata of a wheel, when PyPI's own answer leaves out what the version requires |
 | [jsDelivr](https://www.jsdelivr.com) | JavaScript file hashes; file lists of the releases next to a match |
 | [CISA KEV](https://www.cisa.gov/known-exploited-vulnerabilities-catalog) | known exploited flag |
 | [OSV data bucket](https://google.github.io/osv.dev/data/) | `db sync` of the OSV datasets |
