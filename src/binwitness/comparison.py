@@ -8,13 +8,14 @@ from __future__ import annotations
 import json
 import posixpath
 import re
-from collections import Counter
+from collections import Counter, defaultdict
 from pathlib import Path
 
 from binwitness import __version__
 from binwitness.output import _listing, _Sheet
 from binwitness.pypi import requirement_name
 from binwitness.scan import dev_only, scopes_of
+from binwitness.uncovered import first_few
 from binwitness.versions import compare, identity
 from binwitness.vulns import SEVERITIES
 
@@ -43,6 +44,15 @@ OPTIONS = ("first_party_groups", "first_party_jars", "first_party_npm", "exclude
 # Those of them that leave components out, by ecosystem.
 LEAVE_OUT = {"maven": ("exclude", "first_party_groups", "first_party_jars"), "npm": ("exclude", "first_party_npm"),
              "pypi": ("exclude",)}
+NOT_COVERED = {"pypi": "Python", "maven": "Java", "npm": "npm"}      # an ecosystem's name in a result's not_covered
+# What changes in the name of a folder or an archive from one delivery to the next: a version ("shop-1.0.zip!",
+# "1.0-rc1", "<me/shop:1.0>"), a date and a commit ("me-shop-1a2b3c4"). What follows is kept: "shop-1.0-api" is not
+# "shop-1.0-web".
+VERSION_IN_NAME = re.compile(r"""
+    (?:^|[-_.:]) v?\d+ (?:[-_.]? (?:alpha|beta|cr|dev|final|ga|m|post|pre|rc|release|snapshot|sp) \d*)* (?![0-9a-z])
+    | (?:^|[-_:]) g? (?=[a-f]*\d) [0-9a-f]{7,40} (?![0-9a-z])
+    | \d{4}-\d\d-\d\d | \d{6,}
+    | (?:\.(?:7z|bz2|ear|gz|jar|rar|tar|tgz|war|xz|zip|zst)){0,2} !$""", re.VERBOSE)
 COLUMNS = ["status", "reason", "id", "aliases", "severity", "package", "ecosystem", "old versions", "new versions",
            "known exploited (CISA KEV)", "malicious package", "only in development dependencies",
            "same vulnerability also in", "summary"]
@@ -98,6 +108,9 @@ def compare_results(old: dict, new: dict) -> dict:
             raise ValueError(f"the {name} scan did not look up vulnerabilities (--no-vulns)")
     before, after = _Scan(old), _Scan(new)
     same = _same_findings(old["vulnerabilities"], new["vulnerabilities"])
+    same_folders = _same_folders(new, old)
+    lost = _not_covered_only_in(new, old, same_folders)
+    gained = _not_covered_only_in(old, new, {there: here for here, there in same_folders.items()})
     findings, matched = [], set()
     for (key, package), versions in before.affected.items():
         now = {(k, package) for k in same.get(key, ())} & after.affected.keys()
@@ -109,7 +122,7 @@ def compare_results(old: dict, new: dict) -> dict:
                       else "still-affected-at-new-version")
             scan, finding = after, new["vulnerabilities"][min(now)[0]]
         else:
-            status, reason = _gone(package, versions, before, after)
+            status, reason = _gone(package, versions, before, after, lost)
             scan, finding = before, old["vulnerabilities"][key]
             left = set(after.components.get(package, ()))
         elsewhere = {ref for k in same.get(key, ()) for ref in new["vulnerabilities"][k]["affects"]} - {
@@ -126,7 +139,7 @@ def compare_results(old: dict, new: dict) -> dict:
                                  SEVERITIES.index(f["severity"]), f["package"], f["id"]))
     return {"tool": {"name": "binwitness", "version": __version__}, "old": _described(old), "new": _described(new),
             "summary": _summary(findings), "findings": findings,
-            "components": _component_changes(before, after), "notes": _notes(old, new)}
+            "components": _component_changes(before, after), "notes": _notes(old, new, lost, gained)}
 
 
 def _one_row_each(findings: list[dict]) -> list[dict]:
@@ -157,7 +170,8 @@ def _ids(key: str, finding: dict) -> set[str]:
                    if not (i.startswith("CVE-") and key.startswith("CVE-")))}
 
 
-def _gone(package: tuple[str, str], versions: set[str], before: _Scan, after: _Scan) -> tuple[str, str]:
+def _gone(package: tuple[str, str], versions: set[str], before: _Scan, after: _Scan,
+          lost: dict[str, list[str]]) -> tuple[str, str]:
     delivered = after.components.get(package)
     if delivered:
         if any(item.get("vulnerabilities_checked") is False for item in delivered.values()):
@@ -174,7 +188,7 @@ def _gone(package: tuple[str, str], versions: set[str], before: _Scan, after: _S
         return "unconfirmed", "version-not-stated"
     if _leaves_out_more(package[0], before.result["options"], after.result["options"]):
         return "unconfirmed", "scanned-differently"
-    if _unread(package[0], before.result, after.result):
+    if NOT_COVERED.get(package[0]) in lost or _unread(package[0], after.result):
         return "unconfirmed", "files-not-looked-up"
     return "fixed", "component-removed"
 
@@ -190,13 +204,71 @@ def _leaves_out_more(ecosystem: str, old: dict, new: dict) -> bool:
         ecosystem == "npm" and old.get("scan_js", True) and not new.get("scan_js", True))
 
 
-def _unread(ecosystem: str, old: dict, new: dict) -> bool:
+def _unread(ecosystem: str, new: dict) -> bool:
     incomplete = (new.get("summary") or {}).get("incomplete") or {}
     kinds = ["jars_not_looked_up", "scripts_not_looked_up"] + ["lockfiles_not_read"] * (ecosystem != "maven")
-    # More projects than before that came without what states their versions.
-    named = {"pypi": "Python", "maven": "Java", "npm": "npm"}.get(ecosystem)
-    without = [len((result.get("not_covered") or {}).get(named) or ()) for result in (old, new)]
-    return any(incomplete.get(kind) for kind in kinds) or without[1] > without[0]
+    return any(incomplete.get(kind) for kind in kinds)
+
+
+def _not_covered_only_in(one: dict, other: dict, same_folders: dict[str, str]) -> dict[str, list[str]]:
+    """The projects that ``one`` names as not covered (they came without what states their versions) and ``other``
+    does not, by ecosystem. A project is told by its folder."""
+    out: dict[str, list[str]] = {}
+    for ecosystem, found_at in (one.get("not_covered") or {}).items():
+        told = {_folder(other, at) for at in (other.get("not_covered") or {}).get(ecosystem) or ()}
+        only = {}
+        for at in found_at:
+            if same_folders.get(_folder(one, at)) not in told:
+                only.setdefault(_folder(one, at), at)
+        if only:
+            out[ecosystem] = list(only.values())
+    return out
+
+
+def _folder(result: dict, location: str) -> str:
+    """The folder a file is in. A single input's name is left out: the next delivery is seldom in a folder of the same
+    name, or comes as an archive."""
+    folder = posixpath.dirname(location)
+    return folder.removeprefix(result["inputs"][0]["name"]).lstrip("!/") if len(result["inputs"]) == 1 else folder
+
+
+def _same_folders(one: dict, other: dict) -> dict[str, str]:
+    """The folders of ``one`` that ``other`` has as well, each with its path there."""
+    here, there = _tree(one), _tree(other)
+    # An archive often has everything in one folder, which is no level of its own beside the same files unpacked.
+    tops = [("", ""), *((name, "") for name in here[""] if len(here[""]) == 1),
+            *(("", name) for name in there[""] if len(there[""]) == 1)]
+    return max((_matched(here, there, *top) for top in tops), key=len)
+
+
+def _tree(result: dict) -> dict[str, set[str]]:
+    """The names in every folder that leads to something the scan found."""
+    tree: dict[str, set[str]] = defaultdict(set)
+    listed = [item["locations"] for item in result["components"]] + list((result.get("not_covered") or {}).values())
+    for folder in {_folder(result, location) for locations in listed for location in locations}:
+        while folder:
+            folder, name = posixpath.split(folder)
+            if name in tree[folder]:
+                break
+            tree[folder].add(name)
+    return tree
+
+
+def _matched(here: dict[str, set[str]], there: dict[str, set[str]], top: str, their_top: str) -> dict[str, str]:
+    """From the top down, a folder is the one of the same name. Of those left, it is the one whose name differs in a
+    version, when there is one such on either side: which of two became which is not known."""
+    matched, left = {}, [(top, their_top)]
+    while left:
+        mine, theirs = left.pop()
+        matched[mine] = theirs
+        pairs = [(name, name) for name in here[mine] & there[theirs]]
+        renamed: dict[str, tuple[list[str], list[str]]] = defaultdict(lambda: ([], []))
+        for side, names in enumerate((here[mine] - there[theirs], there[theirs] - here[mine])):
+            for name in names:
+                renamed[VERSION_IN_NAME.sub("", name.lower())][side].append(name)
+        pairs += [(a[0], b[0]) for a, b in renamed.values() if len(a) == len(b) == 1]
+        left += [(posixpath.join(mine, a), posixpath.join(theirs, b)) for a, b in pairs]
+    return matched
 
 
 def _stem(location: str) -> str:
@@ -255,7 +327,7 @@ def _described(result: dict) -> dict:
             "vulnerabilities": len(result["vulnerabilities"]), "unidentified_jars": len(result.get("unidentified") or [])}
 
 
-def _notes(old: dict, new: dict) -> list[str]:
+def _notes(old: dict, new: dict, lost: dict[str, list[str]], gained: dict[str, list[str]]) -> list[str]:
     notes = []
     for name in OPTIONS:
         one, other = (r["options"].get(name) for r in (old, new))
@@ -272,6 +344,13 @@ def _notes(old: dict, new: dict) -> list[str]:
         if not_checked:
             notes.append(f"the {name} scan did not check the vulnerabilities of {not_checked} "
                          f"component{'' if not_checked == 1 else 's'}")
+    for only, this, that, means in (
+            (lost, "new", "old", "what they ask for is not in the new result, so a component of theirs that is gone may "
+                                 "still be there"),
+            (gained, "old", "new", "what the new scan finds there may have been there before")):
+        if only:
+            listed = "; ".join(f"{ecosystem}: {first_few(found_at)}" for ecosystem, found_at in only.items())
+            notes.append(f"not covered by the {this} scan, and not named as such by the {that} one: {listed}; {means}")
     return notes
 
 

@@ -18,11 +18,16 @@ matched by its CVE and package, whatever the version, and each gets one status w
 | `fixed` | the component is at another version that the finding does not affect, or is no longer delivered |
 | `remaining` | still found, at the same version or at the new one |
 | `new` | not in the old scan: a component or version that was not there, an advisory published since, or something the old scan had not checked |
-| `unconfirmed` | not found, but the new scan does not show why: its lookup failed, or the component is gone while its file (or the jar that held it) is there unidentified, a requirement or script names it without a version, some files were not read or not looked up, more projects than before came without their build or lock file, or the new scan was told to leave out more |
+| `unconfirmed` | not found, but the new scan does not show why: its lookup failed, or the component is gone while its file (or the jar that held it) is there unidentified, a requirement or script names it without a version, some files were not read or not looked up, a project came without its build or lock file that the old scan did not name so, or the new scan was told to leave out more |
 | `no-longer-reported` | the same version is still delivered: the advisories changed, not the delivery |
 
 Options of the two scans that decide what is found (`--exclude`, first-party prefixes, `--class-search` and so
 on) are compared as well, and a difference is named, since it can make a finding come or go.
+
+Projects that only one of the scans [could not cover](scanning.md#dependency-files-that-are-not-read) are named
+too. A project is told by its folder below the input. A folder or archive that differs only in a version, a date
+or a commit (`shop-1.0/web`, then `shop-1.1/web`) is the same one; one moved or renamed otherwise counts as
+another project, which can leave a fixed finding `unconfirmed`.
 
 When a component went but its vulnerability is still there in another package (new coordinates, for one), the
 row of the old package lists it in `same_vulnerability_in`, and the summary counts such rows. [NVD

@@ -132,6 +132,164 @@ def test_a_component_gone_with_the_build_or_the_lock_file_of_its_project_is_not_
     assert told(old, new) == {("CVE-2026-1", "a"): ("fixed", "component-removed")}
 
 
+def retest(old_at, new_at, covered="release/web/package-lock.json", inputs=(("release",), ("release",))):
+    """What is said of a component that is gone, and the notes: ``old_at`` and ``new_at`` are the projects not covered,
+    ``covered`` is where the old scan found the component, ``inputs`` are the names of what was scanned."""
+    old, new = result(["npm:a@1.0.0"], [("CVE-2026-1", "HIGH", ["npm:a@1.0.0"])]), result([])
+    old["components"][0]["locations"] = [covered]
+    for document, found_at, names in ((old, old_at, inputs[0]), (new, new_at, inputs[1])):
+        document["not_covered"] = {"npm": found_at} if found_at else {}
+        document["inputs"] = [{"name": name, "type": "directory"} for name in names]
+    compared = compare_results(old, new)
+    return compared["findings"][0]["reason"], compared["notes"]
+
+
+GONE, NOT_KNOWN = "component-removed", "files-not-looked-up"
+
+
+@pytest.mark.parametrize("old_at, new_at, reason", [
+    # One project got its lock file, another lost it: as many as before, and not the same.
+    (["release/admin/package.json"], ["release/web/package.json"], NOT_KNOWN),
+    (["release/admin/package.json", "release/docs/package.json"], ["release/web/package.json"], NOT_KNOWN),
+    (["release/admin/package.json", "release/docs/package.json"], ["release/docs/package.json"], GONE),
+    (["release/package.json"], ["release/package.json"], GONE), (["release/admin/package.json"], [], GONE)])
+def test_another_project_without_its_lock_file_is_not_taken_for_the_one_before(old_at, new_at, reason):
+    assert retest(old_at, new_at)[0] == reason
+
+
+@pytest.mark.parametrize("old_at, new_at, inputs", [
+    ("shop-1.0/admin/package.json", "shop-1.1/admin/package.json", (["shop-1.0"], ["shop-1.1"])),
+    ("first/admin/package.json", "retest/admin/package.json", (["first"], ["retest"])),
+    ("first/admin/package.json", "shop.zip!/admin/package.json", (["first"], ["shop.zip"])),
+    ("package.json", "package.json", (["package.json"], ["package.json"])),
+    ("a/shop-1.0/admin/package.json", "a/shop-1.1.2/admin/package.json", (["a"], ["a"])),
+    ("a/shop-1.0-src.zip!/package.json", "a/shop-1.1-src.tar.gz!/package.json", (["a"], ["a"])),
+    ("a/shop.zip!/shop-v1/package.json", "a/shop-2.zip!/shop-v2/package.json", (["a"], ["a"])),
+    ("a/1.0/package.json", "a/v1.1/package.json", (["a"], ["a"])),
+    ("a/20260101/package.json", "a/20260301/package.json", (["a"], ["a"])),
+    ("a/源码20260101/package.json", "a/源码20260301/package.json", (["a"], ["a"])),
+    ("a/me-shop-1a2b3c4/package.json", "a/me-shop-f00ba47/package.json", (["a"], ["a"])),
+    ("a/me-shop-1a2b3c4.zip!/package.json", "a/me-shop-f00ba47.zip!/package.json", (["a"], ["a"])),
+    ("i.tar!/<me/shop:1.0-1a2b3c4>/package.json", "i.tar!/<me/shop:1.1-f00ba47>/package.json", (["i.tar"], ["i.tar"])),
+    ("i.tar!/<shop:sha-a1b2c3d>/package.json", "i.tar!/<shop:sha-f00ba47>/package.json", (["i.tar"], ["i.tar"])),
+    ("a/a1b2c3d/package.json", "a/f00ba47/package.json", (["a"], ["a"])),
+    ("a/shop-1.0-5-g1a2b3c4/package.json", "a/shop-1.0-12-gf00ba47/package.json", (["a"], ["a"])),
+    ("a/shop-1.0.0-SNAPSHOT/package.json", "a/shop-1.0.0/package.json", (["a"], ["a"])),
+    ("a/shop-1.0.0-rc.1/package.json", "a/shop-1.0.0.RELEASE/package.json", (["a"], ["a"])),
+    ("a/1.0.0rc1/package.json", "a/2.0.0/package.json", (["a"], ["a"])),
+    ("a/2025-12-31/package.json", "a/2026-01-01/package.json", (["a"], ["a"])),
+    ("a/源码2025-12-31/package.json", "a/源码2026-01-01/package.json", (["a"], ["a"])),
+    ("a/shop-1.0.7z!/package.json", "a/shop.7z!/package.json", (["a"], ["a"])),
+    # Unpacked the one time, as the archive with its folder in it the other.
+    ("shop-1.0/x/admin/package.json", "shop-1.1.tar.gz!/shop-1.1/x/admin/package.json", (["shop-1.0"], ["shop-1.1.tar.gz"])),
+    ("shop-1.0.zip!/shop-1.0/x/admin/package.json", "shop/x/admin/package.json", (["shop-1.0.zip"], ["shop"])),
+    ("i.tar!/<me/shop:1.0>/srv/package.json", "i.tar!/<me/shop:2.0>/srv/package.json", (["i.tar"], ["i.tar"])),
+    ("a/Shop-V1/package.json", "a/Shop-V2/package.json", (["a"], ["a"])),
+    ("api/package.json", "api/package.json", (["api", "web"], ["web", "api"])),
+    ("web-1.0/package.json", "web-1.1/package.json", (["web-1.0", "api-1.0"], ["web-1.1", "api-1.1"]))])
+def test_a_project_in_a_folder_named_for_the_version_is_the_same_one(old_at, new_at, inputs):
+    assert retest([old_at], [new_at], old_at.replace("package.json", "lib/package-lock.json"), inputs) == (GONE, [])
+
+
+@pytest.mark.parametrize("old_at, new_at, covered, inputs", [
+    # Folders that differ in a number only, the other of which had its lock file.
+    ("a/test-1/package.json", "a/test-2/package.json", "a/test-2/package-lock.json", (["a"], ["a"])),
+    ("a/shop-1.0-api/package.json", "a/shop-1.1-web/package.json", "a/shop-1.0-web/package-lock.json", (["a"], ["a"])),
+    ("a/2anki/package.json", "a/3rdparty/package.json", "a/x/package-lock.json", (["a"], ["a"])),
+    ("a/module1/package.json", "a/module2/package.json", "a/x/package-lock.json", (["a"], ["a"])),
+    ("a/shop-defaced/package.json", "a/shop-effaced/package.json", "a/x/package-lock.json", (["a"], ["a"])),
+    ("a/com.shop.admin/package.json", "a/com.shop.web/package.json", "a/x/package-lock.json", (["a"], ["a"])),
+    # The same below a folder that is itself named for the version.
+    ("a/shop-1.0/test-1/package.json", "a/shop-1.1/test-2/package.json", "a/shop-1.0/test-2/package-lock.json", (["a"], ["a"])),
+    ("a/app-1.0.admin/package.json", "a/app-1.1.web/package.json", "a/app-1.0.web/package-lock.json", (["a"], ["a"])),
+    ("a/svc-v1auth/package.json", "a/svc-v2pay/package.json", "a/x/package-lock.json", (["a"], ["a"])),
+    ("a/com.shop.jar!/package.json", "a/com.pay.jar!/package.json", "a/x/package-lock.json", (["a"], ["a"])),
+    # Not a folder around everything: the project at the top was there before.
+    ("a/package.json", "a/web/package.json", "a/web/package-lock.json", (["a"], ["a"])),
+    # Several inputs are told apart by their names.
+    ("api/package.json", "web/package.json", "web/package-lock.json", (["api", "web"], ["api", "web"]))])
+def test_projects_whose_folders_look_alike_are_told_apart(old_at, new_at, covered, inputs):
+    assert retest([old_at], [new_at], covered, inputs)[0] == NOT_KNOWN
+
+
+def test_one_project_before_does_not_stand_for_two_of_another_version():
+    reason, notes = retest(["a/shop-1/package.json"], ["a/shop-2/package.json", "a/shop-3/package.json"],
+                           "a/x/package-lock.json", (["a"], ["a"]))
+    assert reason == NOT_KNOWN and "npm: a/shop-2/package.json, a/shop-3/package.json;" in notes[0]
+    # Nor is it known which of two before became the one there is.
+    for one, two in ((1, 2), (2, 1)):
+        assert retest([f"a/shop-{one}/package.json"], ["a/shop-3/package.json"], f"a/shop-{two}/package-lock.json",
+                      (["a"], ["a"]))[0] == NOT_KNOWN
+    # Unless the other is still there.
+    assert retest(["a/shop-1/package.json", "a/shop-2/package.json"], ["a/shop-1/package.json", "a/shop-3/package.json"],
+                  "a/x/package-lock.json", (["a"], ["a"])) == (GONE, [])
+    # The one before is still there: the other is new beside it.
+    _, notes = retest(["a/shop-1/package.json"], ["a/shop-1/package.json", "a/shop-2/package.json"], "a/x/package-lock.json",
+                      (["a"], ["a"]))
+    assert "npm: a/shop-2/package.json;" in notes[0] and len(notes) == 1
+
+
+@pytest.mark.parametrize("top", ["shop-{}/", "<me/shop:{}>/"])
+def test_folders_with_numbers_are_told_apart_below_one_that_was_renamed(top):
+    old, new = (result(["npm:a@1.0.0"], [("CVE-2026-1", "HIGH", ["npm:a@1.0.0"])]), result(["npm:b@1.0.0"]))
+    for document, version, without, with_lock in ((old, "1.0", 1, 2), (new, "1.1", 2, 1)):
+        document["inputs"][0]["name"] = f"app-{version}.zip"
+        below = f"app-{version}.zip!/{top.format(version)}worker-"
+        document["not_covered"] = {"npm": [f"{below}{without}/package.json"]}
+        document["components"][0]["locations"] = [f"{below}{with_lock}/package-lock.json"]
+    assert told(old, new)["CVE-2026-1", "a"] == ("unconfirmed", "files-not-looked-up")
+    assert ["worker-2/package.json;" in note for note in compare_results(old, new)["notes"]] == [True, False]
+
+
+def test_a_name_with_a_long_number_takes_no_time():
+    name = "shop-1-rc" + "1" * 200 + "z"
+    assert retest([f"a/{name}/package.json"], [f"a/{name}y/package.json"], "a/x/package-lock.json", (["a"], ["a"]))[0] == NOT_KNOWN
+
+
+def test_a_folder_still_there_was_not_renamed():
+    old, new = (result(["npm:a@1.0.0"], [("CVE-2026-1", "HIGH", ["npm:a@1.0.0"])]), result(["npm:b@1.0.0"]))
+    old["components"][0]["locations"] = ["release/x/package-lock.json"]
+    old["not_covered"], new["not_covered"] = {"npm": ["release/test-1/package.json"]}, {"npm": ["release/test-2/package.json"]}
+    assert told(old, new)["CVE-2026-1", "a"] == ("fixed", "component-removed")
+    new["components"][0]["locations"] = ["release/test-1/ui/package-lock.json"]
+    assert told(old, new)["CVE-2026-1", "a"] == ("unconfirmed", "files-not-looked-up")
+
+
+def test_a_project_not_covered_as_before_is_one_whatever_file_names_it():
+    old, new = result(["npm:a@1.0.0"], [("CVE-2026-1", "HIGH", ["npm:a@1.0.0"])]), result([])
+    old["not_covered"] = {"Python": ["release/setup.py"]}
+    new["not_covered"] = {"Python": ["release/pyproject.toml", "release/setup.py"]}
+    assert told(python(old), python(new)) == {("CVE-2026-1", "a"): ("fixed", "component-removed")}
+    old["not_covered"] = {"Python": ["release/shop-1/setup.py"]}
+    new["not_covered"] = {"Python": ["release/shop-2/pyproject.toml", "release/shop-2/setup.py"]}
+    assert told(python(old), python(new)) == {("CVE-2026-1", "a"): ("fixed", "component-removed")}
+
+
+def test_projects_covered_by_one_of_the_scans_only_are_named():
+    _, notes = retest(["release/admin/package.json", "release/docs/package.json"],
+                      ["release/docs/package.json", "release/web/package.json"])
+    assert [note for note in notes if "cover" in note] == [
+        "not covered by the new scan, and not named as such by the old one: npm: release/web/package.json; what they ask "
+        "for is not in the new result, so a component of theirs that is gone may still be there",
+        "not covered by the old scan, and not named as such by the new one: npm: release/admin/package.json; what the "
+        "new scan finds there may have been there before"]
+    assert retest(["release/admin/package.json"], ["release/admin/package.json"])[1] == []
+    old, new = result([]), result([])
+    new["not_covered"] = {"Python": ["release/a/pyproject.toml", "release/a/setup.py"]}
+    assert "Python: release/a/pyproject.toml; " in compare_results(old, new)["notes"][0]
+    # One of several folders is not a folder around everything.
+    assert "npm: a/copy/admin/package.json, a/other/package.json; " in retest(
+        ["a/admin/package.json"], ["a/copy/admin/package.json", "a/other/package.json"], "a/x/package-lock.json",
+        (["a"], ["a"]))[1][0]
+
+
+def test_a_note_names_the_first_projects_of_every_ecosystem():
+    old, new = result([]), result([])
+    new["not_covered"] = {"Go": ["release/go.mod"], "npm": [f"release/{n}/package.json" for n in "abcde"]}
+    note, = compare_results(old, new)["notes"]
+    assert "Go: release/go.mod; npm: release/a/package.json, release/b/package.json, release/c/package.json and 2 more; " in note
+
+
 @pytest.mark.parametrize("before, after, reason", [
     ({}, {"exclude": ["*/lib/*"]}, "scanned-differently"), ({"scan_js": True}, {"scan_js": False}, "scanned-differently"),
     ({}, {"first_party_npm": ["a"]}, "scanned-differently"), ({}, {"first_party_groups": ["a"]}, "component-removed"),
