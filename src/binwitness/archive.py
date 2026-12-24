@@ -179,6 +179,11 @@ class Walker:
                     dirs[:] = []
                     continue
                 visited.add(identity)
+            if refused := _refuses_entry(here, dirs + files):
+                self.warnings.append(f"{prefix}{relative.rstrip('/')}: directory cannot be entered ({refused}), "
+                                     "not scanned")
+                dirs[:] = []
+                continue
             kept = []
             for name in sorted(dirs):
                 if name in SKIP_DIRS or self._pruned(f"{prefix}{relative}{name}"):
@@ -605,6 +610,19 @@ def listed_once(archive: zipfile.ZipFile) -> list[tuple[str, zipfile.ZipInfo]]:
             seen.add((name, info.header_offset))
             out.append((name, info))
     return out
+
+
+def _refuses_entry(directory: Path, names: list[str]) -> str | None:
+    """Why nothing in a directory can be opened though its names can be listed. ``Path.is_file`` raises then, and
+    from Python 3.14 on says that there is no such file."""
+    try:
+        for name in names[:1]:
+            os.lstat(directory / name)
+    except PermissionError as error:
+        return error.strerror or error.__class__.__name__
+    except OSError:
+        pass  # gone since it was listed
+    return None
 
 
 def _disk_entry(path: Path) -> _Entry:

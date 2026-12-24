@@ -9,6 +9,7 @@ import codecs
 import json
 import os
 import re
+import stat
 from collections import Counter
 from collections.abc import Callable, Iterable
 from pathlib import Path
@@ -239,13 +240,14 @@ class Project:
                         if path.is_symlink():
                             counts["links"] += _leads_out(path, top)
                             continue
-                        if not path.is_file():  # a pipe would hold the search up
+                        status = path.stat()  # not is_file(), which from Python 3.14 on hides that it is refused
+                        if not stat.S_ISREG(status.st_mode):  # a pipe would hold the search up
                             continue
                         if (file.lower() in MANIFESTS or pypi.is_lock(file.lower())
                                 or pypi.is_requirements([*relative])):
                             left_out["lock files and manifests"] += 1
                             continue
-                        if path.stat().st_size > FILE_MAX_BYTES:
+                        if status.st_size > FILE_MAX_BYTES:
                             counts["unread"] += 1
                             continue
                         with path.open("rb") as handle:

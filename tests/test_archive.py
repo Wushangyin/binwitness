@@ -378,6 +378,23 @@ def test_a_directory_that_cannot_be_read_is_said_not_passed_over(tmp_path):
 
 
 @unreadable
+def test_a_directory_that_can_be_listed_but_not_entered_is_named_and_the_rest_scanned(tmp_path):
+    closed = tmp_path / "delivery" / "closed"
+    (closed / "deeper").mkdir(parents=True)
+    (tmp_path / "delivery" / "open-1.0.jar").write_bytes(make_jar("org.example", "open", "1.0"))
+    (closed / "shut-1.0.jar").write_bytes(make_jar("org.example", "shut", "1.0"))
+    closed.chmod(0o400)
+    try:
+        walker = Walker()
+        names = [item.location for item in walker.walk(tmp_path / "delivery")]
+    finally:
+        closed.chmod(0o755)
+    assert names == ["delivery/open-1.0.jar"]
+    assert [w for w in walker.warnings if "closed" in w] == [
+        "delivery/closed: directory cannot be entered (Permission denied), not scanned"]
+
+
+@unreadable
 def test_a_jar_that_cannot_be_read_is_reported_and_the_rest_scanned(tmp_path):
     from binwitness.net import Net
     from binwitness.scan import Options, scan
