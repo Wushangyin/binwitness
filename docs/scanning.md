@@ -142,6 +142,8 @@ installs to run itself counts as dev.
 
 An alias (`name@npm:other@1.0.0`) is named by the package it installs.
 
+Not every package is from the registry: see [Packages from elsewhere](#packages-from-elsewhere).
+
 Inside `node_modules`, only npm's own `node_modules/.package-lock.json` counts: the lockfiles that packages
 publish were never installed.
 
@@ -159,7 +161,8 @@ Applies to `requirements*.txt`, `*requirements.txt` and `requirements/*.txt`.
 
 The requirements with an exact version (`==`) are read, scope unknown. Those without one are counted in a
 warning and listed in `unpinned_requirements`: which version is installed is not known, so no component is
-made of them.
+made of them. One that gives an address (`name @ https://...`, a URL or a path alone) is read as described under
+[Packages from elsewhere](#packages-from-elsewhere).
 
 A file taken in with `-r` or `-c` that is not among the inputs, or whose name is none of these, is named in a
 warning.
@@ -176,8 +179,7 @@ The packages listed are read, with dev/runtime scope where the file tells:
 - uv: what the project's dependencies and extras lead to is runtime, what only its dependency groups lead to
   is dev
 
-A package from a repository, a folder or a URL is left out: the registry's package of that name is another
-one.
+Not every package is from the registry: see [Packages from elsewhere](#packages-from-elsewhere).
 
 All but `Pipfile.lock` are TOML, which needs Python 3.11 or later, or the `tomli` package; without either a
 warning says the file was not read.
@@ -194,6 +196,26 @@ replaces them.
 
 Those a Linux distribution installed under `/usr/lib` are not reported, and a warning counts them: the
 distribution patches them without changing the version that advisories go by.
+
+A version can be written in more than one way (`0.14` and `0.14.0`). It is one component, written as the
+installed package has it, else as a lock file does, else as the requirement does.
+
+### Packages from elsewhere
+
+Applies to the npm and Python files above, which can name a package by an address instead of a version of the
+registry's.
+
+| Where the package is from | In the result |
+|---|---|
+| an archive at an address of its own or beside the project (`https://cdn.sheetjs.com/...tgz`, `file:lib-1.2.0.tgz`, a wheel), or attached to a GitHub release | a component like any other, looked up by the name and version stated |
+| a repository (`git+https://...`, `github:owner/lib`), or the archive that GitHub, GitLab or Bitbucket makes of one | not a component: a fork's name and version are its own saying, and the advisories of the registry's package may not hold for it. A warning names it |
+| an archive whose version is not stated (npm until 6 writes the address alone) | not a component. A warning names it |
+| a folder, a workspace or a link | nothing: it is part of the project |
+
+A private registry or a mirror counts as a registry.
+
+Of the addresses, warnings show nothing, and [`introduced_by`](output.md#what-brings-an-npm-package-in) leaves
+out the user, the password and the query.
 
 ### Vendored JavaScript files
 

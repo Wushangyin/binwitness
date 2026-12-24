@@ -5,9 +5,13 @@ import codecs
 import json
 import posixpath
 import re
+import urllib.parse
 from dataclasses import dataclass, field
 
+from binwitness import origins
 from binwitness.licenses import detect
+from binwitness.origins import ARCHIVE, FOLDER, REGISTRY, REPOSITORY, of_address
+from binwitness.versions import pypi_key
 
 LOCKS = {"poetry.lock", "uv.lock", "pdm.lock", "pipfile.lock", "pylock.toml"}
 # What installs from the registry on somebody's behalf; anything else under /usr/lib is the distribution's package.
@@ -18,15 +22,15 @@ NO_TOML = "reading it needs Python 3.11 or later, or the tomli package"
 @dataclass
 class PythonPackage:
     name: str           # normalised (PEP 503), as OSV and the registry list it
-    version: str
+    version: str | None
     scope: str | None   # "runtime" | "dev" | "unknown"; None when the source does not say
     source: str         # how the file states it
     license: dict | None = None
+    archive: bool | None = None
 
 
 @dataclass
-class Found:
-    packages: list[PythonPackage] = field(default_factory=list)
+class Found(origins.Found):
     unpinned: list[str] = field(default_factory=list)   # requirements without an exact version
     includes: list[str] = field(default_factory=list)   # files a requirements file takes in (-r)
     problem: str | None = None                          # why the file could not be read
@@ -78,11 +82,8 @@ def parse(filename: str, data: bytes) -> Found:
         found = _toml_lock(base, _text(data))
     else:
         found = _requirements(_text(data), base)
-    found.packages = [p for p in found.packages if _WRITABLE.fullmatch(p.name) and _WRITABLE.fullmatch(p.version)]
+    found.drop_unwritable()
     return found
-
-
-_WRITABLE = re.compile(r"[^\s\x00-\x1f\ud800-\udfff]+")
 
 
 def _text(data: bytes) -> str:
@@ -103,17 +104,21 @@ def _requirements(text: str, base: str) -> Found:
         # A constraints file (-c) states versions of what others require: read or not, it is part of what is installed.
         if included := re.match(r"^(?:-r|--requirement|-c|--constraint)[\s=]*(\S+)$", line):
             found.includes.append(included.group(1))
+        line = re.sub(r"^(-e|--editable)[\s=]+", "", line)
         if not line or line.startswith("-"):
             continue
         # Options of one requirement (--hash=...) come after it.
         stated = re.split(r"\s--?[a-z]", line, maxsplit=1)[0].strip()
-        match = _REQUIREMENT.match(stated.split(";", 1)[0].strip())
-        if not match:
-            continue
-        name, wanted = match.groups()
+        asked = stated.split(";", 1)[0].strip()
+        match = _REQUIREMENT.match(asked)
+        name, wanted = match.groups() if match else ("", asked)
         wanted = wanted.strip().removeprefix("(").removesuffix(")").strip()
-        # "name @ URL", a path or a URL: not a version of the registry's.
         if wanted and not re.match(r"[=<>!~]", wanted):
+            # "name @ URL", or a URL or a path alone.
+            by_name = wanted.startswith("@")
+            address = wanted[1:].strip() if by_name else asked
+            found.take(of_address(address), PythonPackage(*_of_address(normalized(name) if by_name else None, address),
+                                                          "unknown", f"pinned in {base}"))
             continue
         exact = [v for op, v in re.findall(r"(===?)\s*([^\s,]+)", re.sub(r"[<>!~]=", "", wanted)) if not v.endswith("*")]
         if exact:
@@ -121,6 +126,39 @@ def _requirements(text: str, base: str) -> Found:
         else:
             found.unpinned.append(stated)
     return found
+
+
+def _of_address(name: str | None, address: str) -> tuple[str, str | None]:
+    """The name and version of what a requirement takes from an address, as far as it tells them. The host is left
+    off first: a password may be before it."""
+    host, path = re.match(r"([a-z+]+://[^/#?]*)?([^#?]*)", address, re.I).groups()
+    path = urllib.parse.unquote(path).replace("\\", "/")
+    if egg := re.search(r"[#&]egg=([A-Za-z0-9._-]+)", address):
+        name = name or normalized(egg.group(1))
+    if of_address(address) == REPOSITORY:
+        # On a forge the repository is the second part, whatever follows it (/archive/refs/tags/v1.zip).
+        of_forge = re.match(r"/[^/]+/([^/@]+?)(?:\.git)?(?:[/@]|$)", path) \
+            if re.search(r"(github\.com|gitlab\.com|bitbucket\.org)$", host or "") else None
+        last = of_forge or re.search(r"[/:]([^/@:]+?)(?:\.git)?/*(?:@[^@]*)?$", path)
+        return name or (normalized(last.group(1)) if last else "unnamed"), None
+    filename = path.rsplit("/", 1)[-1]
+    if not name and (built := re.match(r"(.+?)-(?=v?\d)", filename)):
+        name = normalized(built.group(1))
+    version = file_version(name, filename) if name else None
+    return name or filename, version if version and pypi_key(version) else None
+
+
+def file_version(name: str, filename: str) -> str | None:
+    """The version in the name of a wheel or a source archive, the files pip installs; both a project's name and its
+    version may hold a "-" (scikit-learn-1.0.tar.gz, demo-1.0-1.tar.gz)."""
+    stem = re.sub(r"\.(whl|tar\.(gz|bz2|xz|Z)|tgz|zip)$", "", filename)
+    if stem == filename:
+        return None
+    parts = stem.split("-")
+    for index in range(1, len(parts)):
+        if normalized("-".join(parts[:index])) == name:
+            return parts[index] if filename.endswith(".whl") else "-".join(parts[index:])
+    return None
 
 
 def _toml(text: str):
@@ -143,22 +181,37 @@ def _toml_lock(base: str, text: str) -> Found:
         return Found(problem=NO_TOML)
     listed = document.get("packages" if base.startswith("pylock") else "package")
     entries = [e for e in listed if isinstance(e, dict) and isinstance(e.get("name"), str)] if isinstance(listed, list) else []
-    if base == "uv.lock":
-        return Found(_uv(entries))
-    scope = {"poetry.lock": _poetry_scope, "pdm.lock": _pdm_scope}.get(base, lambda entry: "unknown")
-    return Found([PythonPackage(normalized(e["name"]), e["version"], scope(e), f"listed in {base}")
-                  for e in entries if isinstance(e.get("version"), str) and not _elsewhere(e)])
+    scope = _uv_scopes(entries) if base == "uv.lock" else \
+        {"poetry.lock": _poetry_scope, "pdm.lock": _pdm_scope}.get(base, lambda entry: "unknown")
+    found = Found()
+    for entry in entries:
+        version = entry["version"] if isinstance(entry.get("version"), str) else None
+        found.take(_origin(entry), PythonPackage(normalized(entry["name"]), version, scope(entry), f"listed in {base}"))
+    return found
 
 
-def _elsewhere(entry: dict) -> bool:
-    """Whether a package comes from a repository, a folder or a file: its name is then its own saying, and the
-    registry's package of that name is another thing, with other advisories."""
-    source = entry.get("source")
-    if isinstance(source, dict) and (source.get("type") in ("git", "directory", "file", "url")
-                                     or not source.keys().isdisjoint({"git", "directory", "path", "url", "editable", "virtual"})
-                                     and "type" not in source):
-        return True
-    return any(entry.get(k) for k in ("git", "path", "url", "file", "editable", "directory", "vcs", "archive"))
+def _origin(entry: dict) -> str:
+    """Where a lock file has a package from. Each says so under names of its own: poetry in a source with a type, uv
+    in a source with one key, the others among the entry's keys."""
+    source = entry["source"] if isinstance(entry.get("source"), dict) else {}
+    if isinstance(source.get("type"), str):
+        return {"git": REPOSITORY, "directory": FOLDER, "file": ARCHIVE,
+                "url": _of_archive(source.get("url"))}.get(source["type"], REGISTRY)
+    stated = {**entry, **source}
+    if any(stated.get(k) for k in ("git", "hg", "svn", "bzr", "vcs")):
+        return REPOSITORY
+    if any(stated.get(k) for k in ("directory", "editable", "virtual")):
+        return FOLDER
+    if archive := stated.get("archive"):
+        return _of_archive(archive.get("url") if isinstance(archive, dict) else None)
+    address = next((stated[k] for k in ("url", "file", "path") if isinstance(stated.get(k), str)), None)
+    return of_address(address) if address else REGISTRY
+
+
+def _of_archive(address) -> str:
+    """Of what is known for an archive: one a forge makes of a repository is that repository's."""
+    origin = of_address(address) if isinstance(address, str) else ARCHIVE
+    return ARCHIVE if origin == FOLDER else origin
 
 
 def _poetry_scope(entry: dict) -> str:
@@ -166,7 +219,8 @@ def _poetry_scope(entry: dict) -> str:
     if isinstance(groups, list) and groups:
         # Poetry's groups other than main are for development only: installing the project leaves them out.
         return "runtime" if "main" in groups else "dev"
-    return {"main": "runtime", "dev": "dev"}.get(entry.get("category"), "unknown")
+    category = entry.get("category")
+    return "runtime" if category == "main" else "dev" if category == "dev" else "unknown"
 
 
 def _pdm_scope(entry: dict) -> str:
@@ -176,7 +230,7 @@ def _pdm_scope(entry: dict) -> str:
         "runtime" if "default" in groups else "dev" if groups == ["dev"] else "unknown"
 
 
-def _uv(entries: list[dict]) -> list[PythonPackage]:
+def _uv_scopes(entries: list[dict]):
     """uv states no scope: a package ships when the project's dependencies or extras lead to it, and is for
     development when only its dependency groups do."""
     by_name: dict[str, list[int]] = {}
@@ -196,7 +250,7 @@ def _uv(entries: list[dict]) -> list[PythonPackage]:
         extras: set[tuple[int, str]] = set()
         while waiting:
             wanted = waiting.pop()
-            numbers = [n for n in by_name.get(wanted.get("name", ""), ())
+            numbers = [n for n in by_name.get(str(wanted.get("name")), ())
                        if wanted.get("version") in (None, entries[n].get("version"))]
             complete = complete and bool(numbers)
             for number in numbers:
@@ -205,7 +259,7 @@ def _uv(entries: list[dict]) -> list[PythonPackage]:
                     seen.add(number)
                     waiting += lines(entry.get("dependencies"))
                 for extra in wanted.get("extra") if isinstance(wanted.get("extra"), list) else ():
-                    if (number, extra) not in extras:
+                    if isinstance(extra, str) and (number, extra) not in extras:
                         extras.add((number, extra))
                         waiting += lines(groups(entry, "optional-dependencies").get(extra))
         return seen
@@ -214,13 +268,13 @@ def _uv(entries: list[dict]) -> list[PythonPackage]:
     shipped = reached([d for e in own for part in (e.get("dependencies"), *groups(e, "optional-dependencies").values())
                        for d in lines(part)])
     development = reached([d for e in own for part in groups(e, "dev-dependencies").values() for d in lines(part)])
-    out = []
-    for number, entry in enumerate(entries):
-        if isinstance(entry.get("version"), str) and not _elsewhere(entry):
-            # Past an entry that is not there, a shipped dependency may lead to this one too.
-            scope = "runtime" if number in shipped else "dev" if number in development and complete else "unknown"
-            out.append(PythonPackage(normalized(entry["name"]), entry["version"], scope, "listed in uv.lock"))
-    return out
+    numbers = {id(entry): number for number, entry in enumerate(entries)}
+
+    def scope(entry: dict) -> str:
+        number = numbers[id(entry)]
+        # Past an entry that is not there, a shipped dependency may lead to this one too.
+        return "runtime" if number in shipped else "dev" if number in development and complete else "unknown"
+    return scope
 
 
 def _pipfile(text: str) -> Found:
@@ -230,21 +284,25 @@ def _pipfile(text: str) -> Found:
         document = json.loads(text)
     except (ValueError, RecursionError) as error:
         return Found(problem=f"cannot be read as JSON ({error})")
-    packages: dict[tuple[str, str], PythonPackage] = {}
+    found = Found()
     for section, listed in document.items() if isinstance(document, dict) else ():
         if section == "_meta" or not isinstance(listed, dict):
             continue
         # Categories of the user's own naming may ship or not.
         scope = {"default": "runtime", "develop": "dev"}.get(section, "unknown")
         for name, entry in listed.items():
-            version = entry.get("version") if isinstance(entry, dict) else None
-            if isinstance(version, str) and version.startswith("==") and not _elsewhere(entry):
-                key = (normalized(name), version.lstrip("=").strip())
-                # As for every sighting: shipped if one section says so, for development only if all do.
-                if key in packages and (packages[key].scope == "runtime" or scope == "dev"):
-                    continue
-                packages[key] = PythonPackage(*key, scope, "listed in pipfile.lock")
-    return Found(list(packages.values()))
+            if isinstance(entry, dict):
+                version = entry.get("version")
+                pinned = version.lstrip("=").strip() if isinstance(version, str) and version.startswith("==") else None
+                found.take(_origin(entry), PythonPackage(normalized(name), pinned, scope, "listed in pipfile.lock"))
+    kept: dict[tuple[str, str], PythonPackage] = {}
+    for package in found.packages:
+        # As for every sighting: shipped if one section says so, for development only if all do.
+        known = kept.get((package.name, package.version))
+        if not known or (known.scope != "runtime" and package.scope != "dev"):
+            kept[(package.name, package.version)] = package
+    found.packages = list(kept.values())
+    return found
 
 
 def _installed(text: str, source: str) -> Found:
@@ -281,11 +339,18 @@ def is_distributions(location: str) -> bool:
     return re.search(r"(^|/)usr/lib(64)?/python3?[^/]*/(site|dist)-packages/", location) is not None
 
 
-def of_registry(notes: dict[str, bytes]) -> bool:
-    """Whether an installed package's ``direct_url.json`` (PEP 610) leaves it the registry's: absent, or an archive (a
-    wheel kept beside the image's build). A repository or a folder is somebody's own code under a name of theirs."""
+def installed_from(notes: dict[str, bytes]) -> str:
+    """Where an installed package is from, by its ``direct_url.json`` (PEP 610): the registry without one, and with one
+    that names a file, which is most often a wheel of the registry's kept beside an image's build."""
     try:
         stated = json.loads(notes["direct_url.json"])
     except (KeyError, ValueError, RecursionError):
-        return True
-    return not (isinstance(stated, dict) and ("vcs_info" in stated or "dir_info" in stated))
+        return REGISTRY
+    if not isinstance(stated, dict):
+        return REGISTRY
+    if "vcs_info" in stated:
+        return REPOSITORY
+    if "dir_info" in stated:
+        return FOLDER
+    address = stated.get("url")
+    return REGISTRY if not isinstance(address, str) or address.startswith("file:") else _of_archive(address)

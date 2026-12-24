@@ -15,7 +15,7 @@ from binwitness import __version__
 from binwitness.output import _listing, _Sheet
 from binwitness.pypi import requirement_name
 from binwitness.scan import dev_only, scopes_of
-from binwitness.versions import compare
+from binwitness.versions import compare, identity
 from binwitness.vulns import SEVERITIES
 
 STATUSES = {
@@ -240,7 +240,7 @@ def _component_changes(before: _Scan, after: _Scan) -> dict:
     changed = [{"ecosystem": p[0], "package": p[1], "old_versions": sorted(before.components[p]),
                 "new_versions": sorted(after.components[p])}
                for p in sorted(before.components.keys() & after.components.keys())
-               if before.components[p].keys() != after.components[p].keys()]
+               if {identity(p[0], v) for v in before.components[p]} != {identity(p[0], v) for v in after.components[p]}]
 
     def only(one: _Scan, other: _Scan) -> list[str]:
         return sorted(item["purl"] for p in one.components.keys() - other.components.keys()

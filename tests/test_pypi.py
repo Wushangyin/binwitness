@@ -75,7 +75,8 @@ tool @ https://example.com/tool-1.0.whl
 """)
     assert {(p.name, p.version, p.scope) for p in found.packages} == {
         ("django", "3.2.1", "unknown"), ("flask-cors", "4.0.0", "unknown"), ("urllib3", "1.26.5", "unknown"),
-        ("exact", "1.0", "unknown"), ("mixed", "1.4", "unknown")}
+        ("exact", "1.0", "unknown"), ("mixed", "1.4", "unknown"), ("tool", "1.0", "unknown")}
+    assert found.left_out == [("own", None)]
     assert found.unpinned == ["requests>=2.0", "celery", "wild==1.2.*"]
     assert found.includes == ["base.txt"]
 
@@ -109,10 +110,11 @@ def test_poetry_lock_scopes_by_category_then_by_group():
     assert packages("poetry.lock", new) == {("django", "3.2"): "runtime", ("pytest", "7.0"): "dev"}
 
 
-def test_packages_from_a_repository_or_a_folder_are_not_the_registrys():
+def test_packages_from_a_repository_or_a_folder_are_not_the_registrys_and_built_ones_are_listed():
     text = "".join(f'[[package]]\nname = "{kind}"\nversion = "1.0"\n[package.source]\ntype = "{kind}"\nurl = "x"\n'
                    for kind in ("git", "directory", "file", "url", "legacy"))
-    assert packages("poetry.lock", text) == {("legacy", "1.0"): "unknown"}
+    assert packages("poetry.lock", text) == {
+        ("file", "1.0"): "unknown", ("url", "1.0"): "unknown", ("legacy", "1.0"): "unknown"}
 
 
 UV = """
@@ -440,3 +442,38 @@ def test_a_gate_does_not_pass_over_a_lock_file_it_could_not_read(tmp_path, capsy
 def test_an_empty_license_expression_does_not_hide_the_classifier():
     package, = pypi.parse("METADATA", METADATA.format("demo", "1.0", "License-Expression:\nClassifier: License :: OSI Approved :: MIT License\n").encode()).packages
     assert "MIT" in json.dumps(package.license) and "expressions" not in package.license
+
+
+def test_one_version_in_two_spellings_is_one_component(tmp_path):
+    result = scanned(tmp_path, {
+        "requirements.txt": "webencodings==0.5\ntorch==2.0.1\nalone==1.0.0\nother==1.0-RC1\n",
+        "uv.lock": UV + '[[package]]\nname = "torch"\nversion = "2.0.1+cu118"\nsource = { registry = "https://a.b/c" }\n'
+                        '[[package]]\nname = "other"\nversion = "1.0rc1"\nsource = { registry = "https://a.b/c" }\n'
+                        '[[package]]\nname = "webencodings"\nversion = "0.5"\nsource = { registry = "https://a.b/c" }\n',
+        ".venv/lib/python3.12/site-packages/webencodings-0.5.0.dist-info/METADATA": METADATA.format("webencodings", "0.5.0", "")},
+        advisory("PYSEC-1", "webencodings", ["0.5"]))
+    listed = {}
+    for component in result["components"]:
+        listed.setdefault(component["name"], []).append(component["version"])
+    # As the installed package writes it, then as a lock file does. A build with a local label is another file.
+    assert listed["webencodings"] == ["0.5.0"] and listed["other"] == ["1.0rc1"] and listed["alone"] == ["1.0.0"]
+    assert sorted(listed["torch"]) == ["2.0.1", "2.0.1+cu118"]
+    component, = [c for c in result["components"] if c["name"] == "webencodings"]
+    assert len(component["locations"]) == 3 and component["vulnerabilities"] == ["PYSEC-1"]
+    assert result["summary"]["vulnerabilities"]["total"] == 1
+
+
+UV_PROJECT = '[[package]]\nname = "app"\nversion = "1"\nsource = {editable = "."}\ndependencies = [%s]\n'
+
+
+@pytest.mark.parametrize("name, text", [
+    ("Pipfile.lock", json.dumps({"default": {"broken": {"version": "==1.0", "source": {"type": ["url"]}}}})),
+    ("poetry.lock", '[[package]]\nname = "broken"\nversion = "1.0"\n[package.source]\ntype = ["url"]\n'),
+    ("poetry.lock", '[[package]]\nname = "broken"\nversion = "1.0"\ncategory = ["main"]\n'),
+    ("uv.lock", UV_PROJECT % '{name = ["broken"]}' + '[[package]]\nname = "broken"\nversion = "1.0"\n'),
+    ("uv.lock", UV_PROJECT % '{name = "app", extra = [{a = 1}]}' + '[[package]]\nname = "broken"\nversion = "1.0"\n'),
+])
+def test_a_value_of_the_wrong_kind_does_not_stop_the_scan(name, text):
+    package, = pypi.parse(name, text.encode()).packages
+    assert (package.name, package.version, package.scope) == (
+        "broken", "1.0", "runtime" if name == "Pipfile.lock" else "unknown")

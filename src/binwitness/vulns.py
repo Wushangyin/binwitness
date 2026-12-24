@@ -179,22 +179,63 @@ def unread_records(records: list, ecosystem: str, name: str) -> str | None:
     return None
 
 
-def affects(record: dict, ecosystem: str, name: str, version: str) -> bool:
+def affects(record: dict, ecosystem: str, name: str, version: str, archive: bool = False) -> bool:
+    """OSV's matching rule (see :func:`_covers`), less what :func:`past_its_end` tells. ``archive``: the version is not
+    from the registry, but from an archive kept somewhere else."""
+    entries, covering = _covering(record, ecosystem, name, version)
+    return any(not _ended(ecosystem, entry, entries, version, archive) for entry in covering)
+
+
+def past_its_end(record: dict, ecosystem: str, name: str, version: str, archive: bool = False) -> bool:
+    """Whether OSV has the record affect a version only for want of the end its advisory gives the range."""
+    entries, covering = _covering(record, ecosystem, name, version)
+    return bool(covering) and all(_ended(ecosystem, entry, entries, version, archive) for entry in covering)
+
+
+def _covering(record: dict, ecosystem: str, name: str, version: str) -> tuple[list[dict], list[dict]]:
+    """The record's entries of the package, and those that cover the version."""
+    entries = [entry for entry in _affected(record) if entry["package"].get("ecosystem") == OSV_ECOSYSTEM[ecosystem]
+               and entry["package"].get("name") == name]
+    return entries, [entry for entry in entries if _covers(entry, ecosystem, version)]
+
+
+def _covers(affected: dict, ecosystem: str, version: str) -> bool:
     """OSV's matching rule (OSV schema, "Evaluation"): an enumerated version, or a version inside one of
     the ``ECOSYSTEM`` / ``SEMVER`` ranges. ``GIT`` ranges name commits, which a binary does not carry."""
-    for affected in _affected(record):
-        package = affected["package"]
-        if package.get("ecosystem") != OSV_ECOSYSTEM[ecosystem] or package.get("name") != name:
-            continue
-        if version in affected["versions"]:
-            return True
-        # PEP 440 writes one version in many ways, and an advisory lists the one its package was published under.
-        if ecosystem == "pypi" and (key := pypi_key(version)) and any(pypi_key(v) == key for v in affected["versions"]):
-            return True
-        if any(r.get("type") in ("ECOSYSTEM", "SEMVER") and _within(ecosystem, version, r["events"])
-               for r in affected["ranges"]):
-            return True
-    return False
+    if version in affected["versions"]:
+        return True
+    # PEP 440 writes one version in many ways, and an advisory lists the one its package was published under.
+    if ecosystem == "pypi" and (key := pypi_key(version)) and any(pypi_key(v) == key for v in affected["versions"]):
+        return True
+    return any(_within(ecosystem, version, r["events"]) for r in _version_ranges(affected))
+
+
+def _version_ranges(affected: dict) -> list[dict]:
+    return [r for r in affected["ranges"] if r.get("type") in ("ECOSYSTEM", "SEMVER")]
+
+
+def _ended(ecosystem: str, entry: dict, entries: list[dict], version: str, archive: bool) -> bool:
+    """Whether the version is past the end its advisory gives a range that OSV leaves open.
+
+    An advisory of GitHub's for "< 4.0.0" that names no patched version reaches OSV as every version from the start,
+    with the "< 4.0.0" kept aside. That is not taken at its word: of some of these packages the later releases are
+    affected too, and nobody wrote them down. It is where the advisory itself goes on to speak of 4.0.0 or later, as one
+    that treats each line of releases apart does, and for a version that is not from the registry, whose fixes the
+    advisory has no way to name."""
+    aside = entry.get("database_specific")
+    stated = aside.get("last_known_affected_version_range") if isinstance(aside, dict) else None
+    end = re.fullmatch(r"<\s*([^\s,=]+)", stated) if isinstance(stated, str) else None
+    if not end or compare(ecosystem, version, end.group(1)) < 0 or _bounds(entry, "fixed", "last_affected", "limit"):
+        return False
+    starts = _bounds(entry, "introduced")
+    if not starts or any(_event_order(ecosystem, start, end.group(1)) >= 0 for start in starts):
+        return False        # the entry speaks of more than that range
+    return archive or any(_event_order(ecosystem, bound, end.group(1)) >= 0 for other in entries if other is not entry
+                          for bound in _bounds(other, "introduced", "fixed", "last_affected"))
+
+
+def _bounds(entry: dict, *kinds: str) -> list[str]:
+    return [event[kind] for r in _version_ranges(entry) for event in r["events"] for kind in kinds if kind in event]
 
 
 def _event_order(ecosystem: str, left: str, right: str) -> int:

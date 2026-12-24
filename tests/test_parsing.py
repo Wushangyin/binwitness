@@ -7,15 +7,19 @@ from pathlib import Path
 
 import pytest
 
+from binwitness import npm
 from binwitness.jar import entries, jar_facts, name_hints
 from binwitness.licenses import detect, expression_family, family, is_spdx_expression, spdx_id
-from binwitness.npm import parse
 from binwitness.versions import compare, in_range, prerelease, variant
 from binwitness.vulns import cvss3_score
 
 from helpers import make_jar
 
 DATA = Path(__file__).parent / "data"
+
+
+def parse(filename, data):
+    return npm.parse(filename, data).packages
 
 
 def test_jar_picks_its_own_coordinates_and_lists_shaded_ones():
@@ -298,8 +302,8 @@ def pnpm_scopes(text):
 def test_pnpm_9_scopes_follow_the_importers_through_the_snapshots():
     # Version 9 writes no "dev:" line: what ships is what the importers' own dependencies lead to.
     assert pnpm_scopes(PNPM_9) == {
-        "@scope/real": "runtime", "other": "runtime", "vue": "runtime", "native": "runtime", "sheet-reader": "runtime",
-        "postcss": "runtime",    # of vite, a development dependency, and of vue
+        "@scope/real": "runtime", "other": "runtime", "vue": "runtime", "native": "runtime", "sheet": "runtime",
+        "sheet-reader": "runtime", "postcss": "runtime",    # of vite, a development dependency, and of vue
         "@types/node": "dev", "esbuild": "dev", "vite": "dev"}
 
 

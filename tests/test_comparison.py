@@ -132,6 +132,15 @@ def test_a_component_the_new_scan_was_told_to_leave_out_is_not_called_removed(be
     assert told_reason == reason and status == ("fixed" if reason == "component-removed" else "unconfirmed")
 
 
+def test_a_version_written_another_way_is_no_change_of_the_component():
+    old = python(result(["npm:a@0.14", "npm:b@2.0.1+cu117", "npm:c@1.0"]))
+    new = python(result(["npm:a@0.14.0", "npm:b@2.0.1+cu118", "npm:c@1.1"]))
+    assert [c["package"] for c in compare_results(old, new)["components"]["changed"]] == ["b", "c"]
+    # npm has one way to write a version.
+    assert [c["package"] for c in compare_results(result(["npm:a@1.0.0"]), result(["npm:a@1.0.0+1"]))[
+        "components"]["changed"]] == ["a"]
+
+
 def test_two_spellings_of_a_version_are_one():
     old = python(result(["npm:a@3.2.0"], [("CVE-2026-1", "HIGH", ["npm:a@3.2.0"])]))
     assert told(old, python(result(["npm:a@3.2"]))) == {("CVE-2026-1", "a"): ("no-longer-reported", "same-version")}

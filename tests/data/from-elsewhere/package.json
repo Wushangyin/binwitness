@@ -1,0 +1,1 @@
+{"name":"probe","version":"1.0.0","dependencies":{"xlsx":"https://cdn.sheetjs.com/xlsx-0.19.3/xlsx-0.19.3.tgz","is-odd":"github:jonschlinkert/is-odd#3.0.1","kind-of":"git+https://github.com/jonschlinkert/kind-of.git#6.0.3","packed-lib":"file:./packed-lib-2.4.1.tgz","own-folder":"file:./own","debug":"2.6.8"}}

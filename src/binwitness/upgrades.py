@@ -22,7 +22,7 @@ from binwitness.licenses import FAMILIES, UNKNOWN
 from binwitness.localdb import OSV_DATASET
 from binwitness.maven import CENTRAL
 from binwitness.net import Net, NetError, OfflineMiss, map_parallel
-from binwitness.pypi import normalized
+from binwitness.pypi import file_version
 from binwitness.versions import compare, npm_accepts, prerelease, pypi_key, variant, without_variant
 
 NPM_REGISTRY = "https://registry.npmjs.org"
@@ -122,8 +122,9 @@ class _Advisories:
     """Every advisory of one package, read against any version of it."""
 
     def __init__(self, ecosystem: str, name: str, version: str, records: list[dict],
-                 reported: dict[str, dict] | None = None):
+                 reported: dict[str, dict] | None = None, archive: bool = False):
         self.ecosystem, self.name = ecosystem, name
+        self.archive = version if archive else None
         reported = reported or {}
         self.by_key: dict[str, list[dict]] = {}
         for record in records:
@@ -139,7 +140,8 @@ class _Advisories:
 
     def _matched(self, candidate: str) -> frozenset:
         return frozenset(k for k, rs in self.by_key.items()
-                         if any(vulns.affects(r, self.ecosystem, self.name, candidate) for r in rs))
+                         if any(vulns.affects(r, self.ecosystem, self.name, candidate, candidate == self.archive)
+                                for r in rs))
 
     def hits(self, candidate: str) -> frozenset:
         return self.matched(candidate) | self.unread
@@ -190,11 +192,12 @@ def _note_flavor(block: dict, ecosystem: str, own_variant: str | None, pool: lis
 
 
 def advise(ecosystem: str, name: str, version: str, records: list[dict], listing: Listing,
-           reported: dict[str, dict] | None = None, purl: str | None = None) -> dict:
+           reported: dict[str, dict] | None = None, purl: str | None = None, archive: bool = False) -> dict:
     """The upgrade block for one component. ``records``: every OSV record of the package. ``reported``: the
-    scan's findings for this version from the package's own advisories, id -> table entry."""
+    scan's findings for this version from the package's own advisories, id -> table entry. ``archive``: the version in
+    use is not from the registry (see :func:`vulns.affects`)."""
     reported = reported or {}
-    package = _Advisories(ecosystem, name, version, records, reported)
+    package = _Advisories(ecosystem, name, version, records, reported, archive)
     by_key, severity_of, hits, unread = package.by_key, package.severity_of, package.hits, package.unread
     current = hits(version)
     ordered = functools.partial(sorted, key=lambda k: (vulns.SEVERITIES.index(severity_of.get(k, "UNKNOWN")), k))
@@ -449,19 +452,6 @@ def _maven_metadata(net: Net, group: str, artifact: str, repositories: tuple[str
     return list(dict.fromkeys(versions)), answered
 
 
-def _file_version(name: str, filename: str) -> str | None:
-    """The version in the name of a wheel or a source archive, the files pip installs; both a project's name and its
-    version may hold a "-" (scikit-learn-1.0.tar.gz, demo-1.0-1.tar.gz)."""
-    stem = re.sub(r"\.(whl|tar\.(gz|bz2|xz|Z)|tgz|zip)$", "", filename)
-    if stem == filename:
-        return None
-    parts = stem.split("-")
-    for index in range(1, len(parts)):
-        if normalized("-".join(parts[:index])) == name:
-            return parts[index] if filename.endswith(".whl") else "-".join(parts[index:])
-    return None
-
-
 def _pypi_versions(net: Net, name: str) -> Listing:
     """The registry's simple index (PEP 691, 700). A version whose every file was yanked (PEP 592) counts as
     withdrawn by its publisher; one without a file cannot be installed."""
@@ -480,7 +470,7 @@ def _pypi_versions(net: Net, name: str) -> Listing:
     kept: dict[tuple | str, bool] = {}
     for file in files:
         filename = file.get("filename") if isinstance(file, dict) else None
-        stated = _file_version(name, filename) if isinstance(filename, str) else None
+        stated = file_version(name, filename) if isinstance(filename, str) else None
         if stated:
             key = pypi_key(stated) or stated
             kept[key] = kept.get(key, False) or not file.get("yanked")
@@ -676,7 +666,8 @@ def _families(items: list[dict], table: dict) -> dict[tuple[str, str], list[dict
 
 
 def attach(net: Net, db, items: list[dict], table: dict, repositories: tuple[str, ...] = (), workers: int = 16,
-           warnings: list[str] | None = None, log=None, families: list[dict] | None = None) -> int:
+           warnings: list[str] | None = None, log=None, families: list[dict] | None = None,
+           archives: frozenset[str] = frozenset()) -> int:
     """Sets ``upgrade`` on every component with findings and ``upgrade_family`` on the members of a release
     family, whose advice is appended to ``families``; returns how many components could not be checked."""
     warnings = warnings if warnings is not None else []
@@ -727,7 +718,8 @@ def attach(net: Net, db, items: list[dict], table: dict, repositories: tuple[str
             block = {"verdict": "unverified", "target": None, "clears": [], "remaining": [], "introduced": [],
                      "caveats": [], "reason": "every finding comes from another coordinate of the same file"}
         else:
-            block = advise(item["ecosystem"], item["name"], item["version"], records, listing, own, item["purl"])
+            block = advise(item["ecosystem"], item["name"], item["version"], records, listing, own, item["purl"],
+                           item["purl"] in archives)
         if block["verdict"] == "unverified" and own:
             not_checked += 1
             warnings.append(f"upgrade advice for {item['purl']}: {block.get('reason')}")

@@ -7,29 +7,30 @@ import re
 from collections.abc import Iterator
 from dataclasses import dataclass, field
 
+from binwitness.origins import ARCHIVE, FOLDER, REGISTRY, REPOSITORY, Found, of_address
+
 
 @dataclass
 class NpmPackage:
     name: str
-    version: str
+    version: str | None
     scope: str | None   # "runtime" | "dev" | "unknown"; None when the source does not say
     license: str | None
     source: str         # which kind of file stated it
+    archive: bool | None = None
 
 
-def parse(filename: str, data: bytes) -> list[NpmPackage]:
+def parse(filename: str, data: bytes) -> Found:
     base = posixpath.basename(filename).lower()
     text = data.decode("utf-8", "replace")
     reader = {"yarn.lock": _yarn, "pnpm-lock.yaml": _pnpm, "package.json": _installed}.get(base, _package_lock)
     try:
-        # A name or version with blanks, control characters or half a surrogate pair is no package's.
-        return [p for p in reader(text) if _WRITABLE.fullmatch(p.name) and _WRITABLE.fullmatch(p.version)]
+        found = reader(text)
     except RecursionError:
         # Nested deeper than any package manager writes: not a file to read packages from.
-        return []
-
-
-_WRITABLE = re.compile(r"[^\s\x00-\x1f\ud800-\udfff]+")
+        return Found()
+    found.drop_unwritable()
+    return found
 
 
 def _license(value) -> str | None:
@@ -43,37 +44,34 @@ def _license(value) -> str | None:
     return None
 
 
-def _usable(version) -> bool:
+def _version(stated) -> str | None:
     # Links, git URLs and tarball paths have no registry version to look up.
-    return isinstance(version, str) and re.match(r"^\d+\.\d+", version) is not None
+    return stated if isinstance(stated, str) and re.match(r"^\d+\.\d+", stated) else None
 
 
-def _from_git(resolved) -> bool:
-    """Fetched from a repository, not the registry: the name and version are the repository's own saying, and
-    the registry's package of that name is another thing, with other advisories."""
-    return isinstance(resolved, str) and re.match(
-        r"^(git[+:]|github:|https?://(codeload\.)?github\.com/|https?://gitlab\.com/|https?://bitbucket\.org/)",
-        resolved) is not None
+def _origin(resolved) -> str:
+    return of_address(resolved) if isinstance(resolved, str) and resolved else REGISTRY
 
 
-def _package_lock(text: str) -> list[NpmPackage]:
+def _package_lock(text: str) -> Found:
+    found = Found()
     try:
         lock = json.loads(text)
     except ValueError:
-        return []
+        return found
     if not isinstance(lock, dict):
-        return []
-    out = []
+        return found
     packages = lock.get("packages")
     if isinstance(packages, dict) and packages:
         for path, entry in packages.items():
             if not path or not isinstance(entry, dict) or entry.get("link") or "node_modules/" not in path:
                 continue
             name = entry.get("name") or path.rsplit("node_modules/", 1)[1]
-            if isinstance(name, str) and _usable(entry.get("version")) and not _from_git(entry.get("resolved")):
-                out.append(NpmPackage(name, entry["version"], "dev" if entry.get("dev") else "runtime",
-                                      _license(entry.get("license")), f"package-lock v{lock.get('lockfileVersion')}"))
-        return out
+            if isinstance(name, str):
+                found.take(_origin(entry.get("resolved")), NpmPackage(
+                    name, _version(entry.get("version")), "dev" if entry.get("dev") else "runtime",
+                    _license(entry.get("license")), f"package-lock v{lock.get('lockfileVersion')}"))
+        return found
 
     def walk(dependencies):
         for name, entry in (dependencies.items() if isinstance(dependencies, dict) else ()):
@@ -84,13 +82,17 @@ def _package_lock(text: str) -> list[NpmPackage]:
             alias = re.match(r"^npm:(@?[^@]+)@(.+)$", version) if isinstance(version, str) else None
             if alias:
                 name, version = alias.groups()
-            if _usable(version) and not _from_git(entry.get("resolved")):
-                out.append(NpmPackage(name, version, "dev" if entry.get("dev") else "runtime", None,
-                                      "package-lock v1"))
+            origin = _origin(entry.get("resolved"))
+            if isinstance(version, str) and not _version(version):
+                # Until npm 7 what was not asked of the registry has its address in the place of the version.
+                origin = of_address(version)
+                origin = ARCHIVE if origin == REGISTRY else origin
+            found.take(origin, NpmPackage(name, _version(version), "dev" if entry.get("dev") else "runtime", None,
+                                          "package-lock v1"))
             walk(entry.get("dependencies"))
 
     walk(lock.get("dependencies"))
-    return out
+    return found
 
 
 def spec_name(spec: str) -> str:
@@ -105,14 +107,27 @@ class YarnEntry:
     fields: dict[str, str] = field(default_factory=dict)
     needs: list[tuple[str, str]] = field(default_factory=list)      # (name, range)
 
+    def origin(self) -> str:
+        """Where it comes from. Berry's workspaces are folders, and so are its patches: the package one is put on
+        has an entry of its own."""
+        if resolution := self.fields.get("resolution"):
+            address = re.sub(r"^@?[^@]+@", "", resolution)
+            return REGISTRY if address.startswith("npm:") else of_address(address)
+        if resolved := self.fields.get("resolved"):
+            if not re.search(r"[/:]", resolved.split("#", 1)[0]):
+                # In an offline mirror: the file's name alone, which for a repository ends in the commit.
+                return REGISTRY if ".tgz" in resolved else REPOSITORY
+            return of_address(resolved)
+        return FOLDER if any(re.search(r"@(workspace|link|portal|file|patch):", s) for s in self.specs) else REGISTRY
+
+    def stated(self) -> tuple[str, str | None]:
+        return _yarn_name(self.specs, self.fields.get("resolution")), _version(self.fields.get("version"))
+
     def package(self) -> tuple[str, str] | None:
-        """The registry package it installs; None for berry's entries of a protocol other than npm (workspaces,
-        patches: the patched package has an entry of its own)."""
-        if self.specs == ["__metadata"] or any(re.search(r"@(workspace|link|portal|file|patch):", s) for s in self.specs):
-            return None
-        name = _yarn_name(self.specs, self.fields.get("resolution"))
-        usable = name and _usable(self.fields.get("version")) and not _from_git(self.fields.get("resolved"))
-        return (name, self.fields["version"]) if usable else None
+        """The package it installs, if that is one to look up."""
+        name, version = self.stated()
+        listed = self.origin() in (REGISTRY, ARCHIVE) and self.specs != ["__metadata"] and version
+        return (name, version) if listed else None
 
 
 def yarn_entries(text: str) -> list[YarnEntry]:
@@ -140,17 +155,19 @@ def yarn_entries(text: str) -> list[YarnEntry]:
 _NEEDS = ("dependencies:", "optionalDependencies:")
 
 
-def _yarn(text: str) -> list[NpmPackage]:
-    return [NpmPackage(*package, "unknown", None, "yarn.lock")
-            for entry in yarn_entries(text) if (package := entry.package())]
+def _yarn(text: str) -> Found:
+    found = Found()
+    for entry in yarn_entries(text):
+        if entry.specs != ["__metadata"]:
+            found.take(entry.origin(), NpmPackage(*entry.stated(), "unknown", None, "yarn.lock"))
+    return found
 
 
-def _yarn_name(specs: list[str], resolution: str | None) -> str | None:
+def _yarn_name(specs: list[str], resolution: str | None) -> str:
     """The registry name an entry installs. An alias (``"eslint-v7@npm:eslint@^7.7.0"``) installs the package
     after ``npm:``; its own name is only a directory name, and squatters have published under such names."""
     if resolution:
-        match = re.match(r"^(@?[^@]+)@npm:", resolution)
-        return match.group(1) if match else None
+        return spec_name(resolution)
     for spec in specs:
         target = spec.split("@npm:", 1)[1] if "@npm:" in spec else ""
         # "name@npm:^1.0" is berry's plain form; only "alias@npm:real@^1.0" names another package.
@@ -168,15 +185,18 @@ _PNPM_GROUPS = {"dependencies", "optionalDependencies", *_PNPM_DEV_GROUPS}
 @dataclass
 class PnpmLock:
     listed: list[tuple[str, NpmPackage]] = field(default_factory=list)      # by their keys under "packages:", in order
-    flagged: dict[int, str] = field(default_factory=dict)       # position in listed -> what "dev:" states (until 6)
+    left_out: list[tuple[str, str | None]] = field(default_factory=list)
+    flagged: dict[str, str] = field(default_factory=dict)       # key -> what "dev:" states (until 6)
     roots: list[tuple[str, str | None, bool]] = field(default_factory=list)     # (key, declared range, is for development)
     snapshots: dict[str, list[str]] = field(default_factory=dict)   # key with its peers -> keys it leads to (from 9)
     needs: dict[str, list[str]] = field(default_factory=dict)       # the same, stated under "packages:" (until 6)
     unread: set[tuple] = field(default_factory=set)     # what ships, or leads to more, not written as pnpm writes it
 
 
-def _pnpm(text: str) -> list[NpmPackage]:
-    return [package for lock in pnpm_documents(text) for package in _pnpm_scoped(lock)]
+def _pnpm(text: str) -> Found:
+    locks = pnpm_documents(text)
+    return Found([package for lock in locks for package in _pnpm_scoped(lock)],
+                 [stated for lock in locks for stated in lock.left_out])
 
 
 def pnpm_documents(text: str) -> list[PnpmLock]:
@@ -184,14 +204,14 @@ def pnpm_documents(text: str) -> list[PnpmLock]:
     return [_pnpm_document(document) for document in re.split(r"(?m)^---[ \t]*\r?$", text)]
 
 
-_PNPM_HELD = re.compile(r"""^ +('[^']+'|"[^"]+"|[^\s:]+):\s+(\S.*?)\s*$""")
+_PNPM_HELD = re.compile(r"""^ +('[^']+'|"[^"]+"|[^\s:]+):\s+(\S.*)$""")
 
 
 def _pnpm_lines(text: str) -> Iterator[str]:
     """The lines of a lock file, with each key on a line of its own: js-yaml, which pnpm writes with, puts one of more
     than 1024 characters (a package with many peers) after "? ", and what it holds after ": "."""
-    for line in text.splitlines():
-        if explicit := re.match(r"^( *)\? +(\S.*?)\s*$", line):
+    for line in map(str.rstrip, text.splitlines()):
+        if explicit := re.match(r"^( *)\? +(\S.*)$", line):
             yield f"{explicit.group(1)}{explicit.group(2)}:"
         elif held := re.match(r"^( *):(?: (.*))?$", line):
             yield f"{held.group(1)}  {held.group(2) or ''}"
@@ -204,6 +224,7 @@ def _pnpm_document(text: str) -> PnpmLock:
     stated = re.search(r"(?m)^lockfileVersion:\s*['\"]?(\d+)", text)
     major = int(stated.group(1)) if stated else 9
     specifiers: dict[str, str] = {}
+    packages: dict[str, dict[str, str]] = {}
     section = group = name = entry = wanted = importer = None
     for line in _pnpm_lines(text):
         # pnpm separates entries with blank lines; only a top-level key ends the section.
@@ -218,17 +239,16 @@ def _pnpm_document(text: str) -> PnpmLock:
                 section, group = "project", section.rstrip(":")
         elif section == "packages:":
             if indent == 2:
-                entry = name = None
-            if key := re.match(r"^  (\S.*?):(?:\s+\{\})?\s*$", line):
-                package = pnpm_key(key.group(1))
-                entry, group = len(lock.listed) if package else None, None
-                name = _pnpm_unquoted(key.group(1)).lstrip("/")
-                if package:
-                    lock.listed.append((name, NpmPackage(*package, "unknown", None, "pnpm-lock.yaml")))
-            elif entry is not None and (flag := re.match(r"^    dev:\s*(true|false)\s*$", line)):
-                lock.flagged[entry] = "dev" if flag.group(1) == "true" else "runtime"
-            elif indent == 4:
+                key = re.match(r"^  (\S.*?):(?:\s+\{\})?\s*$", line)
+                name, group = _pnpm_unquoted(key.group(1)).lstrip("/") if key else None, None
+                if name:
+                    packages[name] = {}
+            elif name and indent == 4:
                 group = line.strip()
+                if held := _PNPM_HELD.match(line):
+                    packages[name][held.group(1)] = held.group(2)
+            elif name and indent == 6 and group == "resolution:":
+                packages[name]["resolution"] = f"{packages[name].get('resolution', '')} {line.strip()}"
             elif name and indent == 6 and group in _NEEDS and (held := _PNPM_HELD.match(line)):
                 lock.needs.setdefault(name, []).extend(_pnpm_reference(*held.groups(), major))
         elif section == "importers:" and indent <= 4:
@@ -265,7 +285,34 @@ def _pnpm_document(text: str) -> PnpmLock:
                     entry += _pnpm_reference(*held.groups(), major)
                 else:
                     lock.unread.add((section, line))
+    for key, fields in packages.items():
+        found = Found()
+        found.take(*_pnpm_package(key, fields))
+        lock.listed += [(key, package) for package in found.packages]
+        lock.left_out += found.left_out
+        if fields.get("dev") in ("true", "false"):
+            lock.flagged[key] = "dev" if fields["dev"] == "true" else "runtime"
     return lock
+
+
+def _pnpm_package(key: str, fields: dict[str, str]) -> tuple[str, NpmPackage]:
+    """Where an entry under "packages:" comes from, and its package. The key of what is not the registry's is an
+    address: pnpm states the version beside it, and until 9 the name."""
+    resolution = fields.get("resolution", "")
+    name, version = (_pnpm_unquoted(fields[k]) if k in fields else None for k in ("name", "version"))
+    of_key = pnpm_key(key) if not name and not version else None
+    package = NpmPackage(*(of_key or (name or spec_name(key), _version(version))), "unknown", None, "pnpm-lock.yaml")
+    if re.search(r"\b(type: git\b|gitHosted: true)", resolution):
+        return REPOSITORY, package
+    if re.search(r"\bdirectory: ", resolution):
+        return FOLDER, package
+    if of_key:
+        return REGISTRY, package
+    if tarball := re.search(r"\btarball: *['\"]?([^\s,}'\"]+)", resolution):
+        return of_address(tarball.group(1)), package
+    if "registry: " in resolution or pnpm_key(key):
+        return REGISTRY, package        # another registry's than the one pnpm asks by default
+    return of_address(key.removeprefix(f"{package.name}@")), package
 
 
 def _pnpm_scoped(lock: PnpmLock) -> list[NpmPackage]:
@@ -279,9 +326,9 @@ def _pnpm_scoped(lock: PnpmLock) -> list[NpmPackage]:
             elif key in development and followed and not lock.unread:
                 package.scope = "dev"
     elif lock.flagged:
-        for position, (_, package) in enumerate(lock.listed):
+        for key, package in lock.listed:
             # pnpm leaves the line out of a package that both kinds of dependency lead to.
-            package.scope = lock.flagged.get(position, "runtime")
+            package.scope = lock.flagged.get(key, "runtime")
     return [package for _, package in lock.listed]
 
 
@@ -330,17 +377,17 @@ def pnpm_key(key: str) -> tuple[str, str] | None:
         name, version = key.rsplit("@", 1)  # v6/v9: name@1.0.0
     else:
         return None
-    return (name, version) if _usable(version) else None
+    return (name, version) if _version(version) else None
 
 
-def _installed(text: str) -> list[NpmPackage]:
+def _installed(text: str) -> Found:
     try:
         manifest = json.loads(text)
     except ValueError:
-        return []
+        return Found()
     if not isinstance(manifest, dict) or not isinstance(manifest.get("name"), str) or not manifest["name"] \
-            or not _usable(manifest.get("version")):
-        return []
+            or not _version(manifest.get("version")):
+        return Found()
     found = _license(manifest.get("license")) or _license(manifest.get("licenses"))
     # An installed copy says nothing about whether the package ships; a lockfile beside it does.
-    return [NpmPackage(manifest["name"], manifest["version"], None, found, "node_modules package.json")]
+    return Found([NpmPackage(manifest["name"], manifest["version"], None, found, "node_modules package.json")])

@@ -1,0 +1,90 @@
+lockfileVersion: '9.0'
+
+settings:
+  autoInstallPeers: true
+  excludeLinksFromLockfile: false
+
+importers:
+
+  .:
+    dependencies:
+      debug:
+        specifier: 2.6.8
+        version: 2.6.8
+      is-odd:
+        specifier: github:jonschlinkert/is-odd#3.0.1
+        version: git+https://github.com/jonschlinkert/is-odd.git#a80ee0d831a8ee69f1fad5b4673491847975eb26
+      kind-of:
+        specifier: git+https://github.com/jonschlinkert/kind-of.git#6.0.3
+        version: https://codeload.github.com/jonschlinkert/kind-of/tar.gz/668b5953cccd9018a5dfe9081333424f44e39fa0
+      own-folder:
+        specifier: file:./own
+        version: file:own
+      packed-lib:
+        specifier: file:./packed-lib-2.4.1.tgz
+        version: file:packed-lib-2.4.1.tgz
+      xlsx:
+        specifier: https://cdn.sheetjs.com/xlsx-0.19.3/xlsx-0.19.3.tgz
+        version: https://cdn.sheetjs.com/xlsx-0.19.3/xlsx-0.19.3.tgz
+
+packages:
+
+  debug@2.6.8:
+    resolution: {integrity: sha512-E22fsyWPt/lr4/UgQLt/pXqerGMDsanhbnmqIS3VAXuDi1v3IpiwXe2oncEIondHSBuPDWRoK/pMjlvi8FuOXQ==}
+    peerDependencies:
+      supports-color: '*'
+    peerDependenciesMeta:
+      supports-color:
+        optional: true
+
+  is-number@6.0.0:
+    resolution: {integrity: sha512-Wu1VHeILBK8KAWJUAiSZQX94GmOE45Rg6/538fKwiloUu21KncEkYGPqob2oSZ5mUT73vLGrHQjKw3KMPwfDzg==}
+    engines: {node: '>=0.10.0'}
+
+  is-odd@git+https://github.com/jonschlinkert/is-odd.git#a80ee0d831a8ee69f1fad5b4673491847975eb26:
+    resolution: {commit: a80ee0d831a8ee69f1fad5b4673491847975eb26, repo: https://github.com/jonschlinkert/is-odd.git, type: git}
+    version: 3.0.1
+    engines: {node: '>=4'}
+
+  kind-of@https://codeload.github.com/jonschlinkert/kind-of/tar.gz/668b5953cccd9018a5dfe9081333424f44e39fa0:
+    resolution: {tarball: https://codeload.github.com/jonschlinkert/kind-of/tar.gz/668b5953cccd9018a5dfe9081333424f44e39fa0}
+    version: 6.0.3
+    engines: {node: '>=0.10.0'}
+
+  ms@2.0.0:
+    resolution: {integrity: sha512-Tpp60P6IUJDTuOq/5Z8cdskzJujfwqfOTkrwIwj7IRISpnkJnT6SyJ4PCPnGMoFjC9ddhal5KVIYtAt97ix05A==}
+
+  own-folder@file:own:
+    resolution: {directory: own, type: directory}
+
+  packed-lib@file:packed-lib-2.4.1.tgz:
+    resolution: {integrity: sha512-3cvyCHD0iKoqHRMfIDyKWCNrwmNLv6t/hQUQBRbGqp7Eo6FIpG22QZUyeQPkEDhCR/x5aEL6QjzZXTareDSolg==, tarball: file:packed-lib-2.4.1.tgz}
+    version: 2.4.1
+
+  xlsx@https://cdn.sheetjs.com/xlsx-0.19.3/xlsx-0.19.3.tgz:
+    resolution: {tarball: https://cdn.sheetjs.com/xlsx-0.19.3/xlsx-0.19.3.tgz}
+    version: 0.19.3
+    engines: {node: '>=0.8'}
+    hasBin: true
+
+snapshots:
+
+  debug@2.6.8:
+    dependencies:
+      ms: 2.0.0
+
+  is-number@6.0.0: {}
+
+  is-odd@git+https://github.com/jonschlinkert/is-odd.git#a80ee0d831a8ee69f1fad5b4673491847975eb26:
+    dependencies:
+      is-number: 6.0.0
+
+  kind-of@https://codeload.github.com/jonschlinkert/kind-of/tar.gz/668b5953cccd9018a5dfe9081333424f44e39fa0: {}
+
+  ms@2.0.0: {}
+
+  own-folder@file:own: {}
+
+  packed-lib@file:packed-lib-2.4.1.tgz: {}
+
+  xlsx@https://cdn.sheetjs.com/xlsx-0.19.3/xlsx-0.19.3.tgz: {}

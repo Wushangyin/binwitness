@@ -186,7 +186,8 @@ requires it, in which range, and by which way the project's own dependencies lea
 project requires the package itself; `null` when the files do not tell), `required_by` (each package that
 requires it and the range it declares, `package: null` for the project), and `paths`, a shortest way from each
 of the project's dependencies that leads to it, those of runtime dependencies first: ten at most, with their
-number in `paths_total`. The upgrade advice says what follows for its target:
+number in `paths_total`. A range that is an address is shown without its user, password and query. The upgrade
+advice says what follows for its target:
 
 | Caveat | Meaning |
 |---|---|

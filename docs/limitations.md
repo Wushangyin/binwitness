@@ -21,6 +21,16 @@ component, and is at most a [candidate](candidates.md) for a component whose CPE
 learned. Vendor-private and national vulnerability databases are not consulted. Treat counts as a lower bound.
 `crosscheck` against a commercial tool's output is the practical way to see what such a database adds.
 
+### An advisory that names no fixed version can be reported for a later one
+
+When GitHub's advisory says `< 4.0.0` and names no patched version, OSV has it affect every version. binwitness
+ends the range at 4.0.0 in two cases: the same advisory goes on with 4.0.0 or later in another entry of the
+package, or the version in use is [not from the registry](scanning.md#packages-from-elsewhere), so that the
+advisory had no way to name its fix (SheetJS's `xlsx`, whose releases after 0.18.5 are not on npm).
+
+Otherwise the finding stays, since later releases of some of these packages are affected as well and nobody
+added them. Where the project did fix the flaw, that is a false positive: the advisory's own page tells.
+
 ### Candidates are read from the records' words
 
 The text and fields of a record are matched, not understood, and some readings are known to fail.

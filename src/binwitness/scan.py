@@ -15,8 +15,8 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 
-from binwitness import (__version__, codestore, dependencies, maven, npmtree, nvd, pypi, reachability, staticjs, upgrades,
-                        vulns)
+from binwitness import (__version__, codestore, dependencies, maven, npmtree, nvd, origins, pypi, reachability, staticjs,
+                        upgrades, vulns)
 from binwitness.archive import Walker
 from binwitness.dependencies import containers, declared as declared_dependencies
 from binwitness.jar import (JarFacts, entries, file_digests, filename_match, jar_facts, name_hints,
@@ -25,6 +25,7 @@ from binwitness.licenses import FAMILIES, UNKNOWN, expression_family, family
 from binwitness.localdb import CANDIDATE_DATASETS, OSV_DATASET
 from binwitness.net import Net, NetError, OfflineMiss, map_parallel
 from binwitness.npm import parse as parse_npm
+from binwitness.versions import identity
 # The local index lacks some public jars (it keeps one coordinate per file, and Google's repository is not
 # Central), so absence from it does not mean that no registry has the file.
 OFFLINE_UNKNOWN = "not in the local datasets or the cache; an online scan can tell whether a registry has it"
@@ -226,6 +227,7 @@ class _PythonFiles:
 
     def __init__(self):
         self.packages: list[tuple[pypi.PythonPackage, str]] = []
+        self.left_out: list[tuple[str, str | None, str]] = []       # (name, version if stated, where)
         self.unpinned: list[dict] = []
         self.read: set[str] = set()         # every Python file seen, one not readable included
         self._installed: dict[str, list[tuple[pypi.PythonPackage, str]]] = {}
@@ -248,6 +250,7 @@ class _PythonFiles:
             self._installed.setdefault(folder, []).extend((package, location) for package in found.packages)
             return
         self.packages += [(package, location) for package in found.packages]
+        self.left_out += [(*stated, location) for stated in found.left_out]
         if found.unpinned:
             self.unpinned.append({"file": location, "requirements": found.unpinned})
         self._includes += [(location, posixpath.normpath(posixpath.join(folder, name.replace("\\", "/"))))
@@ -264,8 +267,14 @@ class _PythonFiles:
                 by_installer = installer in pypi.INSTALLERS or "installed-files.txt" in notes
                 if pypi.is_distributions(location) and not by_installer:
                     distribution.append(location)
-                elif pypi.of_registry(notes):
+                    continue
+                origin = pypi.installed_from(notes)
+                if origin == origins.REPOSITORY:
+                    self.left_out.append((package.name, package.version, location))
+                elif origin != origins.FOLDER:
+                    package.archive = True if origin == origins.ARCHIVE else None
                     self.packages.append((package, location))
+        self._settle_spellings()
         folders = {posixpath.dirname(location) for location in self.read}
         left = [at for at in not_covered.pop("Python", []) if posixpath.dirname(at) not in folders]
         if left:
@@ -286,9 +295,42 @@ class _PythonFiles:
                             "changing the version advisories go by, so its own security tracker is what covers them")
         return warnings
 
+    def _settle_spellings(self) -> None:
+        """One version in two spellings (0.14 and 0.14.0) is one component, written as the installed package has it,
+        else a lock file, else whoever wrote the requirement."""
+        def rank(package):
+            return 0 if package.scope is None else 2 if package.source.startswith("pinned in ") else 1, package.version
 
-def _first_few(names: list[str]) -> str:
-    return ", ".join(names[:3]) + (f" and {len(names) - 3} more" if len(names) > 3 else "")
+        first = {}
+        for package, _ in self.packages:
+            key = package.name, identity("pypi", package.version)
+            first[key] = min(first.get(key, rank(package)), rank(package))
+        for package, _ in self.packages:
+            package.version = first[package.name, identity("pypi", package.version)][1]
+
+
+def _first_few(names: list[str], few: int = 3) -> str:
+    return ", ".join(names[:few]) + (f" and {len(names) - few} more" if len(names) > few else "")
+
+
+def _left_out(kind: str, left_out: list[tuple[str, str | None, str]], packages: list) -> list[str]:
+    """The warning about packages that were seen but cannot be looked up, unless the result holds them after all."""
+    listed = {(package.name, package.version) for package in packages}
+    # An installed copy, or another file about the same archive, states the version this one does not.
+    known = {package.name for package in packages if package.scope is None or package.archive}
+    left = [(name, version, at) for name, version, at in left_out
+            if (name, version) not in listed and (version or name not in known)]
+    versions: dict[str, set[str]] = {}
+    for name, version, _ in left:
+        versions.setdefault(name, set()).update({version} - {None})
+    names = [f"{name} {version}".strip() for name in sorted(versions) for version in sorted(versions[name]) or [""]]
+    if not names:
+        return []
+    one = len(names) == 1
+    return [f"{len(names)} {kind} package{' does' if one else 's do'} not come from the registry but from a repository, "
+            f"or from an archive whose version is not stated ({_first_few(names, 20)}; in "
+            f"{_first_few(sorted({at for *_, at in left}))}): advisories cannot be matched to "
+            f"{'it, so it is' if one else 'them, so they are'} not in this result"]
 
 
 def _input_labels(inputs: list[Path]) -> list[str]:
@@ -334,6 +376,7 @@ def scan(inputs: list[Path], net: Net, options: Options, log=None, db=None, cand
             loose[scope] = reachability.Unit(scope or "files outside any jar")
         return loose[scope]
     npm_sightings = []
+    npm_left_out = []
     npm_projects = _NpmProjects()
     python = _PythonFiles()
     scripts: dict[str, dict] = {}
@@ -367,9 +410,11 @@ def scan(inputs: list[Path], net: Net, options: Options, log=None, db=None, cand
                     jar.locations.append(item.location)
                 elif item.kind in ("lockfile", "npm-package"):
                     data = item.read()
-                    packages = parse_npm(posixpath.basename(item.location), data)
+                    stated = parse_npm(posixpath.basename(item.location), data)
+                    packages = stated.packages
+                    npm_left_out += [(*named, item.location) for named in stated.left_out]
                     # A lockfile of a project without dependencies is a few hundred bytes.
-                    if item.kind == "lockfile" and not packages and len(data) > 2048:
+                    if item.kind == "lockfile" and not packages and not stated.left_out and len(data) > 2048:
                         damaged.append(f"{item.location}: no packages could be read from this lockfile")
                         lockfiles_not_read += 1
                     npm_sightings += [(package, item.location) for package in packages]
@@ -770,6 +815,12 @@ def scan(inputs: list[Path], net: Net, options: Options, log=None, db=None, cand
     for package, location in python.packages:
         components.add("pypi", package.name, package.version, method=package.source, confidence="declared",
                        location=location, scope=package.scope, license_=package.license)
+    listed = [("npm", package) for package, _ in npm_sightings] + [("pypi", package) for package, _ in python.packages]
+    warnings += _left_out("npm", [named for named in npm_left_out if not options.first_party_npm
+                                  or not named[0].startswith(options.first_party_npm)], [p for p, _ in npm_sightings])
+    warnings += _left_out("Python", python.left_out, [p for p, _ in python.packages])
+    archives = frozenset({purl(e, p.name, p.version) for e, p in listed if p.archive}
+                         - {purl(e, p.name, p.version) for e, p in listed if p.archive is False})
 
     # Scripts inside an identified third-party jar (webjars, swagger-ui) belong to that jar.
     script_list = [s for s in scripts.values() if not inside_third_party(s["locations"])]
@@ -840,7 +891,7 @@ def scan(inputs: list[Path], net: Net, options: Options, log=None, db=None, cand
     if options.vulnerabilities:
         vulnerabilities, kev_dates, kev_available = _attach_vulnerabilities(net, db, items, also_published,
                                                                             options.workers, warnings, log,
-                                                                            advisories if reach else None)
+                                                                            advisories if reach else None, archives)
     listings = _Listings(jars, components.hosts, items)
     delivery, every_copy = None, listings
     if reach and vulnerabilities:
@@ -868,7 +919,7 @@ def scan(inputs: list[Path], net: Net, options: Options, log=None, db=None, cand
     families: list[dict] = []
     if options.vulnerabilities and options.upgrades:
         upgrades_not_checked = upgrades.attach(net, db, items, vulnerabilities, options.maven_repos, options.workers,
-                                               warnings, log, families)
+                                               warnings, log, families, archives)
         if options.licenses:
             def target_license(ecosystem, name, version):
                 try:
@@ -877,7 +928,7 @@ def scan(inputs: list[Path], net: Net, options: Options, log=None, db=None, cand
                     return None
             upgrades.note_license_changes(items, families, target_license, options.workers)
     npm_projects.attach(items)
-    if not (jars or npm_sightings or scripts or python.read):
+    if not (jars or npm_sightings or npm_left_out or scripts or python.read):
         warnings.append("nothing to identify: the inputs hold no jar, npm or Python lockfile, installed npm or Python "
                         "package or JavaScript file that binwitness reads")
 
@@ -1380,10 +1431,12 @@ def _classified(found: dict) -> dict:
     return found
 
 
-def _attach_vulnerabilities(net, db, items, also_published, workers, warnings, log, advisories=None):
+def _attach_vulnerabilities(net, db, items, also_published, workers, warnings, log, advisories=None,
+                            archives=frozenset()):
     """``also_published``: purl -> other (ecosystem, name, version) the same file is published under. Their
     advisories apply to the file just as well, and an advisory usually names only one of them. ``advisories``,
-    when given, gets for each finding the CVEs, references and text of its records (for reachability)."""
+    when given, gets for each finding the CVEs, references and text of its records (for reachability). ``archives``:
+    the purls of what is not from its registry (see :func:`vulns.affects`)."""
     packages = sorted({(c["ecosystem"], c["name"], c["version"]) for c in items}
                       | {other for others in also_published.values() for other in others})
     local = [p for p in packages if db is not None and db.has(OSV_DATASET[p[0]])]
@@ -1412,7 +1465,8 @@ def _attach_vulnerabilities(net, db, items, also_published, workers, warnings, l
         own = (item["ecosystem"], item["name"], item["version"])
         per_key = {}
         for package, record in [(p, r) for p in [own, *also_published.get(item["purl"], [])]
-                                for r in found.get(p, [])]:
+                                for r in found.get(p, [])
+                                if not vulns.past_its_end(r, *p, archive=p == own and item["purl"] in archives)]:
             key = vulns.key_of(record)
             label, source, vector, score = vulns.severity(record)
             is_malicious = record["id"].startswith("MAL-")

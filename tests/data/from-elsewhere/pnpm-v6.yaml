@@ -1,0 +1,72 @@
+lockfileVersion: '6.0'
+
+settings:
+  autoInstallPeers: true
+  excludeLinksFromLockfile: false
+
+dependencies:
+  debug:
+    specifier: 2.6.8
+    version: 2.6.8
+  is-odd:
+    specifier: https://codeload.github.com/jonschlinkert/is-odd/tar.gz/refs/tags/3.0.1
+    version: '@codeload.github.com/jonschlinkert/is-odd/tar.gz/refs/tags/3.0.1'
+  own-folder:
+    specifier: file:./own
+    version: file:own
+  packed-lib:
+    specifier: file:./packed-lib-2.4.1.tgz
+    version: file:packed-lib-2.4.1.tgz
+  xlsx:
+    specifier: https://cdn.sheetjs.com/xlsx-0.19.3/xlsx-0.19.3.tgz
+    version: '@cdn.sheetjs.com/xlsx-0.19.3/xlsx-0.19.3.tgz'
+
+packages:
+
+  /debug@2.6.8:
+    resolution: {integrity: sha512-E22fsyWPt/lr4/UgQLt/pXqerGMDsanhbnmqIS3VAXuDi1v3IpiwXe2oncEIondHSBuPDWRoK/pMjlvi8FuOXQ==}
+    peerDependencies:
+      supports-color: '*'
+    peerDependenciesMeta:
+      supports-color:
+        optional: true
+    dependencies:
+      ms: 2.0.0
+    dev: false
+
+  /is-number@6.0.0:
+    resolution: {integrity: sha512-Wu1VHeILBK8KAWJUAiSZQX94GmOE45Rg6/538fKwiloUu21KncEkYGPqob2oSZ5mUT73vLGrHQjKw3KMPwfDzg==}
+    engines: {node: '>=0.10.0'}
+    dev: false
+
+  /ms@2.0.0:
+    resolution: {integrity: sha512-Tpp60P6IUJDTuOq/5Z8cdskzJujfwqfOTkrwIwj7IRISpnkJnT6SyJ4PCPnGMoFjC9ddhal5KVIYtAt97ix05A==}
+    dev: false
+
+  '@cdn.sheetjs.com/xlsx-0.19.3/xlsx-0.19.3.tgz':
+    resolution: {tarball: https://cdn.sheetjs.com/xlsx-0.19.3/xlsx-0.19.3.tgz}
+    name: xlsx
+    version: 0.19.3
+    engines: {node: '>=0.8'}
+    hasBin: true
+    dev: false
+
+  '@codeload.github.com/jonschlinkert/is-odd/tar.gz/refs/tags/3.0.1':
+    resolution: {tarball: https://codeload.github.com/jonschlinkert/is-odd/tar.gz/refs/tags/3.0.1}
+    name: is-odd
+    version: 3.0.1
+    engines: {node: '>=4'}
+    dependencies:
+      is-number: 6.0.0
+    dev: false
+
+  file:own:
+    resolution: {directory: own, type: directory}
+    name: own-folder
+    dev: false
+
+  file:packed-lib-2.4.1.tgz:
+    resolution: {integrity: sha512-3cvyCHD0iKoqHRMfIDyKWCNrwmNLv6t/hQUQBRbGqp7Eo6FIpG22QZUyeQPkEDhCR/x5aEL6QjzZXTareDSolg==, tarball: file:packed-lib-2.4.1.tgz}
+    name: packed-lib
+    version: 2.4.1
+    dev: false

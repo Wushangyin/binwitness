@@ -185,6 +185,13 @@ def compare(ecosystem: str, left: str, right: str) -> int:
     return _compare_maven(left, right)
 
 
+def identity(ecosystem: str, version: str):
+    """What the spellings of one version have in common: PEP 440 writes one in many ways (0.14 and 0.14.0, 1.0-RC1 and
+    1.0rc1). A local label makes another build of it, which :func:`compare` does not tell apart."""
+    key = pypi_key(version) if ecosystem == "pypi" else None
+    return (key, re.sub(r"[-_.]", ".", version.partition("+")[2]).lower()) if key else version
+
+
 def in_range(ecosystem: str, version: str, expression: str) -> bool | None:
     """GitHub advisory range syntax: comma-separated ``<op> <version>`` terms, all of which must hold.
     None when the expression cannot be read."""

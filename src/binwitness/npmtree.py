@@ -10,6 +10,7 @@ from dataclasses import dataclass, field
 from fnmatch import fnmatchcase
 
 from binwitness.npm import pnpm_documents, pnpm_key, spec_name, yarn_entries
+from binwitness.origins import without_credentials
 from binwitness.versions import npm_accepts
 
 PATHS_KEPT = 10
@@ -33,9 +34,15 @@ def read(filename: str, data: bytes, manifests: dict[str, dict]) -> Tree:
     text = data.decode("utf-8", "replace")
     reader = {"yarn.lock": _yarn, "pnpm-lock.yaml": _pnpm}.get(posixpath.basename(filename).lower(), _npm)
     try:
-        return reader(text, _of_project(manifests))
+        tree = reader(text, _of_project(manifests))
     except RecursionError:
         return Tree()
+    # A package can be required by the address of its archive or repository.
+    tree.labels = {key: without_credentials(label) for key, label in tree.labels.items()}
+    tree.needs = [(key, by, stated and without_credentials(stated)) for key, by, stated in tree.needs]
+    tree.project = [(key, stated and without_credentials(stated), scope) for key, stated, scope in tree.project]
+    tree.overrides = {name: [without_credentials(value) for value in values] for name, values in tree.overrides.items()}
+    return tree
 
 
 def introduced(tree: Tree, name: str, version: str) -> dict:
@@ -262,8 +269,10 @@ def _pnpm(text: str, manifests: dict[str, dict]) -> Tree:
     tree = Tree()
     for lock in pnpm_documents(text):
         leads = lock.snapshots or lock.needs
+        names = {key: f"{package.name}@{package.version}" for key, package in lock.listed}
         for key in {**dict.fromkeys(key for key, _ in lock.listed), **leads} if not lock.snapshots else leads:
-            tree.labels[key] = "@".join(pnpm_key(key) or (re.sub(r"\(.*$", "", key),))
+            alone = re.sub(r"\(.*$", "", key)       # without the peers it is installed with
+            tree.labels[key] = names.get(key) or names.get(alone) or "@".join(pnpm_key(key) or (alone,))
         tree.project += [(key, stated, "dev" if dev else "runtime") for key, stated, dev in lock.roots
                          if key in tree.labels]
         tree.needs += [(key, by, None) for by, keys in leads.items() for key in keys if key in tree.labels]

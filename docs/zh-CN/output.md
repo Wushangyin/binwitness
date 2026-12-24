@@ -128,7 +128,7 @@ OSV 重复返回翻页令牌时，扫描保留已读到的发现，并标记查�
   high     CVE-2022-24999       qs 6.7.0, upgrade to 6.16.1, brought in by express@4.17.1
 ```
 
-`binwitness.json` 里组件的 `introduced_by` 每个锁文件一项：`direct`（项目自己是否直接要求它，文件里看不出来时为 `null`）、`required_by`（要求它的每个包及其声明的范围，`package: null` 表示项目自己）、`paths`（从每个能走到它的项目依赖出发的一条最短路径，运行时依赖在前，最多十条，总数见 `paths_total`）。升级建议据此说明目标版本能不能装上：
+`binwitness.json` 里组件的 `introduced_by` 每个锁文件一项：`direct`（项目自己是否直接要求它，文件里看不出来时为 `null`）、`required_by`（要求它的每个包及其声明的范围，`package: null` 表示项目自己）、`paths`（从每个能走到它的项目依赖出发的一条最短路径，运行时依赖在前，最多十条，总数见 `paths_total`）。范围是地址的，去掉其中的用户名、密码和查询串。升级建议据此说明目标版本能不能装上：
 
 | 注意事项 | 含义 |
 |---|---|
