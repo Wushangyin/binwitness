@@ -368,6 +368,139 @@ def test_a_package_that_now_comes_from_a_repository_is_not_fixed_by_the_upgrade_
         assert became_of(old, new) == {("CVE-2026-1", "x"): ("fixed", "version-changed")}
 
 
+PACKAGE_LOCK = {"name": "web", "version": "1.0.0", "lockfileVersion": 3}
+PNPM_LOCK = """lockfileVersion: '9.0'
+
+importers:
+
+  .:
+    dependencies:
+      x:
+        specifier: {asked}
+        version: {version}
+      y:
+        specifier: 1.0.0
+        version: 1.0.0
+
+packages:
+
+{listed}  y@1.0.0:
+    resolution: {{integrity: sha512-bb==}}
+
+snapshots:
+{shot}
+  y@1.0.0: {{}}
+"""
+YARN_1 = """# yarn lockfile v1
+
+
+{x}
+
+y@1.0.0:
+  version "1.0.0"
+  resolved "https://registry.yarnpkg.com/y/-/y-1.0.0.tgz#bb"
+"""
+YARN_1_OF_REGISTRY = 'x@^1.0.0:\n  version "1.0.0"\n  resolved "https://registry.yarnpkg.com/x/-/x-1.0.0.tgz#aa"'
+BERRY = """__metadata:
+  version: 8
+  cacheKey: 10c0
+
+{x}
+
+"y@npm:1.0.0":
+  version: 1.0.0
+  resolution: "y@npm:1.0.0"
+  checksum: 10c0/bb
+  languageName: node
+  linkType: hard
+"""
+BERRY_X = '"x@npm:^{v}":\n  version: {v}\n  resolution: "x@npm:{v}"\n  checksum: 10c0/aa\n  languageName: node\n  linkType: hard'
+PIPFILE_LOCK = {"_meta": {"hash": {"sha256": "aa"}, "pipfile-spec": 6, "requires": {}, "sources": []}, "develop": {}}
+POETRY_X = '[[package]]\nname = "x"\nversion = "1.0.0"\ndescription = ""\noptional = false\npython-versions = "*"\nfiles = []\n'
+POETRY_END = '\n[metadata]\nlock-version = "2.0"\npython-versions = "*"\ncontent-hash = "aa"\n'
+UV_X = 'version = 1\n\n[[package]]\nname = "x"\nversion = "1.0.0"\nsource = {source}\n'
+
+
+@pytest.mark.parametrize("name, before, after", [
+    *(("requirements.txt", "x==1.0.0\ny==1.0.0\n", line + "\ny==1.0.0\n") for line in (
+        "-e ./vendor/x", "./vendor/x", "./vendor/x/", "./vendor/x-1.0.0", "-e file:./vendor/x#egg=x", "x @ file:///srv/app/vendor/x",
+        "./vendor/x[more]", "--editable=vendor/python/x", "-e ${ROOT}/vendor/X")),
+    ("Pipfile.lock", json.dumps({**PIPFILE_LOCK, "default": {"x": {"hashes": [], "index": "pypi", "version": "==1.0.0"}}}),
+     json.dumps({**PIPFILE_LOCK, "default": {"x": {"editable": True, "path": "./vendor/x"}}})),
+    ("poetry.lock", POETRY_X + POETRY_END, POETRY_X + 'develop = true\n\n[package.source]\ntype = "directory"\nurl = "vendor/x"\n' + POETRY_END),
+    *(("uv.lock", UV_X.format(source='{ registry = "https://pypi.org/simple" }'), UV_X.format(source=source)) for source in (
+        '{ directory = "vendor/x" }', '{ editable = "vendor/x" }')),
+    ("package-lock.json", json.dumps({**PACKAGE_LOCK, "packages": {"": {"name": "web", "dependencies": {"x": "^1.0.0"}}, "node_modules/x": {
+        "version": "1.0.0", "resolved": "https://registry.npmjs.org/x/-/x-1.0.0.tgz", "integrity": "sha512-aa=="}}}),
+     json.dumps({**PACKAGE_LOCK, "packages": {"": {"name": "web", "dependencies": {"x": "file:vendor/x"}}, "node_modules/x": {
+         "resolved": "vendor/x", "link": True}, "vendor/x": {"version": "1.0.0"}}})),
+    ("package-lock.json", json.dumps({**PACKAGE_LOCK, "lockfileVersion": 1, "requires": True, "dependencies": {"x": {
+        "version": "1.0.0", "resolved": "https://registry.npmjs.org/x/-/x-1.0.0.tgz", "integrity": "sha512-aa=="}}}),
+     json.dumps({**PACKAGE_LOCK, "lockfileVersion": 1, "requires": True, "dependencies": {"x": {"version": "file:vendor/x"}}})),
+    ("yarn.lock", YARN_1.format(x=YARN_1_OF_REGISTRY), YARN_1.format(x='"x@file:./vendor/x":\n  version "1.0.0"')),
+    ("yarn.lock", YARN_1.format(x=YARN_1_OF_REGISTRY), YARN_1.format(x='"x@link:./vendor/x":\n  version "0.0.0"\n  uid ""')),
+    *(("yarn.lock", BERRY.format(x=BERRY_X.format(v="1.0.0")), BERRY.format(
+        x=f'"x@{kind}:./vendor/x::locator=web%40workspace%3A.":\n  version: 0.0.0-use.local\n  resolution: "x@{kind}:./vendor/x::locator=web%40workspace%3A."\n'
+          "  languageName: node\n  linkType: soft")) for kind in ("portal", "link")),
+    ("pnpm-lock.yaml", PNPM_LOCK.format(asked="^1.0.0", version="1.0.0", listed="  x@1.0.0:\n    resolution: {integrity: sha512-aa==}\n\n",
+                                        shot="\n  x@1.0.0: {}\n"),
+     PNPM_LOCK.format(asked="link:vendor/x", version="link:vendor/x", listed="", shot="")),
+    ("pnpm-lock.yaml", PNPM_LOCK.format(asked="^1.0.0", version="1.0.0", listed="  x@1.0.0:\n    resolution: {integrity: sha512-aa==}\n\n",
+                                        shot="\n  x@1.0.0: {}\n"),
+     PNPM_LOCK.format(asked="file:vendor/x", version="file:vendor/x", listed="  x@file:vendor/x:\n    resolution: {directory: vendor/x, type: directory}\n\n",
+                      shot="\n  x@file:vendor/x: {}\n"))])
+def test_a_package_that_now_comes_from_a_folder_of_the_project_is_not_fixed(tmp_path, name, before, after):
+    """Whoever keeps a copy of a package keeps its flaws. The folder is a part of the project, so no warning names it."""
+    old, new = (scanned(tmp_path / at, {name: text}) for at, text in (("old", before), ("new", after)))
+    ecosystem = "npm" if name in ("package-lock.json", "yarn.lock", "pnpm-lock.yaml") else "pypi"
+    assert "x" in {c["name"] for c in old["components"]} and "x" not in {c["name"] for c in new["components"]}
+    assert old["from_a_folder"] == [] and new["from_a_folder"] == [{"ecosystem": ecosystem, "package": "x", "locations": [f"app/{name}"]}]
+    assert left_out_warnings(new) == [] and not any(name in w for w in new["warnings"])
+    assert became_of(with_finding(old, f"pkg:{ecosystem}/x@1.0.0"), new) == {("CVE-2026-1", "x"): ("unconfirmed", "not-from-the-registry")}
+
+
+def test_yarn_has_a_link_to_a_folder_in_no_lock_file(tmp_path):
+    def files(asked, lock):
+        return {"package.json": json.dumps({"name": "web", "dependencies": {"x": asked, "y": "1.0.0"}}), "yarn.lock": YARN_1.format(x=lock)}
+    old, new = scanned(tmp_path / "old", files("^1.0.0", YARN_1_OF_REGISTRY)), scanned(tmp_path / "new", files("link:vendor/x", ""))
+    assert new["from_a_folder"] == [{"ecosystem": "npm", "package": "x", "locations": ["app/package.json"]}]
+    assert became_of(with_finding(old, "pkg:npm/x@1.0.0"), new) == {("CVE-2026-1", "x"): ("unconfirmed", "not-from-the-registry")}
+
+
+def test_an_installed_copy_of_a_folder_of_the_project_is_one(tmp_path):
+    def installed(version, **direct_url):
+        base = f"env/lib/python3.12/site-packages/x-{version}.dist-info"
+        return {f"{base}/METADATA": f"Metadata-Version: 2.1\nName: x\nVersion: {version}\n", f"{base}/INSTALLER": "pip\n",
+                **({f"{base}/direct_url.json": json.dumps(direct_url)} if direct_url else {})}
+    old = with_finding(scanned(tmp_path / "old", installed("1.0.0")), "pkg:pypi/x@1.0.0")
+    new = scanned(tmp_path / "new", installed("1.0.0", url="file:///src/vendor/x", dir_info={"editable": True}))
+    assert [entry["package"] for entry in new["from_a_folder"]] == ["x"]
+    assert became_of(old, new) == {("CVE-2026-1", "x"): ("unconfirmed", "not-from-the-registry")}
+
+
+def test_a_patch_on_a_package_of_the_registrys_is_no_folder_of_the_project(tmp_path):
+    patched = BERRY_X.format(v="2.0.0") + ('\n\n"x@patch:x@npm%3A2.0.0#~/.yarn/patches/x-npm-2.0.0-aa.patch":\n  version: 2.0.0\n'
+        '  resolution: "x@patch:x@npm%3A2.0.0#~/.yarn/patches/x-npm-2.0.0-aa.patch::version=2.0.0&hash=aa"\n  checksum: 10c0/cc\n'
+        "  languageName: node\n  linkType: hard")
+    old = with_finding(scanned(tmp_path / "old", {"yarn.lock": BERRY.format(x=BERRY_X.format(v="1.0.0"))}), "pkg:npm/x@1.0.0")
+    new = scanned(tmp_path / "new", {"yarn.lock": BERRY.format(x=patched)})
+    assert new["from_a_folder"] == []
+    assert became_of(old, new) == {("CVE-2026-1", "x"): ("fixed", "version-changed")}
+
+
+def test_the_projects_own_folder_and_one_that_was_there_before_say_nothing(tmp_path):
+    def delivery(name, version):
+        return scanned(tmp_path / name, {"requirements.txt": f"-e .\n.\n./\n..\n-e .[more]\nx=={version}\n", "job/requirements.txt": "./vendor/x\n"})
+    old, new = delivery("old", "1.0.0"), delivery("new", "2.0.0")
+    assert new["from_a_folder"] == [{"ecosystem": "pypi", "package": "x", "locations": ["app/job/requirements.txt"]}]
+    assert became_of(with_finding(old, "pkg:pypi/x@1.0.0"), new) == {("CVE-2026-1", "x"): ("fixed", "version-changed")}
+
+
+def test_a_wheel_beside_the_project_is_one_with_extras_too(tmp_path):
+    result = scanned(tmp_path, {"requirements.txt": "./wheels/x-1.0.0-py3-none-any.whl[more]\n"})
+    assert [(c["name"], c["version"]) for c in result["components"]] == [("x", "1.0.0")]
+
+
 def test_a_wheel_kept_beside_an_images_build_is_taken_for_the_registrys():
     def origin(address):
         return pypi.installed_from({"direct_url.json": json.dumps({"url": address, "archive_info": {}}).encode()})

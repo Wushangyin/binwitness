@@ -19,7 +19,7 @@ matched by its CVE and package, whatever the version, and each gets one status w
 | `fixed` | the component is at another version that the finding does not affect, or is no longer delivered |
 | `remaining` | still found, at the same version or at the new one |
 | `new` | not in the old scan: a component or version that was not there, an advisory published since, or something the old scan had not checked |
-| `unconfirmed` | not found, but the new scan does not show why: its lookup failed, or the component is gone while its file (or the jar that held it) is there unidentified, a requirement or script names it without a version, a package of its name now comes from a repository or a Linux distribution instead of the registry, its lock file gave way to packed scripts, some files were not read or not looked up, its project came without its build or lock file, or the new scan was told to leave out more |
+| `unconfirmed` | not found, but the new scan does not show why: its lookup failed, or the component is gone while its file (or the jar that held it) is there unidentified, a requirement or script names it without a version, a package of its name now comes from a repository, a folder or a Linux distribution instead of the registry, its lock file gave way to packed scripts, some files were not read or not looked up, its project came without its build or lock file, or the new scan was told to leave out more |
 | `no-longer-reported` | the same version is still delivered: the advisories changed, not the delivery. Or the very file is, and the new scan identifies it as another component (`identified-differently`) |
 
 Options of the two scans that decide what is found (`--exclude`, first-party prefixes, `--class-search` and so
@@ -86,11 +86,16 @@ Python this holds even when the requirements or lock file that named a package i
 A `node_modules` counts for all that its project was delivered with. A package that is only for development, which the old
 lock file listed, is gone (`component-removed`) when the new delivery has an install without such packages in its place.
 
-Packed front-end code (`bundled_scripts`) does not tell what is in it. When the lock file or `node_modules` that had an npm
+Packed front-end code (`packed_scripts`) does not tell what is in it. When the lock file or `node_modules` that had an npm
 package is gone, and the new delivery has such code that may be made of it, the finding is `unconfirmed`
 (`only-in-packed-scripts`). That is code with no lock file or `node_modules` beside or above it, and code whose nearest one
 is in a folder above the one that lost its own, or is new, unless something says that it is for the project there. Code in a
 library from Maven Central is that library's; in the jar or war of an application it is not.
+
+A library that is still delivered, but in a form that binwitness cannot tell ([limitations](limitations.md)), counts as
+gone, and its findings as `fixed`: its classes in another jar without their `pom.properties`, a script inside a page, in an
+`.mjs` or `.cjs` file or compressed by itself (`.js.gz`), or anything in a program of one file or in an installer that was
+not taken for one.
 
 The same caution holds within one project. When a package that was in several places is still found in one of them, at a
 version that is not affected, the finding is `unconfirmed` as long as one of the other places may still hold the old

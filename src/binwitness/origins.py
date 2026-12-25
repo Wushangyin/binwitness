@@ -25,13 +25,14 @@ class Found:
     # (name, version if stated) of what is from a repository, which is another thing than the registry's package of
     # that name and has advisories of its own, or from an archive of a version nobody states.
     left_out: list[tuple[str, str | None]] = field(default_factory=list)
+    folders: list[str] = field(default_factory=list)    # names of what is from a folder: a part of the project
     problem: str | None = None      # why the file, or a part of it, could not be read
     guessed: set[str] = field(default_factory=set)      # names among them that only the address of a repository tells
 
     def take(self, origin: str, package) -> None:
         if origin == FOLDER:
-            return
-        if package.version and origin != REPOSITORY:
+            self.folders.append(package.name)
+        elif package.version and origin != REPOSITORY:
             package.archive = origin == ARCHIVE
             self.packages.append(package)
         elif origin != REGISTRY:
@@ -50,6 +51,7 @@ class Found:
             self.packages = packages
             self.problem = self.problem or "has an entry whose name or version is no package's"
         self.left_out = [stated for stated in self.left_out if writable(*stated)]
+        self.folders = [name for name in self.folders if writable(name, None)]
 
 
 def text_of(data: bytes) -> str:

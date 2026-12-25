@@ -19,6 +19,7 @@ import posixpath
 import re
 import shutil
 import stat
+import struct
 import subprocess
 import tarfile
 import tempfile
@@ -953,10 +954,96 @@ class Walker:
 _ENTRY_HEADER = re.compile(rb"PK\x03\x04[\x00-\x3f]{2}..[\x00\x08\x09\x0c\x0e\x5d\x5f]\x00.{16}(?!\x00\x00).[\x00-\x0f]", re.S)
 
 
+class _Overlaid(io.RawIOBase):
+    """A file that has ``data`` in place of what it holds from ``start`` on."""
+
+    def __init__(self, file: BinaryIO, start: int, data: bytes):
+        self._file, self._start, self._data = file, start, data
+
+    def readable(self) -> bool:
+        return True
+
+    def seekable(self) -> bool:
+        return True
+
+    def seek(self, offset: int, whence: int = os.SEEK_SET) -> int:
+        return self._file.seek(offset, whence)
+
+    def readinto(self, buffer) -> int:
+        at = self._file.tell()
+        count = self._file.readinto(buffer)
+        first, last = max(at, self._start), min(at + count, self._start + len(self._data))
+        if first < last:
+            buffer[first - at:last - at] = self._data[first - self._start:last - self._start]
+        return count
+
+    def close(self):
+        self._file.close()
+        super().close()
+
+
+class _Mended(zipfile.ZipFile):
+    """Closes the file it was given, as one that opened it does."""
+
+    def close(self):
+        file = self.fp
+        super().close()
+        if file is not None:
+            file.close()
+
+
+def _mended(source: bytes | Path) -> zipfile.ZipFile | None:
+    """The archive without the extra fields of its entries that do not end where they say, None if it has none. bnd up to
+    version 4, which Maven's bundle plugin packed with, leaves such in the entries that it copies from other jars. zipfile
+    opens no archive that has one, while Java did until its updates of July 2023, and does when told to."""
+    file = open(source, "rb") if isinstance(source, Path) else io.BytesIO(source)
+    try:
+        if (directory := _directory_without_broken_fields(file)) is not None:
+            return _Mended(io.BufferedReader(_Overlaid(file, *directory)))
+    except BaseException:
+        file.close()
+        raise
+    file.close()
+    return None
+
+
+def _directory_without_broken_fields(file: BinaryIO) -> tuple[int, bytes] | None:
+    """Where the directory of a zip begins, and what is to be read there. Its length stays: zeros are fields of no length."""
+    size = file.seek(0, os.SEEK_END)
+    file.seek(max(size - (1 << 16) - 22, 0))
+    tail = file.read()
+    end = tail.rfind(b"PK\x05\x06")
+    length = int.from_bytes(tail[end + 12:end + 16], "little")
+    # Between the two of an archive with very many entries are the records that count these.
+    start = size - len(tail) + end - length - (76 if tail[max(end - 20, 0):end].startswith(b"PK\x06\x07") else 0)
+    if end < 0 or start < 0:
+        return None
+    file.seek(start)
+    directory, at, mended = bytearray(file.read(length)), 0, False
+    while directory[at:at + 4] == b"PK\x01\x02" and at + 46 <= length:
+        name, extra, comment = struct.unpack_from("<3H", directory, at + 28)
+        field = at + 46 + name
+        at = field + extra + comment
+        if at > length:
+            return None
+        while extra >= 4:
+            taken = 4 + int.from_bytes(directory[field + 2:field + 4], "little")
+            if taken > extra:
+                directory[field:field + extra] = bytes(extra)
+                mended = True
+                break
+            field, extra = field + taken, extra - taken
+    return (start, bytes(directory)) if mended else None
+
+
 def open_zip(source: bytes | Path) -> zipfile.ZipFile:
     """The directory of a zip is at its end, and zipfile takes the last one it finds for it: in an archive that is cut
     short this can be that of a jar stored in it, which would then be all there is."""
-    archive = zipfile.ZipFile(source if isinstance(source, Path) else io.BytesIO(source))
+    try:
+        archive = zipfile.ZipFile(source if isinstance(source, Path) else io.BytesIO(source))
+    except zipfile.BadZipFile:
+        if (archive := _mended(source)) is None:
+            raise
     try:
         if _is_of_one_inside(archive):
             raise zipfile.BadZipFile("it is cut short: the directory it ends with is that of an archive inside it")

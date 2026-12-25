@@ -207,10 +207,12 @@ are requirements.
 
 The requirements with an exact version (`==`) are read, scope unknown. Those without one are counted in a
 warning and listed in `unpinned_requirements`: which version is installed is not known, so no component is
-made of them. One that pip would refuse (`django 3.2.0`, without `==`) is among them. One that gives an address (`name @ https://...`, a URL or a path alone) is read as described under
+made of them. One that pip would refuse (`django 3.2.0`, without `==`)
+and one whose version is yet to be filled in (`django==${DJANGO_VERSION}`) are among them. One that gives an address (`name @ https://...`, a URL or a path alone) is read as described under
 [Packages from elsewhere](#packages-from-elsewhere).
 
-A file taken in with `-r` or `-c` that is not among the inputs, or whose name is none of these, is named in a
+What a constraints file (`-c`) states is listed whether or not a requirement asks for it: something else may have brought it
+in. A file taken in with `-r` or `-c` that is not among the inputs, or whose name is none of these, is named in a
 warning.
 
 Such a file may name only what the project itself uses. `pip` then installs what these packages need as well, in versions
@@ -219,7 +221,7 @@ files and environment do not have in [`missing_dependencies`](#dependency-files-
 scan the environment, or a list of all that is installed (`pip freeze`, `pip-compile`, `uv pip compile`). What the missing
 packages bring in turn is not told.
 
-Not asked about are files with hashes or by `pip-compile` or `uv`, which have everything, files for development, tests or
+Not asked about are files with hashes or by `pip-compile` or `uv` (without `--no-deps`), which have everything, files for development, tests or
 documentation, and constraints. A package whose version only a constraints file states is asked about in that version.
 
 When PyPI does not answer, or with `--offline` when the answer is not in the cache, the `INCOMPLETE` line says of how many
@@ -251,6 +253,10 @@ zip), `.whl` files and source packages.
 These are the installed Python packages, in a directory or an image, with the scope told by a lockfile beside
 or in their environment (`app/poetry.lock` for `app/.venv`), else unknown.
 
+A package of conda's that was installed from the folder it was built in is one like any other, in the version installed, and
+so is one that `pip freeze` lists with such a folder (`numpy @ file:///croot/numpy_.../work`), in the version that the
+environment has of it.
+
 A source package (`PyYAML-5.1.tar.gz`, or a zip) is read by the `PKG-INFO` in its one folder, unpacked or not, when the
 folder is named for the name and version that the `PKG-INFO` states.
 
@@ -273,7 +279,7 @@ registry's.
 | an archive at an address of its own or beside the project (`https://cdn.sheetjs.com/...tgz`, `file:lib-1.2.0.tgz`, a wheel), or attached to a GitHub release | a component like any other, looked up by the name and version stated |
 | a repository (`git+https://...`, `github:owner/lib`), or the archive that GitHub, GitLab or Bitbucket makes of one | not a component: a fork's name and version are its own saying, and the advisories of the registry's package may not hold for it. A warning names it, and `outside_registry` lists it |
 | an archive whose version is not stated (npm until 6 writes the address alone) | not a component. A warning names it, and `outside_registry` lists it |
-| a folder, a workspace or a link | nothing: it is part of the project |
+| a folder, a workspace or a link | not a component and no warning: it is part of the project. `from_a_folder` lists it, for [`compare`](comparing.md) |
 
 When an installed copy or another file of the project states the version that such an entry does not, that version is
 a component and no warning names the entry. `version_from_elsewhere` lists it, for [`compare`](comparing.md): the copy may
@@ -310,7 +316,11 @@ name and a version that npm does not have, and neither the file's name nor what 
 that it matches (`jquery-3.4.1.min.js` does, and is jQuery). No component is made of it.
 
 Of the files nothing matches, bundler output (webpack, Vite, Parcel chunks) is listed in `bundled_scripts`,
-the rest in `unmatched_scripts`.
+the rest in `unmatched_scripts`. `packed_scripts` has, with their SHA-256, all that other libraries may be packed into:
+these bundles, minified scripts, and those that a banner names as one library but that hold more.
+
+What is in such a script is known only from the lock file or the `node_modules` that it was built from. Where neither is
+beside or above it, nor a library that it came in, the tables, the SBOMs and `--fail-on` say that its contents are not known.
 
 ### Files whose extension says nothing
 

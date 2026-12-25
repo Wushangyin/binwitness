@@ -5,8 +5,9 @@ import json
 
 import pytest
 
+from binwitness.cli import _not_vouched_for
 from binwitness.net import Net
-from binwitness.output import render_summary
+from binwitness.output import gaps, render_summary
 from binwitness.scan import Options, _NpmProjects, scan
 
 from helpers import ScriptedTransport, make_zip
@@ -186,6 +187,46 @@ def test_project_sources_and_build_configs_are_not_looked_up(tmp_path):
     assert looked_up == {hashlib.sha256(data).hexdigest() for data in (VENDORED_OWN, OWN_SOURCE + b"//", umd)}
     assert result["project_scripts"] == ["app/src/main.js", "app/webpack.config.js"]
     assert result["summary"]["scripts"]["project_files_not_looked_up"] == 2
+
+
+def test_the_scripts_that_others_may_be_packed_into_are_listed_with_what_they_hold(tmp_path):
+    """For compare: what is in them is not known. A bundler leaves its marks anywhere in a file, or none but long lines."""
+    lines = b"// a line of a license, as there are many\n" * 200
+    packed = {
+        "dist/main.js": b"/*! For license information please see main.js.LICENSE.txt */\n(()=>{var e={543:function(e,t,n){" + b"var a=1;" * 200 + b"}}})();",
+        "dist/dev.js": lines + b"var __webpack_modules__ = ({\n",
+        "dist/webpack.js": b"/******/ (() => { // webpackBootstrap\n" + lines,
+        "dist/esbuild.js": b'"use strict";\n(() => {\n  var __create = Object.create;\n  var __commonJS = (cb, mod) => function __require() {};\n' + lines,
+        "dist/browserify.js": lines + b"({1:[function(require,module,exports){\n",
+        "dist/app.js": BUNDLE, "js/chart.min.js": MINIFIED_UNKNOWN,
+        # Where a copy of a library is told by what it says of itself, that is what is at the top of the file.
+        "js/vendor.js": JQUERY + b"\n/*! Bootstrap v5.1.3 (https://getbootstrap.com/) */\n" + MINIFIED_UNKNOWN,
+        "js/all.js": JQUERY + b"\n" + BUNDLE}
+    others = {"js/jquery.min.js": JQUERY, "js/jquery-patched.js": JQUERY + b"\n// patched", "js/own.js": OWN_SOURCE, "src/main.js": OWN_SOURCE + b"//",
+              "js/plain.js": PLAIN_JQUERY}
+    result, _ = scan_tree(tmp_path, packed | others)
+    assert result["packed_scripts"] == {f"app/{at}": hashlib.sha256(data).hexdigest() for at, data in sorted(packed.items())}
+    assert named(result) == {("jquery", "3.6.0")}
+    assert set(result["bundled_scripts"]) == {"app/dist/webpack.js", "app/dist/esbuild.js", "app/dist/app.js", "app/dist/dev.js", "app/dist/browserify.js"}
+
+
+LOCK_OF_WEB = json.dumps({"name": "web", "lockfileVersion": 3, "packages": {
+    "": {"name": "web", "dependencies": {"left": "1.0.0"}}, "node_modules/left": {"version": "1.0.0"}}}).encode()
+
+
+@pytest.mark.parametrize("files, told", [
+    ({"dist/app.js": BUNDLE}, ["app/dist/app.js"]),
+    ({"dist/app.js": BUNDLE, "dist/chart.min.js": MINIFIED_UNKNOWN, "dist/own.js": OWN_SOURCE, "js/jquery.min.js": JQUERY},
+     ["app/dist/app.js", "app/dist/chart.min.js"]),
+    # What a lock file above them says of the project, they are made of; another one's says nothing.
+    ({"web/dist/app.js": BUNDLE, "web/package-lock.json": LOCK_OF_WEB}, []),
+    ({"portal/app.js": BUNDLE, "web/package-lock.json": LOCK_OF_WEB}, ["app/portal/app.js"])])
+def test_every_output_names_the_packed_scripts_that_nothing_tells_the_contents_of(tmp_path, files, told):
+    """A front end that came as it was built looks like one without a finding."""
+    result, _ = scan_tree(tmp_path, files)
+    said = [text for text in gaps(result) if "packed script" in text]
+    assert said == ([f"{len(told)} packed script{'' if len(told) == 1 else 's'} whose contents are not known: {', '.join(told)}"] if told else [])
+    assert [text for text in _not_vouched_for(result) if "packed script" in text] == said
 
 
 def test_bundler_output_is_told_apart_from_an_unknown_library(tmp_path):

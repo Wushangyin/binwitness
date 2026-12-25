@@ -96,10 +96,12 @@ def _package_lock(text: str) -> Found:
         return Found(problem="does not list packages the way npm does")
     if isinstance(packages, dict) and packages:
         for path, entry in packages.items():
-            if not path or not isinstance(entry, dict) or entry.get("link") or "node_modules/" not in path:
+            if not path or not isinstance(entry, dict) or "node_modules/" not in path:
                 continue
             name = entry.get("name") or path.rsplit("node_modules/", 1)[1]
-            if isinstance(name, str):
+            if entry.get("link"):
+                found.folders += [name] if isinstance(name, str) else []
+            elif isinstance(name, str):
                 found.take(_origin(entry.get("resolved")), NpmPackage(
                     name, _version(entry.get("version")), "dev" if entry.get("dev") else "runtime",
                     _license(entry.get("license")), f"package-lock v{lock.get('lockfileVersion')}"))
@@ -152,6 +154,9 @@ class YarnEntry:
             return of_address(resolved)
         return FOLDER if any(re.search(r"@(workspace|link|portal|file|patch):", s) for s in self.specs) else REGISTRY
 
+    def is_patch(self) -> bool:
+        return re.match(r"@?[^@]+@patch:", self.fields.get("resolution", "")) is not None
+
     def stated(self) -> tuple[str, str | None]:
         return _yarn_name(self.specs, self.fields.get("resolution")), _version(self.fields.get("version"))
 
@@ -194,7 +199,7 @@ def _yarn(text: str) -> Found:
     found = Found(problem=problem_of(text) or (odd and "is not written as yarn writes it"))
     entries = yarn_entries(text)
     for entry in entries:
-        if entry.specs != ["__metadata"]:
+        if entry.specs != ["__metadata"] and not entry.is_patch():
             found.take(entry.origin(), NpmPackage(*entry.stated(), "unknown", None, "yarn.lock"))
     # By name alone: a "resolutions" in package.json gives an entry another range than those that need it ask for. The
     # entries are in order: yarn 1 left out what comes before the last one, a package of the repository's own.
@@ -227,6 +232,7 @@ _PNPM_GROUPS = {"dependencies", "optionalDependencies", *_PNPM_DEV_GROUPS}
 class PnpmLock:
     listed: list[tuple[str, NpmPackage]] = field(default_factory=list)      # by their keys under "packages:", in order
     left_out: list[tuple[str, str | None]] = field(default_factory=list)
+    folders: list[str] = field(default_factory=list)
     flagged: dict[str, str] = field(default_factory=dict)       # key -> what "dev:" states (until 6)
     roots: list[tuple[str, str | None, bool]] = field(default_factory=list)     # (key, declared range, is for development)
     snapshots: dict[str, list[str]] = field(default_factory=dict)   # key with its peers -> keys it leads to (from 9)
@@ -241,7 +247,7 @@ def _pnpm(text: str) -> Found:
     if text.strip() and not re.search(r"(?m)^['\"]?lockfileVersion['\"]?:", text):
         problem = problem or "states no lockfileVersion, as pnpm's do"
     return Found([package for lock in locks for package in _pnpm_scoped(lock)],
-                 [stated for lock in locks for stated in lock.left_out], problem)
+                 [stated for lock in locks for stated in lock.left_out], [name for lock in locks for name in lock.folders], problem)
 
 
 def pnpm_documents(text: str) -> list[PnpmLock]:
@@ -329,12 +335,14 @@ def _pnpm_document(text: str) -> PnpmLock:
                     asked_for.add((importer, stated))
                 elif held and group in _PNPM_GROUPS:
                     asked_for.discard((importer, stated))
+                    lock.folders += [stated] if _pnpm_unquoted(held.group(2)).startswith("link:") else []
                     lock.roots += [(key, specifiers.get(stated), group in _PNPM_DEV_GROUPS)
                                    for key in _pnpm_reference(*held.groups(), major)]
             elif depth == 4 and group and name and stated == "specifier":
                 wanted = _pnpm_unquoted(held.group(2))
             elif depth == 4 and group and name and stated == "version":
                 lock.unread.discard((importer, group, name))
+                lock.folders += [name] if _pnpm_unquoted(held.group(2)).startswith("link:") else []
                 lock.roots += [(key, wanted, group in _PNPM_DEV_GROUPS)
                                for key in _pnpm_reference(name, held.group(2), major)]
         elif section == "snapshots:":
@@ -352,6 +360,7 @@ def _pnpm_document(text: str) -> PnpmLock:
         found.take(*_pnpm_package(key, fields))
         lock.listed += [(key, package) for package in found.packages]
         lock.left_out += found.left_out
+        lock.folders += found.folders
         lock.problem = lock.problem or found.problem
         if fields.get("dev") in ("true", "false"):
             lock.flagged[key] = "dev" if fields["dev"] == "true" else "runtime"

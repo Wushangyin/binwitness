@@ -79,8 +79,8 @@ A vulnerability's reachability is a `binwitness:reachability` property, not a VE
 is not "not affected".
 
 What the scan did not check is a `binwitness:incomplete` property of `metadata`, one for each entry of the summary's
-`INCOMPLETE`, `NOT COVERED`, `MISSING` and `NO VERSION` lines, one for the jars that could not be identified and one for
-`--no-vulns`. A complete scan has none.
+`INCOMPLETE`, `NOT COVERED`, `MISSING` and `NO VERSION` lines, one for the jars that could not be identified, one for the
+[packed scripts](scanning.md#vendored-javascript-files) whose contents are not known and one for `--no-vulns`. A complete scan has none.
 
 ### `sbom.spdx.json`
 

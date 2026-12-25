@@ -15,6 +15,18 @@ def make_zip(entries: dict[str, bytes | str]) -> bytes:
     return buffer.getvalue()
 
 
+def as_bnd_copies(data: bytes) -> bytes:
+    """The zip with its entries as bnd 4 writes those it copies (Apache's Maven Bundle Plugin, for one): it takes their extra
+    fields through UTF-8, after which these do not end where they say they do. Java minded only from July 2023 on."""
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(io.BytesIO(data)) as read, zipfile.ZipFile(buffer, "w") as written:
+        for info in read.infolist():
+            copy = zipfile.ZipInfo(info.filename)
+            copy.extra = bytes.fromhex("5554050001efbfbd7eefbfbd5f")        # as in org.apache.karaf.features.core 4.3.6
+            written.writestr(copy, read.read(info))
+    return buffer.getvalue()
+
+
 def make_jar(group: str | None = None, artifact: str | None = None, version: str | None = None,
              extra: dict | None = None) -> bytes:
     entries = {"META-INF/MANIFEST.MF": "Manifest-Version: 1.0\r\n\r\n"}

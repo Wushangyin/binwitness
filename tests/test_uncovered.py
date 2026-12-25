@@ -232,6 +232,23 @@ def test_a_build_that_only_has_what_a_project_asks_for_is_said_to_be_taken_for_i
         assert result["covered_from_elsewhere"].get("Java", []) == result["taken_for_covered"].get("Java", [])
 
 
+def test_what_is_called_after_spring_boot_is_not_what_a_starter_brings_in(tmp_path):
+    """Nor is a project's own jar, or that of a module beside it, whatever it is called."""
+    web = STARTERS[0]
+    brought = {f"{name}-3.2.0.jar": make_jar("org.springframework.boot", name, "3.2.0") for name in ("spring-boot", "spring-boot-autoconfigure")}
+    for n, own in enumerate(("spring-boot-demo", "spring-boot")):
+        for at in ("target", "deploy"):
+            alone = {"pom.xml": pom(own, web), f"{at}/{own}-1.jar": make_jar("com.acme", own, "1")}
+            assert left_out(scanned(tmp_path / f"{n}{at}", alone)) == {"Java": ["pom.xml"]}, (own, at)
+            beside = {f"{at}/lib/{name}": data for name, data in brought.items()}
+            assert left_out(scanned(tmp_path / f"{n}{at}lib", alone | beside)) == {}, (own, at)
+        sibling = {"pom.xml": pom("all", packaging="pom", extra=f"<modules><module>orders</module><module>{own}</module></modules>"),
+                   "orders/pom.xml": pom("orders", web, parent="all"), f"{own}/pom.xml": pom(own, parent="all"),
+                   "dist/orders-1.jar": make_jar("com.acme", "orders", "1"), f"dist/{own}-1.jar": make_jar("com.acme", own, "1")}
+        assert left_out(scanned(tmp_path / f"{n}sibling", sibling)) == {"Java": ["orders/pom.xml"]}, own
+        assert left_out(scanned(tmp_path / f"{n}both", sibling | {f"dist/{name}": data for name, data in brought.items()})) == {}, own
+
+
 CATALOG = "dependencies {\nimplementation(libs.web)\nimplementation(libs.orm)\nimplementation('org.lib:log:1.0')\n}"
 
 
@@ -1637,6 +1654,18 @@ def test_a_project_in_an_archive_is_no_package_of_the_registrys(tmp_path, at, fi
     assert list(listed(result)) == [("npm", "a", "1.0.0")]
 
 
+def test_what_a_package_that_is_kept_in_its_archive_was_tested_with_is_no_project(tmp_path):
+    # Yarn 1 keeps the archives it downloaded in its cache, which many an image is left with. resolve 1.22.2 has these.
+    archive = tgz({"package/package.json": {"name": "resolve", "version": "1.22.2", "dependencies": {"is-core-module": "^2.11.0"}},
+                   "package/test/resolver/multirepo/package.json": {"name": "monorepo-symlink-test", "version": "0.0.0", "dependencies": {"jquery": "^3.3.1"}},
+                   "package/test/resolver/malformed_package_json/package.json": "{\n"})
+    at = "usr/local/share/.cache/yarn/v6/npm-resolve-1.22.2-0ed0943d-integrity/node_modules/resolve"
+    result = scanned(tmp_path, {f"{at}/package.json": {"name": "resolve", "version": "1.22.2", "dependencies": {"is-core-module": "^2.11.0"}},
+                                f"{at}/.yarn-tarball.tgz": archive})
+    assert list(listed(result)) == [("npm", "resolve", "1.22.2")]
+    assert left_out(result) == {} == missing(result)
+
+
 def test_what_a_registry_keeps_beside_a_package_is_no_project(tmp_path):
     result = scanned(tmp_path, {"storage/a/package.json": {"name": "a", "versions": {"1.0.0": {"name": "a", "version": "1.0.0"}},
                                                            "dist-tags": {"latest": "1.0.0"}, "_attachments": {}},
@@ -1834,6 +1863,9 @@ SHOP = thin("shop", "org.lib:log", "org.lib:web", "org.lib:orm")
     ({"api-1.jar": thin("api", "org.lib:log@provided", "org.lib:unit@test", "org.lib:extra@optional", "org.projectlombok:lombok")}, []),
     ({"api-1.jar": thin("api", "org.springframework.boot:spring-boot-starter-web")}, ["api-1.jar"]),
     ({"api-1.jar": thin("api", "org.springframework.boot:spring-boot-starter-web"), **libraries("spring-boot")}, []),
+    *(({f"{own}-1.jar": thin(own, "org.springframework.boot:spring-boot-starter-web")}, [f"{own}-1.jar"]) for own in ("spring-boot-service", "spring-boot")),
+    ({"spring-boot-1.jar": thin("spring-boot", "org.springframework.boot:spring-boot-starter-web"), **libraries("spring-boot")}, []),
+    ({"api-1.jar": thin("api", *STARTERS), **libraries("spring-boot-admin-client")}, ["api-1.jar"]),
     # The project is named already.
     ({"shop/pom.xml": pom("shop", "org.lib:log"), "shop/target/shop-1.jar": thin("shop", "org.lib:log")}, ["shop/pom.xml"]),
     ({"src/shop/pom.xml": pom("shop", "org.lib:log"), "deploy/shop-1.jar": thin("shop", "org.lib:log")}, ["src/shop/pom.xml"]),

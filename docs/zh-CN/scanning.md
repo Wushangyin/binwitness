@@ -151,13 +151,15 @@ pnpm 9 起不再逐包写明范围，改为从各 importer 的依赖一路推出
 
 适用于：`requirements*.txt`、`*requirements.txt` 和 `requirements/*.txt`，以及用简称的（`reqs.txt`、`dev-req.txt`、`requirement.txt`、`reqs/*.txt`）；简称的文件如果内容是文章而不是依赖清单，就不读。`requirements/` 下各级文件夹里的 `.txt` 也算（`requirements/prod/base.txt`），列系统软件包的除外（`requirements/apt-packages.txt`）；单独作为输入给出的 `.txt`，不论叫什么名字，只要内容是依赖清单就读。
 
-读取写死版本（`==`）的依赖，范围不明。没写死版本的，在警告里计数，并列入 `unpinned_requirements`：装的是哪个版本无从得知，所以不当作组件；pip 不接受的写法（`django 3.2.0`，漏了 `==`）也在其中。写的是地址的（`name @ https://...`，或单独一个 URL、路径），按[其他来源的包](#其他来源的包)处理。
+读取写死版本（`==`）的依赖，范围不明。没写死版本的，在警告里计数，并列入 `unpinned_requirements`：装的是哪个版本无从得知，所以不当作组件；pip 不接受的写法（`django 3.2.0`，漏了 `==`）和版本留待填入的（`django==${DJANGO_VERSION}`）也在其中。写的是地址的（`name @ https://...`，或单独一个 URL、路径），按[其他来源的包](#其他来源的包)处理。
+
+约束文件（`-c`）里写明版本的包一律列出，不管有没有哪条依赖要它：它可能是别的包带进来的。
 
 用 `-r` 或 `-c` 引入、但不在输入里或文件名不符合以上写法的文件，在警告里点名。
 
 这类文件可能只写了项目自己直接用的包，`pip` 会把它们所需的其他包一并装上，而装的是哪个版本没有任何文件写明。binwitness 向 PyPI 查询文件中各个包在任何系统上都必需的包，把项目的文件和环境里都没有的列入 [`missing_dependencies`](#不读取的依赖文件)。要查到这些包，请扫描安装好的环境，或一份写全了的清单（`pip freeze`、`pip-compile`、`uv pip compile`）。缺少的包自己又会带来什么，不再提示。
 
-带哈希的文件，以及 `pip-compile` 或 `uv` 生成的文件，内容是全的，不查；用于开发、测试或文档的文件和约束文件也不查。版本只写在约束文件里的包，按那个版本查。
+带哈希的文件，以及 `pip-compile` 或 `uv` 生成的文件（没用 `--no-deps` 的），内容是全的，不查；用于开发、测试或文档的文件和约束文件也不查。版本只写在约束文件里的包，按那个版本查。
 
 PyPI 没有回答，或使用 `--offline` 而缓存里没有答案时，`INCOMPLETE` 一行写明有多少个包不知道会带来什么（`requirements_not_looked_up`）。使用 `--no-vulns`、PyPI 上没有这个包，或包太旧、PyPI 没有写明它需要什么时，不作提示。
 
@@ -182,6 +184,8 @@ PyPI 没有回答，或使用 `--offline` 而缓存里没有答案时，`INCOMPL
 
 读取的是目录或镜像里已安装的 Python 包，范围由与其环境同目录或在环境内的锁文件说明（`app/.venv` 看 `app/poetry.lock`），没有则不明。
 
+conda 的包记着构建它的文件夹，仍按已安装的版本当作普通的包列出；`pip freeze` 把它写成这样的地址时（`numpy @ file:///croot/numpy_.../work`），版本以环境里装着的为准。
+
 源码包（`PyYAML-5.1.tar.gz` 或 zip）不论是否解开，都读它唯一那个文件夹里的 `PKG-INFO`；文件夹名要与 `PKG-INFO` 写明的名称和版本相符。
 
 Python 自带的 `ensurepip` 里有 pip 和 setuptools 的 wheel，也会列出：只有换新版 Python 才会变。
@@ -199,7 +203,7 @@ Linux 发行版装在 `/usr/lib` 下的不报告：发行版给它们打补丁�
 | 单独地址上或项目旁边的归档（`https://cdn.sheetjs.com/...tgz`、`file:lib-1.2.0.tgz`、wheel），或附在 GitHub release 上的文件 | 和其他组件一样列出，按写明的名称和版本查询 |
 | 代码仓库（`git+https://...`、`github:owner/lib`），或 GitHub、GitLab、Bitbucket 由仓库生成的归档 | 不列为组件：分叉的名称和版本由它自己说了算，包仓库里同名包的公告对它未必成立。在警告里点名，并列入 `outside_registry` |
 | 没写明版本的归档（npm 6 及以前只写地址） | 不列为组件，在警告里点名，并列入 `outside_registry` |
-| 文件夹、工作区或链接 | 不出现：它是项目自己的一部分 |
+| 文件夹、工作区或链接 | 不列为组件，也不警告：它是项目自己的一部分。只列入 `from_a_folder`，供 [`compare`](comparing.md) 使用 |
 
 这种条目没写的版本，由已安装的那份或项目的其他文件写明时，那个版本列为组件，警告里不再点名这一条，只把它列入 `version_from_elsewhere`，供 [`compare`](comparing.md) 使用：那一份未必就是这个文件会装上的。
 
@@ -221,7 +225,9 @@ Linux 发行版装在 `/usr/lib` 下的不报告：发行版给它们打补丁�
 
 与所在项目自己的某个发布版本相同的文件也归入这一项：离它最近的上级 `package.json` 写着同一个包名，版本号却是 npm 上没有的，而且文件名和文件开头都没有写明所对应的那个发布版本（`jquery-3.4.1.min.js` 写明了，仍算 jQuery）。这类文件不算组件。
 
-查不到的文件中，打包工具产物（webpack、Vite、Parcel 的 chunk）列入 `bundled_scripts`，其余列入 `unmatched_scripts`。
+查不到的文件中，打包工具产物（webpack、Vite、Parcel 的 chunk）列入 `bundled_scripts`，其余列入 `unmatched_scripts`。`packed_scripts` 列出所有可能打包进了别的库的脚本，连同各自的 SHA-256：上面这些打包产物、压缩过的脚本，以及文件头注释写着是某一个库、实际不止一个库的脚本。
+
+这类脚本里有什么，只能从构建它的锁文件或 `node_modules` 得知。旁边和上层都没有这两样、它也不是某个库自带的，表格、SBOM 和 `--fail-on` 会写明它的内容不清楚。
 
 ### 扩展名看不出格式的文件
 

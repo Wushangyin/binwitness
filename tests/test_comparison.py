@@ -228,11 +228,60 @@ def test_a_package_whose_lock_file_gave_way_to_packed_scripts_is_not_called_remo
     # They hold no packages of Python.
     assert told(python(old), python(new))["CVE-2026-1", "a"][1] == "component-removed"
     # A script says for itself what it is, and a lock file that was read again what is in it.
-    old["components"][0]["locations"] = ["release/web/a.js"]
+    old["components"][0]["locations"], old["bundled_scripts"] = ["release/web/a.js"], new["bundled_scripts"]
     assert told(old, new)["CVE-2026-1", "a"] == ("fixed", "component-removed")
     old["components"][0]["locations"] = ["release/api/package-lock.json"]
     new["components"].append({**result(["npm:c@1.0.0"])["components"][0], "locations": ["release/api/package-lock.json"]})
     assert told(old, new)["CVE-2026-1", "a"] == ("fixed", "component-removed")
+
+
+def test_scripts_that_no_bundler_marked_may_have_a_package_in_them_too():
+    """What webpack 5 makes for production is a script like any other that was minified."""
+    old = result(["npm:a@1.0.0"], [("CVE-2026-1", "HIGH", ["npm:a@1.0.0"])])
+    old["components"][0]["locations"] = ["release/client/yarn.lock"]
+    old |= {"unmatched_scripts": ["release/static/vendor/main.js"], "packed_scripts": {"release/static/vendor/main.js": "aa"}}
+    new = result([]) | {"unmatched_scripts": ["release/static/vendor/main.js"], "packed_scripts": {"release/static/vendor/main.js": "aa"}}
+    assert told(old, new)["CVE-2026-1", "a"] == ("unconfirmed", "only-in-packed-scripts")
+    # One that is written by hand holds what can be read in it.
+    assert told(old, new | {"packed_scripts": {}})["CVE-2026-1", "a"] == FIXED[:1] + ("component-removed",)
+
+
+@pytest.mark.parametrize("packed_before, packed, also_now, reason", [
+    # Merged into a new one, or into one that was there and is another now.
+    ({}, {"js/all.min.js": "bb"}, [], "only-in-packed-scripts"), ({"js/all.min.js": "aa"}, {"js/all.min.js": "bb"}, [], "only-in-packed-scripts"),
+    ({"js/app.1a2b3c4d.js": "aa"}, {"js/app.5e6f7a8b.js": "bb"}, [], "only-in-packed-scripts"),
+    ({"js/all.min.js": "aa"}, {"js/all.min.js": "aa"}, [], "component-removed"), ({"js/all.min.js": "aa"}, {"dist/all.min.js": "aa"}, [], "component-removed"),
+    ({}, {}, [], "component-removed"),
+    # Packed from what a lock file lists, or in somebody's library.
+    ({}, {"web/dist/app.js": "bb"}, ["b web/yarn.lock"], "component-removed"),
+    # One for one: a newer copy in another folder is what became of it, and so is one that is installed.
+    ({}, {"js/all.min.js": "bb"}, ["a lib/a-2.0.0/a.min.js"], "version-changed"), ({}, {"js/all.min.js": "bb"}, ["a web/package-lock.json"], "version-changed"),
+    ({}, {"js/all.min.js": "bb"}, ["b lib/b-2.0.0/b.min.js"], "only-in-packed-scripts")])
+def test_a_script_that_is_gone_may_have_been_merged_into_a_packed_one(packed_before, packed, also_now, reason):
+    old = result(["npm:a@1.0.0"], [("CVE-2026-1", "HIGH", ["npm:a@1.0.0"])])
+    new = result([f"npm:{each.split()[0]}@2.0.0" for each in also_now])
+    for item, at in zip(old["components"] + new["components"], ["js/a.min.js", *(each.split()[1] for each in also_now)], strict=True):
+        item["locations"] = [f"release/{at}"]
+    for made, scripts in ((old, packed_before), (new, packed)):
+        made["unmatched_scripts"], made["packed_scripts"] = [f"release/{at}" for at in scripts], {f"release/{at}": held for at, held in scripts.items()}
+    status = "unconfirmed" if reason == "only-in-packed-scripts" else "fixed"
+    assert told(old, new)["CVE-2026-1", "a"] == (status, reason)
+    # A result of an earlier version does not say what they held then: that of one with its hash in its name is known.
+    del old["packed_scripts"]
+    if packed and not also_now:
+        status, reason = "unconfirmed", "only-in-packed-scripts"
+    assert told(old, new)["CVE-2026-1", "a"] == (status, reason)
+    if packed == {"js/app.5e6f7a8b.js": "bb"}:
+        old["unmatched_scripts"] = ["release/js/app.5e6f7a8b.js"]
+        assert told(old, new)["CVE-2026-1", "a"] == ("fixed", "component-removed")
+
+
+def test_a_second_copy_that_is_gone_is_not_made_up_for_by_the_upgrade_of_the_first():
+    old, new = result(["npm:a@1.0.0"], [("CVE-2026-1", "HIGH", ["npm:a@1.0.0"])]), result(["npm:a@2.0.0"])
+    old["components"][0]["locations"] = ["release/js/a.min.js", "release/admin/js/a.min.js"]
+    new["components"][0]["locations"] = ["release/js/a.min.js"]
+    new |= {"bundled_scripts": ["release/admin/js/all.js"], "packed_scripts": {"release/admin/js/all.js": "bb"}}
+    assert told(old, new)["CVE-2026-1", "a"] == ("unconfirmed", "only-in-packed-scripts")
 
 
 @pytest.mark.parametrize("gone_from, scripts, beside, reason", [

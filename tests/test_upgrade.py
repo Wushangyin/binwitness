@@ -426,6 +426,20 @@ def test_a_relocated_artifact_is_followed_to_its_new_coordinates(tmp_path):
                           {"fixed": []}) == ", move to org.moved:connector 1.3"
 
 
+def test_every_text_names_the_variants_that_do_equally_well(tmp_path):
+    from binwitness.output import _upgrade_cell, family_text, finding_advice, upgrade_text
+    block = {"verdict": "relocated", "target_package": "org.moved:lib", "target": "2.0-android", "alternatives": ["2.0-jre"],
+             "clears": ["CVE-2026-0011"], "remaining": []}
+    component = {"upgrade": block, "ecosystem": "maven", "version": "1.0"}
+    assert upgrade_text(block) == "relocated org.moved:lib 2.0-android or 2.0-jre"
+    assert finding_advice(component, "CVE-2026-0011", {"fixed": []}) == ", move to org.moved:lib 2.0-android or 2.0-jre"
+    family = {"family": "org.example@1.0", "group": "org.example", "members": ["a", "b"], "verdict": "upgrade", "target": "2.0-android",
+              "alternatives": ["2.0-jre"], "clears": ["CVE-2026-0011"], "remaining": []}
+    assert family_text(family) == "org.example@1.0 (2 artifacts): upgrade 2.0-android or 2.0-jre"
+    assert _upgrade_cell(component | {"upgrade": None}, family) == "upgrade 2.0-android or 2.0-jre with its family"
+    assert finding_advice(component, "CVE-2026-0011", {"fixed": []}, family) == ", upgrade to 2.0-android or 2.0-jre with the other 1 org.example artifact"
+
+
 def test_the_packaging_a_pom_declares(tmp_path):
     def project(inner):
         return f"<project><modelVersion>4.0.0</modelVersion>{inner}</project>".encode()

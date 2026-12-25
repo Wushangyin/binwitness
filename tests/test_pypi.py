@@ -276,6 +276,19 @@ def walked(path, label="d", **options):
     return {(i.kind, i.location) for i in walker.walk(path, label)}
 
 
+@pytest.mark.parametrize("version", ["${IDNA_VERSION}", "$IDNA_VERSION", "{{ idna_version }}", "{{idna}}", "%(idna)s", "%IDNA%", "<version>", "@IDNA@"])
+def test_a_version_that_is_yet_to_be_filled_in_is_none(version):
+    found = pypi.parse("requirements.txt", f"idna=={version}\nflask==2.0.0.post1+local\nweb === 1.0-Beta_2\n".encode())
+    assert [(package.name, package.version) for package in found.packages] == [("flask", "2.0.0.post1+local"), ("web", "1.0-Beta_2")]
+    assert [pypi.requirement_name(text) for text in found.unpinned] == ["idna"]
+
+
+def test_a_comment_does_not_go_on_in_the_next_line():
+    found = pypi.parse("requirements.txt", b"# one of C:\\wheels\\\nidna==2.10\nflask \\\n  # the last\nweb \\\n  ==1.0 \\\n  --hash=sha256:aa\n")
+    assert [(package.name, package.version) for package in found.packages] == [("idna", "2.10"), ("web", "1.0")]
+    assert found.unpinned == ["flask"]
+
+
 def test_the_walk_yields_python_files_and_opens_wheels(tmp_path):
     root = tmp_path / "d"
     site = root / "venv" / "site-packages"
@@ -405,6 +418,36 @@ def test_the_packages_of_an_image_and_not_those_of_its_distribution(tmp_path):
     assert [(p["package"], p["version"]) for p in result["distribution_packages"]] == [
         ("apk-owned", "1.0"), ("cryptography", "41.0.7"), ("rpm-owned", "1.0")]
     assert result["distribution_packages"][1]["location"].endswith("usr/lib/python3/dist-packages/cryptography-41.0.7.dist-info/METADATA")
+
+
+BUILT_BY_CONDA = [
+    "file:///croot/idna_1714398848350/work", "file:///croot/certifi_1720453481653/work/certifi",
+    "file:///home/conda/feedstock_root/build_artifacts/idna_1701026962277/work", "file:///C:/ci/cffi_1625831749306/work",
+    "file:///opt/concourse/worker/volumes/live/2fee50cb/volume/cffi_1613246945912/work"]
+
+
+@pytest.mark.parametrize("address", BUILT_BY_CONDA)
+def test_a_package_that_conda_built_is_not_taken_for_a_folder_of_the_project(tmp_path, address):
+    """pip notes the folder that conda builds a package in as the one it is from, and conda delivers the note."""
+    def installed(name, version, installer, url):
+        base = f"env/lib/python3.12/site-packages/{name}-{version}.dist-info"
+        return {f"{base}/METADATA": METADATA.format(name, version, "\n"), f"{base}/INSTALLER": installer, f"{base}/REQUESTED": "",
+                f"{base}/direct_url.json": json.dumps({"dir_info": {}, "url": url})}
+    result = scanned(tmp_path, {**installed("idna", "3.6", "conda", address), **installed("own-code", "1.0", "pip\n", "file:///src/work")},
+                     advisory("PYSEC-1", "idna", ["3.6"]))
+    component, = result["components"]
+    assert (component["name"], component["vulnerabilities"]) == ("idna", ["PYSEC-1"])
+    # Whoever copies the files of an environment into one that pip made.
+    result = scanned(tmp_path / "pip", installed("idna", "3.6", "pip\n", address))
+    assert [c["name"] for c in result["components"]] == ["idna"]
+
+
+@pytest.mark.parametrize("address", BUILT_BY_CONDA)
+def test_what_pip_freeze_says_of_a_package_that_conda_built_is_a_requirement_without_a_version(tmp_path, address):
+    result = scanned(tmp_path, {"requirements.txt": f"idna @ {address}\nown-code @ file:///src/own/work\nsix==1.16.0\n"})
+    assert [c["name"] for c in result["components"]] == ["six"]
+    assert result["unpinned_requirements"] == [{"file": "app/requirements.txt", "requirements": [f"idna @ {address}"]}]
+    assert any(w.startswith("1 requirement states no exact version") for w in result["warnings"])
 
 
 def test_eggs_are_packages_of_the_environment_they_are_in(tmp_path):

@@ -453,7 +453,7 @@ def _upgrade_cell(component: dict, family: dict | None) -> str:
         return own
     text = family["verdict"]
     if family.get("target"):
-        text += f" {family['target']}" + (f" ({len(family['remaining'])} remain)" if family["remaining"] else "")
+        text += f" {target_text(family)}" + (f" ({len(family['remaining'])} remain)" if family["remaining"] else "")
     text += " with its family"
     return text + (f" (alone: {own})" if own else "")
 
@@ -771,7 +771,7 @@ def gaps(result: dict) -> list[str]:
     unknown = [jar["locations"][0] for jar in result.get("unidentified") or [] if not lookup_failed(jar)]
     return skipped + _incomplete(result) + [
         f"{ecosystem} project files found, whose components are not in this result: {uncovered.first_few(found_at)}"
-        for ecosystem, found_at in (result.get("not_covered") or {}).items()] + uncovered.missing_dependencies(result) + uncovered.without_version(result) + (
+        for ecosystem, found_at in (result.get("not_covered") or {}).items()] + uncovered.missing_dependencies(result) + uncovered.without_version(result) + uncovered.packed_unknown(result) + (
         [f"{len(unknown)} jar{'' if len(unknown) == 1 else 's'} that could not be identified: {uncovered.first_few(unknown)}"]
         if unknown else [])
 
@@ -922,8 +922,7 @@ def _next_fixed(component: dict, fixed: list[str]) -> str | None:
 def upgrade_text(upgrade: dict) -> str:
     text = upgrade["verdict"]
     if upgrade.get("target"):
-        text += f" {upgrade['target_package']} {upgrade['target']}" if upgrade.get("target_package") \
-            else f" {target_text(upgrade)}"
+        text += (f" {upgrade['target_package']}" if upgrade.get("target_package") else "") + f" {target_text(upgrade)}"
         if upgrade["remaining"]:
             text += f" ({len(upgrade['remaining'])} remain)"
     return text
@@ -933,7 +932,7 @@ def family_text(family: dict) -> str:
     """org.springframework@5.3.4 (9 artifacts): upgrade-across-major 6.2.19"""
     text = f"{family['family']} ({len(family['members'])} artifacts): {family['verdict']}"
     if family.get("target"):
-        text += f" {family['target']}" + (f" ({len(family['remaining'])} remain)" if family["remaining"] else "")
+        text += f" {target_text(family)}" + (f" ({len(family['remaining'])} remain)" if family["remaining"] else "")
     return text
 
 
@@ -946,11 +945,11 @@ def finding_advice(component: dict, key: str, affected: dict, family: dict | Non
         return ", remove it"
     if family and family.get("target") and key in family["clears"]:
         others = len(family["members"]) - 1
-        return (f", upgrade to {family['target']} with the other {others} {family['group']} "
+        return (f", upgrade to {target_text(family)} with the other {others} {family['group']} "
                 f"artifact{'' if others == 1 else 's'}"
                 + (" (next major)" if family["verdict"] == "upgrade-across-major" else ""))
     if target and upgrade.get("target_package") and key in upgrade["clears"]:
-        return f", move to {upgrade['target_package']} {target}"
+        return f", move to {upgrade['target_package']} {target_text(upgrade)}"
     if target and key in upgrade["clears"]:
         return f", upgrade to {target_text(upgrade)}" + (
             " (next major)" if upgrade["verdict"] == "upgrade-across-major" else "")

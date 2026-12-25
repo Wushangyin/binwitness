@@ -10,10 +10,10 @@ import pytest
 from binwitness import cli, codestore, disassembly
 from binwitness.net import Net
 from binwitness.scan import Options, scan
-from helpers import ScriptedTransport, make_class, make_jar, make_zip
+from helpers import ScriptedTransport, as_bnd_copies, make_class, make_jar, make_zip
 
 
-def _sample_war_and_net(tmp_path):
+def _sample_war_and_net(tmp_path, packed=lambda data: data):
     """Build a synthetic WAR whose application class reaches a vulnerable library target class."""
     target_cls = make_class("org/vulnlib/Parser", declares=("parse",))
     target_inner = make_class("org/vulnlib/Parser$Helper", declares=("assist",))
@@ -27,6 +27,7 @@ def _sample_war_and_net(tmp_path):
             "META-INF/lib-note.properties": "lib.key=lib-val\n",
         },
     )
+    lib_jar = packed(lib_jar)
     lib_sha1 = hashlib.sha1(lib_jar).hexdigest()
 
     app_entry = make_class(
@@ -44,7 +45,7 @@ def _sample_war_and_net(tmp_path):
         "WEB-INF/lib/vulnlib-1.0.0.jar": lib_jar,
     })
     war_path = tmp_path / "demo-app.war"
-    war_path.write_bytes(war_bytes)
+    war_path.write_bytes(packed(war_bytes))
 
     osv_response = {
         "results": [{
@@ -134,6 +135,14 @@ def test_keep_code_preserves_binwitness_json_and_writes_expected_store(tmp_path)
     assert (out_dir / "code" / "names.json").read_text("utf-8") == (
         out_dir_2 / "code" / "names.json"
     ).read_text("utf-8")
+
+
+def test_the_code_of_a_jar_whose_extra_fields_do_not_parse_is_kept(tmp_path):
+    war_path, net, lib_sha1 = _sample_war_and_net(tmp_path, as_bnd_copies)
+    scan([war_path], net, Options(scan_js=False, licenses=False, upgrades=False, keep_code=True), log=lambda _: None,
+         code_dir=tmp_path / "out" / "code")
+    store = codestore.CodeStore.open(tmp_path / "out")
+    assert {"com/acme/web/EntryController", "org/vulnlib/Parser"} <= store.classes_by_name.keys()
 
 
 def test_store_open_refuses_missing_and_unknown_format(tmp_path):

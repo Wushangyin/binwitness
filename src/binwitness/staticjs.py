@@ -13,6 +13,7 @@ import posixpath
 import re
 import urllib.parse
 from collections.abc import Iterable
+from typing import NamedTuple
 
 from binwitness.net import Kind, Net
 from binwitness.upgrades import NPM_ABBREVIATED, NPM_REGISTRY
@@ -44,8 +45,10 @@ LIBRARY_SIGNS = re.compile(rb"/\*!|//!|@license|@preserve|copyright|\(c\)\s*(?:1
                            rb"typeof define\s*===?\s*['\"]function|define\.amd|__esModule|"
                            rb"\(function\s*\(\s*(?:global|root)\s*,\s*factory", re.I)
 MINIFIED_LINE = 500
-BUNDLER = re.compile(rb"webpackJsonp|webpackChunk|__webpack_require__|__vite|System\.register\(|parcelRequire|"
-                     rb"TURBOPACK")
+# What bundlers write around what they pack: webpack, Vite, SystemJS, Parcel, Turbopack, ncc, esbuild, browserify.
+BUNDLERS = (b"webpackJsonp", b"webpackChunk", b"webpackBootstrap", b"__webpack_require__", b"__webpack_modules__", b"__vite",
+            b"System.register(", b"parcelRequire", b"TURBOPACK", b"__nccwpck_require__", b"__create = Object.create", b"__commonJS",
+            b"__toESM", b"[function(require,module,exports){")
 CONTENT_HASH = re.compile(r"[.-]([A-Za-z0-9_]{8,})(?:\.min)?\.[cm]?js$")
 # "/*! jQuery v3.6.0 | ..." or "/** @license React v16.14.0" style banners.
 BANNER = re.compile(r"/\*[*!]\s*(?:@license\s+)?([A-Za-z@][\w.@/-]{0,60}?)\s+v?(\d+\.\d+\.\d+[\w.+-]*)")
@@ -65,16 +68,39 @@ def worth_looking_up(locations: list[str], head: bytes) -> bool:
     return bool(LIBRARY_SIGNS.search(head)) or any(len(line) >= MINIFIED_LINE for line in head.split(b"\n"))
 
 
-def is_bundle(locations: list[str], head: bytes) -> bool:
+class Look(NamedTuple):
+    """What the whole of a script shows of how it was made."""
+    bundled: bool               # a bundler left its marks in it
+    minified: bool
+    libraries: frozenset[str]   # those whose banners are in it
+
+
+def look(data: bytes) -> Look:
+    return Look(any(mark in data for mark in BUNDLERS), any(len(line) >= MINIFIED_LINE for line in data.split(b"\n")),
+                frozenset(name for name, _ in _banners(data)))
+
+
+def is_named_by_its_content(location: str) -> bool:
+    found = CONTENT_HASH.search(posixpath.basename(location))
+    return bool(found and re.search(r"\d", found.group(1)) and re.search(r"[A-Za-z]", found.group(1)))
+
+
+def is_bundle(locations: list[str], looks: Look) -> bool:
     """Bundler output (webpack, Vite, Parcel chunks): the project's code compiled together with libraries,
     so no published file matches it."""
-    if BUNDLER.search(head):
-        return True
-    for location in locations:
-        found = CONTENT_HASH.search(posixpath.basename(location))
-        if found and re.search(r"\d", found.group(1)) and re.search(r"[A-Za-z]", found.group(1)):
-            return True
-    return False
+    return looks.bundled or any(map(is_named_by_its_content, locations))
+
+
+def may_hold_others(locations: list[str], looks: Look, hit: dict | None) -> bool:
+    """Whether libraries that nothing tells of may be packed into a script. Not into one that was published as it is; one
+    known by the banner at its top may be a copy of that library that somebody changed, or the first of many."""
+    if not hit or "error" in hit:
+        return looks.minified or is_bundle(locations, looks)
+    if hit.get("confidence") != "declared":
+        return False
+    name = hit["name"].rpartition("/")[2].lower()
+    return looks.bundled or len(looks.libraries) > 1 or (
+        looks.minified and not all(name in posixpath.basename(location).lower() for location in locations))
 
 
 def identify(net: Net, digest: bytes, head: bytes, declared: dict | None = None,
@@ -167,8 +193,12 @@ _npm_order = functools.cmp_to_key(lambda a, b: compare("npm", a, b))
 
 
 def banners(head: bytes) -> list[tuple[str, str]]:
+    return _banners(head[:HEAD_SIZE])
+
+
+def _banners(data: bytes) -> list[tuple[str, str]]:
     out = []
-    for name, version in BANNER.findall(head[:HEAD_SIZE].decode("utf-8", "replace")):
+    for name, version in BANNER.findall(data.decode("utf-8", "replace")):
         name = name.lower()
         name = re.sub(r"\.js$", "", name)
         out.append((name, version))

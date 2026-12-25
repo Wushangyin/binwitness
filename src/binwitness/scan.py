@@ -191,6 +191,10 @@ class _NpmProjects:
             uncovered.asks_for_no_more(self._manifest(folder), project) for project in projects if project.get("name") == package.name)}
         return [(package, posixpath.join(folder, "package.json")) for folder, package in self.packed.items()]
 
+    def linked(self) -> list[tuple[str, str]]:
+        return [(name, posixpath.join(folder, "package.json")) for folder in self.manifests.keys() - self.packed.keys()
+                for name in npmtree.linked_by(self._manifest(folder))]
+
     def _own_to(self) -> Callable[[str], dict[str, set[str] | None]]:
         """What is among the inputs themselves of what the project of a folder asks for, and in which versions where that
         matters: the projects, and the packages whose archives lie in its folder and not in that of another one."""
@@ -503,6 +507,7 @@ class _PythonFiles:
     def __init__(self):
         self.packages: list[tuple[pypi.PythonPackage, str]] = []
         self.left_out: list[tuple[str, str | None, str]] = []       # (name, version if stated, where)
+        self.folders: list[tuple[str, str]] = []        # (name, where) of what is from a folder of the project
         self.unpinned: list[dict] = []
         self.distribution: list[dict] = []      # installed by the Linux distribution, which patches them itself
         self.read: set[str] = set()         # every Python file seen, one not readable included
@@ -546,6 +551,7 @@ class _PythonFiles:
             self.projects.locks[location] = data
         self.packages += [(package, location) for package in found.packages]
         self.left_out += [(*stated, location) for stated in found.left_out]
+        self.folders += [(name, location) for name in found.folders]
         if found.unpinned:
             self.unpinned.append({"file": location, "requirements": found.unpinned})
         for named in found.includes:
@@ -576,7 +582,9 @@ class _PythonFiles:
                                             origin == origins.FOLDER)
                 if origin == origins.REPOSITORY:
                     self.left_out.append((package.name, package.version, location))
-                elif origin != origins.FOLDER:
+                elif origin == origins.FOLDER:
+                    self.folders.append((package.name, location))
+                else:
                     package.archive = True if origin == origins.ARCHIVE else None
                     self.packages.append((package, location))
         self._settle_spellings()
@@ -812,7 +820,7 @@ def scan(inputs: list[Path], net: Net, options: Options, log=None, db=None, cand
             loose[scope] = reachability.Unit(scope or "files outside any jar")
         return loose[scope]
     npm_sightings = []
-    npm_left_out = []
+    npm_left_out, npm_folders = [], []
     npm_projects = _NpmProjects()
     java_builds: dict[str, bytes] = {}
     java_applications: dict[str, set[tuple[str, str, str] | None]] = {}     # by the archive or folder: a war is no jar
@@ -857,6 +865,7 @@ def scan(inputs: list[Path], net: Net, options: Options, log=None, db=None, cand
                     stated = parse_npm(posixpath.basename(item.location), data)
                     packages = stated.packages
                     npm_left_out += [(*named, item.location) for named in stated.left_out]
+                    npm_folders += [(name, item.location) for name in stated.folders]
                     problem = stated.problem
                     # A lockfile of a project without dependencies is a few hundred bytes.
                     if item.kind == "lockfile" and not packages and not stated.left_out and len(data) > 2048:
@@ -886,8 +895,10 @@ def scan(inputs: list[Path], net: Net, options: Options, log=None, db=None, cand
                 elif item.kind == "js":
                     data = item.read()
                     digest = hashlib.sha256(data).digest()
-                    entry = scripts.setdefault(digest.hex(), {"digest": digest, "head": data[:staticjs.HEAD_SIZE],
-                                                              "locations": []})
+                    entry = scripts.get(digest.hex())
+                    if entry is None:
+                        entry = scripts[digest.hex()] = {"digest": digest, "head": data[:staticjs.HEAD_SIZE],
+                                                         "looks": staticjs.look(data), "locations": []}
                     entry["locations"].append(item.location)
                 elif item.kind in ("class", "resource"):
                     loose_unit(item.location).take(item.location, item.read())
@@ -904,6 +915,7 @@ def scan(inputs: list[Path], net: Net, options: Options, log=None, db=None, cand
         [(package.name, package.version, at) for package, at in npm_sightings] + npm_left_out)
     # What the repository links to of its own is there, and no package of the registry's.
     own = {at for at, (folder, is_project) in walker.linked.items() if npm_projects.is_own(at, folder, is_project)}
+    npm_folders += [(package.name, at) for package, at in npm_sightings if at in own] + npm_projects.linked()
     npm_sightings = [(package, at) for package, at in npm_sightings if at not in own] + packed
     npm_left_out = [named for named in npm_left_out if named[-1] not in own]
     java_not_covered, java_taken = uncovered.java(java_builds, (
@@ -1368,6 +1380,10 @@ def scan(inputs: list[Path], net: Net, options: Options, log=None, db=None, cand
         outside_registry += found
         version_from_elsewhere += stated
         warnings += told
+    from_a_folder: dict[tuple[str, str], set[str]] = {}
+    for ecosystem, name, at in [("npm", *named) for named in npm_folders if not named[0].startswith(options.first_party_npm)] + [
+            ("pypi", *named) for named in python.folders]:
+        from_a_folder.setdefault((ecosystem, name), set()).add(at)
     archives = frozenset({purl(e, p.name, p.version) for e, p in listed if p.archive}
                          - {purl(e, p.name, p.version) for e, p in listed if p.archive is False})
 
@@ -1381,6 +1397,7 @@ def scan(inputs: list[Path], net: Net, options: Options, log=None, db=None, cand
     for package, _ in npm_sightings:
         declared_npm.setdefault(package.name, set()).add(package.version)
     unmatched_scripts, bundled_scripts, unpinned_scripts, own_scripts = [], [], [], []
+    packed_scripts: dict[str, str] = {}
     scripts_not_looked_up = matched_scripts = 0
     if script_list:
         def identify_script(entry):
@@ -1393,6 +1410,8 @@ def scan(inputs: list[Path], net: Net, options: Options, log=None, db=None, cand
                 return {"error": str(error), "offline": isinstance(error, OfflineMiss)}
         found = map_parallel(identify_script, script_list, options.workers)
         for entry, hit in zip(script_list, found):
+            if staticjs.may_hold_others(entry["locations"], entry["looks"], hit):
+                packed_scripts |= dict.fromkeys(entry["locations"], entry["digest"].hex())
             if hit and hit.get("own"):
                 own_scripts += hit["own"]
                 entry = {**entry, "locations": [at for at in entry["locations"] if at not in hit["own"]]}
@@ -1405,7 +1424,7 @@ def scan(inputs: list[Path], net: Net, options: Options, log=None, db=None, cand
                     warnings.append(f"script lookup failed: {hit['error']}")
                 scripts_not_looked_up += 1
             elif not hit:
-                (bundled_scripts if staticjs.is_bundle(entry["locations"], entry["head"])
+                (bundled_scripts if staticjs.is_bundle(entry["locations"], entry["looks"])
                  else unmatched_scripts).extend(entry["locations"])
             elif hit.get("version") is None and not hit.get("versions"):
                 unpinned_scripts.append({"package": hit["name"], "file": hit["file"],
@@ -1543,6 +1562,8 @@ def scan(inputs: list[Path], net: Net, options: Options, log=None, db=None, cand
         "unidentified": sorted(unidentified, key=lambda x: x["filename"]),
         "unmatched_scripts": sorted(set(unmatched_scripts)),
         "bundled_scripts": sorted(set(bundled_scripts)),
+        # For compare: what was a script of its own, or in a lock file, may be in one of these now, unseen.
+        "packed_scripts": dict(sorted(packed_scripts.items())),
         "scripts_without_version": sorted(unpinned_scripts, key=lambda x: (x["package"], x["locations"])),
         "project_scripts": sorted([location for entry in project_scripts for location in entry["locations"]] + own_scripts),
         "not_read": sorted({*unread, *npm_projects.not_read, *python.locks_not_read}),
@@ -1559,6 +1580,8 @@ def scan(inputs: list[Path], net: Net, options: Options, log=None, db=None, cand
         "outside_registry": outside_registry,
         # For compare as well: the copy that states the version may not be the one that this file gets.
         "version_from_elsewhere": version_from_elsewhere,
+        "from_a_folder": [{"ecosystem": ecosystem, "package": name, "locations": sorted(found_at)}
+                          for (ecosystem, name), found_at in sorted(from_a_folder.items())],
         "distribution_packages": python.distribution,
         "skipped_build_caches": walker.skipped_caches,
         "vulnerabilities": dict(sorted(vulnerabilities.items())),

@@ -155,6 +155,10 @@ def is_note(parts: list[str]) -> bool:
         folder.endswith(".egg-info") and parts[-1] == "installed-files.txt")
 
 
+# The folder that conda builds a package in: /croot/idna_1714398848350/work. pip notes it as the one the package is from.
+_BUILT_BY_CONDA = re.compile(r"_\d{10,}/work(/|$)")
+
+
 def requirement_name(text: str) -> str | None:
     match = _REQUIREMENT.match(text)
     return normalized(match.group(1)) if match else None
@@ -178,9 +182,25 @@ _INCLUDED = re.compile(r"""^(?:-r|--requirement|-c|--constraint)[\s=]*("[^"]+"|'
 _REQUIREMENT = re.compile(r"^([A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?)\s*(?:\[[^\]]*\])?\s*(.*)$")
 
 
+def joined_lines(text: str) -> list[str]:
+    """The lines of a requirements file, each with those that a backslash at its end takes in. A comment goes on in none."""
+    lines, parts = [], []
+    for line in text.splitlines():
+        goes_on = line.rstrip().endswith("\\") and not line.lstrip().startswith("#")
+        parts.append(line.rstrip()[:-1] if goes_on else line)
+        if not goes_on:
+            lines.append(" ".join(parts))
+            parts = []
+    return [*lines, " ".join(parts)] if parts else lines
+
+
+# What a version is written with; a "${VERSION}" or "{{ version }}" is yet to be filled in.
+_VERSION = re.compile(r"[\w.!+-]+")
+
+
 def _requirements(text: str, base: str) -> Found:
     found = Found(problem=problem_of(text))
-    for line in re.sub(r"\\[ \t]*\r?\n", " ", text).splitlines():
+    for line in joined_lines(text):
         line = re.sub(r"(^|\s)#.*$", "", line).strip()
         # A constraints file (-c) states versions of what others require: read or not, it is part of what is installed.
         if included := _INCLUDED.match(line):
@@ -203,13 +223,21 @@ def _requirements(text: str, base: str) -> Found:
         if wanted and not re.match(r"[=<>!~]", wanted):
             # "name @ URL", or a URL or a path alone.
             by_name = wanted.startswith("@")
-            address = wanted[1:].strip() if by_name else asked
+            address = wanted[1:].strip() if by_name else re.sub(r"\s*\[[^\]]*\]$", "", asked)
+            origin = of_address(address)
+            if by_name and origin == FOLDER and _BUILT_BY_CONDA.search(address):
+                found.unpinned.append(stated)
+                continue
             package = PythonPackage(*_of_address(normalized(name) if by_name else None, address), "unknown", f"pinned in {base}")
-            found.take(of_address(address), package)
-            if not by_name and of_address(address) == REPOSITORY and not re.search(r"[#&]egg=", stated):
+            if origin != FOLDER:
+                found.take(origin, package)
+            elif package.name.strip("."):
+                # By the name of the folder, unless it is the project's own ("-e .").
+                found.folders.append(normalized(package.name))
+            if not by_name and origin == REPOSITORY and not re.search(r"[#&]egg=", stated):
                 found.guessed.add(package.name)
             continue
-        exact = [v for op, v in re.findall(r"(===?)\s*([^\s,]+)", re.sub(r"[<>!~]=", "", wanted)) if not v.endswith("*")]
+        exact = [v for op, v in re.findall(r"(===?)\s*([^\s,]+)", re.sub(r"[<>!~]=", "", wanted)) if _VERSION.fullmatch(v)]
         if exact:
             found.packages.append(PythonPackage(normalized(name), exact[0], "unknown", f"pinned in {base}"))
         else:
@@ -230,7 +258,7 @@ def _of_address(name: str | None, address: str) -> tuple[str, str | None]:
             if re.search(r"(github\.com|gitlab\.com|bitbucket\.org)$", host or "") else None
         last = of_forge or re.search(r"[/:]([^/@:]+?)(?:\.git)?/*(?:@[^@]*)?$", path)
         return name or (normalized(last.group(1)) if last else "unnamed"), None
-    filename = path.rsplit("/", 1)[-1]
+    filename = path.rstrip("/").rsplit("/", 1)[-1]
     if not name and (built := re.match(r"(.+?)-(?=v?\d)", filename)):
         name = normalized(built.group(1))
     version = file_version(name, filename) if name else None
@@ -482,7 +510,8 @@ def installed_from(notes: dict[str, bytes]) -> str:
         return REGISTRY
     if "vcs_info" in stated:
         return REPOSITORY
-    if "dir_info" in stated:
-        return FOLDER
     address = stated.get("url")
+    if "dir_info" in stated:
+        by_conda = notes.get("INSTALLER", b"").strip() == b"conda" or isinstance(address, str) and _BUILT_BY_CONDA.search(address)
+        return REGISTRY if by_conda else FOLDER
     return REGISTRY if not isinstance(address, str) or address.startswith("file:") else _of_archive(address)

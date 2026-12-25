@@ -273,7 +273,8 @@ def _event_order(ecosystem: str, left: str, right: str) -> int:
 
 
 def intervals(ecosystem: str, events: list[dict]) -> Iterator[tuple[str, str | None, bool]]:
-    """Each introduced version and its upper bound (inclusive only for last_affected)."""
+    """Each introduced version and its upper bound (inclusive only for last_affected). Of several last_affected without
+    another introduced between them it is the last, as in OSV's own answers."""
     key = functools.cmp_to_key(functools.partial(_event_order, ecosystem))
     # A version must lie below at least one limit. A wildcard leaves the range uncapped.
     limits = [event["limit"] for event in events if "limit" in event]
@@ -281,18 +282,22 @@ def intervals(ecosystem: str, events: list[dict]) -> Iterator[tuple[str, str | N
     # A fix can close one interval where another starts, including a single affected version.
     kinds = ("fixed", "introduced", "last_affected")
     bounds = [(kind, event[kind]) for event in events for kind in kinds if kind in event]
-    starts = []
+    starts, last = [], None
     for kind, bound in sorted(bounds, key=lambda pair: (key(pair[1]), kinds.index(pair[0]))):
         if limit is not None and _event_order(ecosystem, bound, limit) >= 0:
             break
+        if kind == "last_affected":
+            last = bound
+            continue
+        if last is not None or kind == "fixed":
+            for start in starts:
+                yield (start, bound, False) if last is None else (start, last, True)
+            starts.clear()
+        last = None
         if kind == "introduced":
             starts.append(bound)
-        else:
-            for start in starts:
-                yield start, bound, kind == "last_affected"
-            starts.clear()
     for start in starts:
-        yield start, limit, False
+        yield (start, limit, False) if last is None else (start, last, True)
 
 
 def _within(ecosystem: str, version: str, events: list[dict]) -> bool:

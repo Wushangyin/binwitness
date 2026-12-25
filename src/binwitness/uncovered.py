@@ -10,6 +10,7 @@ clear, a project counts as covered only by nearly all it asks for.
 """
 from __future__ import annotations
 
+import itertools
 import posixpath
 import re
 from collections import Counter, defaultdict
@@ -18,7 +19,7 @@ from dataclasses import dataclass, field
 from functools import cached_property, lru_cache
 
 from binwitness.archive import BUILD_FILES, GRADLE_PROPERTIES, GRADLE_SCRIPTS, TAR_SUFFIXES, ZIP_SUFFIXES
-from binwitness.dependencies import SHIPPED, Pom, expand, read_pom
+from binwitness.dependencies import SHIPPED, Pom, containers, expand, read_pom
 from binwitness.jar import split_name
 from binwitness.npmtree import in_project
 from binwitness.pypi import FOR_ANOTHER_USE, REQUIREMENTS_FOLDERS, folder_of_requirements, requirement_name
@@ -29,9 +30,11 @@ _BUILT = ("target/", "build/")
 _BUILD_ONLY = {"lombok", "spring-boot-devtools", "spring-boot-configuration-processor", "mapstruct-processor"}
 # Empty jars that bring others in; Spring Boot's plugins leave them out of what they pack.
 _STARTER = "spring-boot-starter"
-# Copies of packages, and test data.
+# What every one of them brings in. A project's own modules can be called after it as well.
+_SPRING_BOOT = {"spring-boot", "spring-boot-autoconfigure"}
+# Copies of packages, what is in an archive that lies in one, and test data.
 _NO_PROJECTS_IN = re.compile(
-    r"/(vendor|bower_components|site-packages|dist-packages|fixtures|__fixtures__|testdata|src/(test|it))/", re.I)
+    r"/(vendor|bower_components|site-packages|dist-packages|fixtures|__fixtures__|testdata|src/(test|it)|node_modules/[^!]+!)/", re.I)
 
 
 def nearest_first(locations: Iterable[str]) -> list[str]:
@@ -72,12 +75,12 @@ class _Module:
     def wants(self) -> int:
         return len(self.asks) + len(self.starters) + self.others
 
-    def count_missing(self, left: set[str], names: Iterable[str], count: int, is_its_own: bool) -> int:
-        """How much of what it asks for a place does not have that has ``count`` libraries of these names, all but ``left``
-        of what can be looked for among them. The rest of them can be what has no name to look for: in a place of the
-        project's own, or in one that has half of what it asks for. Starters come with a jar of Spring Boot's."""
+    def count_missing(self, left: set[str], has_spring_boot: bool, count: int, is_its_own: bool) -> int:
+        """How much of what it asks for a place does not have that has ``count`` libraries, all but ``left`` of what can be
+        looked for among them. The rest of them can be what has no name to look for: in a place of the project's own, or
+        in one that has half of what it asks for. Starters come with Spring Boot itself."""
         rest = max(count - (len(self.asks) - len(left)), 0)
-        starters = 0 if not self.starters or any(name.startswith("spring-boot") for name in names) else len(self.starters)
+        starters = 0 if has_spring_boot else len(self.starters)
         if is_its_own:
             return len(left) + starters + max(self.others - rest, 0)
         has_half = 2 * (len(left) + starters + self.others) <= self.wants
@@ -111,6 +114,12 @@ class _Copy:
             return _file_names(self.at)
         _, artifact, version = self.coordinate
         return dict.fromkeys((artifact, re.sub(r"_(?:2\.\d+|3)$", "", artifact)), version or None)
+
+    @property
+    def has_spring_boot(self) -> bool:
+        """Whether it is a jar of Spring Boot's, or has one unpacked into it."""
+        return not _SPRING_BOOT.isdisjoint(self.shaded) or not self.is_a_module and not (
+            _SPRING_BOOT.isdisjoint(self.names) and _SPRING_BOOT.isdisjoint(_file_names(self.at)))
 
 
 @dataclass
@@ -245,10 +254,13 @@ def thin_jars(jars: Iterable[tuple[list[str], tuple | None, list[tuple], list[tu
     if not own:
         return {}
     projects, groups = {module.name for module in _modules(files)}, tuple(coordinate[0] for _, coordinate, _ in own)
-    there, others = set(), []
+    there, others, has_spring_boot = set(), [], False
     for locations, coordinate, embedded, needs in jars:
-        there |= {artifact for _, artifact, _ in [*embedded, *([coordinate] if coordinate else [])]}
-        there.update(*map(_file_names, locations))
+        names = {artifact for _, artifact, _ in [*embedded, *([coordinate] if coordinate else [])]}.union(*map(_file_names, locations))
+        there |= names
+        # One of the deliverer's own is not Spring Boot, whatever it is called.
+        has_spring_boot |= not _SPRING_BOOT.isdisjoint(names if needs is None else {
+            artifact for group, artifact, _ in embedded if coordinate is None or (group, artifact) != coordinate[:2]})
         if needs is None:
             others += locations
     together: dict[str, dict[str, set[str]]] = defaultdict(dict)
@@ -257,11 +269,10 @@ def thin_jars(jars: Iterable[tuple[list[str], tuple | None, list[tuple], list[tu
                 and not any(group == ours or group.startswith(ours + ".") for ours in groups)}
         for at in locations if artifact not in projects else ():
             together[at[:at.rfind("/") + 1]][at] = asks
-    has_spring = any(name.startswith("spring-boot") for name in there)
     out = {}
     for folder, asked_by in together.items():
         asked = set().union(*asked_by.values())
-        missing = {name for name in asked if (not has_spring if name.startswith(_STARTER) else name not in there)}
+        missing = {name for name in asked if (not has_spring_boot if name.startswith(_STARTER) else name not in there)}
         # What a build put together lacks what it was told to leave out, or what a parent says that the server has.
         if 2 * len(missing) > len(asked) and sum(at.startswith(folder) and "!/" not in at[len(folder):] for at in others) < len(missing):
             out |= {at: asks & missing for at, asks in asked_by.items() if asks & missing}
@@ -319,14 +330,13 @@ def _is_built(module: _Module, named: Counter, copies: _Copies) -> bool:
     for copy in own + beside:
         came_with |= module.asks & (copy.shaded.keys() | _file_names(copy.at).keys() | copy.names.keys())
     lots = {id(lot): lot for lot in inside}.values()
-    # Only for the starters, and there can be very many.
-    names = {name for lot in lots for name in lot.names}.union(
-        *(copy.shaded.keys() | copy.names.keys() | _file_names(copy.at).keys() for copy in own + beside)) if module.starters else ()
+    # There can be very many.
+    has_spring_boot = bool(module.starters) and any(copy.has_spring_boot for copy in itertools.chain(own, beside, *(lot.copies for lot in lots)))
     # What the build made is no library itself, but for those that it put in a folder of them.
     apart = {id(copy): copy for copy in beside + [copy for copy in own if "lib/" in copy.at[len(module.folder):]]}
     libraries = {id(copy) for copy in [copy for lot in lots for copy in lot.copies] + [*apart.values()] if not copy.is_a_module}
     count = len(libraries) + sum(len(copy.shaded) for copy in own + beside)
-    return 2 * module.count_missing(module.asks - came_with, names, count, is_its_own=True) <= module.wants
+    return 2 * module.count_missing(module.asks - came_with, has_spring_boot, count, is_its_own=True) <= module.wants
 
 
 def _is_all_there(module: _Module, named: Counter, copies: _Copies, in_its_folder: bool = False, in_any_version: bool = False) -> bool:
@@ -342,12 +352,13 @@ def _is_all_there(module: _Module, named: Counter, copies: _Copies, in_its_folde
     def missing_from(there):
         return module.asks - there.keys() if in_any_version else module.missing_from(there)
 
-    # By the archive: what it does not have, all the names in it, and how many libraries these are of.
-    places = {copy.at: (missing_from(copy.shaded), set(copy.shaded), len(copy.shaded)) for copy in copies.unpacking if may_be_for(copy.project)}
+    # By the archive: what it does not have, whether Spring Boot is in it, and how many libraries are.
+    places = {copy.at: (missing_from(copy.shaded), copy.has_spring_boot, len(copy.shaded)) for copy in copies.unpacking if may_be_for(copy.project)}
     for lot in copies.lots.values():
         if may_be_for(lot.project):
-            left, names, count = places.get(lot.archive, (module.asks, set(), 0))
-            places[lot.archive] = left & missing_from(lot.names), names | lot.names.keys(), count + sum(not copy.is_a_module for copy in lot.copies)
+            left, has_spring_boot, count = places.get(lot.archive, (module.asks, False, 0))
+            places[lot.archive] = (left & missing_from(lot.names), has_spring_boot or bool(module.starters) and any(
+                copy.has_spring_boot for copy in lot.copies), count + sum(not copy.is_a_module for copy in lot.copies))
     return any(module.count_missing(*place, in_its_folder) <= module.wants // 5 and archive not in copies.with_coordinates and not (archive and any(
         named[name] and name != module.name for name in _file_names(archive))) for archive, place in places.items())
 
@@ -1030,7 +1041,63 @@ def listed_for(location: str) -> str:
     return above if name.lower() in REQUIREMENTS_FOLDERS else folder
 
 
+# ---- scripts that others are packed into ----
+
+# What a package manager installs into: what is in there is the project's above it.
+INSTALLED_INTO = re.compile(r"(?:^|/)(?:node_modules|site-packages|dist-packages)(?:/.*)?$")
+_APPLICATIONS_CLASSES = re.compile(r"!/(?:BOOT|WEB)-INF/classes/")
+
+
+def folder_in(result: dict, location: str) -> str:
+    """The folder a file is in. A single input's name is left out: the next delivery is seldom in a folder of the same
+    name, or comes as an archive."""
+    folder = posixpath.dirname(location)
+    return folder.removeprefix(result["inputs"][0]["name"]).lstrip("!/") if len(result["inputs"]) == 1 else folder
+
+
+def _packed_scripts(result: dict) -> set[str]:
+    # A result of a version before 1.9.1 has only those that a bundler left its marks in.
+    return {*(result.get("bundled_scripts") or ()), *(result.get("packed_scripts") or ())}
+
+
+def packed_places(result: dict) -> set[tuple[str | None, str]]:
+    """Where there are packed scripts of which it is not sure what they were made of: the folder of the nearest lock file
+    or node_modules above them, None if there is none, and the folder in it that they are in or below. What came in a
+    library, or lies beside the lock file, is made of that."""
+    if not (scripts := _packed_scripts(result)):
+        return set()
+    folders, libraries, jars = set(), set(), set()
+    for item in result["components"]:
+        unpublished = {at for file in item.get("files") or [] if file.get("published") == "not-on-central" for at in file["locations"]}
+        for at in item["locations"]:
+            if item["ecosystem"] == "npm" and not at.lower().endswith(".js"):
+                folders.add(INSTALLED_INTO.sub("", folder_in(result, at)))
+            elif item["ecosystem"] == "maven":
+                jars.add(at)
+                if at not in unpublished:
+                    libraries.add(folder_in(result, at + "!/"))
+    # Whoever made an application packed what is in it. One has other jars in it, or its own classes in a folder of theirs.
+    libraries -= {folder_in(result, holder + "!/") for at in jars for holder in containers(at)}
+    libraries -= {folder_in(result, at[:its_own.start() + 2]) for at in scripts if (its_own := _APPLICATIONS_CLASSES.search(at))}
+    out = set()
+    for folder in {folder_in(result, at) for at in scripts}:
+        above = folders_above(folder)
+        place = next((n for n, up in enumerate(above) if up in folders or up in libraries), None)
+        if place is None:
+            out.add((None, folder))
+        elif place and above[place] not in libraries:
+            out.add((above[place], above[place - 1]))
+    return out
+
+
 # ---- what is said of them ----
+
+def packed_unknown(result: dict) -> list[str]:
+    """The packed scripts that no lock file, installed package or library says the contents of."""
+    alone = {folder for project, folder in packed_places(result) if project is None}
+    scripts = nearest_first(at for at in _packed_scripts(result) if folder_in(result, at) in alone) if alone else []
+    return [f"{len(scripts)} packed script{'' if len(scripts) == 1 else 's'} whose contents are not known: {first_few(scripts)}"] if scripts else []
+
 
 def first_few(found_at: list[str]) -> str:
     return ", ".join(found_at[:3]) + (f" and {len(found_at) - 3} more" if len(found_at) > 3 else "")

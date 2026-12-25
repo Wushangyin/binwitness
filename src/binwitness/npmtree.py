@@ -75,6 +75,11 @@ def is_asked_for_by_place(manifest: dict, name: str) -> bool:
                for asked, stated, _ in _declared(manifest, *_REQUIRED, "devDependencies"))
 
 
+def linked_by(manifest) -> list[str]:
+    """The packages that a package.json links to a folder, which an older yarn has in no lock file."""
+    return [name for name, stated, _ in _declared(_mapping(manifest), *_REQUIRED, "devDependencies") if (stated or "").startswith("link:")]
+
+
 def folders_linked_in(data: bytes) -> set[str]:
     """The folders that a package-lock.json links to and has the packages of, from its own: workspaces, and what is asked
     for by its place (``file:packages/a``). npm does not install what one outside of the project asks for."""

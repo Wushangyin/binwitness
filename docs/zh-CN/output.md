@@ -62,7 +62,7 @@ CycloneDX 1.5 SBOM，含漏洞、识别证据、出现位置和[依赖关系图]
 
 漏洞的可达性写成 `binwitness:reachability` 属性，而不是 VEX 的 `analysis`：「未发现路径」不等于「不受影响」。
 
-扫描没查到的内容写成 `metadata` 的 `binwitness:incomplete` 属性：摘要中 `INCOMPLETE`、`NOT COVERED`、`MISSING` 和 `NO VERSION` 的每一项各一条，未识别的 jar 一条，使用 `--no-vulns` 时另有一条。全部查完的扫描没有这个属性。
+扫描没查到的内容写成 `metadata` 的 `binwitness:incomplete` 属性：摘要中 `INCOMPLETE`、`NOT COVERED`、`MISSING` 和 `NO VERSION` 的每一项各一条，未识别的 jar 一条，内容不清楚的[打包脚本](scanning.md#随项目拷入的-javascript-文件)一条，使用 `--no-vulns` 时另有一条。全部查完的扫描没有这个属性。
 
 ### `sbom.spdx.json`
 

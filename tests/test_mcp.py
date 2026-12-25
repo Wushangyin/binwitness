@@ -540,13 +540,13 @@ def test_a_family_step_lists_only_the_members_with_something_to_say(tmp_path, re
     result["upgrade_families"] = [{
         "family": "org.example@1.0", "group": "org.example", "version": "1.0",
         "members": [lib["purl"], quiet["component"], left["component"]], "verdict": "upgrade", "target": "1.2",
-        "clears": ["CVE-2023-0001"], "remaining": [], "introduced": [], "caveats": [],
+        "clears": ["CVE-2023-0001"], "remaining": [], "introduced": [], "caveats": [], "alternatives": ["1.2-jre"],
         "per_member": [{"component": lib["purl"], "own_target": "1.1", "remaining": [], "introduced": []}, quiet,
                        left]}]
     (result_dir / "binwitness.json").write_text(json.dumps(result))
     served = service(tmp_path)
     step = served.upgrade_plan(served.open_result(str(result_dir))["scan_id"])["plan"][0]
-    assert len(step["members"]) == 3
+    assert len(step["members"]) == 3 and (step["target"], step["alternatives"]) == ("1.2", ["1.2-jre"])
     assert [m["component"] for m in step["per_member"]] == [lib["purl"], left["component"]]
 
 

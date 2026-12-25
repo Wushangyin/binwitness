@@ -2,6 +2,7 @@
 import bz2
 import gzip
 import hashlib
+import io
 import json
 import lzma
 import os
@@ -19,7 +20,7 @@ from binwitness.archive import LOCKFILES, ZSTD_MAGIC, Walker
 from binwitness.comparison import compare_results
 from binwitness.localdb import LocalDb
 
-from helpers import ScriptedTransport, make_jar, make_tar, make_zip
+from helpers import ScriptedTransport, as_bnd_copies, make_jar, make_tar, make_zip
 from test_archive import tar_of
 from test_cli import offline
 from test_localdb import fetcher, osv_zip
@@ -126,6 +127,24 @@ def test_an_archive_that_is_whole_is_read_whatever_is_before_it(tmp_path, name, 
     _, result = gated(tmp_path, {name: spring_boot(front)[0]})
     assert "files_not_read" not in incomplete(result)
     assert {"first", "second"} <= {c["name"].rpartition(":")[2] for c in result["components"]}
+
+@pytest.mark.parametrize("name, front", [("app.jar", b""), ("app.war", b""), ("app", SCRIPT), ("app.exe", PROGRAM)])
+def test_a_jar_whose_extra_fields_do_not_parse_is_read(tmp_path, name, front):
+    whole = as_bnd_copies(spring_boot()[0])
+    with pytest.raises(zipfile.BadZipFile):
+        zipfile.ZipFile(io.BytesIO(whole))
+    status, result = gated(tmp_path, {name: front + whole, "lib/bundles.zip": make_zip({"b/third.jar": as_bnd_copies(
+        make_jar("org.example", "third", "3.0", {"c/Third.class": b"\xca\xfe\xba\xbe"}))})})
+    assert incomplete(result).get("files_not_read", 0) == 0 and not any("cannot open" in w for w in result["warnings"])
+    assert {"first", "second", "third"} <= {c["name"].rpartition(":")[2] for c in result["components"]}
+
+
+@pytest.mark.parametrize("cut", [0.5, 0.9])
+def test_a_jar_whose_extra_fields_do_not_parse_and_that_is_cut_short_is_told(tmp_path, cut):
+    whole = as_bnd_copies(spring_boot()[0])
+    status, result = gated(tmp_path, {"app.jar": whole[:int(len(whole) * cut)]})
+    assert status == 4 and incomplete(result)["files_not_read"] == 1
+
 
 def cut_tars() -> dict[str, bytes]:
     """What tarfile reads as the end of a tar where it is none: after one of its two files."""

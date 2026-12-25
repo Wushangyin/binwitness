@@ -11,7 +11,6 @@ Code tools read only from this store and never re-read the scanned inputs. The s
 from __future__ import annotations
 
 import hashlib
-import io
 import json
 import os
 import posixpath
@@ -25,7 +24,7 @@ from pathlib import Path
 from typing import Any
 
 from binwitness import classfile, disassembly, masking, reachability
-from binwitness.archive import Walker
+from binwitness.archive import Walker, open_zip
 from binwitness.jar import file_digests
 
 STORE_FORMAT = 1
@@ -522,8 +521,7 @@ def _extract_from_jar(
     written_resources: dict[str, dict[str, Any]],
 ):
     try:
-        jar_fp = io.BytesIO(source) if isinstance(source, (bytes, bytearray, memoryview)) else source
-        with zipfile.ZipFile(jar_fp, "r") as zf:
+        with open_zip(source) as zf:
             for info in zf.infolist():
                 if info.is_dir():
                     continue

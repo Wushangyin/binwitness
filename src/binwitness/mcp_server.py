@@ -765,8 +765,9 @@ class Service:
                     # A member with no target of its own and nothing left at the family's target adds only bulk.
                     "per_member": [m for m in family["per_member"]
                                    if m["own_target"] or m["remaining"] or m["introduced"]]}
-            if family.get("same_line"):
-                step["same_line"] = family["same_line"]
+            for extra in ("same_line", "alternatives"):
+                if family.get(extra):
+                    step[extra] = family[extra]
             steps.append(step)
         for c in sorted(result["components"], key=lambda c: c["purl"]):
             block = c.get("upgrade")
