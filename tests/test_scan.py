@@ -5,6 +5,7 @@ import json
 
 import pytest
 
+from binwitness.comparison import compare_results
 from binwitness.crosscheck import crosscheck, load_other
 from binwitness.net import Net, NetError, OfflineMiss
 from binwitness.output import cyclonedx, render_summary, write_all
@@ -333,6 +334,50 @@ def test_a_library_shaded_into_an_unknown_jar_inside_a_known_one_is_still_listed
     assert {c["name"] for c in result["components"]} == {"org.example:outer", "org.example:lib", "org.example:other"}
     assert set(result["vulnerabilities"]["CVE-2023-0001"]["affects"]) == {"pkg:maven/org.example/lib@1.0"}
     assert result["unidentified"] == [] and result["summary"]["jars"]["inside_identified_libraries"] == 1
+
+
+def left_of(*coordinates, at="tool-6.0/"):
+    """What is left of jars that were unpacked into one folder."""
+    return {f"{at}META-INF/maven/{g}/{a}/pom.properties": f"groupId={g}\nartifactId={a}\nversion={v}\n".encode()
+            for g, a, v in coordinates} | {f"{at}org/example/A.class": b"\xca\xfe\xba\xbe"}
+
+
+@pytest.mark.parametrize("packed", [None, "tool.zip"])
+def test_jars_that_were_unpacked_into_one_folder_are_listed(tmp_path, packed):
+    """LanguageTool 6.0 has its 32 language modules in one folder like this, with the libraries in jars beside them."""
+    files = left_of(("org.example", "lib", "1.0"), ("org.example", "other", "2.0"))
+    result, _ = copies_scan(tmp_path, {packed: make_zip(files)} if packed else files, {})
+    top = "tool.zip!/" if packed else ""
+    assert {(c["name"], c["version"]): (c["confidence"], c["files"], c["contained_in"]) for c in result["components"]} == dict.fromkeys(
+        [("org.example:lib", "1.0"), ("org.example:other", "2.0")], ("declared", [], []))
+    (library,) = [c for c in result["components"] if c["name"] == "org.example:lib"]
+    assert [at.endswith(top + "tool-6.0/META-INF/maven/org.example/lib/pom.properties") for at in library["locations"]] == [True]
+    assert set(result["vulnerabilities"]["CVE-2023-0001"]["affects"]) == {"pkg:maven/org.example/lib@1.0"}
+
+
+@pytest.mark.parametrize("packed", [False, True])
+def test_a_war_is_listed_and_what_was_merged_into_it(tmp_path, packed):
+    """Advisories name JSPWiki's war and none of its jars. The console of Artemis has hawtio's war merged into its own."""
+    war = {name.removeprefix("tool-6.0/"): content for name, content in left_of(
+        ("org.example", "lib", "1.0"), ("net.shop", "console", "3.0"), ("com.acme", "ours", "1")).items()} | {"WEB-INF/lib/patched-2.0.jar": REBUILT}
+    files = {"web/console.war": make_zip(war)} if packed else {f"web/console/{name}": content for name, content in war.items()}
+    result, _ = copies_scan(tmp_path, files, {})
+    assert {c["name"] for c in result["components"]} == {"org.example:patched", "org.example:lib", "net.shop:console"}
+    assert set(result["vulnerabilities"]["CVE-2023-0001"]["affects"]) == {"pkg:maven/org.example/lib@1.0"}
+
+
+def test_coordinates_that_cannot_be_read_are_told_of(tmp_path):
+    """What they were of is not listed then."""
+    whole = left_of(("org.example", "lib", "1.0"), ("org.example", "other", "2.0"))
+    broken = "tool-6.0/META-INF/maven/org.example/lib/pom.properties"
+    old, _ = copies_scan(tmp_path / "old", whole, {})
+    new, _ = copies_scan(tmp_path / "new", whole | {broken: b"\0" * 40}, {})
+    assert {c["name"] for c in new["components"]} == {"org.example:other"}
+    (at,) = new["not_read"]
+    assert at.endswith(broken) and [w for w in new["warnings"] if broken in w] == [f"{at}: states no groupId, artifactId and version"]
+    assert new["summary"]["incomplete"]["files_not_read"] == 1
+    (finding,) = [f for f in compare_results(old, new)["findings"] if f["package"] == "org.example:lib"]
+    assert finding["status"] == "unconfirmed"
 
 
 def test_an_unknown_jar_of_another_project_inside_a_known_one_is_named(tmp_path):

@@ -473,6 +473,22 @@ def test_a_version_that_is_listed_and_was_never_put_there_is_no_target(tmp_path)
         assert found["upgrade"]["target"] == "1.2" and asked[0] == "1.1.pom"
 
 
+@pytest.mark.parametrize("listed, target", [
+    # mssql-jdbc 12.7.0, as an index of its jars has it: there is nothing but the previews of its builds.
+    (["1.0.jre17", "1.0.jre11", "1.1", "1.1.jre11-preview", "1.1.jre8-preview", "1.2.jre11", "1.2.jre8"], "1.2.jre11"),
+    # GlassFish 8.0.0, which was put there after its milestones for a later Java; and a driver whose own build says none.
+    (["1.0.jre17", "1.0", "1.1", "1.1.jre11-preview", "1.2.jre11"], "1.1"), (["1.0.jre17", "1.1", "1.1-preview", "1.2.jre11"], "1.1")])
+@pytest.mark.parametrize("offline", [True, False])
+def test_a_version_of_which_there_are_only_previews_is_no_target_where_no_pom_can_be_asked_for(tmp_path, listed, target, offline):
+    lib = "org.example:driver"
+    items = [item(lib, "1.0.jre17", ["CVE-2026-0001"])]
+    index = Store([record("CVE-2026-0001", lib, [{"introduced": "0"}, {"fixed": "1.1"}])], {lib: listed})
+    net = Net(cache_dir=tmp_path, offline=offline, transport=ScriptedTransport({"maven-metadata.xml": metadata(*listed), ".pom": (503, b"")}),
+              sleep=lambda seconds: None)
+    upgrades.attach(net, index, items, table_for(items))
+    assert items[0]["upgrade"]["target"] == target
+
+
 def test_a_family_does_not_go_to_a_version_that_one_member_was_never_put_there_at(tmp_path):
     items, [family], _ = without_pom(tmp_path, {}, ("core", "web"))
     assert family["target"] == "1.1"

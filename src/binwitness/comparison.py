@@ -21,7 +21,8 @@ from binwitness.conditions import requirement
 from binwitness.output import _listing, _Sheet
 from binwitness.pypi import requirement_name
 from binwitness.scan import dev_only, scopes_of
-from binwitness.uncovered import INSTALLED_INTO, first_few, folder_in, folders_above, listed_for, packed_places, project_folder
+from binwitness.uncovered import (INSTALLED_INTO, first_few, folder_in, folders_above, listed_for, lists_what_is_used, packed_places,
+                                  project_folder)
 from binwitness.versions import compare, identity, npm_accepts, pypi_accepts
 from binwitness.vulns import SEVERITIES
 
@@ -62,6 +63,7 @@ UNREAD = {"maven": ("jars_not_looked_up", "files_not_read"), "npm": ("scripts_no
 # Anything can be in the rest: an archive, whatever its name, an installer, an image, a folder that could not be entered.
 SINGLE_FILES = NOT_ARCHIVES - {"sh", "bash", "exe"} | {"js", "in", "egg-info"}
 SINGLE_NAMES = {"metadata", "pkg-info", "pipfile", "node_modules", "site-packages", "dist-packages"}
+INSTALLED_PACKAGE = re.compile(r"(?:.*/)?node_modules(?:\.asar!)?/(?:@[^/]+/)?[^/]+")
 NOT_COVERED = {"pypi": "Python", "maven": "Java", "npm": "npm"}      # an ecosystem's name in a result's not_covered
 ACCEPTS = {"npm": npm_accepts, "Python": pypi_accepts}      # whether a range takes a version
 # What changes in the name of a folder or an archive from one delivery to the next: a version ("shop-1.0.zip!",
@@ -72,6 +74,7 @@ VERSION_IN_NAME = re.compile(r"""
     | (?:^|[-_:]) g? (?=[a-f]*\d) [0-9a-f]{7,40} (?![0-9a-z])
     | \d{4}-\d\d-\d\d | \d{6,}
     | (?:\.(?:7z|bz2|ear|gz|jar|rar|tar|tgz|war|xz|zip|zst)){0,2} !$""", re.VERBOSE)
+IMAGE = re.compile(r"(?:(?<=/)|^)<[^<>]*>$")
 COLUMNS = ["status", "reason", "id", "aliases", "severity", "package", "ecosystem", "old versions", "new versions",
            "known exploited (CISA KEV)", "malicious package", "only in development dependencies",
            "same vulnerability also in", "summary"]
@@ -312,11 +315,17 @@ class _Hidden:
                                if (name, same_folders.get(folder_in(after.result, at)), posixpath.basename(at)) not in had_it]
         self.packed, self.packed_before = packed_places(after.result), packed_places(before.result)
         self.newly_packed = _newly_packed(before, after, self.packed)
+        # Installed packages that only scripts are left of: those of one that has its package.json are not listed.
+        self.untold = {installed.group() for kind in ("unmatched_scripts", "bundled_scripts", "project_scripts") for at in after.result.get(kind) or []
+                       if (installed := INSTALLED_PACKAGE.match(folder_in(after.result, at)))}
         taken_before, taken, elsewhere = ({(kind, folder_in(scan.result, at)) for kind, found_at in (scan.result.get(told) or {}).items()
                                            for at in found_at} for scan, told in (
             (before, "taken_for_covered"), (after, "taken_for_covered"), (after, "covered_from_elsewhere")))
         # The folders with a project of npm's that something says a lock file above it is for.
-        self.spoken_for = {up for kind, folder in elsewhere - taken if kind == "npm" for up in folders_above(folder)}
+        told_elsewhere = {folder for kind, folder in elsewhere - taken if kind == "npm"}
+        self.spoken_for = {up for folder in told_elsewhere for up in folders_above(folder)}
+        # Those of which something tells what they have now.
+        self.told = told_elsewhere | {folder for kind, folder, part in self.shown if kind == "npm" and not part}
         # Where the projects that are taken for covered were, whether they were before, and whether they were not covered
         # then. As above, for a Java project that was neither, its place says nothing.
         self.taken: dict[str, set[tuple[str | None, bool, bool]]] = defaultdict(set)
@@ -380,6 +389,12 @@ class _Hidden:
             if name not in stated:
                 known = moved[name] if was is None else before.requires.get((was, name), ())
                 self.asks["Python"] += [(name, wanted, known, stated) for wanted in ranges]
+        # The lists of requirements, and whether each is new; and the projects that a lock file tells everything of.
+        lists_before = {(folder_in(before.result, at), posixpath.basename(at)) for at in _lists(before.result)}
+        self.lists = [(at, (same_folders.get(folder_in(after.result, at)), posixpath.basename(at)) not in lists_before)
+                      for at in _lists(after.result)]
+        self.locked = {_project(after.result, at) for (ecosystem, _), versions in after.components.items() if ecosystem == "pypi"
+                       for item in versions.values() for at in item["locations"] if pypi.is_lock(posixpath.basename(at).lower())}
         self.told_to_pass_over = set(after.result["options"].get("exclude") or ()) - set(before.result["options"].get("exclude") or ())
         self.unread = {(folder_in(after.result, at), _stem(at)): at for at in after.result.get("not_read") or []}
         # The archives that only it could not read, or not in full. Anything may have been put into one since.
@@ -458,6 +473,18 @@ class _Hidden:
         named = {self.was_at.get(_project(self.after.result, at)) for at in files} - {None}
         return project in named or unseen and any(project in folders_above(folder) for folder in named)
 
+    def is_from_elsewhere(self, location: str, unseen: bool) -> bool:
+        """Whether a list of the project that the copy was of has a package from a folder or a repository in its place. One for
+        development only does not have what the project is delivered with."""
+        used = _is_list(location) and lists_what_is_used(location)
+        return self.is_named_at(location, [at for at in self.from_elsewhere if not used or lists_what_is_used(at)], unseen)
+
+    def is_left_to_a_list(self, location: str) -> bool:
+        """Whether a list of requirements may be what there is now of the project that a copy was of, which is gone with the
+        lock file or the environment that had it: one that was there as well, or one that is new."""
+        return self.now_at.get(_project(self.before.result, location)) not in self.locked and any(
+            is_new or self.is_named_at(location, [at], True) for at, is_new in self.lists)
+
     def was_never_covered(self, ecosystem: str, location: str) -> bool:
         """Whether the copy was in a project that neither scan covered. What an npm project has is in its folder itself."""
         folder = INSTALLED_INTO.sub("", folder_in(self.before.result, location))
@@ -485,8 +512,8 @@ class _Hidden:
     def may_be_packed(self, package: tuple[str, str], location: str) -> bool:
         """Whether what a lock file or a node_modules listed, which is gone, may be in packed scripts now. Those of another
         project are not made of it, unless that is one above it, for what is below often builds into a folder of that, or a
-        new one, which it may have become. A project that is gone altogether may have been built into any (a server's
-        public folder), but for those that had some when it had its own."""
+        new one, which it may have become. A project of which nothing tells any more what it has may have been built into any
+        (a server's public folder), but for those that had some when it had its own."""
         folder = INSTALLED_INTO.sub("", folder_in(self.before.result, location))
         had_its_own = any(project == folder for project, _ in self.packed_before)
         for project, below in self.packed:
@@ -495,10 +522,14 @@ class _Hidden:
             if (package, project, "") in self.shown_there and below in self.spoken_for:
                 continue
             was = self.was_at.get(project)
-            if was in folders_above(folder)[1:] or folder not in self.now_at and not (
+            if was in folders_above(folder)[1:] or self.now_at.get(folder) not in self.told and not (
                     had_its_own and (was, self.was_at.get(below)) in self.packed_before):
                 return True
         return False
+
+    def is_there_without_its_manifest(self, location: str) -> bool:
+        """Whether there are scripts in the folder that a package was installed in, and no package.json that tells of it."""
+        return bool(INSTALLED_INTO.search(folder := folder_in(self.before.result, location))) and self.now_at.get(folder) in self.untold
 
     def may_be_merged(self, package: tuple[str, str], gone: Iterable[str]) -> bool:
         """Whether a copy of the package that was a script of its own, and is ``gone``, may be in a packed one now. Each copy
@@ -649,6 +680,12 @@ def _from_elsewhere(result: dict) -> list[tuple[str, str]]:
             if entry["ecosystem"] == "pypi" for at in entry["locations"] if _is_list(at)]
 
 
+def _lists(result: dict) -> set[str]:
+    return {at for at in [*(at for item in result["components"] if item["ecosystem"] == "pypi" for at in item["locations"]),
+                          *(entry["file"] for entry in result.get("unpinned_requirements") or []),
+                          *(at for _, at in _from_elsewhere(result))] if _is_list(at)}
+
+
 def _newly_packed(before: _Scan, after: _Scan, places: set[tuple[str | None, str]]) -> set[str | None]:
     """The projects (see ``uncovered.packed_places``) with a packed script that is new, or holds something else than it did.
     A result of a version before 1.9.1 does not say what they held: then only one that is named by its content is known
@@ -707,7 +744,8 @@ def _gone(package: tuple[str, str], versions: set[str], before: _Scan, after: _S
         at for file in item.get("files") or [] for at in file["locations"])]}
     if any(jar.get("sha1") in _digests(item) for item in were for jar in after.result.get("unidentified") or []) \
             or there(_unidentified_jars({_stem(at) for at in locations})) \
-            or ecosystem == "npm" and there(_unidentified_scripts(name, locations, before, hidden)) \
+            or ecosystem == "npm" and (there(_unidentified_scripts(name, locations, before, hidden))
+                                       or any(map(hidden.is_there_without_its_manifest, copies - replaced))) \
             or _is_unidentified_now(package, versions, before, after, hidden):
         return "unconfirmed", "file-unidentified"
     lost = copies - replaced
@@ -730,7 +768,8 @@ def _gone(package: tuple[str, str], versions: set[str], before: _Scan, after: _S
             ecosystem == "pypi" and there(lambda result: [(name, entry["location"]) for entry in result.get("distribution_packages") or []
                                                           if entry["package"] == name]):
         return "unconfirmed", "not-from-the-registry"
-    if ecosystem == "pypi" and any(hidden.is_named_at(at, hidden.from_elsewhere, at in unseen) for at in lost):
+    # A lock file or an environment that is read again tells of everything that it has.
+    if ecosystem == "pypi" and any(hidden.is_from_elsewhere(at, at in unseen) for at in lost if at in unseen or _is_list(at)):
         return "unconfirmed", "not-from-the-registry"
     if ecosystem == "npm" and (any(not at.lower().endswith(".js") and hidden.may_be_packed(package, at) for at in unseen)
                                or hidden.may_be_merged(package, lost)):
@@ -749,7 +788,8 @@ def _gone(package: tuple[str, str], versions: set[str], before: _Scan, after: _S
             ecosystem in hidden.may_have_any or hidden.may_be_in_an_unread_archive(package)) or (
             hidden.is_asked_for(package, versions)) or (
             # What was not told of the packages in one can bring in what it listed itself before, or a lock file that is gone.
-            ecosystem == "pypi" and incomplete.get("requirements_not_looked_up") and any(at in unseen or _is_list(at) for at in lost)):
+            ecosystem == "pypi" and incomplete.get("requirements_not_looked_up") and any(
+                _is_list(at) or at in unseen and hidden.is_left_to_a_list(at) for at in lost)):
         return "unconfirmed", "files-not-looked-up"
     return "fixed", "version-changed" if delivered else "component-removed"
 
@@ -852,26 +892,42 @@ def _tree(result: dict) -> dict[str, set[str]]:
     listed.append([entry["file"] for entry in result.get("unpinned_requirements") or []])
     for folder in {folder_in(result, location) for locations in listed for location in locations}:
         while folder:
-            folder, name = posixpath.split(folder)
+            folder, name = _split(folder)
             if name in tree[folder]:
                 break
             tree[folder].add(name)
     return tree
 
 
+def _split(folder: str) -> tuple[str, str]:
+    """An image's name is one level, whatever is in it: "app.tar!/<registry.example/me/shop:1.0>"."""
+    at = IMAGE.search(folder)
+    return (folder[:at.start()].rstrip("/"), folder[at.start():]) if at else posixpath.split(folder)
+
+
+def _repository(name: str) -> str | None:
+    """What an image is of, wherever it comes from and however it is tagged; None for a folder."""
+    return re.sub(r"[:@][^/]*$", "", name[1:-1]).rpartition("/")[2].lower() if IMAGE.match(name) else None
+
+
 def _matched(here: dict[str, set[str]], there: dict[str, set[str]], top: str, their_top: str) -> dict[str, str]:
     """From the top down, a folder is the one of the same name. Of those left, it is the one whose name differs in a
-    version, when there is one such on either side: which of two became which is not known."""
+    version, when there is one such on either side: which of two became which is not known. An image is the one of the same
+    repository, and the only one is the only one that there is now."""
     matched, left = {}, [(top, their_top)]
     while left:
         mine, theirs = left.pop()
         matched[mine] = theirs
         pairs = [(name, name) for name in here[mine] & there[theirs]]
-        renamed: dict[str, tuple[list[str], list[str]]] = defaultdict(lambda: ([], []))
-        for side, names in enumerate((here[mine] - there[theirs], there[theirs] - here[mine])):
-            for name in names:
-                renamed[VERSION_IN_NAME.sub("", name.lower())][side].append(name)
-        pairs += [(a[0], b[0]) for a, b in renamed.values() if len(a) == len(b) == 1]
+        for known_by in (lambda name: VERSION_IN_NAME.sub("", name.lower()), _repository):
+            renamed: dict[str | None, tuple[list[str], list[str]]] = defaultdict(lambda: ([], []))
+            for side, names in enumerate((here[mine], there[theirs])):
+                for name in names - {pair[side] for pair in pairs}:
+                    renamed[known_by(name)][side].append(name)
+            pairs += [(a[0], b[0]) for key, (a, b) in renamed.items() if key is not None and len(a) == len(b) == 1]
+        images = [[name for name in names if IMAGE.match(name)] for names in (here[mine], there[theirs])]
+        if len(images[0]) == len(images[1]) == 1:
+            pairs = [pair for pair in pairs if not IMAGE.match(pair[0])] + [(images[0][0], images[1][0])]
         left += [(posixpath.join(mine, a), posixpath.join(theirs, b)) for a, b in pairs]
     return matched
 

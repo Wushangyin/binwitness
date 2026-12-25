@@ -274,7 +274,7 @@ def thin_jars(jars: Iterable[tuple[list[str], tuple | None, list[tuple], list[tu
             for place in [*applications, at]:
                 made_of[place] |= modules & {known[:2] for known in [*embedded, *([coordinate] if coordinate else [])]}
         if needs is None:
-            others += locations
+            others += [(at, coordinate is None) for at in locations]
     applications_of = defaultdict(list)
     for place, known in made_of.items():
         for module in known:
@@ -291,8 +291,13 @@ def thin_jars(jars: Iterable[tuple[list[str], tuple | None, list[tuple], list[tu
     out = {}
     for (folder, _), found in together.items():
         asked, missing = (set().union(*names) for names in zip(*found.values()))
-        # What a build put together lacks what it was told to leave out, or what a parent says that the server has.
-        if 2 * len(missing) > len(asked) and sum(at.startswith(folder) and "!/" not in at[len(folder):] for at in others) < len(missing):
+        # What a build put together lacks what it was told to leave out, or what a parent says that the server has. Of jars
+        # that somebody put beside one, those that do not say what they are can be what is missing, though not all that a
+        # starter brings in.
+        was_built = bool(_applications(folder))
+        beside = sum((was_built or is_unnamed) and at.startswith(folder) and "!/" not in at[len(folder):] for at, is_unnamed in others)
+        if 2 * len(missing) > len(asked) and (
+                beside < len(missing) or not was_built and any(name.startswith(_STARTER) for name in missing)):
             out |= {at: missing for at, (_, missing) in found.items() if missing}
     return out
 
@@ -410,6 +415,9 @@ def _modules(files: dict[str, bytes]) -> list[_Module]:
     def folder_of(at):
         return at[:at.rfind("/") + 1]
 
+    def folder_name(at):
+        return posixpath.basename(folder_of(at).rstrip("/")).removesuffix("!")
+
     folders = {folder_of(at) for at in files}
     # A build's output holds copies of build files.
     kept = {at: data.decode("utf-8", "replace") for at, data in files.items()
@@ -418,7 +426,9 @@ def _modules(files: dict[str, bytes]) -> list[_Module]:
     by_name = {(pom.group, pom.artifact): pom for pom in poms.values()}
     out = []
     for at, pom in poms.items():
-        module = _Module(at, folder_of(at), pom.artifact or "", pom.group)
+        is_whole = _is_whole(kept[at], "project")
+        module = _Module(at, folder_of(at), pom.artifact or ("" if is_whole else folder_name(at)), pom.group,
+                         others=not is_whole, for_others=not is_whole and pom.packaging == "pom")
         if pom.artifact and pom.packaging != "pom":
             for (group, artifact), version in _packed(pom, by_name):
                 if (group, artifact) in by_name:
@@ -430,7 +440,7 @@ def _modules(files: dict[str, bytes]) -> list[_Module]:
     builds = {folder_of(at) for at in scripts if posixpath.basename(at).lower() in BUILD_FILES}
     for at, text in scripts.items():
         folder, file = folder_of(at), posixpath.basename(at).lower()
-        name = posixpath.basename(folder.rstrip("/")).removesuffix("!")
+        name = folder_name(at)
         if file == "build.sbt":
             out.append(_sbt(text, _Module(at, folder, name, tool="sbt")))
         elif file == "ivy.xml":
@@ -632,12 +642,18 @@ def _take_libraries(stated: str, module: _Module, variables: _Variables) -> None
 _OF_SBT = re.compile(r"""['"][\w.-]+['"]\s*%{1,3}\s*['"]([\w.-]+)['"](?:\s*%\s*([^\s%,()]+)(?:\s*%\s*['"]?([\w,>-]+))?)?""")
 
 
+def _is_whole(xml: str, tag: str) -> bool:
+    """Whether an XML file has the end of what it is, so that nothing of it is missing."""
+    return bool(re.search(rf"</(?:[\w.-]+:)?{tag}\s*>|<{tag}(?:\s[^<>]*)?/>", re.sub(r"(?s)<!--.*?(?:-->|\Z)", "", xml)))
+
+
 def _ivy(stated: str, module: _Module) -> _Module:
     # conf="compile->default" has the character that ends a tag.
     for tag in re.findall(r"""<dependency\s(?:"[^"]*"|'[^']*'|[^>"'])*""", re.sub(r"(?s)<!--.*?-->", "", stated)):
         says = {name: quoted[1:-1] for name, quoted in re.findall(r"""([\w:]+)\s*=\s*("[^"]*"|'[^']*')""", tag)}
         if says.get("name") and not re.match(r"test|provided", says.get("conf", ""), re.I):
             module.ask_for(says["name"], says.get("rev"))
+    module.others += not _is_whole(stated, "ivy-module")
     return module
 
 
@@ -737,12 +753,19 @@ def npm(manifests: dict[str, object], locks: dict[str, dict[str, set] | None], i
 _YARNS_OWN = re.compile(r"(?:^|/)\.yarn/(?:cache/[^/]+\.zip!|unplugged/[^/]+)$", re.I)
 # Where Electron's packers put the files of an app.asar that have to be files.
 _BESIDE_AN_ASAR = re.compile(r"(?<=\.asar)\.unpacked(?=/|$)", re.I)
+# A node_modules that is one archive, as VS Code's is.
+_ARCHIVE_OF_THEM = re.compile(r"(?<![^/])node_modules\.asar!(?=/)", re.I)
+
+
+def as_a_folder(location: str) -> str:
+    """Where a file would be if the node_modules that it is in were a folder."""
+    return _ARCHIVE_OF_THEM.sub("node_modules", location)
 
 
 def folder_installed_for(copy: str) -> str:
     """The folder of the project that an installed package is there for, by where it is: that of the node_modules, or of
     what Yarn has instead."""
-    return _BESIDE_AN_ASAR.sub("!", _YARNS_OWN.sub("", copy.partition("/node_modules/")[0]))
+    return _BESIDE_AN_ASAR.sub("!", _YARNS_OWN.sub("", as_a_folder(copy).partition("/node_modules/")[0]))
 
 
 def asks_for_no_more(manifest: object, project: dict) -> bool:
@@ -1030,7 +1053,7 @@ def project_folder(location: str) -> str:
         # An image is one machine: an environment at the top of it (/venv, /opt/venv, /app/.venv) serves what is there.
         image = re.match(r".*<[^<>]*>(?=/|$)", above)
         return image.group() if image and above[image.end():].count("/") < 2 else above
-    return re.sub(r"/(?:node_modules|site-packages|dist-packages)(?:/.*)?$", "", folder)
+    return re.sub(r"/(?:node_modules|site-packages|dist-packages)(?:/.*)?$", "", as_a_folder(folder))
 
 
 def without_version(result: dict) -> list[str]:
@@ -1067,7 +1090,7 @@ def listed_for(location: str) -> str:
 # ---- scripts that others are packed into ----
 
 # What a package manager installs into: what is in there is the project's above it.
-INSTALLED_INTO = re.compile(r"(?:^|/)(?:node_modules|site-packages|dist-packages)(?:/.*)?$")
+INSTALLED_INTO = re.compile(r"(?:^|/)(?:node_modules(?:\.asar!)?|site-packages|dist-packages)(?:/.*)?$")
 _APPLICATIONS_CLASSES = re.compile(r"!/(?:BOOT|WEB)-INF/classes/")
 
 

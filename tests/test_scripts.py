@@ -244,6 +244,7 @@ IN_CONTAINERS = {
     "zip": lambda files: {"web.zip": make_zip(files)},
     "tar": lambda files: {"web.tar": make_tar(files)},
     "asar": lambda files: {"app.asar": asar(files)},
+    "wheel": lambda files: {"shop_ui-1.0-py3-none-any.whl": make_zip({f"shop_ui/{name}": data for name, data in files.items()})},
     "image": lambda files: {"image.tar": make_image([files])},
     "Spring Boot": lambda files: {"shop.jar": make_zip({
         "META-INF/MANIFEST.MF": "Manifest-Version: 1.0\r\nSpring-Boot-Version: 3.2.0\r\n\r\n", "BOOT-INF/classes/shop/Shop.class": b"\xca\xfe\xba\xbe",

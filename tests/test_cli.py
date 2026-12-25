@@ -10,7 +10,7 @@ from binwitness.localdb import LocalDb
 from binwitness.output import gaps
 from binwitness.scan import OFFLINE_UNKNOWN
 
-from helpers import ScriptedTransport, make_jar
+from helpers import ScriptedTransport, make_jar, make_zip
 from test_localdb import advisory, fetcher, osv_zip
 
 
@@ -382,3 +382,25 @@ def test_unchecked_candidates_row_matches_header(tmp_path):
     assert len(row) == len(header)
     assert {key: value for key, value in zip(header, row) if value} == {
         "id": "not checked", "description": "missing NVD", "data as of": "kev 2026-01-01"}
+
+
+def test_a_war_that_came_without_its_libraries_is_not_all_that_there_is_to_check(tmp_path, capsys):
+    (tmp_path / "orders.war").write_bytes(make_zip({
+        "WEB-INF/web.xml": "<web-app/>",
+        "META-INF/maven/com.acme/orders/pom.properties": "groupId=com.acme\nartifactId=orders\nversion=1.0\n"}))
+    LocalDb(tmp_path / "db").sync(["osv-maven", "osv-npm"], log=lambda m: None, fetcher=fetcher(ScriptedTransport({
+        "/Maven/all.zip": osv_zip(lib_record("GHSA-a", "LOW", versions=["2.0"])),
+        "/npm/all.zip": osv_zip(advisory("GHSA-b", "something-else", ecosystem="npm"))})))
+
+    def status(*delivered):
+        return cli.main(["scan", *map(str, delivered), *offline(tmp_path, "", "-o", str(tmp_path / "out"), "--fail-on", "low")[2:]])
+    assert status(tmp_path / "orders.war") == 4
+    assert "found nothing to check" in capsys.readouterr().err
+    result = json.loads((tmp_path / "out" / "binwitness.json").read_text(encoding="utf-8"))
+    assert [component["name"] for component in result["components"]] == ["com.acme:orders"]
+    assert [told for told in result["warnings"] if told.startswith("nothing to identify")] == [
+        "nothing to identify but what a war, or one that was unpacked, states of itself: the inputs hold no jar, npm or Python lockfile, "
+        "installed npm or Python package or JavaScript file that binwitness reads"]
+    (tmp_path / "web").mkdir()
+    (tmp_path / "web" / "package-lock.json").write_text(json.dumps({"lockfileVersion": 3, "packages": {"node_modules/a": {"version": "1.0.0"}}}))
+    assert status(tmp_path / "orders.war", tmp_path / "web") == 0

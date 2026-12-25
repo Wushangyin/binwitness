@@ -7,7 +7,8 @@ binwitness sends the following to public services:
 - SHA-1 hashes of jars, and SHA-256 hashes of JavaScript files that may be copied libraries (the project's own
   plain sources and build configuration are not looked up)
 - component coordinates and versions, those of the packages that lie in the delivery as archives (npm's `.tgz`, wheels and
-  Python source packages) included. npm packages of your own are left out with `--first-party-npm`
+  Python source packages) and those that a jar or war states itself included. Your own are left out with
+  `--first-party-npm` and `--first-party-group`
 - CVE identifiers
 - for upgrade advice, the names of vulnerable packages: to OSV for all of their advisories, and to Maven
   Central, the `--maven-repo` repositories, the npm registry or PyPI for their published versions

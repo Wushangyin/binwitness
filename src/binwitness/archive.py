@@ -675,10 +675,10 @@ class Walker:
                 infos = [(name, info) for name, info in infos if name.lower().endswith(IN_A_JAR)
                          or name.endswith("/package.json") and _is_node_module_manifest(name.split("/"))]
             homes = () if inside_jar else _java_homes(name for name, _ in infos)
-            told = _told_packages(name for name, _ in infos)
             # A wheel is what pip unpacks into site-packages, and an egg lies there: a requirements file in it is no
             # more the project's.
             folder = "site-packages/" if location.lower().endswith((".whl", ".egg")) else ""
+            told = _told_packages(folder + name for name, _ in infos)
             links = {} if inside_jar else {
                 name: archive.read(info).decode("utf-8", "replace") for name, info in infos
                 if stat.S_ISLNK(info.external_attr >> 16) and info.file_size <= HEAD_SIZE and not info.flag_bits & 1}
@@ -698,7 +698,9 @@ class Walker:
             archive.seek(0)
             begins, tree = _asar_list(archive, size)
             files, links, damaged = {}, {}, 0
-            left = [("", tree)]
+            # VS Code, and what is made from it, has the whole of its node_modules in one.
+            top = "node_modules/" if posixpath.basename(location).lower() == "node_modules.asar" else ""
+            left = [(top, tree)]
             while left:
                 folder, listed = left.pop()
                 for name, about in listed.items():
@@ -708,7 +710,7 @@ class Walker:
                     elif isinstance(about.get("files"), dict):
                         left.append((path + "/", about["files"]))
                     elif isinstance(about.get("link"), str):
-                        links[path] = "/" + about["link"]
+                        links[path] = f"/{top}{about['link']}"
                     elif about.get("unpacked") is not True:     # else it is beside the archive, in <its name>.unpacked
                         length, offset = about.get("size"), str(about.get("offset"))
                         if (isinstance(length, int) and length >= 0 and re.fullmatch(r"[0-9]{1,18}", offset)
@@ -721,10 +723,10 @@ class Walker:
                 self._unread(location, f"{damaged} of the files it lists are not whole in it: it is cut short or damaged")
             homes, told = _java_homes(files), _told_packages(files)
             for name, entry in files.items():
-                yield from self._file(f"{location}!/{name}", name, entry, depth, homes, told)
+                yield from self._file(f"{location}!/{name.removeprefix(top)}", name, entry, depth, homes, told)
             for name, target in self._linked(links, _with_folders(files).__contains__, _under(files), f"{location}!/"):
                 if target in files:
-                    yield from self._file(f"{location}!/{name}", name, files[target], depth, homes, told)
+                    yield from self._file(f"{location}!/{name.removeprefix(top)}", name, files[target], depth, homes, told)
 
     def _tar(self, source: bytes | Path, location: str, depth: int) -> Iterator[Item]:
         stored = source.stat().st_size if isinstance(source, Path) else len(source)

@@ -381,15 +381,15 @@ def variant(ecosystem: str, version: str) -> str | None:
     """The suffix of a Maven version that names a build rather than a release stage: ``jre`` / ``android``
     for Guava, ``noneautotype`` for fastjson 1.2.83_noneautotype. Variants are parallel builds of one
     release, so 32.0.0-android is no upgrade for a 31.1-jre."""
-    match = _VARIANT.search(version)
-    if ecosystem.lower() != "maven" or not match:
+    if ecosystem.lower() != "maven" or without_variant(version) == version:
         return None
-    suffix = match.group()[1:].lower()
+    suffix = version[len(without_variant(version)) + 1:].lower()
     return None if suffix in _MAVEN_QUALIFIERS or suffix in _MAVEN_SHORT or suffix in _EARLY else suffix
 
 
 def without_variant(version: str) -> str:
-    return _VARIANT.sub("", version)
+    # The commit that a plugin of Jenkins's is named by can end like one: 89.v2f0a_b_c_de.
+    return version if any(commit.end() == len(version) for commit in _JENKINS_COMMIT.finditer(version)) else _VARIANT.sub("", version)
 
 
 def java_build(version: str) -> int | None:

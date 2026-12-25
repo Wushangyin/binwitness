@@ -295,10 +295,11 @@ def _is_in_another_build(ecosystem: str, entry: dict, version: str, kind: str) -
     """Whether the entry names the version's release as one where a range begins or ends, by its build for another Java.
 
     What Microsoft fixed in 12.8.2 of its driver GitHub's advisory calls fixed in 12.8.2.jre11. In Maven's order 12.8.2.jre8
-    comes before that, and 12.8.0.jre8 before the 12.8.0.jre11 that is the first one affected."""
-    return ecosystem == "maven" and java_build(version) is not None and any(
-        bound != version and java_build(bound) is not None and without_variant(bound) == without_variant(version)
-        for bound in _bounds(entry, kind))
+    comes before that, and 12.8.0.jre8 before the 12.8.0.jre11 that is the first one affected. So does a build that says no
+    Java: XStream 1.4.14 before the 1.4.14-java7 that its advisory names."""
+    return ecosystem == "maven" and any(
+        bound != version and java_build(bound) is not None and without_variant(bound) == (
+            version if java_build(version) is None else without_variant(version)) for bound in _bounds(entry, kind))
 
 
 def _bounds(entry: dict, *kinds: str) -> list[str]:

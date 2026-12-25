@@ -5,7 +5,7 @@
 binwitness 会向公共服务发送以下内容：
 
 - jar 的 SHA-1 哈希；可能是拷入的库的 JavaScript 文件的 SHA-256 哈希（项目自己的普通源码和构建配置不查询）
-- 组件坐标和版本，包括以归档形式放在交付物里的包（npm 的 `.tgz`、wheel 和 Python 源码包）。自家的 npm 包用 `--first-party-npm` 排除
+- 组件坐标和版本，包括以归档形式放在交付物里的包（npm 的 `.tgz`、wheel 和 Python 源码包），以及 jar、war 自己写明的坐标。自家的用 `--first-party-npm` 和 `--first-party-group` 排除
 - CVE 编号
 - 计算升级建议时，有漏洞的包的名称：发给 OSV 以取其全部公告，发给 Maven Central、`--maven-repo` 仓库、npm registry 或 PyPI 以取其已发布版本
 - 同样为计算升级建议，有 Python 包存在发现时：同一锁文件、清单或环境里其他包的名称和版本，发给 PyPI 以取各自要求了什么（文件里已写明的不查）

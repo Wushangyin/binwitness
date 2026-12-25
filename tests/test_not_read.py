@@ -292,6 +292,25 @@ def test_an_electron_application_is_read(tmp_path):
     assert gated(tmp_path / "beside", beside)[0] == 3
 
 
+def test_an_archive_of_node_modules_is_what_the_folder_would_be(tmp_path):
+    """As VS Code, and what is made from it, has them: resources/app/node_modules.asar, with the packages at the top of it."""
+    app = {"resources/app/package.json": b'{"name": "Code", "dependencies": {"lodash": "^4", "@s/one": "^1", "keytar": "^7"}}',
+           "resources/app/node_modules.asar.unpacked/keytar/build/Release/keytar.node": b"\x7fELF"}
+    packages = {"lodash/package.json": INSTALLED, "@s/one/package.json": b'{"name": "@s/one", "version": "1.2.0", "dependencies": {"ms": "^2"}}',
+                "@s/one/node_modules/ms/package.json": b'{"name": "ms", "version": "2.0.0"}', "@s/one/esm/package.json": b'{"type": "module"}',
+                "lodash/package-lock.json": lock("tap", "1.0.0"), "lodash/lodash.js": b"x" * 2000,
+                "keytar/package.json": b'{"name": "keytar", "version": "7.9.0"}', "keytar/build/Release/keytar.node": b"\x7fELF"}
+    unpacked = ["keytar/build/Release/keytar.node"]
+    status, result = gated(tmp_path, app | {"resources/app/node_modules.asar": asar(packages, unpacked)})
+    assert {item["purl"]: item["locations"] for item in result["components"] if item["name"] != "picocolors"} == {
+        f"pkg:npm/{purl}": [f"app/resources/app/node_modules.asar!/{at}/package.json"] for purl, at in (
+            ("lodash@4.17.20", "lodash"), ("%40s/one@1.2.0", "@s/one"), ("ms@2.0.0", "@s/one/node_modules/ms"), ("keytar@7.9.0", "keytar"))}
+    assert (result["not_covered"], result["missing_dependencies"], result["unmatched_scripts"]) == ({}, {}, [])
+    del packages["lodash/package.json"], packages["lodash/lodash.js"]
+    _, result = gated(tmp_path / "without", app | {"resources/app/node_modules.asar": asar(packages, unpacked)})
+    assert result["missing_dependencies"] == {"npm": {"app/resources/app/package.json": {"lodash": "^4"}}}
+
+
 def test_what_an_electron_archive_keeps_beside_it_is_there_for_the_application(tmp_path):
     names = [f"node_modules/{name}/package.json" for name in ("lodash", "sharp")]
     files = {"package.json": b'{"name": "desk", "dependencies": {"lodash": "^4", "sharp": "^0.32"}}', names[0]: INSTALLED,

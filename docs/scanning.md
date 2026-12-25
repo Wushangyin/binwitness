@@ -105,6 +105,12 @@ wins, with ties resolved by the longest version.
 In a jar selected by `--first-party-jar`, a sole declaration matching neither the file names nor a first-party
 group identifies a shaded component. The jar's own coordinate stays empty.
 
+### Wars, and jars that were unpacked
+
+A war, and the folder that a war or a jar was unpacked into, has no hash that a registry knows. It is listed by the
+`pom.properties` that it has, each one of them, as `declared`. One that does not state a groupId, an artifactId and a version
+is named in a warning and counted as a file not read.
+
 ### Renamed jars that shade other libraries
 
 Applies to a jar with several `pom.properties`, none named after the file (renamed, and shading other
@@ -179,7 +185,8 @@ An alias (`name@npm:other@1.0.0`) is named by the package it installs.
 Not every package is from the registry: see [Packages from elsewhere](#packages-from-elsewhere).
 
 Inside `node_modules`, only npm's own `node_modules/.package-lock.json` counts: the lockfiles that packages
-publish were never installed.
+publish were never installed. Nor is a lock file inside a jar read, which was made for the jar's own scripts: those are
+[looked up or named](#vendored-javascript-files) themselves. One in a war is.
 
 ### Installed npm packages
 
@@ -221,8 +228,9 @@ files and environment do not have in [`missing_dependencies`](#dependency-files-
 scan the environment, or a list of all that is installed (`pip freeze`, `pip-compile`, `uv pip compile`). What the missing
 packages bring in turn is not told.
 
-Not asked about are files with hashes or by `pip-compile` or `uv` (without `--no-deps`), which have everything, files for development, tests or
-documentation, and constraints. A package whose version only a constraints file states is asked about in that version.
+Not asked about are files with hashes or by `pip-compile` or `uv`, which have everything unless they say that something was left
+out (`--no-deps`, `--no-emit-package`, `--prune`), files for development, tests or documentation, and constraints. A package
+whose version only a constraints file states is asked about in that version.
 
 When PyPI does not answer, or with `--offline` when the answer is not in the cache, the `INCOMPLETE` line says of how many
 packages it is not known what they bring in (`requirements_not_looked_up`). Nothing is said with `--no-vulns`, for a package
@@ -322,14 +330,15 @@ these bundles, minified scripts, and those that a banner names as one library bu
 
 What is in such a script is known only from the lock file or the `node_modules` that it was built from. Where neither is
 beside or above it, nor a library that it came in, the tables, the SBOMs and `--fail-on` say that its contents are not known.
+For a script in an archive, above it is also the folder that the archive is in, and those above that.
 
 ### Files whose extension says nothing
 
 Applies to a file whose extension says nothing (`app.bin`, `plugin.dat`).
 
 Its first bytes decide: a zip with classes of its own is examined as a jar; other zips, tars (also compressed with gzip,
-bzip2, xz or lzma), rar and 7z archives, and Electron's `.asar` are opened. So is a program with a zip at its end: a
-Spring Boot jar that starts itself, a jar wrapped as an `.exe`.
+bzip2, xz or lzma), rar and 7z archives, and Electron's `.asar` are opened. A `node_modules.asar`, as VS Code has, is a
+`node_modules`. So is a program with a zip at its end opened: a Spring Boot jar that starts itself, a jar wrapped as an `.exe`.
 
 An archive compressed in another way (zstd, lz4, lzip, `compress`), or one that was compressed once more (`app.jar.gz`),
 is named in a warning and counted as a file not read.

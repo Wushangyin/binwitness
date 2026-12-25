@@ -83,6 +83,10 @@ jar 里的 jar 和压缩包同样会打开。已识别的 jar 里有识别不出
 
 `--first-party-jar` 选中的 jar 只有一份声明，且文件名和自有 groupId 都对不上时，这份声明归入内嵌组件，jar 自身的坐标留空。
 
+### war 与解开的 jar
+
+war，以及 war 或 jar 解开后的文件夹，没有仓库能认出的哈希。它按自己带的 `pom.properties` 列出，有几份列几个，依据是 `declared`。没有写全 groupId、artifactId 和版本的，在警告里点名，并计为未读文件。
+
 ### 改名又 shade 了其他库的 jar
 
 适用于：含多份 `pom.properties`、且都与文件名不对应的 jar（改过名，又 shade 了其他库）。
@@ -133,7 +137,7 @@ pnpm 9 起不再逐包写明范围，改为从各 importer 的依赖一路推出
 
 不是从包仓库装的包，见[其他来源的包](#其他来源的包)。
 
-`node_modules` 里只认 npm 自己的 `node_modules/.package-lock.json`：各个包随发布带的锁文件从未被安装。
+`node_modules` 里只认 npm 自己的 `node_modules/.package-lock.json`：各个包随发布带的锁文件从未被安装。jar 里的锁文件也不读：它说的是 jar 自带的脚本，这些脚本本身会[查询或点名](#随项目拷入的-javascript-文件)。war 里的锁文件照读。
 
 ### 已安装的 npm 包
 
@@ -159,7 +163,7 @@ pnpm 9 起不再逐包写明范围，改为从各 importer 的依赖一路推出
 
 这类文件可能只写了项目自己直接用的包，`pip` 会把它们所需的其他包一并装上，而装的是哪个版本没有任何文件写明。binwitness 向 PyPI 查询文件中各个包在任何系统上都必需的包，把项目的文件和环境里都没有的列入 [`missing_dependencies`](#不读取的依赖文件)。要查到这些包，请扫描安装好的环境，或一份写全了的清单（`pip freeze`、`pip-compile`、`uv pip compile`）。缺少的包自己又会带来什么，不再提示。
 
-带哈希的文件，以及 `pip-compile` 或 `uv` 生成的文件（没用 `--no-deps` 的），内容是全的，不查；用于开发、测试或文档的文件和约束文件也不查。版本只写在约束文件里的包，按那个版本查。
+带哈希的文件，以及 `pip-compile` 或 `uv` 生成的文件，内容是全的，不查，除非文件写明略去了一些包（`--no-deps`、`--no-emit-package`、`--prune`）；用于开发、测试或文档的文件和约束文件也不查。版本只写在约束文件里的包，按那个版本查。
 
 PyPI 没有回答，或使用 `--offline` 而缓存里没有答案时，`INCOMPLETE` 一行写明有多少个包不知道会带来什么（`requirements_not_looked_up`）。使用 `--no-vulns`、PyPI 上没有这个包，或包太旧、PyPI 没有写明它需要什么时，不作提示。
 
@@ -227,13 +231,13 @@ Linux 发行版装在 `/usr/lib` 下的不报告：发行版给它们打补丁�
 
 查不到的文件中，打包工具产物（webpack、Vite、Parcel 的 chunk）列入 `bundled_scripts`，其余列入 `unmatched_scripts`。`packed_scripts` 列出所有可能打包进了别的库的脚本，连同各自的 SHA-256：上面这些打包产物、压缩过的脚本，以及文件头注释写着是某一个库、实际不止一个库的脚本。
 
-这类脚本里有什么，只能从构建它的锁文件或 `node_modules` 得知。旁边和上层都没有这两样、它也不是某个库自带的，表格、SBOM 和 `--fail-on` 会写明它的内容不清楚。
+这类脚本里有什么，只能从构建它的锁文件或 `node_modules` 得知。旁边和上层都没有这两样、它也不是某个库自带的，表格、SBOM 和 `--fail-on` 会写明它的内容不清楚。脚本在归档包里时，归档包所在的文件夹及其上层也算它的上层。
 
 ### 扩展名看不出格式的文件
 
 适用于：扩展名看不出格式的文件（`app.bin`、`plugin.dat`）。
 
-看文件头：自带类文件的 zip 按 jar 检查；其他 zip、tar（含 gzip、bzip2、xz 或 lzma 压缩的）、rar 和 7z 压缩包，以及 Electron 的 `.asar` 会被打开。尾部附有 zip 的程序同样会打开，例如可直接执行的 Spring Boot jar、包装成 `.exe` 的 jar。
+看文件头：自带类文件的 zip 按 jar 检查；其他 zip、tar（含 gzip、bzip2、xz 或 lzma 压缩的）、rar 和 7z 压缩包，以及 Electron 的 `.asar` 会被打开；VS Code 那样的 `node_modules.asar` 按 `node_modules` 处理。尾部附有 zip 的程序同样会打开，例如可直接执行的 Spring Boot jar、包装成 `.exe` 的 jar。
 
 用其他方式压缩的（zstd、lz4、lzip、`compress`），或在外面又压了一层的（`app.jar.gz`），在警告里点名，并计为未读文件。
 

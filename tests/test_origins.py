@@ -626,6 +626,19 @@ def test_the_build_for_an_older_java_has_the_fix_of_its_release(tmp_path, versio
     assert (component["version"], bool(component["vulnerabilities"])) == (version, affected)
 
 
+@pytest.mark.parametrize("name, introduced, fixed, listed, version, affected", [
+    # GitHub's advisories on XStream and on PostgreSQL's driver name the build for one Java, beside which there is one for all.
+    ("com.thoughtworks.xstream:xstream", "0", "1.4.14-java7", ["1.4.13", "1.4.13-java7", "1.4.14"], "1.4.14", False),
+    ("com.thoughtworks.xstream:xstream", "0", "1.4.14-java7", ["1.4.13", "1.4.13-java7", "1.4.14"], "1.4.13", True),
+    ("org.postgresql:postgresql", "9.4.1212.jre6", "42.2.13", ["9.4.1212.jre6", "9.4.1212.jre7", "42.2.12"], "9.4.1212", True),
+    ("org.postgresql:postgresql", "9.4.1212.jre6", "42.2.13", ["9.4.1212.jre6", "9.4.1212.jre7", "42.2.12"], "9.4.1211", False)])
+def test_a_release_named_by_its_build_for_one_java_is_meant_in_all(name, introduced, fixed, listed, version, affected):
+    record = {"id": "GHSA-mw36-7c6c-q4q2", "modified": "2026-01-01T00:00:00Z", "affected": [{
+        "package": {"ecosystem": "Maven", "name": name}, "versions": listed,
+        "ranges": [{"type": "ECOSYSTEM", "events": [{"introduced": introduced}, {"fixed": fixed}]}]}]}
+    assert vulns.affects(vulns.cleaned(record), "maven", name, version) is affected
+
+
 def test_what_holds_for_an_archive_does_not_for_the_registrys_versions():
     advice = upgrades.advise("npm", "xlsx", "0.19.3", SHEET, upgrades.Listing(["0.18.5", "0.21.0"]), archive=True)
     assert (advice["verdict"], advice["target"], advice["remaining"]) == ("no-published-fix", None, ["GHSA-bbbb"])

@@ -27,8 +27,9 @@ on) are compared as well, and a difference is named, since it can make a finding
 
 Projects that only one of the scans [could not cover](scanning.md#dependency-files-that-are-not-read) are named
 too. A project is told by its folder below the input. A folder or archive that differs only in a version, a date
-or a commit (`shop-1.0/web`, then `shop-1.1/web`) is the same one; one moved or renamed otherwise counts as
-another project, which can leave a fixed finding `unconfirmed`.
+or a commit (`shop-1.0/web`, then `shop-1.1/web`) is the same one, and so is an image that has another tag, comes from
+another registry or was saved in another form; one moved or renamed otherwise counts as another project, which can leave
+a fixed finding `unconfirmed`.
 
 A package can be at a newer version in one project while the project that had the affected version is one the new
 scan could not cover. The newer version says nothing of that project, so the finding is `unconfirmed`. It is `fixed`
@@ -60,12 +61,13 @@ jar. These can leave it `unconfirmed` all the same:
   ([`missing_dependencies`](scanning.md#dependency-files-that-are-not-read)), in a range that takes the affected version,
   when it did not lack it before;
 - a requirements file that no longer names the package and has another one from a folder, a repository or an archive that it
-  did not have before: what that is called and what it brings is told only where pip builds it (`not-from-the-registry`);
+  did not have before: what that is called and what it brings is told only where pip builds it (`not-from-the-registry`). One
+  that is for development only leaves nothing open that was delivered;
 - a requirements file that names, without its version, the package or one that brought it, in a range that takes the affected
   version, when the project did not ask for it in such a range before;
 - a requirements file that still has what brought the package, in the same version, and no longer states the package itself;
-- a requirements file that no longer states the package, when the new scan could not ask PyPI what the packages of such files
-  bring in (`requirements_not_looked_up`);
+- a requirements file that no longer states the package, or that is what is left of a project whose lock file or environment
+  is gone, when the new scan could not ask PyPI what the packages of such files bring in (`requirements_not_looked_up`);
 - a project that neither scan could cover, when it asks for the package, or for one that brought it, in a range that takes
   the affected version, and did not before.
 
@@ -91,10 +93,14 @@ lock file listed, is gone (`component-removed`) when the new delivery has an ins
 Packed front-end code (`packed_scripts`) does not tell what is in it. When the lock file or `node_modules` that had an npm
 package is gone, and the new delivery has such code that may be made of it, the finding is `unconfirmed`
 (`only-in-packed-scripts`). That is code with no lock file or `node_modules` beside or above it, and code whose nearest one
-is in a folder above the one that lost its own, or is new, unless something says that it is for the project there. When the
-whole folder of the project is gone, it is the code of any project that had none before. The same goes for a script that was
-there by itself: it can have been merged into packed code that is new. Code in a
-jar as Maven Central has it is that library's; in the jar or war of an application it is not.
+is in a folder above the one that lost its own, or is new, unless something says that it is for the project there. When
+nothing tells any more what the project has, its folder being gone, for one, or only its sources left in it, it is the code of
+any project that had none before. The same goes for a script that was there by itself: it can have been merged into packed code
+that is new, though not into that of another project with a lock file of its own. Code in a jar as Maven Central has it is that
+library's; in the jar or war of an application it is not.
+
+A package in a `node_modules` of which only scripts are left, without its `package.json`, is `unconfirmed` too
+(`file-unidentified`).
 
 A library that is still delivered, but in a form that binwitness cannot tell ([limitations](limitations.md)), counts as
 gone, and its findings as `fixed`: its classes in another jar without their `pom.properties`, a script inside a page, in an

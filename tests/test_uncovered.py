@@ -306,7 +306,7 @@ def asks_for_log(version, extra="", parent=None):
         ("group: 'org.lib', name: 'log', version: v", False), ("'org.lib', 'log', '2.0'", True))),
     ({"api/build.sbt": 'libraryDependencies += "org.lib" % "log" % "1.0"'}, False),
     ({"api/build.sbt": 'libraryDependencies += "org.lib" % "log" % "2.0" % "compile"'}, True),
-    *(({"api/ivy.xml": f'<dependencies><dependency org="org.lib" name="log" rev="{rev}"/></dependencies>'}, named) for rev, named in (
+    *(({"api/ivy.xml": f'<ivy-module><dependencies><dependency org="org.lib" name="log" rev="{rev}"/></dependencies></ivy-module>'}, named) for rev, named in (
         ("1.0", False), ("2.0", True), ("latest.release", False), ("[1.0,3.0)", False), ("[2.0,3.0[", True), ("${log}", False))),
     # In a variable of the script's, of one above it or of a gradle.properties, the nearest first.
     *((files | {"api/build.gradle": files.get("api/build.gradle", "") + "\ndependencies { implementation " + stated + " }"}, named) for files, stated, named in (
@@ -565,8 +565,36 @@ def test_a_pom_without_anything_to_ship_is_not_named(tmp_path):
              "tests/pom.xml": pom("tests", "org.lib:junit@test", "org.lib:servlet@provided", "org.lib:tool@optional"),
              "tool/pom.xml": pom("tool", "org.projectlombok:lombok"),
              "bom/pom.xml": pom("bom", "org.lib:bom").replace("</artifactId><version>1.0</version>", "</artifactId><type>pom</type>"),
-             "own/pom.xml": pom("own", "com.acme:none"), "broken/pom.xml": "<html>"}
+             "own/pom.xml": pom("own", "com.acme:none")}
     assert left_out(scanned(tmp_path, files)) == {}
+
+
+ORDERS = pom("orders", "org.lib:log", "org.lib:web")
+ORDERS_BY_IVY = ('<ivy-module version="2.0"><info organisation="com.acme" module="orders"/><dependencies>'
+                 '<dependency org="org.lib" name="log" rev="1.0"/></dependencies></ivy-module>')
+
+
+@pytest.mark.parametrize("name, text, asks", [
+    ("pom.xml", ORDERS[:ORDERS.index("<dependencies>") + 90], {"*": None}), ("pom.xml", ORDERS[:-len("</project>")], {"*": None, "log": None, "web": None}),
+    ("pom.xml", ORDERS[:60], {"*": None}), ("pom.xml", "", {"*": None}), ("pom.xml", "<html>", {"*": None}),
+    ("pom.xml", ORDERS.encode("utf-16"), {"*": None}), ("pom.xml", pom("orders") + "<!-- </project> -->", None),
+    ("ivy.xml", ORDERS_BY_IVY[:-len("</dependencies></ivy-module>")], {"*": None, "log": None}), ("ivy.xml", ORDERS_BY_IVY[:80], {"*": None}), ("ivy.xml", "", {"*": None})])
+def test_a_build_file_that_is_cut_short_or_something_else_is_named(tmp_path, name, text, asks):
+    """Nothing tells what is missing of it: with none of the libraries there, the project looked like one that has none."""
+    result = scanned(tmp_path, {f"orders/{name}": text})
+    assert left_out(result) == ({"Java": [f"orders/{name}"]} if asks else {})
+    assert result["not_covered_asks"] == ({"Java": {f"app/orders/{name}": asks}} if asks else {})
+
+
+def test_a_project_whose_build_file_is_cut_short_is_covered_by_what_was_built_from_it(tmp_path):
+    whole = packed("orders", "log", "web")
+    assert left_out(scanned(tmp_path, {"orders/pom.xml": ORDERS[:-len("</dependencies></project>")], "orders/target/orders-1.jar": whole})) == {}
+    assert left_out(scanned(tmp_path / "2", {"orders/pom.xml": "", "orders/target/orders-1.jar": whole})) == {}
+    # One that is for its modules is covered when one of these is.
+    parent = pom("parent", packaging="pom").replace("</project>", "")
+    files = {"pom.xml": parent, "orders/pom.xml": ORDERS, "orders/target/orders-1.jar": whole}
+    assert left_out(scanned(tmp_path / "3", files)) == {}
+    assert left_out(scanned(tmp_path / "4", {"pom.xml": parent, "orders/pom.xml": pom("orders")})) == {"Java": ["pom.xml"]}
 
 
 def test_what_a_parent_among_the_inputs_requires_counts_for_its_modules(tmp_path):
@@ -1852,7 +1880,9 @@ SHOP = thin("shop", "org.lib:log", "org.lib:web", "org.lib:orm")
     ({"shop-1.jar": SHOP, **libraries("driver")}, ["shop-1.jar"]),
     # What another application has in it is not beside the jar.
     ({"shop-1.jar": SHOP, "portal.war": make_zip(libraries("a", "b", "c", "d", folder="WEB-INF/lib/"))}, ["shop-1.jar"]),
-    ({"shop-1.jar": SHOP, **libraries("a", "b", "c", "d")}, []),
+    # Those that nothing tells the name of can be what it asks for, and not the others.
+    ({"shop-1.jar": SHOP, **{f"{n}.jar": make_jar() for n in range(3)}}, []), ({"shop-1.jar": SHOP, **{f"{n}.jar": make_jar() for n in range(2)}}, ["shop-1.jar"]),
+    ({"shop-1.jar": SHOP, **libraries("a", "b", "c", "d")}, ["shop-1.jar"]),
     # The build of a web application is complete: what is not in it comes with the server, as a parent can say.
     ({"shop.war": make_zip({**libraries("log", "web", folder="WEB-INF/lib/"), "WEB-INF/lib/api-1.jar": thin("api", "org.lib:servlet", parent="up")})}, []),
     ({"shop-1.jar": thin("shop", "org.lib:log", "org.lib:web", inside=libraries("log", "web", folder="BOOT-INF/lib/"))}, []),
@@ -1863,6 +1893,8 @@ SHOP = thin("shop", "org.lib:log", "org.lib:web", "org.lib:orm")
     ({"api-1.jar": thin("api", "org.lib:log@provided", "org.lib:unit@test", "org.lib:extra@optional", "org.projectlombok:lombok")}, []),
     ({"api-1.jar": thin("api", "org.springframework.boot:spring-boot-starter-web")}, ["api-1.jar"]),
     ({"api-1.jar": thin("api", "org.springframework.boot:spring-boot-starter-web"), **libraries("spring-boot")}, []),
+    # An agent, or a driver, that lies beside it is not the thirty that a starter brings in.
+    ({"api-1.jar": thin("api", "org.springframework.boot:spring-boot-starter-web"), **libraries("agent"), "driver.jar": make_jar()}, ["api-1.jar"]),
     *(({f"{own}-1.jar": thin(own, "org.springframework.boot:spring-boot-starter-web")}, [f"{own}-1.jar"]) for own in ("spring-boot-service", "spring-boot")),
     ({"spring-boot-1.jar": thin("spring-boot", "org.springframework.boot:spring-boot-starter-web"), **libraries("spring-boot")}, []),
     ({"api-1.jar": thin("api", *STARTERS), **libraries("spring-boot-admin-client")}, ["api-1.jar"]),

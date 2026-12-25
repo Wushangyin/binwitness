@@ -739,6 +739,12 @@ def test_short_stage_needs_an_adjacent_digit(letter, stage):
     assert prerelease("maven", "1.0.2" + letter + "1")
 
 
+@pytest.mark.parametrize("version", ["1160.vf1f01a_a_ea_b_7f", "2.0.12-89.v2f0a_b_c_de", "1.2-90.v5a_b_1c2d3_ef", "3.12.0-107.v0c1d2e_fa_ce"])
+def test_the_commit_a_plugin_of_jenkins_s_is_named_by_is_no_build(version):
+    from binwitness.versions import without_variant
+    assert variant("maven", version) is None and without_variant(version) == version
+
+
 @pytest.mark.parametrize("suffix", [".jre11", ".jre8", "-jdk15", ".JDK", "-java7", "-hadoop3"])
 def test_runtime_variant_and_base_version(suffix):
     from binwitness.versions import without_variant

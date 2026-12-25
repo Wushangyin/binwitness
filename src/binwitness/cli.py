@@ -16,7 +16,7 @@ from binwitness.localdb import (DATASETS, GROUPS, HASHES_REFRESH_DAYS, STALE_DAY
 from binwitness.maven import CENTRAL
 from binwitness.net import Net, default_cache_dir
 from binwitness.output import render_summary, write_all
-from binwitness.scan import Options, scan
+from binwitness.scan import STATED_OF_ITSELF, Options, scan
 from binwitness.uncovered import first_few, missing_dependencies, packed_unknown, without_version
 from binwitness.vulns import SEVERITIES
 
@@ -397,7 +397,9 @@ def _main(argv: list[str] | None) -> int:
                 return 3
             summary = result["summary"]
             unchecked = any(summary["incomplete"].get(k) for k in UNCHECKED)
-            if unchecked or not (summary["components"]["total"] or summary["jars"]["distinct_files"]):
+            # What a war states of itself says nothing of what is to be in it.
+            if unchecked or not summary["jars"]["distinct_files"] and all(
+                    evidence["method"] == STATED_OF_ITSELF for component in result["components"] for evidence in component["evidence"]):
                 print(f"binwitness: --fail-on: nothing {'else ' if ignored else ''}at that severity was found, but "
                       "the scan " + ("could not check everything" if unchecked else "found nothing to check"), file=sys.stderr)
                 return 4

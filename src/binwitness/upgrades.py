@@ -799,12 +799,12 @@ class _Repositories:
         self.net, self.db, self.repositories = net, db, repositories
         self.has_pom = functools.cache(self._has_pom)
 
-    def _has_pom(self, name: str, version: str) -> bool:
-        """True where it cannot be told."""
+    def _has_pom(self, name: str, version: str) -> bool | None:
+        """None where it cannot be told."""
         try:
             return maven.published_pom(self.net, (*name.split(":", 1), version), self.repositories) is not None
         except NetError:
-            return True
+            return None
 
     def lacks(self, name: str, version: str, listing: Listing) -> bool:
         """Not of a repository that has no POM for its last version either: it gives out none."""
@@ -813,10 +813,13 @@ class _Repositories:
         if self.db is not None and self.db.has("maven-hashes") and version in self.db.maven_versions(*name.split(":", 1)) and not any(
                 other.startswith((f"{version}.", f"{version}-")) for other in listing.versions):
             return False        # the index has a jar of it, and there is nothing else that this could be a jar of
-        if self.has_pom(name, version):
-            return False
         others = [v for v in listing.versions if v != version]
-        return bool(others) and self.has_pom(name, max(others, key=functools.cmp_to_key(functools.partial(compare, "maven"))))
+        if (has_pom := self.has_pom(name, version)) is None:
+            # Where each release is one build for each Java, one that says none is the directory of its previews.
+            return java_build(version) is None and any(re.match(rf"{re.escape(version)}[.-](?:jre|jdk|java)\d+[.-]", v, re.I) for v in others) and all(
+                java_build(v) is not None for v in others if not prerelease("maven", v))
+        return not has_pom and bool(others) and self.has_pom(
+            name, max(others, key=functools.cmp_to_key(functools.partial(compare, "maven")))) is not False
 
     def settle(self, advice: Callable[[list[Listing]], dict | None], names: list[str], listings: list[Listing]
                ) -> tuple[dict | None, list[Listing]]:

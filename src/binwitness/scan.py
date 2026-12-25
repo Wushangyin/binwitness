@@ -302,7 +302,7 @@ class _NpmProjects:
         installed: dict[str, dict[str, set]] = {}
         folders_of: dict[str, set[str]] = {}        # the names of the folders in a node_modules, which an alias gives
         for name, version, at in sightings:
-            _, inside, within = at.partition("/node_modules/")
+            _, inside, within = uncovered.as_a_folder(at).partition("/node_modules/")
             above = uncovered.folder_installed_for(at)
             stated = installed.setdefault(above, {}) if inside else locks.setdefault(posixpath.dirname(at), {})
             # Another package's own is for that one. pnpm has them all in .pnpm, with links to what each may use.
@@ -773,6 +773,8 @@ def _left_out(ecosystem: str, left_out: list[tuple[str, str | None, str]],
         f"{'it, so it is' if one else 'them, so they are'} not in this result"]
 
 
+# How a component is known that is the application itself, in a form that has no hash.
+STATED_OF_ITSELF = "pom.properties of a war, or of what was unpacked"
 _NOTHING = "no jar, npm or Python lockfile, installed npm or Python package or JavaScript file that binwitness reads"
 
 
@@ -823,7 +825,8 @@ def scan(inputs: list[Path], net: Net, options: Options, log=None, db=None, cand
     npm_left_out, npm_folders = [], []
     npm_projects = _NpmProjects()
     java_builds: dict[str, bytes] = {}
-    java_applications: dict[str, set[tuple[str, str, str] | None]] = {}     # by the archive or folder: a war is no jar
+    # By the archive or folder, what it states and where: a war is no jar, nor is a jar that was unpacked.
+    java_applications: dict[str, dict[tuple[str, str, str] | None, list[str]]] = {}
     python = _PythonFiles()
     scripts: dict[str, dict] = {}
     damaged = []
@@ -889,7 +892,10 @@ def scan(inputs: list[Path], net: Net, options: Options, log=None, db=None, cand
                     java_builds[item.location] = item.read()
                 elif item.kind == "java-coordinates":
                     top = item.location[:APPLICATIONS_OWN.search(item.location).start()]
-                    java_applications.setdefault(top, set()).add(coordinates(item.read()))
+                    java_applications.setdefault(top, {}).setdefault(stated := coordinates(item.read()), []).append(item.location)
+                    if stated is None:
+                        damaged.append(f"{item.location}: states no groupId, artifactId and version")
+                        not_read.append(item.location)
                 elif item.kind.startswith("python-"):
                     is_read |= python.take(item.kind, item.location, item.read())
                 elif item.kind == "js":
@@ -1259,6 +1265,11 @@ def scan(inputs: list[Path], net: Net, options: Options, log=None, db=None, cand
     also_published, namesakes = {}, {}
     resources_of_third_party = 0
     own_jars = set()        # those of the deliverer's own that say what they are shipped with
+    for stated in java_applications.values():
+        for coordinate, found_at in stated.items():
+            for location in found_at if coordinate and not first_party_group(coordinate[0]) else ():
+                components.add("maven", ":".join(coordinate[:2]), coordinate[2], location=location, scope="runtime",
+                               method=STATED_OF_ITSELF, confidence="declared")
     for sha1, jar in jars.items():
         facts, verdict = jar.facts, verdicts[sha1]
         coordinate = verdict.get("coordinate")
@@ -1520,7 +1531,8 @@ def scan(inputs: list[Path], net: Net, options: Options, log=None, db=None, cand
     warnings[:0] = [uncovered.warning(ecosystem, found_at) for ecosystem, found_at in not_covered.items()] + [
         uncovered.missing_warning(ecosystem, files) for ecosystem, files in missing_dependencies.items()]
     if not (jars or npm_sightings or npm_left_out or scripts or python.read):
-        warnings.append(f"nothing to identify: the inputs hold {_NOTHING}")
+        but = " but what a war, or one that was unpacked, states of itself" if java_applications else ""
+        warnings.append(f"nothing to identify{but}: the inputs hold {_NOTHING}")
     elif nothing_in:
         warnings.append(f"nothing to identify in one of the inputs ({nothing_in[0]}): it holds {_NOTHING}" if len(nothing_in) == 1 else
                         f"nothing to identify in {len(nothing_in)} of the inputs ({uncovered.first_few(nothing_in)}): they hold {_NOTHING}")
