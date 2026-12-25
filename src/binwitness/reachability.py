@@ -437,9 +437,9 @@ class Program:
                 seen.append(found)
         return seen
 
-    def edges(self, name: str, hierarchy: bool = False) -> Iterator[tuple[str, int, str, str]]:
+    def edges(self, name: str) -> Iterator[tuple[str, int, str, str]]:
         """(next class, grade of the evidence as an index of EVIDENCE, how, the unit whose copy of ``name`` the
-        step is read from). The steps to subtypes only with ``hierarchy``: no other step depends on them, since
+        step is read from), without the steps to subtypes (see _dispatched): no other step depends on them, since
         code that creates a subtype refers to it."""
         held = self.copies.get(name, ())
         # Two jars may hold a class, and which of them is loaded is not known; a multi-release jar holds one per
@@ -464,8 +464,6 @@ class Program:
                     yield target, grade, how, key
         for target, where, key in self.services.get(name, ()):
             yield target, 1, f"is registered as its implementation in {where}", held[0][0]
-        if hierarchy:
-            yield from self._dispatched(name, held)
 
     def _steps(self, name: str, info: classfile.ClassInfo) -> Iterator[tuple[str, int, str]]:
         """The steps one copy of a class makes: (next class, grade, how)."""
@@ -537,50 +535,50 @@ class Program:
                     yield target, 1, (f'its name is inferred from its string constant "{prefix}" and a simple '
                                       'class name made at run time, and it loads classes by name')
 
-    def _dispatched(self, name: str, held) -> Iterator[tuple[str, int, str, str]]:
-        """The classes whose method a call through dispatch may run, though no code searched creates them: the
-        subtypes of the type called that declare an instance method of the name and descriptor called, and of
-        which, or of a subclass that inherits the method, an instance can be made."""
+    def _dispatched(self, held, asked: set[tuple[str, str]], wanted: Callable[[str], bool]
+                    ) -> Iterator[tuple[str, list[str], str, str]]:
+        """(subtype, the classes one of which would have to be created, how, unit) of the classes whose method a call through
+        dispatch may run, though no code searched creates them: the subtypes of the type called that declare an instance
+        method of the name and descriptor called, and of which, or of a subclass that inherits the method, an instance can be
+        made. ``asked``: the methods called by a class that was looked at before, which are left out, and to which those of
+        this one are added. ``wanted``: whether a step to a class is of use."""
         for key, info in held:
-            for owner, method in info.virtual:
+            for call in info.virtual:
+                if call in asked:
+                    continue
+                asked.add(call)
+                owner, method = call
                 for subtype in self.below(owner):
-                    if subtype in self.best or not any(method in i.declared for _, i in self.copies[subtype]):
+                    if subtype in self.best or not wanted(subtype) or not self.declares(subtype, method):
                         continue
                     makers = self.makers(subtype, method)
                     if not makers:
                         continue
-                    self.created_for.setdefault((name, subtype), makers)
                     called = f"{dotted(owner).rsplit('.', 1)[-1]}.{method.split('(', 1)[0]}"
                     what = "no code searched creates one" if makers == [subtype] else (
                         f"it runs on an instance of {dotted(makers[0]).rsplit('.', 1)[-1]}"
                         + (f" or of {len(makers) - 1} more of its subclasses" if len(makers) > 1 else "")
                         + ", which no code searched creates")
-                    yield subtype, 2, (f"calls {called} through dispatch, which this subtype overrides; {what}, so "
-                                       f"something outside the analysis would have to"), key
+                    yield subtype, makers, (f"calls {called} through dispatch, which this subtype overrides; {what}, so "
+                                            f"something outside the analysis would have to"), key
+
+    def declares(self, name: str, method: str) -> bool:
+        return any(method in info.declared for _, info in self.copies.get(name, ()))
 
     def makers(self, name: str, method: str) -> list[str]:
         """The classes an instance of which runs ``name``'s ``method`` when it is called through dispatch: the
-        class itself when it is concrete, else its concrete subtypes that inherit the method from it, none of the
-        classes between declaring it again."""
+        class itself when it is concrete, else its concrete subtypes that inherit the method from it: to which a way
+        down meets no class declaring it again, as dispatch runs the nearest declaration. Every copy's supertypes
+        count, as any copy may be the one loaded."""
         if any(info.concrete for _, info in self.copies[name]):
             return [name]
-        return [s for s in self.below(name) if any(i.concrete for _, i in self.copies[s])
-                and self._inherits(s, name, method)]
-
-    def _inherits(self, subtype: str, name: str, method: str) -> bool:
-        """Whether a way up from ``subtype`` to ``name`` meets no class declaring ``method``: dispatch runs the
-        nearest declaration, so one between hides ``name``'s. Every copy's supertypes are followed, as any copy
-        may be the one loaded."""
-        seen, stack = set(), [subtype]
+        seen, stack = {name}, [name]
         while stack:
-            current = stack.pop()
-            if current == name:
-                return True
-            if current in seen or any(method in i.declared for _, i in self.copies.get(current, ())):
-                continue
-            seen.add(current)
-            stack.extend(s for _, i in self.copies.get(current, ()) for s in i.supertypes)
-        return False
+            for subtype in self.subtypes.get(stack.pop(), ()):
+                if subtype not in seen and not self.declares(subtype, method):
+                    seen.add(subtype)
+                    stack.append(subtype)
+        return sorted(s for s in seen if any(info.concrete for _, info in self.copies[s]))
 
     def assumptions(self, target: str) -> list[list[str]]:
         """For each step down the type hierarchy on the assumed way to ``target``, in order, the classes one of
@@ -716,19 +714,29 @@ class Program:
             best[name] = (cost, None, None, None, None)
             heap.append((cost, name))
         heapq.heapify(heap)
-        settled = set()
+        settled: set[str] = set()
+        asked: set[tuple[str, str]] = set()
         while heap:
             cost, name = heapq.heappop(heap)
             if name in settled:
                 continue
             settled.add(name)
-            for target, grade, how, key in self.edges(name, hierarchy):
+            for target, grade, how, key in self.edges(name):
                 if target in settled:
                     continue
                 step = (cost[0] + (grade == 2), cost[1] + (grade == 1), cost[2] + 1)
                 known = best.get(target)
                 if known is None or step < known[0]:
                     best[target] = (step, name, grade, how, key)
+                    heapq.heappush(heap, (step, target))
+            if hierarchy:
+                # The classes come in the order of their costs: none that calls a method after another did gives a
+                # better way to what the call may run.
+                step = (cost[0] + 1, cost[1], cost[2] + 1)
+                for target, makers, how, key in self._dispatched(self.copies.get(name, ()), asked, lambda target: (
+                        target not in settled and (target not in best or step < best[target][0]))):
+                    best[target] = (step, name, 2, how, key)
+                    self.created_for[name, target] = makers
                     heapq.heappush(heap, (step, target))
         return best
 

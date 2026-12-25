@@ -11,6 +11,7 @@ from __future__ import annotations
 import bisect
 import bz2
 import contextlib
+import gzip
 import io
 import json
 import lzma
@@ -104,6 +105,8 @@ CLASS_MAX_SIZE = 16 << 20
 # Vendored scripts below this size are almost never a library worth a registry lookup.
 JS_MIN_SIZE = 1024
 JS_MAX_SIZE = 16 * 1024 * 1024
+# A script of an installed package is read for what others are packed into it only: a smaller one has no room for any.
+PACKED_JS_MIN_SIZE = 16 * 1024
 # A script or a program with a jar behind it is larger than this, one with a whole distribution larger than that.
 PROGRAM_MIN_SIZE = 16 * 1024
 PACKED_MIN_SIZE = 1024 ** 2
@@ -113,6 +116,8 @@ ENTRY_MAX_SIZE = 4 * 1024 ** 3
 # Entries larger than this are copied to a temporary file and read from there, so that memory does not grow
 # with the size of what is delivered (a nested fat jar, a tarball inside a zip).
 SPOOL_SIZE = 16 * 1024 ** 2
+# What a compressed tar unpacks to is kept while it is read, up to this.
+UNPACKED_MAX = 16 * 1024 ** 3
 # Jars and archives are compressed already; a large entry that expands a hundredfold is a decompression bomb.
 BOMB_RATIO = 100
 HEAD_SIZE = 4096
@@ -122,6 +127,10 @@ _NOT_DECOMPRESSED = {"zstd": re.compile(re.escape(ZSTD_MAGIC)), "lz4": re.compil
                      "compress": re.compile(rb"\x1f\x9d[\x09-\x10\x89-\x90]")}
 # A block of bzip2's holds up to 900000 bytes, and nothing of it can be read before all of it is there.
 _BZIP2_BLOCK = 1_000_000
+# Those of a tar that Python reads: how a file made with one begins, and what unpacks it.
+_DECOMPRESSORS: dict[bytes, Callable[[BinaryIO], BinaryIO]] = {
+    b"\x1f\x8b": lambda file: gzip.GzipFile(fileobj=file, mode="rb"), b"BZh": bz2.BZ2File, b"\xfd7zXZ\x00": lzma.LZMAFile,
+    b"\x5d\0\0": lzma.LZMAFile}
 # An Electron application's archive: four lengths, and a list of files in JSON.
 _ASAR_MAGIC = re.compile(rb"\x04\0\0\0.{12}\{\s*\"files\"\s*:", re.S)
 JDK_JARS = {"jrt-fs.jar", "rt.jar", "tools.jar", "charsets.jar", "jce.jar", "jsse.jar", "resources.jar",
@@ -155,8 +164,8 @@ JAVA_HOME_MARKERS = ("bin/java", "bin/java.exe", "lib/modules", "lib/rt.jar", "j
 @dataclass
 class Item:
     # "jar" | "runtime-jar" (in a JDK or JRE, though not known to be its own) | "lockfile" | "npm-package" | "npm-project" |
-    # "npm-workspaces" | "python-lock" | "python-package" | "python-note" | "js" | "class" |
-    # "resource" (see Walker.code)
+    # "npm-workspaces" | "python-lock" | "python-package" | "python-note" | "js" | "npm-script" (of an
+    # installed package that its package.json tells of) | "class" | "resource" (see Walker.code)
     kind: str
     location: str
     # The content, or for jars the path of a file holding it: a file on disk, or an entry too large to keep
@@ -318,7 +327,7 @@ class Walker:
                 for tag, layers in images:
                     label = f"{prefix}{relative}<{tag}>"
                     if not any(fnmatch(label, pattern) for pattern in self.exclude):
-                        yield from self._image(lambda layer: _open_layer_file(here / layer), layers, label, depth)
+                        yield from self._image(lambda layer, listed: _open_layer_file(here / layer, listed), layers, label, depth)
                 continue
             if "release" in files and any((here / marker).is_file() for marker in JAVA_HOME_MARKERS):
                 homes.append(relative)
@@ -409,7 +418,7 @@ class Walker:
             return False    # Debian's JDK links to its sources, which are in a package of their own
         for path in (link, target.replace("\\", "/").rstrip("/")):
             parts = path.split("/")
-            if (self._kind(path, parts[-1].lower()) not in (None, "sniff", "sniff-resource", "resource", "class", "js", "program", "npm-workspaces")
+            if (self._kind(path, parts[-1].lower()) not in (None, "sniff", "sniff-resource", "resource", "class", "js", "npm-script", "program", "npm-workspaces")
                     or parts[-1] in _PACKAGE_FOLDERS or parts[-2:] in (["WEB-INF", "lib"], ["BOOT-INF", "lib"])):
                 return True
         # A package. One that a project links to where it would be installed is the lock file's to tell of.
@@ -485,17 +494,20 @@ class Walker:
                         return
                     yield Item(kind, location, data)
                 return
-            if (kind in ("lockfile", "npm-package", "npm-project", "npm-workspaces", "java-build", "java-coordinates", "js")
+            if (kind in ("lockfile", "npm-package", "npm-project", "npm-workspaces", "java-build", "java-coordinates", "js", "npm-script")
                     or kind.startswith("python-")):
-                limit = JS_MAX_SIZE if kind == "js" else MANIFEST_MAX_SIZE
+                is_script = kind in ("js", "npm-script")
+                if kind == "npm-script" and entry.size is not None and entry.size < PACKED_JS_MIN_SIZE:
+                    return
+                limit = JS_MAX_SIZE if is_script else MANIFEST_MAX_SIZE
                 if entry.size is not None and entry.size > limit:
-                    if kind != "js":
+                    if not is_script:
                         self._unread(location, f"larger than {limit} bytes, skipped")
                     return
                 if self._bomb(entry, location):
                     return
                 data = entry.read()
-                if kind == "js" and not JS_MIN_SIZE <= len(data) <= JS_MAX_SIZE:
+                if is_script and not JS_MIN_SIZE <= len(data) <= JS_MAX_SIZE:
                     return
                 yield Item(kind, location, data)
                 return
@@ -576,8 +588,9 @@ class Walker:
         if lower.endswith(".asar"):
             return "asar"
         if lower.endswith(".js"):
-            return ("js" if self.scan_js and not lower.endswith((".map.js", ".d.js"))
-                    and (not installed_by_npm or told is not None and _is_told_by_nothing(inner_name, told)) else None)
+            if not self.scan_js or lower.endswith((".map.js", ".d.js")):
+                return None
+            return "js" if not installed_by_npm or told is not None and _is_told_by_nothing(inner_name, told) else "npm-script"
         extension = posixpath.splitext(lower)[1][1:]
         if extension in ("exe", "sh", "bash"):
             return "program"
@@ -736,7 +749,7 @@ class Walker:
 
     def _tar(self, source: bytes | Path, location: str, depth: int) -> Iterator[Item]:
         stored = source.stat().st_size if isinstance(source, Path) else len(source)
-        with _open_tar(source) as archive:
+        with open(source, "rb") if isinstance(source, Path) else io.BytesIO(source) as file, _open_tar(file, stored) as archive:
             members = archive.getmembers()
             if not _is_whole(archive):
                 self._unread(location, f"{_ENDS_EARLY}, what is before it was read")
@@ -768,8 +781,8 @@ class Walker:
                 for tag, layers in images:
                     label = f"{location}!/<{tag}>"
                     if not any(fnmatch(label, pattern) for pattern in self.exclude):
-                        yield from self._image(lambda layer: _open_layer(archive, named[layer]), layers, label,
-                                               depth)
+                        yield from self._image(lambda layer, listed: _open_layer(archive, named[layer], listed), layers,
+                                               label, depth)
                 return
             homes, told = _java_homes(files), _told_packages(files)
             for member in members:
@@ -872,9 +885,10 @@ class Walker:
             self.not_read.append(location)
         return images
 
-    def _image(self, open_layer: Callable[[str], tarfile.TarFile], layers: list[str], location: str,
-               depth: int) -> Iterator[Item]:
-        """Apply the layers in order (whiteouts included) and walk only the files present in the final image."""
+    def _image(self, open_layer: Callable[[str, bool], contextlib.AbstractContextManager[tarfile.TarFile]], layers: list[str],
+               location: str, depth: int) -> Iterator[Item]:
+        """Apply the layers in order (whiteouts included) and walk only the files present in the final image.
+        ``open_layer``: takes the layer, and whether it is only listed."""
         final: dict[str, int] = {}
         links: dict[str, str] = {}
         folders: set[str] = set()
@@ -883,7 +897,7 @@ class Walker:
                 added: dict[str, int] = {}
                 linked: dict[str, str] = {}
                 gone, emptied, entered = set(), set(), set()
-                with open_layer(layer) as layer_tar:
+                with open_layer(layer, True) as layer_tar:
                     for member in layer_tar:
                         path = _clean(member.name)
                         head, base = posixpath.split(path)
@@ -926,7 +940,7 @@ class Walker:
                 p in named_by_links or self._kind(p, posixpath.basename(p).lower(), homes, told) is not None)}
             if not wanted:
                 continue
-            with open_layer(layer) as layer_tar:
+            with open_layer(layer, False) as layer_tar:
                 # A name stored twice in a layer unpacks to its last member.
                 last = {path: member for member in layer_tar for path in [_clean(member.name)] if path in wanted}
                 for path, member in last.items():
@@ -1336,10 +1350,116 @@ def _is_whole(read: tarfile.TarFile) -> bool:
     return getattr(read, "came_to_its_end", False)
 
 
-def _open_tar(source: bytes | Path) -> tarfile.TarFile:
-    if isinstance(source, Path):
-        return tarfile.open(source, mode="r:*", tarinfo=_Member)
-    return tarfile.open(fileobj=io.BytesIO(source), mode="r:*", tarinfo=_Member)
+class _Unpacked(io.RawIOBase):
+    """What a compressed tar unpacks to. A decompressor goes back by beginning anew, and whoever reads a tar goes back for
+    each file that is looked at before it is read; so what was unpacked is kept, as far as there is room for it. It all comes
+    from the decompressor first, so that of a tar that is cut short or damaged there is as much to read as without this."""
+
+    def __init__(self, stream: BinaryIO, room: int):
+        self.stream, self.room, self.at, self.held = stream, room, 0, 0
+        self.kept = tempfile.SpooledTemporaryFile(SPOOL_SIZE)
+        self.failed: Exception | None = None
+
+    def readable(self) -> bool:
+        return True
+
+    def seekable(self) -> bool:
+        return True
+
+    def seek(self, offset: int, whence: int = os.SEEK_SET) -> int:
+        if whence == os.SEEK_END:
+            raise io.UnsupportedOperation("where it ends is not known")
+        self.at = offset + (self.at if whence == os.SEEK_CUR else 0)
+        return self.at
+
+    def readinto(self, buffer) -> int:
+        count = min(len(buffer), 1 << 20)
+        data = self._read_again(count) or self._read_on(count)
+        buffer[:len(data)] = data
+        self.at += len(data)
+        return len(data)
+
+    def _read_again(self, count: int) -> bytes:
+        if self.at >= self.held:
+            return b""
+        try:
+            self.kept.seek(self.at)
+            return self.kept.read(min(count, self.held - self.at))
+        except OSError:
+            self._forget()
+            return b""
+
+    def _read_on(self, count: int) -> bytes:
+        if self.failed is not None:
+            raise self.failed       # a decompressor that is asked again may give what is not in the tar
+        # What is passed over is kept as well.
+        while self.held < self.at and self.held < self.room:
+            if not self._unpack(self.at - self.held, self.held):
+                return b""
+        return self._unpack(count, self.at)
+
+    def _unpack(self, count: int, at: int) -> bytes:
+        try:
+            self.stream.seek(at)
+            # What comes before the place where it is damaged is given only when little is asked for at a time.
+            data = self.stream.read1(min(count, io.DEFAULT_BUFFER_SIZE))
+        except Exception as error:
+            if self.held < self.room:
+                self.failed = error
+            raise
+        if at == self.held < self.room:
+            self._keep(data)
+        return data
+
+    def _keep(self, data: bytes):
+        if self.held + len(data) > self.room:
+            self.room = self.held
+            return
+        try:
+            self.kept.seek(self.held)
+            self.kept.write(data)
+            self.held += len(data)
+        except OSError:     # the disk is full
+            self._forget()
+
+    def _forget(self):
+        self.room = self.held = 0
+        with contextlib.suppress(OSError):
+            self.kept.close()
+
+    def close(self):
+        self._forget()
+        self.stream.close()
+        super().close()
+
+
+def _room() -> int:
+    """How much of what a tar unpacks to may be kept: never more than half of what is free where temporary files go."""
+    try:
+        return max(min(shutil.disk_usage(tempfile.gettempdir()).free // 2, UNPACKED_MAX), SPOOL_SIZE)
+    except OSError:
+        return SPOOL_SIZE
+
+
+@contextlib.contextmanager
+def _open_tar(file: BinaryIO, size: int, listed: bool = False) -> Iterator[tarfile.TarFile]:
+    """``size``: that of the file. ``listed``: whether the tar is only listed, which never goes back in it."""
+    head = file.read(8)
+    file.seek(0)
+    opened = None if listed else next((o for begins, o in _DECOMPRESSORS.items() if head.startswith(begins)), None)
+    if opened is not None:
+        with _Unpacked(opened(file), min(_room(), max(size * BOMB_RATIO, SPOOL_SIZE))) as unpacked:
+            try:
+                archive = tarfile.open(fileobj=io.BufferedReader(unpacked, 1 << 16), mode="r:", tarinfo=_Member)
+            except (tarfile.TarError, OSError, EOFError, zlib.error, lzma.LZMAError):
+                archive = None
+            if archive is not None:
+                with archive:
+                    yield archive
+                return
+        file.seek(0)
+    with tarfile.open(fileobj=file, mode="r:*", tarinfo=_Member) as archive:
+        yield archive
 
 
 def _clean(name: str) -> str:
@@ -1371,21 +1491,28 @@ def _may_be_image(files: list[str]) -> bool:
     return "manifest.json" in files or ("index.json" in files and "oci-layout" in files)
 
 
-def _open_layer(archive: tarfile.TarFile, member: tarfile.TarInfo) -> tarfile.TarFile:
+@contextlib.contextmanager
+def _open_layer(archive: tarfile.TarFile, member: tarfile.TarInfo, listed: bool) -> Iterator[tarfile.TarFile]:
     handle = _extracted(archive, member)
     if handle is None:
         raise _Unsupported(f"{member.name} is not a file")
-    if handle.read(4) == ZSTD_MAGIC:
-        raise _Unsupported("zstd-compressed layers are not supported")
-    handle.seek(0)
-    return tarfile.open(fileobj=handle, mode="r:*", tarinfo=_Member)
+    with handle:
+        if handle.read(4) == ZSTD_MAGIC:
+            raise _Unsupported("zstd-compressed layers are not supported")
+        size = handle.seek(0, os.SEEK_END)
+        handle.seek(0)
+        with _open_tar(handle, size, listed) as layer:
+            yield layer
 
 
-def _open_layer_file(path: Path) -> tarfile.TarFile:
+@contextlib.contextmanager
+def _open_layer_file(path: Path, listed: bool) -> Iterator[tarfile.TarFile]:
     with open(path, "rb") as handle:
         if handle.read(4) == ZSTD_MAGIC:
             raise _Unsupported("zstd-compressed layers are not supported")
-    return tarfile.open(path, mode="r:*", tarinfo=_Member)
+        handle.seek(0)
+        with _open_tar(handle, path.stat().st_size, listed) as layer:
+            yield layer
 
 
 def _tagged_cache(directory: Path) -> bool:

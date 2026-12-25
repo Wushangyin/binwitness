@@ -90,7 +90,12 @@ Python this holds even when the requirements or lock file that named a package i
 A `node_modules` counts for all that its project was delivered with. A package that is only for development, which the old
 lock file listed, is gone (`component-removed`) when the new delivery has an install without such packages in its place.
 
-Packed front-end code (`packed_scripts`) does not tell what is in it. When the lock file or `node_modules` that had an npm
+A library known only by a [version number left behind](scanning.md#version-numbers-left-behind) is `unconfirmed`
+(`no-longer-stated`) when the file that held it is still delivered and says no version any more: the number may have been taken
+out, and the library not. Scans made before 1.10.0 did not look for such numbers. What they find is `new` with the
+reason `not-looked-for-before` when it is compared with an older scan, which does not mean that it was added since.
+
+Packed front-end code (`packed_scripts`) does not tell all that is in it. When the lock file or `node_modules` that had an npm
 package is gone, and the new delivery has such code that may be made of it, the finding is `unconfirmed`
 (`only-in-packed-scripts`). That is code with no lock file or `node_modules` beside or above it, and code whose nearest one
 is in a folder above the one that lost its own, or is new, unless something says that it is for the project there. Where the

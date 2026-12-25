@@ -1174,8 +1174,8 @@ def test_every_output_carries_the_annotation_and_none_reads_as_a_verdict(tmp_pat
     paths = write_all(result, tmp_path / "out")
     table = (tmp_path / "out" / "vulnerabilities.csv").read_text(encoding="utf-8-sig")
     heading, row = table.splitlines()[:2]
-    assert heading.endswith("not a verdict on exploitability),only in development dependencies")
-    assert row.endswith(f'"potential path (bytecode): {PATH_TEXT}",')
+    assert heading.endswith("not a verdict on exploitability),only in development dependencies,only in components known by a trace")
+    assert row.endswith(f'"potential path (bytecode): {PATH_TEXT}",,')
     assert paths
 
 

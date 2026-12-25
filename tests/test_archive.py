@@ -1,7 +1,10 @@
+import bz2
 import gzip
 import hashlib
 import io
 import json
+import lzma
+import random
 import zipfile
 from pathlib import Path
 
@@ -102,6 +105,16 @@ def test_depth_limit(tmp_path):
         data = make_zip({f"level{level}.zip": data})
     walker, items = walk(tmp_path, "deep.zip", data, max_depth=3)
     assert items == [] and "nested deeper" in walker.warnings[0]
+
+
+def test_scripts_of_installed_packages_are_read_for_what_may_be_packed_into_them(tmp_path):
+    """Those of some size, which is not that of a module. One that no package.json tells of is looked up like any other."""
+    files = {"node_modules/viewer/package.json": '{"name": "viewer", "version": "1.0.0"}', "node_modules/viewer/dist/viewer.js": "x" * 20_000,
+             "node_modules/viewer/index.js": "x" * 4096, "node_modules/bare/bare.js": "x" * 4096}
+    _, items = walk(tmp_path, "app.zip", make_zip(files))
+    assert items == [("npm-package", "app.zip!/node_modules/viewer/package.json"),
+                     ("npm-script", "app.zip!/node_modules/viewer/dist/viewer.js"), ("js", "app.zip!/node_modules/bare/bare.js")]
+    assert walk(tmp_path, "app.zip", make_zip(files), scan_js=False)[1] == items[:1]
 
 
 def test_lockfiles_that_packages_ship_inside_node_modules_are_not_the_projects(tmp_path):
@@ -635,3 +648,89 @@ def test_zero_inode_directories_are_distinguished_by_real_path(tmp_path, monkeyp
 
     monkeypatch.setattr(Path, "stat", without_inode)
     assert [item.location for item in Walker().walk(tmp_path, "app")] == ["app/one/lib.jar", "app/two/lib.jar"]
+
+
+PACKINGS = {"gzip": gzip.compress, "bzip2": bz2.compress, "xz": lzma.compress}
+
+
+def noise(seed, size):
+    """What no compression makes smaller, so that a cut in what it was packed to is as far back in it."""
+    return random.Random(seed).randbytes(size)
+
+
+def layer_of_programs(count=12):
+    """As a layer of an image begins: programs, which are looked at and then read, before the application's jars."""
+    return {**{f"usr/bin/p{n:02}": b"\x7fELF" + noise(n, 40_000) for n in range(count)}, "app/a-1.jar": make_jar(),
+            "app/b-1.jar": make_jar() + noise(99, 30_000)}
+
+
+def oci_with(blob):
+    files = oci_layout([{}])
+    old = next(name for name, data in files.items() if data[:2] == b"\x1f\x8b")
+    return {**files, old: blob}
+
+
+@pytest.mark.parametrize("packing", PACKINGS)
+@pytest.mark.parametrize("cut", [1, 4, 8])
+def test_a_layer_that_lacks_only_its_last_bytes_is_read(tmp_path, packing, cut):
+    whole = PACKINGS[packing](make_tar(layer_of_programs()))
+    walker, items = walk(tmp_path, "image.tar", make_tar(oci_with(whole[:-cut])))
+    assert [location.rsplit("/", 1)[1] for _, location in items] == ["a-1.jar", "b-1.jar"]
+    assert walker.warnings == []
+
+
+@pytest.mark.parametrize("packing", PACKINGS)
+def test_a_layer_cut_short_in_a_file_is_told_of(tmp_path, packing):
+    whole = PACKINGS[packing](make_tar(layer_of_programs()))
+    walker, items = walk(tmp_path, "image.tar", make_tar(oci_with(whole[:-20_000])))
+    assert items == [] and len(walker.not_read) == 1 and "a layer cannot be read" in walker.warnings[0]
+
+
+@pytest.mark.parametrize("packing", PACKINGS)
+def test_a_layer_is_unpacked_once_to_be_read(tmp_path, monkeypatch, packing):
+    layer = make_tar(layer_of_programs(60))
+    unpacked = count_unpacked(monkeypatch)
+    walker, items = walk(tmp_path, "image.tar", make_tar(oci_with(PACKINGS[packing](layer))))
+    assert len(items) == 2 and walker.warnings == []
+    assert len(layer) * 0.9 < sum(unpacked) < len(layer) * 1.1
+
+
+def test_a_compressed_tar_is_unpacked_once(tmp_path, monkeypatch):
+    content = make_tar(layer_of_programs(60))
+    unpacked = count_unpacked(monkeypatch)
+    walker, items = walk(tmp_path, "app.tar.gz", gzip.compress(content))
+    assert len(items) == 2 and walker.warnings == []
+    assert len(content) * 0.9 < sum(unpacked) < len(content) * 1.1
+
+
+@pytest.mark.parametrize("room", [0, 100_000])
+def test_a_layer_is_read_where_there_is_no_room_to_keep_it(tmp_path, monkeypatch, room):
+    monkeypatch.setattr(archive, "_room", lambda: room)
+    walker, items = walk(tmp_path, "image.tar", make_tar(oci_with(gzip.compress(make_tar(layer_of_programs())))))
+    assert [location.rsplit("/", 1)[1] for _, location in items] == ["a-1.jar", "b-1.jar"] and walker.warnings == []
+
+
+def test_a_layer_is_read_where_what_it_unpacks_to_cannot_be_written(tmp_path, monkeypatch):
+    class Full(io.BytesIO):
+        def write(self, data):
+            if self.tell() + len(data) > 150_000:
+                super().write(data[:100])
+                raise OSError(28, "No space left on device")
+            return super().write(data)
+    monkeypatch.setattr(archive.tempfile, "SpooledTemporaryFile", lambda *args, **options: Full())
+    walker, items = walk(tmp_path, "image.tar", make_tar(oci_with(gzip.compress(make_tar(layer_of_programs())))))
+    assert [location.rsplit("/", 1)[1] for _, location in items] == ["a-1.jar", "b-1.jar"] and walker.warnings == []
+
+
+def count_unpacked(monkeypatch):
+    """How much is read from now on of what is compressed: all of it again each time a decompressor begins anew."""
+    counted = []
+
+    class Counting(io.BufferedReader):
+        def read(self, size=-1):
+            data = super().read(size)
+            counted.append(len(data))
+            return data
+    monkeypatch.setattr(archive, "_DECOMPRESSORS", {
+        begins: lambda file, opened=opened: opened(Counting(file)) for begins, opened in archive._DECOMPRESSORS.items()})
+    return counted

@@ -256,7 +256,8 @@ def test_download_resumes_after_a_dropped_connection(tmp_path):
                                                         progress=lambda done, total: seen.append((done, total)))
     assert target.read_bytes() == data
     assert sent[1] == {"Range": "bytes=1000-", "If-Range": '"v1"'}
-    assert seen[-1] == (len(data), len(data))
+    # What an attempt begins with is told first: the speed is that of what it fetches.
+    assert seen == [(0, len(data)), (1000, len(data)), (1000, len(data)), (len(data), len(data))]
 
 
 def test_kev_sync(tmp_path):
@@ -1700,7 +1701,7 @@ def nvd_feed(count):
 
 
 def test_an_nvd_feed_left_damaged_by_an_earlier_sync_is_downloaded_again(tmp_path):
-    from binwitness import nvd
+    from binwitness import nvd, progress
     old, new = nvd_feed(5), nvd_feed(60)
     feed, asked = republished(old, new, validators=False)
 
@@ -1715,7 +1716,7 @@ def test_an_nvd_feed_left_damaged_by_an_earlier_sync_is_downloaded_again(tmp_pat
     with closing(sqlite3.connect(tmp_path / "x.sqlite")) as connection:
         connection.executescript(nvd.SCHEMA)
         db._nvd_feed(connection, "nvdcve-2.0-modified", Fetcher(opener=open_, sleep=lambda s: None),
-                     lambda message: None, replace=True)
+                     progress.Lines(lambda message: None), replace=True)
     assert (scratch / "nvdcve-2.0-modified.json.gz").read_bytes() == new
 
 

@@ -18,7 +18,7 @@ from pathlib import Path
 from types import MappingProxyType
 
 from binwitness import (__version__, codestore, dependencies, maven, npmtree, nvd, origins, pypi, pypitree, reachability,
-                        staticjs, uncovered, upgrades, vulns)
+                        staticjs, traces, uncovered, upgrades, vulns)
 from binwitness.archive import APPLICATIONS_OWN, Walker
 from binwitness.dependencies import containers, declared as declared_dependencies
 from binwitness.jar import (JarFacts, coordinates, entries, file_digests, filename_match, jar_facts, name_hints,
@@ -35,7 +35,9 @@ OFFLINE_UNKNOWN = "not in the local datasets or the cache; an online scan can te
 HASH_INDEX_MISSING = ("the Maven Central hash index is not installed; `binwitness db sync maven-hashes` installs it, "
                       "and an offline scan then identifies the published ones")
 
-CONFIDENCE = ("exact", "content", "declared")
+# From a file's hash, from what is in it, from what a file says, and from a version number that a library left in what it was
+# merged into (see traces).
+CONFIDENCE = ("exact", "content", "declared", "trace")
 # Each candidate costs a checksum and a directory lookup, and the search stops at the first full match.
 # bcprov 1.64 needs nine: its debug, ext and JDK-range variants share every class name.
 CONTENT_CANDIDATES = 10
@@ -99,6 +101,26 @@ def _where(repository: str | None) -> str:
     return "Maven Central" if repository in (None, maven.CENTRAL) else repository
 
 
+def _is_one_release(version: str, other: str) -> bool:
+    """Whether one says no more than the other of the same release: "1.2.83" and "1.2.83_noneautotype"."""
+    short, long = sorted((version, other), key=len)
+    return long.startswith(short) and not long[len(short):][:1].isdigit() and not re.match(r"\.\d", long[len(short):])
+
+
+def _plain(package: str) -> str:
+    """What a front-end library is called, without what npm, WebJars and others write differently: "highlight.js" and
+    "highlightjs"."""
+    return re.sub(r"[^a-z0-9]|js$", "", re.split("[/:]", package.lower())[-1])
+
+
+def _package_around(location: str, installed: dict[str, NpmPackage]) -> NpmPackage | None:
+    """The npm package that a file came in. ``installed``: by folder."""
+    folder = posixpath.dirname(location)
+    while folder and folder not in installed and not folder.endswith("!") and posixpath.basename(folder) != "node_modules":
+        folder = posixpath.dirname(folder)
+    return installed.get(folder)
+
+
 class _Components:
     """Components keyed by purl; repeated sightings merge their evidence and locations."""
 
@@ -116,7 +138,7 @@ class _Components:
         item = self.items.setdefault(key, {
             "purl": key, "ecosystem": ecosystem, "name": name, "version": version, "scope": None,
             "confidence": confidence, "evidence": [], "locations": [], "files": [], "contained_in": [],
-            "declared_license": None, "license": None, "vulnerabilities": []})
+            "only_in_hosts": True, "declared_license": None, "license": None, "vulnerabilities": []})
         if CONFIDENCE.index(confidence) < CONFIDENCE.index(item["confidence"]):
             item["confidence"] = confidence
         evidence = {"method": method, "confidence": confidence}
@@ -128,7 +150,9 @@ class _Components:
             item["files"].append(file)
         if host_sha1:
             self.hosts.setdefault(key, set()).add(host_sha1)
-        if contained_in and contained_in not in item["contained_in"]:
+        if file or not contained_in:
+            item["only_in_hosts"] = False
+        elif contained_in not in item["contained_in"]:
             item["contained_in"].append(contained_in)
         # Shipped if any sighting says so; dev only when every sighting agrees. A sighting without a scope (an
         # installed package.json) does not vote: see settle_scopes.
@@ -829,6 +853,8 @@ def scan(inputs: list[Path], net: Net, options: Options, log=None, db=None, cand
     java_applications: dict[str, dict[tuple[str, str, str] | None, list[str]]] = {}
     python = _PythonFiles()
     scripts: dict[str, dict] = {}
+    # Those of installed packages, which their package.json tells of: only what others left in them is asked.
+    in_packages: dict[bytes, dict] = {}
     damaged = []
     not_read = []       # where what was opened could not be read whole, a jar's entry or an installed package's notes
     lockfiles_not_read = 0
@@ -906,9 +932,15 @@ def scan(inputs: list[Path], net: Net, options: Options, log=None, db=None, cand
                     digest = hashlib.sha256(data).digest()
                     entry = scripts.get(digest.hex())
                     if entry is None:
-                        entry = scripts[digest.hex()] = {"digest": digest, "head": data[:staticjs.HEAD_SIZE],
-                                                         "looks": staticjs.look(data), "locations": []}
+                        entry = scripts[digest.hex()] = {"digest": digest, "head": data[:staticjs.HEAD_SIZE], "looks": staticjs.look(data),
+                                                         "traces": traces.of_script(data), "locations": []}
                     entry["locations"].append(item.location)
+                elif item.kind == "npm-script":
+                    data = item.read()
+                    if (digest := hashlib.sha256(data).digest()) not in in_packages:
+                        in_packages[digest] = {"traces": traces.of_script(data), "locations": []}
+                    if in_packages[digest]["traces"]:
+                        in_packages[digest]["locations"].append(item.location)
                 elif item.kind in ("class", "resource"):
                     loose_unit(item.location).take(item.location, item.read())
         if not is_read and walker.told() == told_before:
@@ -1372,6 +1404,20 @@ def scan(inputs: list[Path], net: Net, options: Options, log=None, db=None, cand
                 components.add("maven", f"{group}:{artifact}", version, location=location, scope="runtime",
                                method="module list of an all-in-one artifact (io.netty.versions.properties)",
                                confidence="declared", contained_in=parent_label, host_sha1=sha1)
+        stated = {}
+        for group, artifact, version in [*embedded, *facts.merged, *([facts.coordinate] if facts.coordinate else [])]:
+            stated.setdefault((group, artifact), []).append(version)
+        for group, artifact, version, entry in facts.traces:
+            # The jar's own is known by better means, and so is one that says its version in a pom.properties as well.
+            own = coordinate or facts.coordinate
+            # Jackson 1 was published under two licenses, with the same text in both.
+            if own and (group, artifact) == (own[0], own[1].replace("-lgpl", "-asl")) or first_party_group(group) or any(
+                    _is_one_release(version, other) for other in stated.get((group, artifact), ())):
+                continue
+            for location in jar.locations:
+                components.add("maven", f"{group}:{artifact}", version, location=location, scope="runtime",
+                               method=f"version number that the library left in {entry}, merged into another jar",
+                               confidence="trace", contained_in=parent_label, host_sha1=sha1)
     alone = uncovered.thin_jars(((jar.locations, jar.facts.coordinate, jar.facts.embedded + jar.facts.hidden + jar.facts.merged,
                                   jar.facts.asks if sha1 in own_jars else None) for sha1, jar in jars.items()), java_builds, first_party_group)
     if alone:
@@ -1415,6 +1461,7 @@ def scan(inputs: list[Path], net: Net, options: Options, log=None, db=None, cand
     for package, _ in npm_sightings:
         declared_npm.setdefault(package.name, set()).add(package.version)
     unmatched_scripts, bundled_scripts, unpinned_scripts, own_scripts = [], [], [], []
+    released_as: dict[str, dict] = {}       # digest -> the npm release that a script was found to be of
     packed_scripts: dict[str, str] = {}
     scripts_not_looked_up = matched_scripts = 0
     if script_list:
@@ -1428,6 +1475,8 @@ def scan(inputs: list[Path], net: Net, options: Options, log=None, db=None, cand
                 return {"error": str(error), "offline": isinstance(error, OfflineMiss)}
         found = map_parallel(identify_script, script_list, options.workers)
         for entry, hit in zip(script_list, found):
+            if hit and "error" not in hit:
+                released_as[entry["digest"].hex()] = hit
             if staticjs.may_hold_others(entry["locations"], entry["looks"], hit):
                 packed_scripts |= dict.fromkeys(entry["locations"], entry["digest"].hex())
             if hit and hit.get("own"):
@@ -1460,9 +1509,33 @@ def scan(inputs: list[Path], net: Net, options: Options, log=None, db=None, cand
         log(f"skipped {len(walker.skipped_caches)} build cache director"
             f"{'y' if len(walker.skipped_caches) == 1 else 'ies'}: {', '.join(walker.skipped_caches[:3])}"
             + (f" and {len(walker.skipped_caches) - 3} more" if len(walker.skipped_caches) > 3 else ""))
-    items = list(components.items.values())
     components.settle_scopes(lambda ecosystem, lock, copy: npm_projects.is_for(lock, copy) if ecosystem == "npm"
                              else _environment_is_for(lock, copy))
+    installed = {posixpath.dirname(at): package for package, at in npm_sightings if posixpath.basename(at) == "package.json"}
+    libraries = {at: verdicts[sha1]["coordinate"] for sha1, jar in jars.items() if is_third_party(sha1) for at in jar.locations}
+    for digest, entry in [*scripts.items(), *in_packages.items()]:
+        hit = released_as.get(digest) or {}
+        for name, version in sorted(entry["traces"]):
+            if name == hit.get("name") or options.first_party_npm and name.startswith(options.first_party_npm):
+                continue
+            for location in entry["locations"]:
+                scope, holder, named = "runtime", None, ""
+                if of_jars := [libraries[parent] for parent in containers(location) if parent in libraries]:
+                    # Of a web jar too (org.webjars:jquery): the advisories of what is in it are those of the npm package.
+                    group, artifact, release = of_jars[-1]
+                    holder = purl("maven", f"{group}:{artifact}", release)
+                elif package := _package_around(location, installed):
+                    named, holder = package.name, purl("npm", package.name, package.version)
+                    scope = components.items[holder]["scope"] if holder in components.items else "unknown"
+                elif hit.get("confidence") == "exact" and hit.get("version"):
+                    named, holder = hit["name"], purl("npm", hit["name"], hit["version"])
+                else:
+                    named = (npm_projects.around(location) or ("",))[0]
+                # The library itself, which is known by better means.
+                if _plain(named) != _plain(name):
+                    components.add("npm", name, version, location=location, scope=scope, contained_in=holder,
+                                   method="version number that the library left in a script that holds it", confidence="trace")
+    items = list(components.items.values())
     licenses_not_looked_up = 0
     if options.licenses:
         licenses_not_looked_up = _attach_licenses(net, items, jar_hints, options.workers, warnings,
@@ -1616,9 +1689,9 @@ def scan(inputs: list[Path], net: Net, options: Options, log=None, db=None, cand
     }
     if options.keep_code:
         result["options"]["keep_code"] = True
-    scopes = scopes_of(result)
+    scopes, by_a_trace = scopes_of(result), known_by_a_trace(result)
     for entry in vulnerabilities.values():
-        entry["dev_only"] = dev_only(entry, scopes)
+        entry["dev_only"], entry["trace_only"] = dev_only(entry, scopes), trace_only(entry, by_a_trace)
     dependency_summary = dependencies.attach(result)
     result["summary"] = summarize(result, len(jars), walker.skipped_runtime_jars, kev_dates,
                                   resources_of_third_party)
@@ -2199,6 +2272,15 @@ def dev_only(finding: dict, scopes: dict[str, str | None]) -> bool:
     return bool(finding["affects"]) and all(scopes.get(ref) == "dev" for ref in finding["affects"])
 
 
+def known_by_a_trace(result: dict) -> set[str]:
+    """The purls of the components of which nothing is known but a version number that was left somewhere."""
+    return {c["purl"] for c in result["components"] if c.get("confidence") == "trace"}
+
+
+def trace_only(finding: dict, by_a_trace: set[str]) -> bool:
+    return bool(finding["affects"]) and finding["affects"].keys() <= by_a_trace
+
+
 def summarize(result: dict, distinct_jars: int, skipped_runtime: int, kev_dates: dict,
               inside_identified: int = 0) -> dict:
     items, table = result["components"], result["vulnerabilities"]
@@ -2208,7 +2290,7 @@ def summarize(result: dict, distinct_jars: int, skipped_runtime: int, kev_dates:
             "by_ecosystem": dict(Counter(c["ecosystem"] for c in items)),
             "by_confidence": dict(Counter(c["confidence"] for c in items)),
             "by_scope": dict(Counter(c["scope"] for c in items)),
-            "contained_in_other_artifacts": sum(1 for c in items if c["contained_in"] and not c["files"]),
+            "contained_in_other_artifacts": sum(1 for c in items if upgrades.only_in_hosts(c)),
             "with_vulnerabilities": sum(1 for c in items if c["vulnerabilities"]),
         },
         "jars": {
@@ -2228,6 +2310,7 @@ def summarize(result: dict, distinct_jars: int, skipped_runtime: int, kev_dates:
             "by_severity": {s: sum(1 for v in table.values() if v["severity"] == s) for s in vulns.SEVERITIES},
             "known_exploited": sum(1 for v in table.values() if v["kev_date_added"]),
             "malicious_packages": sum(1 for v in table.values() if v["malicious"]),
+            "known_by_a_trace": sum(1 for v in table.values() if v["trace_only"]),
             "development_only": sum(1 for v in table.values() if v["dev_only"]),
         },
         "licenses": {"by_family": dict(Counter((c.get("license") or {}).get("family", UNKNOWN) for c in items))},

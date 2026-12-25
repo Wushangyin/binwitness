@@ -12,13 +12,13 @@ from pathlib import Path
 
 from binwitness import __version__, dependencies, reachability, uncovered
 from binwitness.licenses import is_spdx_expression, spdx_id
-from binwitness.scan import HASH_INDEX_MISSING, OFFLINE_UNKNOWN, dev_only, lookup_failed, scopes_of
+from binwitness.scan import CONFIDENCE, HASH_INDEX_MISSING, OFFLINE_UNKNOWN, dev_only, known_by_a_trace, lookup_failed, scopes_of, trace_only
 from binwitness.tree import SCOPE_ORDER
 from binwitness.versions import compare
 from binwitness.vulns import SEVERITIES
 
 _TECHNIQUE = {"exact": ("hash-comparison", 1.0), "content": ("hash-comparison", 0.9),
-              "declared": ("manifest-analysis", 0.7)}
+              "declared": ("manifest-analysis", 0.7), "trace": ("binary-analysis", 0.5)}
 _SCOPE = {"runtime": "required", "dev": "excluded"}
 
 
@@ -464,8 +464,8 @@ def vulnerabilities_csv(result: dict, path: Path):
         writer.writerow(["id", "aliases", "severity", "severity source", "cvss score", "cvss vector",
                          "known exploited (CISA KEV)", "malicious package", "published", "affects", "summary",
                          "reachability (whether application code can call the affected classes; not a verdict on "
-                         "exploitability)", "only in development dependencies"])
-        scopes = scopes_of(result)
+                         "exploitability)", "only in development dependencies", "only in components known by a trace"])
+        scopes, by_a_trace = scopes_of(result), known_by_a_trace(result)
         for v in result["vulnerabilities"].values():
             affects = "; ".join(f"{ref} (fixed: {', '.join(x['fixed']) or 'none listed'}"
                                 + (f"; advisory names {x['via']})" if x.get("via") else ")")
@@ -475,11 +475,12 @@ def vulnerabilities_csv(result: dict, path: Path):
                 f"{ref}: {reachability.brief(found)}" for ref, found in reached)
             writer.writerow([v["id"], " ".join(v["aliases"]), v["severity"], v["severity_source"], v["cvss_score"],
                              v["cvss_vector"], v["kev_date_added"] or "", "yes" if v["malicious"] else "",
-                             v["published"], affects, v["summary"], reach, "yes" if dev_only(v, scopes) else ""])
+                             v["published"], affects, v["summary"], reach, "yes" if dev_only(v, scopes) else "",
+                             "yes" if trace_only(v, by_a_trace) else ""])
         # Without it, a table without rows reads the same whether nothing was found or nothing was looked up.
         missing = gaps(result)
         if missing:
-            writer.writerow(["INCOMPLETE", *[""] * 9, "; ".join(missing), "", ""])
+            writer.writerow(["INCOMPLETE", *[""] * 9, "; ".join(missing), "", "", ""])
 
 
 CANDIDATE_COLUMNS = ["id", "severity", "cvss score", "cvss vector", "cvss source", "nvd status", "disputed",
@@ -584,8 +585,11 @@ def render_summary(result: dict) -> str:
     c, j, v = s["components"], s["jars"], s["vulnerabilities"]
     lines = [f"components   {c['total']}" + (
         f"  ({_listing(sorted(c['by_ecosystem'].items()))}; "
-        f"{_listing((k, c['by_confidence'].get(k, 0)) for k in ('exact', 'content', 'declared'))})"
+        f"{_listing((k, c['by_confidence'].get(k, 0)) for k in CONFIDENCE)})"
         if c["total"] else "")]
+    if by_a_trace := c["by_confidence"].get("trace"):
+        lines.append(f"             {by_a_trace} known only by a version number left in what {'it was' if by_a_trace == 1 else 'they were'} "
+                     "merged or packed into (trace)")
     lines.append(f"jars         {j['distinct_files']} distinct" + (
         ": " + _listing([("third-party", j["third_party"]), ("first-party", j["first_party"]),
                          ("inside identified libraries", j.get("inside_identified_libraries", 0)),
@@ -595,7 +599,7 @@ def render_summary(result: dict) -> str:
     if any(scripts.values()):
         lines.append("scripts      " + _listing([("matched", scripts["matched"]),
                                                   ("version not determined", scripts["version_not_determined"]),
-                                                  ("bundles", scripts["bundles"] and f"{scripts['bundles']} (what is packed into them is not known)"),
+                                                  ("bundles", scripts["bundles"] and f"{scripts['bundles']} (not known in full what is packed into them)"),
                                                   ("unmatched", scripts["unmatched"]),
                                                   ("project files not looked up",
                                                    scripts["project_files_not_looked_up"])]))
@@ -618,6 +622,11 @@ def render_summary(result: dict) -> str:
         if dev:
             lines.append(f"             {dev.total()} of them only in development dependencies: "
                          + _listing((k.lower(), dev[k]) for k in SEVERITIES))
+        by_a_trace = known_by_a_trace(result)
+        weak = Counter(x["severity"] for x in result["vulnerabilities"].values() if trace_only(x, by_a_trace))
+        if weak:
+            lines.append(f"             {weak.total()} of them only in components known by a trace: "
+                         + _listing((k.lower(), weak[k]) for k in SEVERITIES))
         lines += _worst(result)
         lines += _reach_lines(result)
         advice = (s.get("upgrades") or {})
@@ -855,12 +864,12 @@ def _reach_tag(finding: dict) -> str | None:
 
 def worst_findings(result: dict) -> list[dict]:
     """Malicious packages, known-exploited and critical or high findings, worst first; of one severity, those of
-    development dependencies alone last."""
-    scopes = scopes_of(result)
+    components known by a trace alone after the others, and those of development dependencies alone last."""
+    scopes, by_a_trace = scopes_of(result), known_by_a_trace(result)
     worst = [x for x in result["vulnerabilities"].values()
              if x["malicious"] or x["kev_date_added"] or x["severity"] in ("CRITICAL", "HIGH")]
     worst.sort(key=lambda x: (not x["malicious"], not x["kev_date_added"], SEVERITIES.index(x["severity"]),
-                              dev_only(x, scopes), x["id"]))
+                              dev_only(x, scopes), trace_only(x, by_a_trace), x["id"]))
     return worst
 
 
@@ -876,7 +885,7 @@ def _worst(result: dict) -> list[str]:
     """The worst findings, each with what it affects; how many others there are, so that the counts add up."""
     named = {c["purl"]: c for c in result["components"]}
     families = families_of(result)
-    worst, scopes = worst_findings(result), scopes_of(result)
+    worst, scopes, by_a_trace = worst_findings(result), scopes_of(result), known_by_a_trace(result)
     found = (result.get("summary") or {}).get("reachability") or {}
     # When no search was made at all, the reachable line says why once; a tag on every line would only repeat it.
     tagged = bool(found.get("potential_path") or found.get("no_path_found"))
@@ -889,7 +898,7 @@ def _worst(result: dict) -> list[str]:
         fixed = finding_advice(component, x["id"], affected, families.get(component.get("upgrade_family"))) \
             + _brought_in_text(component) if component else ""
         flags = "".join((" MALICIOUS" if x["malicious"] else "", " KEV" if x["kev_date_added"] else "",
-                         " [dev only]" if dev_only(x, scopes) else ""))
+                         " [dev only]" if dev_only(x, scopes) else "", " [trace]" if trace_only(x, by_a_trace) else ""))
         reach = _reach_tag(x) if tagged else None
         if reach:
             flags += " " + reach

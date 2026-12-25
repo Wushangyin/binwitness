@@ -286,4 +286,4 @@ def test_bundler_output_is_told_apart_from_an_unknown_library(tmp_path):
                                      "static/js/main.3f2a1b9c.js": MINIFIED_UNKNOWN + b";"})
     assert result["bundled_scripts"] == ["app/static/js/app.js", "app/static/js/main.3f2a1b9c.js"]
     assert result["unmatched_scripts"] == ["app/static/js/chart.min.js"]
-    assert "scripts      bundles 2 (what is packed into them is not known), unmatched 1" in render_summary(result)
+    assert "scripts      bundles 2 (not known in full what is packed into them), unmatched 1" in render_summary(result)

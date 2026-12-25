@@ -137,7 +137,7 @@ def test_a_vulnerability_by_any_alias_with_its_record_unless_lookups_are_local(t
     answer = served.get_vulnerability(scan_id, "ghsa-aaaa")
     assert answer["vulnerability"]["id"] == "CVE-2023-0001"
     assert answer["affects"] == [{"component": "pkg:maven/org.example/lib@1.0", "scope": "runtime",
-                                  "fixed": ["1.1"], "via": None,
+                                  "confidence": "exact", "fixed": ["1.1"], "via": None,
                                   "advice": "upgrade to 1.1", "reachability": APPLICATION_UNREADABLE}]
     record = answer["advisories"][0]
     assert (record["id"], record["source"], record["summary"]) == ("GHSA-aaaa", "api.osv.dev",

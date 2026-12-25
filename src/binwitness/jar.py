@@ -11,6 +11,7 @@ from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from binwitness import traces
 from binwitness.archive import listed_once, open_zip
 from binwitness.dependencies import declared as declared_dependencies, shipped
 from binwitness.licenses import detect, manifest_value, pom_licenses
@@ -35,6 +36,9 @@ class JarFacts:
     # brings (OpenTelemetry's inst/, with classes named .classdata) and ehcache's private classpath. Never the jar itself.
     hidden: list[tuple[str, str, str]] = field(default_factory=list)
     merged: list[tuple[str, str, str]] = field(default_factory=list)    # modules of an all-in-one artifact
+    # What libraries merged into the jar say of themselves in their own classes and resources (see traces), and the entry
+    # that says it.
+    traces: list[tuple[str, str, str, str]] = field(default_factory=list)
     manifest: dict[str, str] = field(default_factory=dict)
     licenses: list[str] = field(default_factory=list)
     license_source: str = ""
@@ -237,11 +241,12 @@ def representative_class(names) -> str | None:
 
 
 def _record_listing(facts: JarFacts, archive: zipfile.ZipFile, listing, failed, collect=None):
-    lines = []
+    lines, told = [], set()
     for name, info in listing:
         wanted = collect is not None and collect.wants(name, info.file_size)
         if name.endswith("/"):
             continue
+        telling = traces.wants(name, info.file_size)
         data = None
         failure = failed.get(info)
         if failure is None:
@@ -249,7 +254,7 @@ def _record_listing(facts: JarFacts, archive: zipfile.ZipFile, listing, failed, 
                 # The CRC a zip states is only a claim. A class edited in place with its old CRC left standing
                 # still loads (the JVM does not check), so every entry is read and checked before it is trusted.
                 with archive.open(info) as stream:
-                    if wanted:
+                    if wanted or telling:
                         data = stream.read()
                     while stream.read(1 << 20):
                         pass
@@ -260,9 +265,12 @@ def _record_listing(facts: JarFacts, archive: zipfile.ZipFile, listing, failed, 
             if wanted:
                 collect.not_read(name, f"cannot be read ({failure.__class__.__name__}: {failure})")
             continue
-        if data is not None:
+        if wanted:
             collect.take(name, data)
+        if telling and (trace := traces.of_entry(name, data)):
+            told.add((*trace[0].split(":"), trace[1], name))
         lines.append(f"{info.CRC:08x} {info.file_size} {name}")
+    facts.traces = sorted(told)
     # Comparing a partial listing would treat an unreadable entry as a missing one.
     if not facts.damaged:
         facts.listing = zlib.compress("\0".join(lines).encode("utf-8"))

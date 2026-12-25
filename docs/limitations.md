@@ -72,8 +72,10 @@ one of them. A local scan looks for the advisories of the other groupId as well 
 in it or both end in the same name (`hsqldb` and `org.hsqldb`); otherwise it does not report them.
 
 Each unidentified jar states why and shows what its manifest or file name suggests (`hint`), unverified.
-Classes shaded without their `pom.properties` are not recognised; binwitness does no bytecode or source
-fingerprinting.
+Classes shaded without their `pom.properties` are recognised only if the library is one of those that [say their
+version](scanning.md#version-numbers-left-behind) in their own code; binwitness does no bytecode or source fingerprinting. Not
+recognised that way are OkHttp 5, most releases of Jackson 1 before 1.9, and builds that strip or rewrite the resources
+and constants. Special builds of fastjson (`.sec10`, `.android`) can say the number of the plain release.
 
 Content matching compares CRC-32 values. It catches rebuilds and ordinary edits, not a deliberately forged
 collision.
@@ -82,10 +84,11 @@ Jars that hold only a manifest, a license and a notice (Spring Boot starters) lo
 they are never matched by content and are reported as holding no code. Classifier jars (`-linux-x86_64`) are
 compared only with the main artifact.
 
-### Front-end bundles are opaque
+### Front-end bundles are mostly opaque
 
 Code that webpack or rollup merged into chunks cannot be matched by hash. Ship the lockfile, or the
-`node_modules` the build used, alongside the bundle. Banner comments give only partial coverage. Recognised
+`node_modules` the build used, alongside the bundle. Banner comments and the [version numbers](scanning.md#version-numbers-left-behind) that some libraries carry give only
+partial coverage: a library that is not named may still be in there. Recognised
 bundles are counted apart (`bundled_scripts`) so that they are not taken for unknown libraries, and those with nothing beside
 them that tells their contents are [named](scanning.md#vendored-javascript-files). Two kinds are not: scripts in a jar as Maven
 Central has it, which are that library's own, and what rollup made of ES modules alone without making it smaller, which has

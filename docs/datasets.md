@@ -156,6 +156,9 @@ slow one then holds up a piece, not the file. Once no piece is left to start, a 
 rest of a piece going at under half the typical speed a second time, and the piece is taken from whichever
 fetch finishes first; the bytes fetched twice stay within one piece.
 
+On a terminal a bar shows how far the download is, its speed and the time left, and the same line tells how far the
+index made from it is. Written to a file, a pipe or a CI log, there is a plain line at every tenth instead.
+
 A dropped connection resumes where it stopped, and a sync that gives up resumes on the next run, unless the
 file has changed in between. After HTTP 416 on a resumed download, binwitness starts over unless the total
 size in `Content-Range` matches the local file size.

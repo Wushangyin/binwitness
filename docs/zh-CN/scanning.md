@@ -47,13 +47,25 @@ binwitness scan INPUT... -o OUTDIR [options]
 
 ## 识别依据
 
-一个组件被识别出来，依据是以下三者之一：
+一个组件被识别出来，依据是以下四者之一，由强到弱：
 
 - `exact`：文件与某个已发布构件逐字节相同
 - `content`：其中每个条目都与已发布构件逐条对上
 - `declared`：构件自己声明了坐标
+- `trace`：库本身只剩下合并或打包进别处的代码，而这段代码写着自己的版本（见[残留的版本号](#残留的版本号)）
 
 从不由文件名推断坐标。其余一律列为未识别，并附上它携带的线索。
+
+### 残留的版本号
+
+合并进别的 jar 又没带 `pom.properties` 的库，以及打包进脚本的库，没有自己的文件可比，也没有声明。但有些库在自己的代码里写着版本，binwitness 会读出来，包名改过的（`shaded.com.fasterxml.jackson`）也能读：
+
+- jar 里：Jackson（`jackson-core`、`jackson-databind` 及其官方模块）、Jackson 1、Apache HttpComponents 4 和 5、OkHttp 2 至 4、fastjson
+- 脚本里：angular（1.x）、axios、ckeditor4、d3、dompurify、elliptic、handlebars、highlight.js、jquery、jquery-ui、lodash、moment、pdfjs-dist、tinymce。已安装的包里，16 KB 以上的脚本也会读
+
+光有一个版本号不算数，旁边还要有这个库特有的另一处特征。后续版本忘了改的版本号不采用（fastjson 1.2.77 至 1.2.80 写的仍是 1.2.76）；jar 里已经声明了同一版本的库，不再重复列出。
+
+这是最弱的依据。它只说明文件里有这个版本的代码，不说明代码是完整的，也不说明没人改过：厂商可能修了漏洞却没改版本号，打包工具也会去掉用不到的部分。所以这类组件单独标出：摘要里另计数目，相关发现标 `[trace]`，升级建议注明 `known-by-a-trace`。`--fail-on` 照常算上这些发现。
 
 ### 重新打包与被修改的 jar
 
@@ -233,7 +245,7 @@ Linux 发行版装在 `/usr/lib` 下的不报告：发行版给它们打补丁�
 
 查不到的文件中，打包工具产物（webpack、Vite、Parcel 的 chunk）列入 `bundled_scripts`，其余列入 `unmatched_scripts`。`packed_scripts` 列出所有可能打包进了别的库的脚本，连同各自的 SHA-256：上面这些打包产物、压缩过的脚本，以及文件头注释写着是某一个库、实际不止一个库的脚本。
 
-这类脚本里有什么，只能从构建它的锁文件或 `node_modules` 得知。旁边和上层都没有这两样、它也不是某个库自带的，表格、SBOM 和 `--fail-on` 会写明它的内容不清楚。脚本在归档包里时，归档包所在的文件夹及其上层也算它的上层。
+这类脚本里完整有什么，只能从构建它的锁文件或 `node_modules` 得知；没有这两样时，只列得出[自己写着版本](#残留的版本号)的库。旁边和上层都没有这两样、它也不是某个库自带的，表格、SBOM 和 `--fail-on` 会写明它的内容不完全清楚。脚本在归档包里时，归档包所在的文件夹及其上层也算它的上层。
 
 ### 扩展名看不出格式的文件
 

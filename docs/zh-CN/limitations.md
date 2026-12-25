@@ -44,15 +44,15 @@ GitHub 的公告写着 `< 4.0.0`、却没给出修复版本时，OSV 会让它�
 
 2005 至 2006 年有少数构件同时以两个 groupId 发布，而哈希索引每个文件只记一个坐标。索引所记的不是公告所用的那个时，本地扫描会按 jar 里的包名或 groupId 的末段（`hsqldb` 对 `org.hsqldb`）找另一个 groupId 的公告；两样都对不上的，报不出它们的漏洞。
 
-每个未识别的 jar 都写明原因，并给出 manifest 或文件名提示的身份（`hint`，未经核实）。shade 时没带上 `pom.properties` 的类认不出；binwitness 不做字节码或源码指纹。
+每个未识别的 jar 都写明原因，并给出 manifest 或文件名提示的身份（`hint`，未经核实）。shade 时没带上 `pom.properties` 的类，只有那些在自己的代码里[写着版本](scanning.md#残留的版本号)的库认得出；binwitness 不做字节码或源码指纹。这个办法认不出的有：OkHttp 5、Jackson 1 在 1.9 之前的多数版本，以及去掉或改写了资源文件和常量的构建。fastjson 的特殊构建（`.sec10`、`.android`）写的可能是普通版的版本号。
 
 内容比对比较的是 CRC-32，能发现重新构建和一般修改，防不了蓄意伪造的碰撞。
 
 只含 manifest、许可证和 notice 的 jar（Spring Boot starter）在不同构件之间看起来都一样，从不按内容匹配，报告为不含代码。分类器 jar（`-linux-x86_64`）只与主构件比较。
 
-### 前端打包产物是不透明的
+### 前端打包产物大多不透明
 
-webpack 或 rollup 合并进 chunk 的代码无法按哈希匹配。请把锁文件，或构建时用的 `node_modules`，随打包产物一起交付。文件头注释只能覆盖一部分。认出的打包产物单独计数（`bundled_scripts`），不当作未知的库；旁边没有任何东西能说明内容的，会[点名](scanning.md#随项目拷入的-javascript-文件)。有两种不会：与 Maven Central 上的发布一致的 jar 里的脚本，算那个库自己的；rollup 只用 ES 模块合并、又没有压缩的代码，里面没有打包工具留下的痕迹。
+webpack 或 rollup 合并进 chunk 的代码无法按哈希匹配。请把锁文件，或构建时用的 `node_modules`，随打包产物一起交付。文件头注释，以及某些库自带的[版本号](scanning.md#残留的版本号)，只能覆盖一部分：没列出来的库也可能在里面。认出的打包产物单独计数（`bundled_scripts`），不当作未知的库；旁边没有任何东西能说明内容的，会[点名](scanning.md#随项目拷入的-javascript-文件)。有两种不会：与 Maven Central 上的发布一致的 jar 里的脚本，算那个库自己的；rollup 只用 ES 模块合并、又没有压缩的代码，里面没有打包工具留下的痕迹。
 
 只看 1 KB 以上的 `.js` 文件：`.mjs`、`.cjs` 文件，`.js.gz` 文件，以及写在网页里的脚本都不看。`node_modules` 里的包读的是它的 `package.json`；交付时缺了这个文件的包，只能靠这样的 `.js` 文件认出。
 

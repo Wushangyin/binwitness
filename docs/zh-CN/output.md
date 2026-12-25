@@ -36,7 +36,7 @@ licenses     permissive 34
 
 示例中的 `release.zip` 装有从 Maven Central 下载的五个 jar：log4j-core 2.14.1、jackson-databind 2.9.10、commons-collections 3.2.1、mybatis 3.4.6 和 netty-all 4.1.54.Final。扫描从中识别出 34 个组件：netty-all 内含的 27 个模块，以及 shade 进 mybatis 的 ognl 和 javassist。`netty-all` 本身名下的公告都不影响 4.1.54，它的模块名下有 71 条。
 
-摘要先列最严重的发现（恶意包、已知被利用、严重、高危），全部发现见 `vulnerabilities.csv`。只影响开发依赖的发现标 `[dev only]`，排在同等级的其他发现之后；它照常计数，`--fail-on` 也照常算上它，除非加了 `--fail-on-ignore-dev`。
+摘要先列最严重的发现（恶意包、已知被利用、严重、高危），全部发现见 `vulnerabilities.csv`。只影响开发依赖的发现标 `[dev only]`，排在同等级的其他发现之后；它照常计数，`--fail-on` 也照常算上它，除非加了 `--fail-on-ignore-dev`。只影响凭[残留的版本号](scanning.md#残留的版本号)认出的组件的发现标 `[trace]`，排在依据更强的发现之后。
 
 每条发现都附上离开该包全部公告的最近已发布版本：jackson-databind 给的是 2.18.11，而不是修复其第一条发现的 2.9.10.1，因为此后几十条公告同样覆盖 2.9.10.1（见[升级建议](upgrades.md)）。
 

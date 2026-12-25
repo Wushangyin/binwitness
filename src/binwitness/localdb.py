@@ -52,7 +52,7 @@ except ImportError:  # Windows
     fcntl = None
     import msvcrt
 
-from binwitness import cna, fixes, nvd
+from binwitness import cna, fixes, nvd, progress
 from binwitness.net import RETRY_STATUSES, USER_AGENT, default_cache_dir, map_parallel, open_url
 from binwitness.vulns import KEV, KEV_CATALOG, OSV_ECOSYSTEM
 
@@ -295,6 +295,8 @@ class Fetcher:
                     span = (_header(answer, "Content-Range") or "").strip()
                     match = re.fullmatch(r"bytes +\*/([0-9]+)", span, re.I)
                     if match and match[1].lstrip("0") == str(have):
+                        if progress:
+                            progress(have, have)
                         return 200, None
                 if status not in (200, 206):
                     return status, None
@@ -306,6 +308,8 @@ class Fetcher:
                         note.unlink(missing_ok=True)
                 done = have if status == 206 else 0
                 total = _total_size(answer, status, done)
+                if progress:
+                    progress(done, total)
                 with target.open("ab" if status == 206 else "wb") as out:
                     while chunk := stream.read(1 << 20):
                         out.write(chunk)
@@ -1003,7 +1007,7 @@ class LocalDb:
         """Install or update each dataset; name -> outcome. A dataset that fails keeps its previous copy."""
         fetcher = fetcher or Fetcher()
         with self._exclusive():
-            return self._sync(names, full, hashes_every, fetcher, log, workers)
+            return self._sync(names, full, hashes_every, fetcher, progress.of(log), workers)
 
     def _sync(self, names, full, hashes_every, fetcher, log, workers) -> dict[str, str]:
         outcomes = {}
@@ -1012,11 +1016,13 @@ class LocalDb:
                 if name in OSV_FOLDER:
                     entry, outcome = self._sync_osv(name, full, fetcher, log, workers)
                 elif name == "kev":
-                    entry, outcome = self._sync_kev(fetcher)
+                    with log.work("kev"):
+                        entry, outcome = self._sync_kev(fetcher)
                 elif name == "nvd":
                     entry, outcome = self._sync_nvd(full, fetcher, log)
                 elif name == "spring":
-                    entry, outcome = self._sync_spring(fetcher)
+                    with log.work("spring"):
+                        entry, outcome = self._sync_spring(fetcher)
                 elif name == "cvelist":
                     entry, outcome = self._sync_cvelist(full, fetcher, log)
                 elif name == "fixes":
@@ -1034,7 +1040,8 @@ class LocalDb:
         moved = [n for n in ("osv-maven", "nvd", "cvelist")
                  if not outcomes.get(n, "up to date").startswith(("up to date", "failed"))]
         if moved and "fixes" not in outcomes and self.has("fixes"):
-            unread = self._fixes_unread()
+            with log.work("fixes", doing="looking for commits not read yet"):
+                unread = self._fixes_unread()
             if unread:
                 outcomes["fixes"] = (f"not synced: {unread} commit{'' if unread == 1 else 's'} the records now cite "
                                      "not read yet (sync fixes)")
@@ -1088,17 +1095,6 @@ class LocalDb:
         scratch.mkdir(parents=True, exist_ok=True)
         return scratch
 
-    def _progress(self, log, label):
-        shown = [-1]
-
-        def report(done, total):
-            if total:
-                tenth = done * 10 // total
-                if tenth > shown[0]:
-                    shown[0] = tenth
-                    log(f"{label}: {done / 2**20:.0f} of {total / 2**20:.0f} MB")
-        return report
-
     # ---- OSV ------------------------------------------------------------------------------------------
 
     def _sync_osv(self, name, full, fetcher, log, workers):
@@ -1109,7 +1105,7 @@ class LocalDb:
             self._osv_cve_index(name, log)
             changes = self._osv_changes(name, fetcher, entry["data_as_of"])
             if changes is not None:
-                return self._osv_apply(name, changes, entry, fetcher, workers)
+                return self._osv_apply(name, changes, entry, fetcher, log, workers)
             log(f"{name}: more than {INCREMENTAL_LIMIT} records changed; downloading the archive instead")
         newest, count = self._osv_rebuild(name, fetcher, log)
         return ({"data_as_of": newest, "records": count, "full_download": _now()},
@@ -1121,29 +1117,31 @@ class LocalDb:
         archive_path.unlink(missing_ok=True)
         url = f"{OSV_BUCKET}/{folder}/all.zip"
         log(f"{name}: downloading {url}")
-        fetcher.download(url, archive_path, progress=self._progress(log, name), connections=DOWNLOAD_CONNECTIONS)
+        with log.work(name) as work:
+            fetcher.download(url, archive_path, progress=work, connections=DOWNLOAD_CONNECTIONS)
         building = self.path(name).with_name(self.path(name).name + ".building")
         building.unlink(missing_ok=True)
         newest, count = "", 0
         with closing(sqlite3.connect(building)) as connection:
             connection.executescript(SCHEMA)
-            with zipfile.ZipFile(archive_path) as archive:
-                for info in archive.infolist():
-                    if not info.filename.endswith(".json"):
-                        continue
+            with zipfile.ZipFile(archive_path) as archive, log.work(name, "records", doing="storing the records") as work:
+                infos = [info for info in archive.infolist() if info.filename.endswith(".json")]
+                for info in infos:
                     raw = archive.read(info)
                     record = json.loads(raw)
                     _put(connection, record, raw, folder)
                     newest = max(newest, _stamp(record.get("modified", "")))
                     count += 1
+                    work(count, len(infos))
             if not count:
                 raise SyncError(f"{url}: holds no record")
             # Built after the bulk insert: maintaining the indexes row by row would slow the load severalfold.
-            connection.execute("CREATE INDEX affected_name ON affected(name)")
-            connection.execute("CREATE INDEX affected_id ON affected(id)")
-            connection.execute("CREATE INDEX cves_cve ON cves(cve)")
-            connection.execute("CREATE INDEX cves_id ON cves(id)")
-            connection.commit()
+            with log.work(name, doing="building the indexes"):
+                connection.execute("CREATE INDEX affected_name ON affected(name)")
+                connection.execute("CREATE INDEX affected_id ON affected(id)")
+                connection.execute("CREATE INDEX cves_cve ON cves(cve)")
+                connection.execute("CREATE INDEX cves_id ON cves(id)")
+                connection.commit()
         self.close()
         os.replace(building, self.path(name))
         archive_path.unlink()
@@ -1202,9 +1200,11 @@ class LocalDb:
             raise SyncError(f"{url}: lists no record")
         return changed
 
-    def _osv_apply(self, name, changes, entry, fetcher, workers):
+    def _osv_apply(self, name, changes, entry, fetcher, log, workers):
         folder = OSV_FOLDER[name]
-        answers = map_parallel(lambda i: fetcher.read(f"{OSV_BUCKET}/{folder}/{i}.json"), changes, workers)
+        with log.work(name, "records", doing="fetching what changed") as work:
+            answers = map_parallel(work.counting(lambda i: fetcher.read(f"{OSV_BUCKET}/{folder}/{i}.json"), len(changes)),
+                                   changes, workers)
         changed = removed = 0
         with closing(sqlite3.connect(self.path(name))) as connection, connection:
             for record_id, (status, body) in zip(changes, answers):
@@ -1294,12 +1294,15 @@ class LocalDb:
         try:
             with closing(sqlite3.connect(self.path("cvelist"))) as connection:
                 changed = 0
-                for offset in range(behind):
-                    passed = (date.fromisoformat(entry["day"]) + timedelta(days=offset)).isoformat()
-                    changed += self._cvelist_delta(connection, f"cve_{passed}_at_end_of_day",
-                                                   f"{passed}_delta_CVEs_at_end_of_day.zip", fetcher)
-                    connection.commit()
-                changed += self._cvelist_delta(connection, tag, _hourly(tag, day), fetcher)
+                with log.work("cvelist", "days", doing="fetching what changed") as work:
+                    for offset in range(behind):
+                        passed = (date.fromisoformat(entry["day"]) + timedelta(days=offset)).isoformat()
+                        changed += self._cvelist_delta(connection, f"cve_{passed}_at_end_of_day",
+                                                       f"{passed}_delta_CVEs_at_end_of_day.zip", fetcher)
+                        connection.commit()
+                        work(offset + 1, behind + 1)
+                    changed += self._cvelist_delta(connection, tag, _hourly(tag, day), fetcher)
+                    work(behind + 1, behind + 1)
                 finished = self._cvelist_finish(connection, fetcher, log)
         except HttpStatusError as error:
             if error.status != 404:
@@ -1324,30 +1327,33 @@ class LocalDb:
     def _cvelist_install(self, tag, day, fetcher, log):
         name = f"{day}_all_CVEs_at_midnight.zip.zip"
         target = self._scratch() / name
-        fetcher.download(f"{cna.CVELIST}/releases/download/{tag}/{name}", target, progress=self._progress(log, name),
-                         connections=DOWNLOAD_CONNECTIONS)
+        with log.work("cvelist") as work:
+            fetcher.download(f"{cna.CVELIST}/releases/download/{tag}/{name}", target, progress=work,
+                             connections=DOWNLOAD_CONNECTIONS)
         building = self.path("cvelist").with_name(self.path("cvelist").name + ".building")
         building.unlink(missing_ok=True)
         stored = 0
         with closing(sqlite3.connect(building)) as connection:
             connection.executescript(CVELIST_SCHEMA)
-            for streamed in (True, False):
-                try:
-                    for raw in _snapshot_files(target, self._scratch(), streamed):
-                        stored += _cna_apply(connection, raw, replace=False)
-                        if stored % 100000 == 0:
-                            log(f"cvelist: {stored} records read")
-                    break
-                except _Unsized:
-                    connection.rollback()
-                    stored = 0
-            for statement in CVELIST_INDEXES:
-                connection.execute(statement)
-            connection.commit()
+            with log.work("cvelist", "records", doing="reading the records") as work:
+                for streamed in (True, False):
+                    try:
+                        for raw in _snapshot_files(target, self._scratch(), streamed):
+                            stored += _cna_apply(connection, raw, replace=False)
+                            work(stored)
+                        break
+                    except _Unsized:
+                        connection.rollback()
+                        stored = 0
+            with log.work("cvelist", doing="building the indexes"):
+                for statement in CVELIST_INDEXES:
+                    connection.execute(statement)
+                connection.commit()
             self._cvelist_delta(connection, tag, _hourly(tag, day), fetcher)
             finished = self._cvelist_finish(connection, fetcher, log)
             # Most records were stored with their text only to learn which ones to keep it of.
-            connection.execute("VACUUM")
+            with log.work("cvelist", doing="dropping the text not kept"):
+                connection.execute("VACUUM")
         os.replace(building, self.path("cvelist"))
         target.unlink(missing_ok=True)
         return ({**finished, "tag": tag, "day": day, "data_as_of": _tag_time(tag), "full_download": _now(),
@@ -1389,43 +1395,45 @@ class LocalDb:
         names a Maven package or a CPE, when it names a product that a CVE OSV attributes names too, or when a
         vendor's advisory names a module; of the others, a fifth of the list, only what tells whether they become
         so."""
-        attributed: dict[str, set[str]] = {}
-        for cve, name in self._rows("osv-maven", "SELECT c.cve, a.name FROM cves c JOIN affected a ON a.id = c.id",
-                                    ()):
-            attributed.setdefault(cve, set()).add(name)
-        connection.execute("CREATE TEMP TABLE attributed(id TEXT PRIMARY KEY)")
-        connection.executemany("INSERT INTO attributed VALUES (?)", [(c,) for c in sorted(attributed)])
-        connection.execute("CREATE TEMP TABLE advised(id TEXT PRIMARY KEY)")
-        connection.executemany("INSERT INTO advised VALUES (?)", [(c,) for c in self._advised_cves()])
-        connection.executescript("""
-            CREATE TEMP TABLE known AS SELECT DISTINCT key FROM keys WHERE id IN (SELECT id FROM attributed);
-            CREATE TEMP TABLE kept(id TEXT PRIMARY KEY);
-            INSERT OR IGNORE INTO kept SELECT id FROM attributed;
-            INSERT OR IGNORE INTO kept SELECT id FROM packages;
-            INSERT OR IGNORE INTO kept SELECT id FROM cpes;
-            INSERT OR IGNORE INTO kept SELECT id FROM keys WHERE key IN (SELECT key FROM known);
-            INSERT OR IGNORE INTO kept SELECT id FROM advised WHERE id IN (SELECT id FROM records);
-            UPDATE records SET body = NULL WHERE body IS NOT NULL AND id NOT IN (SELECT id FROM kept);
-        """)
-        connection.commit()
+        with log.work("cvelist", doing="choosing the records to keep"):
+            attributed: dict[str, set[str]] = {}
+            for cve, name in self._rows("osv-maven", "SELECT c.cve, a.name FROM cves c JOIN affected a ON a.id = c.id",
+                                        ()):
+                attributed.setdefault(cve, set()).add(name)
+            connection.execute("CREATE TEMP TABLE attributed(id TEXT PRIMARY KEY)")
+            connection.executemany("INSERT INTO attributed VALUES (?)", [(c,) for c in sorted(attributed)])
+            connection.execute("CREATE TEMP TABLE advised(id TEXT PRIMARY KEY)")
+            connection.executemany("INSERT INTO advised VALUES (?)", [(c,) for c in self._advised_cves()])
+            connection.executescript("""
+                CREATE TEMP TABLE known AS SELECT DISTINCT key FROM keys WHERE id IN (SELECT id FROM attributed);
+                CREATE TEMP TABLE kept(id TEXT PRIMARY KEY);
+                INSERT OR IGNORE INTO kept SELECT id FROM attributed;
+                INSERT OR IGNORE INTO kept SELECT id FROM packages;
+                INSERT OR IGNORE INTO kept SELECT id FROM cpes;
+                INSERT OR IGNORE INTO kept SELECT id FROM keys WHERE key IN (SELECT key FROM known);
+                INSERT OR IGNORE INTO kept SELECT id FROM advised WHERE id IN (SELECT id FROM records);
+                UPDATE records SET body = NULL WHERE body IS NOT NULL AND id NOT IN (SELECT id FROM kept);
+            """)
+            connection.commit()
         wanted = [i for (i,) in connection.execute("SELECT id FROM records WHERE body IS NULL AND id IN "
                                                    "(SELECT id FROM kept) ORDER BY id DESC")]
         fetched = self._cvelist_fetch(connection, wanted[:CVELIST_FETCH_LIMIT], fetcher, log)
-        keys: dict[str, list[tuple[str, dict]]] = {}
-        for ident, body in connection.execute("SELECT r.id, r.body FROM records r JOIN attributed a ON a.id = r.id "
-                                              "WHERE r.body IS NOT NULL"):
-            record = json.loads(zlib.decompress(body))
-            found = [(key, e) for e in record["affected"] if cna.usable(e)
-                     for key in [cna.key_of(e["vendor"], e["product"])] if key]
-            if found:
-                keys[ident] = found
-        links = cna.learn({c: n for c, n in attributed.items()}, keys, lambda n: self.osv_records("maven", n))
-        connection.execute("DELETE FROM links")
-        connection.executemany("INSERT INTO links VALUES (?, ?, ?)",
-                               [(k, n, c) for k, found in sorted(links.items()) for n, c in sorted(found.items())])
-        for table in ("kept", "known", "attributed", "advised"):
-            connection.execute(f"DROP TABLE temp.{table}")
-        connection.commit()
+        with log.work("cvelist", doing="learning the product names"):
+            keys: dict[str, list[tuple[str, dict]]] = {}
+            for ident, body in connection.execute("SELECT r.id, r.body FROM records r JOIN attributed a ON a.id = r.id "
+                                                  "WHERE r.body IS NOT NULL"):
+                record = json.loads(zlib.decompress(body))
+                found = [(key, e) for e in record["affected"] if cna.usable(e)
+                         for key in [cna.key_of(e["vendor"], e["product"])] if key]
+                if found:
+                    keys[ident] = found
+            links = cna.learn({c: n for c, n in attributed.items()}, keys, lambda n: self.osv_records("maven", n))
+            connection.execute("DELETE FROM links")
+            connection.executemany("INSERT INTO links VALUES (?, ?, ?)",
+                                   [(k, n, c) for k, found in sorted(links.items()) for n, c in sorted(found.items())])
+            for table in ("kept", "known", "attributed", "advised"):
+                connection.execute(f"DROP TABLE temp.{table}")
+            connection.commit()
         count = lambda sql: connection.execute(sql).fetchone()[0]
         return {"records": count("SELECT count(*) FROM records"),
                 "kept": count("SELECT count(*) FROM records WHERE body IS NOT NULL"),
@@ -1447,15 +1455,16 @@ class LocalDb:
                 failures[0] = 0 if status == 200 else failures[0] + 1
             return body if status == 200 else None
         done = 0
-        for start in range(0, len(ids), FIX_BATCH * 5):
-            batch = ids[start:start + FIX_BATCH * 5]
-            for body in map_parallel(read, batch, CVELIST_WORKERS):
-                if body is not None:
-                    _cna_apply(connection, body)
-                    done += 1
-            connection.commit()
-            if len(ids) > len(batch):
-                log(f"cvelist: {min(start + len(batch), len(ids))} of {len(ids)} records fetched")
+        if not ids:
+            return done
+        with log.work("cvelist", "records fetched") as work:
+            counted = work.counting(read, len(ids))
+            for start in range(0, len(ids), FIX_BATCH * 5):
+                for body in map_parallel(counted, ids[start:start + FIX_BATCH * 5], CVELIST_WORKERS):
+                    if body is not None:
+                        _cna_apply(connection, body)
+                        done += 1
+                connection.commit()
         return done
 
     # ---- fix commits ----------------------------------------------------------------------------------
@@ -1468,8 +1477,9 @@ class LocalDb:
             stored = json.loads(self.path("fixes").read_text("utf-8"))
         except (OSError, ValueError):
             stored = {}
-        pages = self._vendor_pages(fetcher, stored.get("pages") or {}, log)
-        records = self._fix_records(pages)
+        with log.work("fixes", doing="looking for the commits the records cite"):
+            pages = self._vendor_pages(fetcher, stored.get("pages") or {}, log)
+            records = self._fix_records(pages)
         cited = {key for entry in records.values() for key in entry["commits"]}
         # A commit does not change once made: what was read stays, also from a sync that was interrupted, and only
         # commits not read before are fetched; and those an older reader may have read short.
@@ -1486,11 +1496,14 @@ class LocalDb:
             with lock:
                 failures[0] = failures[0] + 1 if answer is None else 0
             return answer
-        for start in range(0, len(wanted), FIX_BATCH):
-            batch = wanted[start:start + FIX_BATCH]
-            commits.update((k, v) for k, v in zip(batch, map_parallel(read, batch, FIX_WORKERS)) if v is not None)
-            self._write_fixes(records, commits, pages)
-            log(f"fixes: {min(start + FIX_BATCH, len(wanted))} of {len(wanted)} commits fetched")
+        if wanted:
+            with log.work("fixes", "commits fetched") as work:
+                counted = work.counting(read, len(wanted))
+                for start in range(0, len(wanted), FIX_BATCH):
+                    batch = wanted[start:start + FIX_BATCH]
+                    commits.update((k, v) for k, v in zip(batch, map_parallel(counted, batch, FIX_WORKERS))
+                                   if v is not None)
+                    self._write_fixes(records, commits, pages)
         self._write_fixes(records, commits, pages)
         pending = len(cited - commits.keys())
         entry = {"data_as_of": self.state["nvd"].get("data_as_of", ""), "records": len(records),
@@ -1722,20 +1735,25 @@ class LocalDb:
         def fetch(name):
             try:
                 fetcher.download(f"{nvd.NVD_FEEDS}/{name}.json.gz", scratch / f"{name}.json.gz",
-                                 progress=self._progress(log, name))
+                                 progress=work.part(name))
             except HttpStatusError as error:
                 # In the first days of a year its feed may not be published yet; its records are then in
                 # the feed of modifications.
                 if error.status != 404 or name != names[-1]:
                     raise
+                work.part_over(name)
                 return name
-        absent = set(map_parallel(fetch, names[::-1], NVD_WORKERS)) - {None}
+            work.part_over(name)
+        with log.work("nvd", parts=len(names)) as work:
+            absent = set(map_parallel(fetch, names[::-1], NVD_WORKERS)) - {None}
         names = [name for name in names if name not in absent]
-        with closing(sqlite3.connect(building)) as connection:
+        with (closing(sqlite3.connect(building)) as connection,
+              log.work("nvd", "years", doing="storing the records") as reading):
             connection.executescript(nvd.SCHEMA)
-            for name in names:
+            for number, name in enumerate(names, 1):
                 (feed_newest, feed_stored, _), _ = self._nvd_feed(connection, name, fetcher, log, fetched=True)
                 newest, stored = max(newest, feed_newest), stored + feed_stored
+                reading(number, len(names))
             # Built after the bulk insert, as for OSV.
             connection.execute("CREATE INDEX cpes_product ON cpes(vendor, product)")
             connection.execute("CREATE INDEX cpes_id ON cpes(id)")
@@ -1782,8 +1800,9 @@ class LocalDb:
         for attempt in (1, 2):
             meta = meta or self._nvd_meta(name, fetcher)
             if not (fetched and attempt == 1):
-                fetcher.download(f"{nvd.NVD_FEEDS}/{name}.json.gz", target, progress=self._progress(log, name),
-                                 connections=DOWNLOAD_CONNECTIONS)
+                with log.work(name) as work:
+                    fetcher.download(f"{nvd.NVD_FEEDS}/{name}.json.gz", target, progress=work,
+                                     connections=DOWNLOAD_CONNECTIONS)
             try:
                 loaded, digest = _nvd_load(connection, target, replace)
             except (OSError, EOFError, zlib.error, ValueError):
@@ -1848,15 +1867,20 @@ class LocalDb:
             if stale != archive_path:
                 stale.unlink()
         log(f"maven-hashes: downloading {layer['size'] / 2**20:.0f} MB from ghcr.io/{JAVA_DB}")
-        fetcher.download(f"{GHCR}/v2/{JAVA_DB}/blobs/{layer['digest']}", archive_path, auth, sha256=layer["digest"],
-                         progress=self._progress(log, "maven-hashes"), connections=DOWNLOAD_CONNECTIONS)
+        with log.work("maven-hashes") as work:
+            fetcher.download(f"{GHCR}/v2/{JAVA_DB}/blobs/{layer['digest']}", archive_path, auth, sha256=layer["digest"],
+                             progress=work, connections=DOWNLOAD_CONNECTIONS)
         building = self.path("maven-hashes").with_name(DATASETS["maven-hashes"].file + ".building")
         with tarfile.open(archive_path, "r:gz") as archive:
             member = next((m for m in archive if m.isfile() and posixpath.basename(m.name) == "trivy-java.db"), None)
             if member is None:
                 raise SyncError(f"{JAVA_DB}: trivy-java.db not found in the layer")
-            with archive.extractfile(member) as source, building.open("wb") as out:
-                shutil.copyfileobj(source, out, 1 << 20)
+            with (archive.extractfile(member) as source, building.open("wb") as out,
+                  log.work("maven-hashes", doing="unpacking") as work):
+                work(0, member.size)
+                while data := source.read(1 << 20):
+                    out.write(data)
+                    work(out.tell(), member.size)
         with closing(sqlite3.connect(building)) as connection:
             columns = {r[1] for r in connection.execute("PRAGMA table_info(indices)")}
             if not {"artifact_id", "version", "sha1", "archive_type"} <= columns:
@@ -1918,16 +1942,18 @@ class LocalDb:
             for number in pending:
                 chunk = self._scratch() / f"central-index-{chain}-{number}.gz"
                 try:
-                    fetcher.download(f"{CENTRAL_INDEX}/nexus-maven-repository-index.{number}.gz", chunk,
-                                     progress=self._progress(log, f"maven-hashes: Central additions #{number}"))
+                    with log.work(f"maven-hashes: Central additions #{number}") as work:
+                        fetcher.download(f"{CENTRAL_INDEX}/nexus-maven-repository-index.{number}.gz", chunk,
+                                         progress=work)
                 except HttpStatusError as error:
                     if error.status != 404:
                         raise
                     raise SyncError(f"Maven Central no longer serves addition #{number}; "
                                     "run `binwitness db sync maven-hashes --full`") from None
-                stamp, rows = _index_jars(chunk)
-                with connection:
-                    connection.executemany("INSERT OR IGNORE INTO hashes VALUES (?, ?, ?, ?, ?)", rows)
+                with log.work(f"maven-hashes: Central additions #{number}", doing="storing the records"):
+                    stamp, rows = _index_jars(chunk)
+                    with connection:
+                        connection.executemany("INSERT OR IGNORE INTO hashes VALUES (?, ?, ?, ?, ?)", rows)
                 chunk.unlink()
                 recent = connection.execute("SELECT count(*) FROM hashes").fetchone()[0]
                 entry.update(chunk=number, records=base_records + recent, recent_records=recent)

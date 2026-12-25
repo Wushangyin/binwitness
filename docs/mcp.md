@@ -142,7 +142,8 @@ rather than risking an unmasked leak.
 binwitness reports a finding whenever the version is affected, and does not drop one because its rules cannot
 tell whether the flaw matters in this delivery. That judgement can be left to an assistant, which records it as
 a review. `review_queue` lists what is open: what ships before development dependencies, known exploited and
-severe first, candidates last. What has a review leaves the list. A finding with no path found is listed only
+severe first, candidates last. Each entry says by its `confidence` how the component is known, and of one severity those
+known by a [version number left behind](scanning.md#version-numbers-left-behind) alone (`trace`) come after the others. What has a review leaves the list. A finding with no path found is listed only
 when `kind` asks for it.
 
 A review answers one question (`aspect`) with `yes`, `no` or `unsure`:

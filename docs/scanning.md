@@ -55,14 +55,36 @@ at 4. Leave it out with `--exclude`.
 
 ## Evidence
 
-A component is identified on one of three grounds:
+A component is identified on one of four grounds, the strongest first:
 
 - `exact`: the file is byte-identical to a published artifact
 - `content`: every entry in it matches a published artifact entry by entry
 - `declared`: the artifact declares its own coordinates
+- `trace`: nothing is left of the library but code merged or packed into something else, and that code says its version
+  (see [Version numbers left behind](#version-numbers-left-behind))
 
 File names are never turned into coordinates. Anything else is listed as unidentified, with the hints it
 carries.
+
+### Version numbers left behind
+
+A library merged into another jar without its `pom.properties`, or packed into a script, has no file of its own to compare and
+declares nothing. Some libraries say their version in their own code all the same, and binwitness reads it, also where the
+packages were renamed (`shaded.com.fasterxml.jackson`):
+
+- in jars: Jackson (`jackson-core`, `jackson-databind` and the modules of its own), Jackson 1, Apache HttpComponents 4 and 5,
+  OkHttp 2 to 4, fastjson
+- in scripts: angular (1.x), axios, ckeditor4, d3, dompurify, elliptic, handlebars, highlight.js, jquery, jquery-ui, lodash,
+  moment, pdfjs-dist, tinymce. Scripts of installed packages are read for these from 16 KB on
+
+A number alone is not enough: something else that only this library has must be beside it. A number that later releases kept by
+mistake is left out (fastjson 1.2.77 to 1.2.80 still say 1.2.76), and so is a library of the same release that the jar
+declares.
+
+This is the weakest ground. It shows that code of that release is in the file, not that all of it is, nor that nobody changed
+it: a vendor may have fixed a flaw without raising the number, and a bundler leaves out what is not used. Such components are
+therefore kept apart. The summary counts them, their findings are marked `[trace]`, and the upgrade advice says so
+(`known-by-a-trace`). `--fail-on` counts the findings like any others.
 
 ### Rebuilt jars and modified ones
 
@@ -333,8 +355,9 @@ Of the files nothing matches, bundler output (webpack, Vite, Parcel chunks) is l
 the rest in `unmatched_scripts`. `packed_scripts` has, with their SHA-256, all that other libraries may be packed into:
 these bundles, minified scripts, and those that a banner names as one library but that hold more.
 
-What is in such a script is known only from the lock file or the `node_modules` that it was built from. Where neither is
-beside or above it, nor a library that it came in, the tables, the SBOMs and `--fail-on` say that its contents are not known.
+What is in such a script is known in full only from the lock file or the `node_modules` that it was built from; without them,
+only the libraries that [say their version](#version-numbers-left-behind) are named. Where neither is
+beside or above it, nor a library that it came in, the tables, the SBOMs and `--fail-on` say that its contents are not known in full.
 For a script in an archive, above it is also the folder that the archive is in, and those above that.
 
 ### Files whose extension says nothing

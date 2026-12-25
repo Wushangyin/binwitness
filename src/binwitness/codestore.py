@@ -113,7 +113,7 @@ def _is_public_coordinate(comp: dict, verified_filenames: set[str] | frozenset[s
     """Whether a component's coordinate itself is known to be public (for masking purls)."""
     if comp.get("ecosystem") != "maven":
         return True
-    if comp.get("vulnerabilities"):
+    if comp.get("vulnerabilities") or comp.get("confidence") == "trace":
         return True
     if _file_published_values(comp) & _PUBLIC_COORDINATE_PUBLISHED:
         return True

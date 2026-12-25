@@ -173,6 +173,29 @@ def read(data: bytes) -> ClassInfo:
         raise Malformed(f"unknown constant pool tag {error}") from None
 
 
+def strings(data: bytes) -> list[str]:
+    """The strings that a class file holds as constants; Malformed when it is not one."""
+    if data[:4] != MAGIC or len(data) < 10:
+        raise Malformed("not a class file")
+    texts, wanted = {}, []
+    try:
+        count, position, index = struct.unpack_from(">H", data, 8)[0], 10, 1
+        while index < count:
+            tag = data[position]
+            size = struct.unpack_from(">H", data, position + 1)[0]
+            if tag == _UTF8:
+                texts[index] = data[position + 3:position + 3 + size].decode("utf-8", "replace")
+                position += 3 + size
+            else:
+                if tag == _STRING:
+                    wanted.append(size)
+                position += 1 + _FIXED[tag]
+            index += 2 if tag in (5, 6) else 1
+        return [texts[at] for at in wanted]
+    except (struct.error, IndexError, KeyError) as error:
+        raise Malformed(f"unreadable constant pool: {error.__class__.__name__}: {error}") from None
+
+
 def _read(data: bytes) -> ClassInfo:
     unpack_short = struct.Struct(">H").unpack_from
     unpack_two = struct.Struct(">HH").unpack_from

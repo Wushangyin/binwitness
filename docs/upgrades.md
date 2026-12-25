@@ -60,6 +60,7 @@ Caveats state what the advice does not know:
 - a component bundled inside another artifact has to change with its host
 - a modified jar may carry local changes
 - declared coordinates are unverified
+- a component known only by a [version number left behind](scanning.md#version-numbers-left-behind) may not be there whole, or may have been changed (`known-by-a-trace`)
 - a finding that came through another coordinate of the same file has its fixed versions listed separately
 - a development dependency may not ship
 - what requires an npm or Python package may not take the target (see [What brings a package

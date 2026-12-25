@@ -334,6 +334,7 @@ def test_the_worklist_has_what_the_rules_left_open_by_component(project):
         (GLOB, "not_analysed"), (TOOL, "not_analysed"), (GLOB, "candidate")]  # what ships before what builds
     assert [f["id"] for f in queue["queue"][0]["findings"]] == ["GHSA-glob-0001", "GHSA-glob-0002"]
     assert queue["queue"][1]["scope"] == "dev"
+    assert {e["confidence"] for e in queue["queue"]} == {"declared"}
     assert queue["counts"] == {"potential_path": {"pairs": 0, "reviewed": 0}, "not_analysed": {"pairs": 3, "reviewed": 0},
                                "no_path_found": {"pairs": 0, "reviewed": 0}, "candidate": {"pairs": 1, "reviewed": 0}}
 

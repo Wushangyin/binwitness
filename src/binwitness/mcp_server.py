@@ -32,7 +32,7 @@ from binwitness.net import Net, NetError, default_cache_dir
 from binwitness.nvd import flags_of
 from binwitness.output import (INCOMPLETE, brought_in, families_of, family_text, finding_advice, reach_across, shown_component,
                                upgrade_text, worst_findings)
-from binwitness.scan import dev_only, scopes_of
+from binwitness.scan import dev_only, known_by_a_trace, scopes_of, trace_only
 from binwitness.vulns import SEVERITIES
 
 # In the order of what leaves the machine: nothing, what the local datasets lack, everything.
@@ -418,13 +418,14 @@ class Service:
         s = result["summary"]
         named = {c["purl"]: c for c in result["components"]}
         families = families_of(result)
-        worst, scopes = [], scopes_of(result)
+        worst, scopes, by_a_trace = [], scopes_of(result), known_by_a_trace(result)
         for entry in worst_findings(result)[:10]:
             ref, affected = shown_component(entry)
             component = named.get(ref)
             worst.append({"id": entry["id"], "severity": entry["severity"], "summary": entry["summary"],
                           "known_exploited_since": entry["kev_date_added"], "malicious": entry["malicious"],
                           "only_in_development_dependencies": dev_only(entry, scopes),
+                          "only_in_components_known_by_a_trace": trace_only(entry, by_a_trace),
                           "component": ref, "other_components": len(entry["affects"]) - 1,
                           "advice": finding_advice(component, entry["id"], affected,
                                                    families.get(component.get("upgrade_family"))).removeprefix(", ")
@@ -628,7 +629,8 @@ class Service:
         entry = table[key]
         named = {c["purl"]: c for c in result["components"]}
         families = families_of(result)
-        affects = [{"component": ref, "scope": (named.get(ref) or {}).get("scope"), "fixed": x["fixed"],
+        affects = [{"component": ref, "scope": (named.get(ref) or {}).get("scope"),
+                    "confidence": (named.get(ref) or {}).get("confidence"), "fixed": x["fixed"],
                     "via": x.get("via"),
                     "advice": finding_advice(named[ref], key, x, families.get(named[ref].get("upgrade_family")))
                     .removeprefix(", ") if ref in named else "",
@@ -779,11 +781,11 @@ class Service:
             if min_severity and _rank(worst) > threshold:
                 continue
             if block["verdict"] == "unverified":
-                not_checked.append({"component": c["purl"], "reason": block.get("reason"),
+                not_checked.append({"component": c["purl"], "confidence": c["confidence"], "reason": block.get("reason"),
                                     "osv_fixed": block.get("osv_fixed"),
                                     **({"via_alias": block["via_alias"]} if block.get("via_alias") else {})})
                 continue
-            step = {"component": c["purl"], "ecosystem": c["ecosystem"], "version": c["version"],
+            step = {"component": c["purl"], "ecosystem": c["ecosystem"], "version": c["version"], "confidence": c["confidence"],
                     "verdict": block["verdict"], "meaning": upgrades.VERDICT_TEXT[block["verdict"]],
                     "target": block["target"], "clears": block["clears"], "remaining": block["remaining"],
                     "introduced": block["introduced"], "worst_severity": worst,
@@ -798,7 +800,7 @@ class Service:
                 ways = [way for way in found["paths"] if len(way) > 1]
                 step["brought_in_by"] = {"direct": found["direct"], "paths": [" > ".join(way) for way in ways[:3]],
                                          "total": found["total"] - len(found["paths"]) + len(ways)}
-            if c["contained_in"] and not c["files"]:
+            if upgrades.only_in_hosts(c):
                 for host in c["contained_in"]:
                     hosts.setdefault(host, []).append(step)
             else:
@@ -1411,7 +1413,7 @@ class Service:
             urgent = any(e["kev_date_added"] or e.get("malicious") for e, _ in found)
             flagged = of == "candidate" and all(flags_of(p) for _, p in found)
             return (of == "candidate", flagged, named[ref]["scope"] == "dev", not urgent,
-                    min(_rank(e["severity"]) for e, _ in found), QUEUE_KINDS.index(of), ref)
+                    min(_rank(e["severity"]) for e, _ in found), named[ref]["confidence"] == "trace", QUEUE_KINDS.index(of), ref)
         shown, paging = _page(sorted(groups.items(), key=order), offset, limit)
         queue = []
         for (ref, of), found in shown:
@@ -1430,7 +1432,7 @@ class Service:
                 else:
                     row |= {"summary": entry.get("summary"), "fixed": pair.get("fixed") or []}
                 listed.append(row)
-            entry_out = {"component": ref, "kind": of, "scope": component["scope"], "findings": listed,
+            entry_out = {"component": ref, "kind": of, "scope": component["scope"], "confidence": component["confidence"], "findings": listed,
                          "findings_not_shown": len(found) - len(listed)}
             if of == "not_analysed":
                 why = Counter((pair.get("reachability") or {}).get("reason_code") for _, pair in found)

@@ -42,7 +42,8 @@ advisories filed against `netty-all` itself affects 4.1.54; its modules carry 71
 The summary names the worst findings first (malicious, known exploited, critical, high); `vulnerabilities.csv`
 has all of them. A finding that affects development dependencies alone is marked `[dev only]` and comes after
 the others of its severity; it is counted like any other, and `--fail-on` heeds it unless
-`--fail-on-ignore-dev` is given.
+`--fail-on-ignore-dev` is given. One that affects only components known by a [version number left
+behind](scanning.md#version-numbers-left-behind) is marked `[trace]` and comes after the better founded ones.
 
 Each finding comes with the nearest published release outside every advisory of its package: jackson-databind
 2.18.11, not the 2.9.10.1 that fixes the first of its findings, since dozens of later advisories cover

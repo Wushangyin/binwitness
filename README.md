@@ -35,8 +35,9 @@ Trivy, Syft/Grype and OSV-Scanner identify jars and report vulnerabilities well.
 reviewer who receives a delivery from someone else and has to sign off on the result.
 
 - A component is named on evidence only: its content matches a published artifact, or it declares its own
-  coordinates. File names are never turned into coordinates, and what stays unidentified is listed with the
-  reason.
+  coordinates. A library merged into a jar or a bundle that still says its version in its own code is named too, marked as
+  the weaker evidence it is. File names are never turned into coordinates, and what stays unidentified is listed with
+  the reason.
 - Fat-jar builds re-zip their dependencies, so file hashes stop matching. binwitness compares such a jar with
   its release entry by entry and tells a repackaged jar from one whose classes were changed.
 - An upgrade target is a version that was really published, checked against every advisory of the package. The
@@ -222,7 +223,8 @@ list, with every service contacted.
   a lower bound.
 - A private build, a fork or a relocated copy without `pom.properties` stays unidentified unless the delivery
   also holds an identified copy or `--class-search` finds it.
-- Code that webpack or rollup merged into bundles cannot be matched. Deliver the lockfile along with it.
+- Of the code that webpack or rollup merged into bundles, only the libraries that say their version in it are named.
+  Deliver the lockfile along with it.
 - For Python, packages are taken from lock files, requirements and installed metadata. Installed files are not
   compared with their release, and there are no candidates and no reachability.
 - A cold-cache scan mostly waits for lookups: about three minutes for a war with 190 jars, about a quarter of

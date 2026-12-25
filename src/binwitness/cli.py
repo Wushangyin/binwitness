@@ -9,7 +9,7 @@ import threading
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from binwitness import __version__, codestore, comparison, reviews
+from binwitness import __version__, codestore, comparison, progress, reviews
 from binwitness.crosscheck import CLASSES, crosscheck, load_other
 from binwitness.localdb import (DATASETS, GROUPS, HASHES_REFRESH_DAYS, STALE_DAYS, LocalDb, SyncError,
                                 default_db_dir, expand)
@@ -150,7 +150,7 @@ def _database(args) -> int:
             return 0
         if names:
             outcomes = db.sync(names, full=args.full, hashes_every=args.hashes_every,
-                               log=lambda message: print(message, file=sys.stderr, flush=True))
+                               log=progress.stderr())
     except SyncError as error:
         print(f"binwitness db: {error}", file=sys.stderr)
         return 1

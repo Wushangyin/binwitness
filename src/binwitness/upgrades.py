@@ -51,6 +51,8 @@ CAVEATS = {
                     "published version lacks",
     "coordinates-unverified": "the coordinates come from the jar's own metadata, not from a registry match; "
                               "confirm them before relying on this advice",
+    "known-by-a-trace": "known only by a version number that the library left in what it was merged or packed into, which does "
+                        "not say how much of it is there; look there before relying on this advice",
     "via-alias": "some advisories name another coordinate this file is published under ({via}); their fixed "
                  "versions are listed separately and are not used as the target",
     "prerelease-only": "a pre-release ({version}) leaves out more advisories than any final release",
@@ -457,10 +459,16 @@ def family_advice(ecosystem: str, group: str, version: str, members: list[tuple[
     return block
 
 
+def only_in_hosts(item: dict) -> bool:
+    """Whether a component is there only as a part of others, and changes with them."""
+    # Not in the results of versions before 1.10.0.
+    return item.get("only_in_hosts", bool(item["contained_in"]) and not item["files"])
+
+
 def context_caveats(item: dict, table: dict) -> list[dict]:
     """Caveats that come from where and how the component was found rather than from its advisories."""
     out = []
-    embedded = bool(item["contained_in"]) and not item["files"]
+    embedded = only_in_hosts(item)
     if embedded:
         out.append(caveat("embedded-in-host", hosts=", ".join(item["contained_in"])))
     if any(f["published"] == "differs" for f in item["files"]):
@@ -468,6 +476,8 @@ def context_caveats(item: dict, table: dict) -> list[dict]:
     # What a lock file or an installed package names is what was fetched from the registry under that name.
     if item["confidence"] == "declared" and not embedded and item["ecosystem"] == "maven":
         out.append(caveat("coordinates-unverified"))
+    if item["confidence"] == "trace":
+        out.append(caveat("known-by-a-trace"))
     if item.get("scope") == "dev":
         out.append(caveat("dev-dependency"))
     vias = sorted({table[k]["affects"][item["purl"]]["via"] for k in item["vulnerabilities"]
@@ -778,7 +788,7 @@ def _families(items: list[dict], table: dict) -> dict[tuple[str, str], list[dict
     host changes with the host, so it is left out."""
     groups: dict[tuple[str, str], list[dict]] = {}
     for item in items:
-        if item["ecosystem"] != "maven" or (item["contained_in"] and not item["files"]):
+        if item["ecosystem"] != "maven" or only_in_hosts(item):
             continue
         groups.setdefault((item["name"].split(":", 1)[0], item["version"]), []).append(item)
     return {key: members for key, members in groups.items()
