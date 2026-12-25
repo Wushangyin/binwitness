@@ -137,6 +137,8 @@ pnpm 9 起不再逐包写明范围，改为从各 importer 的依赖一路推出
 
 不是从包仓库装的包，见[其他来源的包](#其他来源的包)。
 
+读到了、但里面没有任何包仓库的包的锁文件，列在 `lockfiles_without_packages` 里：它的项目不用任何包。最后一个包也去掉了时，[`compare`](comparing.md) 以它为准。
+
 `node_modules` 里只认 npm 自己的 `node_modules/.package-lock.json`：各个包随发布带的锁文件从未被安装。jar 里的锁文件也不读：它说的是 jar 自带的脚本，这些脚本本身会[查询或点名](#随项目拷入的-javascript-文件)。war 里的锁文件照读。
 
 ### 已安装的 npm 包
@@ -153,7 +155,7 @@ pnpm 9 起不再逐包写明范围，改为从各 importer 的依赖一路推出
 
 ### requirements 文件
 
-适用于：`requirements*.txt`、`*requirements.txt` 和 `requirements/*.txt`，以及用简称的（`reqs.txt`、`dev-req.txt`、`requirement.txt`、`reqs/*.txt`）；简称的文件如果内容是文章而不是依赖清单，就不读。`requirements/` 下各级文件夹里的 `.txt` 也算（`requirements/prod/base.txt`），列系统软件包的除外（`requirements/apt-packages.txt`）；单独作为输入给出的 `.txt`，不论叫什么名字，只要内容是依赖清单就读。
+适用于：`requirements*.txt`、`*requirements.txt` 和 `requirements/*.txt`，以及用简称的（`reqs.txt`、`dev-req.txt`、`requirement.txt`、`reqs/*.txt`）；简称的文件如果内容是文章而不是依赖清单，就不读。同样的名字以 `.lock` 结尾的也算，Rye 的锁文件就这样叫（`requirements.lock`、`requirements-dev.lock`），Helm chart 的锁文件除外。`requirements/` 下各级文件夹里的 `.txt` 也算（`requirements/prod/base.txt`），列系统软件包的除外（`requirements/apt-packages.txt`）；单独作为输入给出的 `.txt`，不论叫什么名字，只要内容是依赖清单就读。
 
 读取写死版本（`==`）的依赖，范围不明。没写死版本的，在警告里计数，并列入 `unpinned_requirements`：装的是哪个版本无从得知，所以不当作组件；pip 不接受的写法（`django 3.2.0`，漏了 `==`）和版本留待填入的（`django==${DJANGO_VERSION}`）也在其中。写的是地址的（`name @ https://...`，或单独一个 URL、路径），按[其他来源的包](#其他来源的包)处理。
 
@@ -284,6 +286,8 @@ JDK/JRE 安装目录（`bin/java` 或 `lib/modules` 旁边有 `release` 文件�
 npm 归档包算给它所在文件夹的那个项目及其工作区；放在一起的归档包互相算数。放 Python 的 wheel 或源码包的文件夹，算给它所在文件夹的那个项目；不在任何项目里时，算给与它并列的项目（`requirements.txt` 旁边的 `wheels/`）。它和名字不像环境的环境一样对待：要有该项目所要的全部才算覆盖到，也不能补上锁文件里缺的包。
 
 只靠其他文件夹的锁文件、环境或 jar 才算覆盖到的项目，列在 `covered_from_elsewhere` 里；如果没有任何内容写明那些东西是给它的，只是恰好有它所要的全部（Java 项目是几乎全部），还会列在 `taken_for_covered` 里。环境里装着这个项目本身，就是给它的。系统自带的环境和名字像环境的（`.venv`、`my-env`、`python`），在镜像里是给所有项目的，在项目文件夹里是给那个项目的；别的名字的环境（`/srv/shop-1.1`）可能属于另一个应用。上层的 `node_modules` 是给那里 `package.json` 所写工作区的。Java 项目文件夹里的 jar，是它构建出来的、或版本与构建文件写明的一致，才算它的。Java 项目自己的 jar 或 war 放在别处、按坐标或名字认得出来的，两处都不列。某次交付里项目没带自己的锁文件或已安装的包时，[`compare`](comparing.md) 会以此为据。
+
+Go、Composer、Bundler 或 Cargo 装进 `vendor` 文件夹的东西略过不读，依据是它们在里面或旁边留下的文件（`modules.txt`、`autoload.php`、`composer.json`）。其他叫 `vendor` 的文件夹和项目的其余部分一样读取，只是里面的 `package.json` 不会当作没带依赖包的项目来点名，拷进来的库自带的 `composer.json` 也不会当作 PHP 项目来点名。
 
 摘要的 `NOT COVERED` 一行点名这些项目，每个生态列三个并注明还有几个，离顶层最近的排在前面；`not_covered` 里是全部。它们不影响退出状态码，否则仓库里的示例会让每次构建都失败。不需要扫描的，用 `--exclude` 排除。`not_covered_asks` 记录其中 npm、Python 和 Java 项目各自要用的包和版本范围；文件没写范围的是 `null`，来自某个地址的 npm 包也是；Java 一律是 `null`，包名用 artifactId。文件没有写全要用什么、或读不出来的，另有一项 `*`。`taken_for_covered` 里的 Java 项目如果有个别库不在 jar 之中，也记在这里；npm 和 Python 项目的锁文件读不出来时，它要用、别处又没有的包同样记在这里。
 

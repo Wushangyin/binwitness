@@ -21,8 +21,8 @@ from binwitness.conditions import requirement
 from binwitness.output import _listing, _Sheet
 from binwitness.pypi import requirement_name
 from binwitness.scan import dev_only, scopes_of
-from binwitness.uncovered import (INSTALLED_INTO, first_few, folder_in, folders_above, listed_for, lists_what_is_used, packed_places,
-                                  project_folder)
+from binwitness.uncovered import (INSTALLED_INTO, first_few, folder_in, folders_above, listed_for, lists_what_is_used, nearest_first,
+                                  packed_places, project_folder)
 from binwitness.versions import compare, identity, npm_accepts, pypi_accepts
 from binwitness.vulns import SEVERITIES
 
@@ -56,9 +56,8 @@ OPTIONS = ("first_party_groups", "first_party_jars", "first_party_npm", "exclude
 LEAVE_OUT = {"maven": ("exclude", "first_party_groups", "first_party_jars"), "npm": ("exclude", "first_party_npm"),
              "pypi": ("exclude",)}
 SEARCHES = {"maven": "class_search", "npm": "scan_js"}
-# What a result counts as not read or not looked up that can hold a component of the ecosystem.
-UNREAD = {"maven": ("jars_not_looked_up", "files_not_read"), "npm": ("scripts_not_looked_up", "files_not_read"),
-          "pypi": ("files_not_read",)}
+# What a result counts as not looked up that can be a component of the ecosystem.
+NOT_LOOKED_UP = {"maven": "jars_not_looked_up", "npm": "scripts_not_looked_up"}
 # Of what could not be read, that in which nothing else can be: a file of one package or project, and a link to a package.
 # Anything can be in the rest: an archive, whatever its name, an installer, an image, a folder that could not be entered.
 SINGLE_FILES = NOT_ARCHIVES - {"sh", "bash", "exe"} | {"js", "in", "egg-info"}
@@ -159,7 +158,7 @@ class _Scan:
         for (ecosystem, name), by_version in self.components.items():
             for version, item in by_version.items() if ecosystem == "pypi" else ():
                 for at in item["locations"]:
-                    out[_project(self.result, at)][name][_is_requirements(at)].add(identity("pypi", version))
+                    out[_project(self.result, at)][name][pypi.is_list(at)].add(identity("pypi", version))
         return out
 
     @cached_property
@@ -174,7 +173,7 @@ class _Scan:
                     out[_project(self.result, entry["file"]), name].add((requirement(text) or (name, (), "*"))[2])
         for entry in self.result.get("outside_registry") or []:
             for at in entry["locations"] if entry["ecosystem"] == "pypi" else ():
-                if _is_requirements(at):
+                if pypi.is_list(at):
                     out[_project(self.result, at), entry["package"]].add(None)
         return out
 
@@ -185,11 +184,6 @@ class _Scan:
 
     def has_file_of(self, items: list[dict]) -> bool:
         return any(digest in self.identified for item in items for digest in _digests(item))
-
-
-def _is_requirements(location: str) -> bool:
-    """Whether a file with Python packages is a list of requirements, which pip adds to what these require themselves."""
-    return location.lower().endswith((".txt", ".in"))
 
 
 def _digests(item: dict) -> set[str]:
@@ -210,7 +204,7 @@ def compare_results(old: dict, new: dict) -> dict:
     lost = _not_covered_only_in(new, old, same_folders)
     gained = _not_covered_only_in(old, new, {there: here for here, there in same_folders.items()})
     hidden = _Hidden(before, after, lost, same_folders)
-    findings, matched = [], set()
+    findings, matched, fixed_in = [], set(), set()
     for (key, package), versions in before.affected.items():
         now = {(k, package) for k in same.get(key, ())} & after.affected.keys()
         matched |= now
@@ -224,6 +218,9 @@ def compare_results(old: dict, new: dict) -> dict:
             status, reason = _gone(package, versions, before, after, hidden)
             scan, finding = before, old["vulnerabilities"][key]
             left = set(after.components.get(package, ()))
+            if status == "fixed" and package[0] == "npm":
+                fixed_in |= {_place(old, at)[0] for version in versions for at in before.components[package][version]["locations"]
+                             if not at.lower().endswith(".js")}
         elsewhere = {ref for k in same.get(key, ()) for ref in new["vulnerabilities"][k]["affects"]} - {
             item["purl"] for item in after.components.get(package, {}).values()}
         findings.append(_row(status, reason, finding, scan, package, versions, left,
@@ -240,7 +237,8 @@ def compare_results(old: dict, new: dict) -> dict:
     return {"tool": {"name": "binwitness", "version": __version__}, "old": _described(old), "new": _described(new),
             "summary": _summary(findings), "findings": findings,
             "components": _component_changes(before, after),
-            "notes": _notes(old, new, lost, gained, _missing_only_in(new, old, same_folders))}
+            "notes": _notes(old, new, lost, gained, _missing_only_in(new, old, same_folders),
+                            hidden.not_packed_again(fixed_in))}
 
 
 def _one_row_each(findings: list[dict]) -> list[dict]:
@@ -288,6 +286,10 @@ class _Hidden:
                 self.shown_there |= {(package, *place) for place in places}
         self.files = {(folder_in(after.result, at), posixpath.basename(at)) for versions in after.components.values()
                       for item in versions.values() for at in item["locations"]}
+        # One that lists nothing any more tells as much of its project as any other.
+        for at in after.result.get("lockfiles_without_packages") or []:
+            self.shown.add(("npm", *_place(after.result, at)))
+            self.files.add((folder_in(after.result, at), posixpath.basename(at)))
         # Where it lists something from a file that the old scan had nothing from.
         listed = {(self.now_at.get(folder_in(before.result, at)), posixpath.basename(at)) for versions in before.components.values()
                   for item in versions.values() for at in item["locations"]}
@@ -389,28 +391,35 @@ class _Hidden:
             if name not in stated:
                 known = moved[name] if was is None else before.requires.get((was, name), ())
                 self.asks["Python"] += [(name, wanted, known, stated) for wanted in ranges]
-        # The lists of requirements, and whether each is new; and the projects that a lock file tells everything of.
-        lists_before = {(folder_in(before.result, at), posixpath.basename(at)) for at in _lists(before.result)}
-        self.lists = [(at, (same_folders.get(folder_in(after.result, at)), posixpath.basename(at)) not in lists_before)
-                      for at in _lists(after.result)]
+        # The lists of requirements, and whether each has what it did not; and the projects that a lock file tells everything of.
+        lists_before = {(folder_in(before.result, at), posixpath.basename(at)): names for at, names in _lists(before.result).items()}
+        self.lists = [(at, was is None or not names <= was) for at, names in _lists(after.result).items()
+                      for was in [lists_before.get((same_folders.get(folder_in(after.result, at)), posixpath.basename(at)))]]
         self.locked = {_project(after.result, at) for (ecosystem, _), versions in after.components.items() if ecosystem == "pypi"
                        for item in versions.values() for at in item["locations"] if pypi.is_lock(posixpath.basename(at).lower())}
         self.told_to_pass_over = set(after.result["options"].get("exclude") or ()) - set(before.result["options"].get("exclude") or ())
         self.unread = {(folder_in(after.result, at), _stem(at)): at for at in after.result.get("not_read") or []}
-        # The archives that only it could not read, or not in full. Anything may have been put into one since.
+        # Those that only it could not read, or not in full: the lock files and lists by ecosystem, the others under None. A
+        # result of a version before 1.8.0 has only how many there are.
         no_news = {(folder_in(before.result, at), _stem(at)) for at in before.result.get("not_read") or []}
-        self.archives_unread = [at for (folder, stem), at in self.unread.items()
-                                if _may_hold_others(at) and (same_folders.get(folder), stem) not in no_news]
+        self.newly_unread: dict[str | None, list[str]] = defaultdict(list)
+        for (folder, stem), at in self.unread.items():
+            if (same_folders.get(folder), stem) not in no_news:
+                self.newly_unread[_lists_packages_of(at)].append(at)
+        if "not_read" not in after.result:
+            counted = (after.result.get("summary") or {}).get("incomplete") or {}
+            for of, count in ((None, "files_not_read"), ("npm", "lockfiles_not_read"), ("pypi", "lockfiles_not_read")):
+                self.newly_unread[of] += [""] * bool(counted.get(count))
+        # Anything may have been put into an archive since.
+        self.archives_unread = [at for at in self.newly_unread[None] if at and _may_hold_others(at)]
         self.locks_not_read = {(ecosystem, folder) for folder, at in ((folder_in(after.result, at), posixpath.basename(at).lower())
                                                                       for at in after.result.get("not_read") or [])
                                for ecosystem, is_one in (("npm", at in LOCKFILES), ("pypi", pypi.is_lock(at))) if is_one}
         # One that only it could not read may have any package, unless its project, or one of its workspaces, says what it asks for.
         says = {(kind, up) for kind, files in (after.result.get("not_covered_asks") or {}).items() for at in files
                 for up in folders_above(folder_in(after.result, at))}
-        self.may_have_any = {ecosystem for (folder, stem), at in self.unread.items() for ecosystem, is_one in (
-            ("npm", posixpath.basename(at).lower() in LOCKFILES),
-            ("pypi", pypi.is_lock(posixpath.basename(at).lower()) or pypi.is_requirements(at.lower().split("/"))))
-            if is_one and (same_folders.get(folder), stem) not in no_news and (NOT_COVERED[ecosystem], _project(after.result, at)) not in says}
+        self.may_have_any = {ecosystem for ecosystem, unread in self.newly_unread.items() for at in unread
+                             if ecosystem and at and (NOT_COVERED[ecosystem], _project(after.result, at)) not in says}
 
     def read_again(self, location: str) -> bool:
         """Whether the new scan has something from the file: what it does not have from it is gone from it."""
@@ -481,9 +490,9 @@ class _Hidden:
 
     def is_left_to_a_list(self, location: str) -> bool:
         """Whether a list of requirements may be what there is now of the project that a copy was of, which is gone with the
-        lock file or the environment that had it: one that was there as well, or one that is new."""
+        lock file or the environment that had it: one that was there as well, or one that is new or has more than it had."""
         return self.now_at.get(_project(self.before.result, location)) not in self.locked and any(
-            is_new or self.is_named_at(location, [at], True) for at, is_new in self.lists)
+            has_more or self.is_named_at(location, [at], True) for at, has_more in self.lists)
 
     def was_never_covered(self, ecosystem: str, location: str) -> bool:
         """Whether the copy was in a project that neither scan covered. What an npm project has is in its folder itself."""
@@ -512,20 +521,40 @@ class _Hidden:
     def may_be_packed(self, package: tuple[str, str], location: str) -> bool:
         """Whether what a lock file or a node_modules listed, which is gone, may be in packed scripts now. Those of another
         project are not made of it, unless that is one above it, for what is below often builds into a folder of that, or a
-        new one, which it may have become. A project of which nothing tells any more what it has may have been built into any
-        (a server's public folder), but for those that had some when it had its own."""
+        new one, which it may have become. A new one below it has the part of it that is there, and tells of that. A project
+        of which nothing tells any more what it has may have been built into any (a server's public folder), but for those
+        that had some when it had its own, and none that was the same."""
         folder = INSTALLED_INTO.sub("", folder_in(self.before.result, location))
+        here = self.now_at.get(folder)
+        its_own = {digest for (project, _), scripts in self.packed_before.items() if project == folder
+                   for digest in _held(self.before.result, scripts)}
         had_its_own = any(project == folder for project, _ in self.packed_before)
-        for project, below in self.packed:
+        for (project, below), scripts in self.packed.items():
             if project is None:
                 return True
             if (package, project, "") in self.shown_there and below in self.spoken_for:
                 continue
             was = self.was_at.get(project)
-            if was in folders_above(folder)[1:] or self.now_at.get(folder) not in self.told and not (
-                    had_its_own and (was, self.was_at.get(below)) in self.packed_before):
+            if here is not None and here in folders_above(project)[1:] and ("npm", f"{was}/") not in self.before.beside:
+                continue
+            were = self.packed_before.get((was, self.was_at.get(below)))
+            if was in folders_above(folder)[1:] or here not in self.told and not (
+                    had_its_own and were and its_own.isdisjoint(_held(self.before.result, were) | _held(self.after.result, scripts))):
                 return True
         return False
+
+    def not_packed_again(self, folders: Collection[str]) -> dict[str | None, list[str]]:
+        """Of the projects that were in the folders, those of which each packed script holds what one of theirs did before.
+        One that has none beside it may be what those are of that have no project (None): a front end in a server's jar."""
+        with_scripts = {self.was_at.get(project): project for project, _ in self.packed if project is not None}
+        out, known = {}, self.after.result.get("packed_scripts") or {}
+        for was in {folder if folder in with_scripts else None for folder in folders}:
+            project = with_scripts.get(was)
+            now, were = ({at for (its, _), scripts in places.items() if its == where for at in scripts}
+                         for places, where in ((self.packed, project), (self.packed_before, was)))
+            if now and now <= known.keys() and _held(self.after.result, now) <= _held(self.before.result, were):
+                out[project] = nearest_first(now)
+        return out
 
     def is_there_without_its_manifest(self, location: str) -> bool:
         """Whether there are scripts in the folder that a package was installed in, and no package.json that tells of it."""
@@ -680,13 +709,30 @@ def _from_elsewhere(result: dict) -> list[tuple[str, str]]:
             if entry["ecosystem"] == "pypi" for at in entry["locations"] if _is_list(at)]
 
 
-def _lists(result: dict) -> set[str]:
-    return {at for at in [*(at for item in result["components"] if item["ecosystem"] == "pypi" for at in item["locations"]),
-                          *(entry["file"] for entry in result.get("unpinned_requirements") or []),
-                          *(at for _, at in _from_elsewhere(result))] if _is_list(at)}
+def _lists(result: dict) -> dict[str, set[str | None]]:
+    """The files of requirements, each with the names of the packages in it."""
+    out: dict[str, set[str | None]] = defaultdict(set)
+    for name, at in [*((item["name"], at) for item in result["components"] if item["ecosystem"] == "pypi" for at in item["locations"]),
+                     *_named_without_version("pypi", result), *((None, entry["file"]) for entry in result.get("unpinned_requirements") or []),
+                     *_from_elsewhere(result)]:
+        if _is_list(at):
+            out[at].add(name)
+    return out
 
 
-def _newly_packed(before: _Scan, after: _Scan, places: set[tuple[str | None, str]]) -> set[str | None]:
+def _lists_packages_of(location: str) -> str | None:
+    """The ecosystem of a lock file, or of a list of requirements, by its name; None for any other file."""
+    name = posixpath.basename(location).lower()
+    return "npm" if name in LOCKFILES else "pypi" if pypi.is_lock(name) or pypi.is_requirements(location.lower().split("/")) else None
+
+
+def _held(result: dict, scripts: Iterable[str]) -> set[str]:
+    """What is in the scripts, by its SHA-256. A result of a version before 1.9.1 does not say."""
+    known = result.get("packed_scripts") or {}
+    return {known[at] for at in scripts if at in known}
+
+
+def _newly_packed(before: _Scan, after: _Scan, places: Iterable[tuple[str | None, str]]) -> set[str | None]:
     """The projects (see ``uncovered.packed_places``) with a packed script that is new, or holds something else than it did.
     A result of a version before 1.9.1 does not say what they held: then only one that is named by its content is known
     to be the same."""
@@ -778,8 +824,8 @@ def _gone(package: tuple[str, str], versions: set[str], before: _Scan, after: _S
         return "unconfirmed", "scanned-differently"
     incomplete = (after.result.get("summary") or {}).get("incomplete") or {}
     # Of a lock file, a part may have been read.
-    if not shown and any(incomplete.get(kind) for kind in UNREAD[ecosystem]) or (
-            ecosystem != "maven" and incomplete.get("lockfiles_not_read") and replaced != copies) or (
+    if not shown and (hidden.newly_unread[None] or incomplete.get(NOT_LOOKED_UP.get(ecosystem))) or (
+            hidden.newly_unread[ecosystem] and replaced != copies) or (
             hidden.may_hold(package, versions) if delivered else NOT_COVERED.get(ecosystem) in hidden.lost) or any(
             # A file of requirements has some of what its project asks for, and that one is gone from it says no more.
             hidden.was_never_covered(ecosystem, at) for at in (lost if ecosystem == "pypi" else unseen)
@@ -888,7 +934,7 @@ def _tree(result: dict) -> dict[str, set[str]]:
     listed += [found_at for kind in ("not_covered", "covered_from_elsewhere", "missing_dependencies", "not_covered_asks") for found_at in (result.get(kind) or {}).values()]
     listed += [entry.get("locations") or () for kind in ("unidentified", "outside_registry", "version_from_elsewhere", "from_a_folder", "scripts_without_version")
                for entry in result.get(kind) or []]
-    listed += [result.get(kind) or () for kind in ("unmatched_scripts", "bundled_scripts", "project_scripts", "not_read")]
+    listed += [result.get(kind) or () for kind in ("unmatched_scripts", "bundled_scripts", "project_scripts", "not_read", "lockfiles_without_packages")]
     listed.append([entry["file"] for entry in result.get("unpinned_requirements") or []])
     for folder in {folder_in(result, location) for locations in listed for location in locations}:
         while folder:
@@ -989,7 +1035,7 @@ def _described(result: dict) -> dict:
 
 
 def _notes(old: dict, new: dict, lost: dict[str, list[str]], gained: dict[str, list[str]],
-           missing: dict[str, dict[str, dict[str, str | None]]]) -> list[str]:
+           missing: dict[str, dict[str, dict[str, str | None]]], not_packed_again: dict[str | None, list[str]]) -> list[str]:
     notes = []
     for name in OPTIONS:
         one, other = (r["options"].get(name) for r in (old, new))
@@ -1017,6 +1063,10 @@ def _notes(old: dict, new: dict, lost: dict[str, list[str]], gained: dict[str, l
         notes.append(f"{ecosystem} packages that projects of the new delivery ask for and that were not found in it, unlike in the old "
                      f"one: {first_few(sorted({name for asks in files.values() for name in asks}))} ({first_few(list(files))}); they may "
                      "still be there")
+    if not_packed_again:
+        listed = first_few(nearest_first(at for scripts in not_packed_again.values() for at in scripts))
+        notes.append(f"packed scripts are the same as in the old delivery, though findings of npm packages are fixed: {listed}. If they "
+                     "were built from those packages, they were not built again and still hold the old versions")
     return notes
 
 

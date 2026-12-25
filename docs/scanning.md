@@ -182,6 +182,9 @@ installs to run itself counts as dev.
 
 An alias (`name@npm:other@1.0.0`) is named by the package it installs.
 
+A lock file that was read and has no package of the registry is in `lockfiles_without_packages`: its project has none.
+[`compare`](comparing.md) goes by it when the last one is gone.
+
 Not every package is from the registry: see [Packages from elsewhere](#packages-from-elsewhere).
 
 Inside `node_modules`, only npm's own `node_modules/.package-lock.json` counts: the lockfiles that packages
@@ -207,7 +210,8 @@ project of, which is packed from that. Your own packages go by `--first-party-np
 ### Requirements files
 
 Applies to `requirements*.txt`, `*requirements.txt` and `requirements/*.txt`, and to those that go by a shorter name
-(`reqs.txt`, `dev-req.txt`, `requirement.txt`, `reqs/*.txt`) unless they turn out to be prose. The `.txt` files in the
+(`reqs.txt`, `dev-req.txt`, `requirement.txt`, `reqs/*.txt`) unless they turn out to be prose. The same names count with
+`.lock`, as Rye has them (`requirements.lock`, `requirements-dev.lock`), but not the lock file of a Helm chart. The `.txt` files in the
 folders of a `requirements/` count as well (`requirements/prod/base.txt`), except those that name the packages of a system
 (`requirements/apt-packages.txt`), and so does a `.txt` file of any name that you give as an input by itself, if its lines
 are requirements.
@@ -456,6 +460,11 @@ it is in; one of another name (`/srv/shop-1.1`) can be another application's. A
 came from its build, or are in the versions that its build file states. A Java project whose jar or war is found elsewhere,
 by its coordinates or its name, is in neither.
 [`compare`](comparing.md) goes by them when a delivery has the project without its own.
+
+What Go, Composer, Bundler or Cargo filled a folder called `vendor` with is passed over, going by what they leave in it or
+beside it (`modules.txt`, `autoload.php`, `composer.json`). Any other folder of that name is read like the rest of the
+project, though a `package.json` in it does not count as a project that came without its packages, nor the
+`composer.json` of a library copied there as a PHP project.
 
 The summary names them on its `NOT COVERED` line, three of each ecosystem and how many more, those nearest the top
 first; `not_covered` has them all. They do not change the exit status: a repository's samples would fail every

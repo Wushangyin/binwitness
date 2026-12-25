@@ -54,9 +54,16 @@ def normalized(name: str) -> str:
     return re.sub(r"[-_.]+", "-", name).lower()
 
 
-def is_requirements(parts: list[str], suffix: str = ".txt") -> bool:
-    return parts[-1].lower().endswith(suffix) and (_is_named_requirements(parts, suffix) or _is_short_for_requirements(parts)
-                                                   or folder_of_requirements(parts) is not None)
+def is_requirements(parts: list[str], suffixes: tuple[str, ...] = (".txt", ".lock")) -> bool:
+    """By its name. Rye calls what it locks ``requirements.lock``, and so do others what ``pip freeze`` tells them."""
+    suffix = posixpath.splitext(parts[-1])[1].lower()
+    return suffix in suffixes and (_is_named_requirements(parts, suffix) or _is_short_for_requirements(parts)
+                                   or folder_of_requirements(parts) is not None)
+
+
+def is_list(name: str) -> bool:
+    """Whether a file with Python packages is a list of requirements, which pip adds to what these require themselves."""
+    return name.lower().endswith((".txt", ".in", ".lock")) and not is_lock(posixpath.basename(name).lower())
 
 
 def folder_of_requirements(parts: list[str]) -> int | None:
@@ -92,6 +99,8 @@ def is_prose(location: str, data: bytes) -> bool:
     lines = [re.sub(r"(^|\s)#.*$", "", line).strip() for line in re.sub(r"\\[ \t]*\r?\n", " ", text_of(data)).splitlines()]
     if any(_PINNED.match(line) for line in lines):
         return False
+    if parts[-1].lower().endswith(".lock") and any(line.startswith("digest: ") for line in lines):
+        return True         # of a Helm chart
     folder = folder_of_requirements(parts)
     below = "/".join(parts[folder + 1:]) if folder is not None else ""
     if _OF_AN_INSTALLER.search(below) or _OF_THE_SYSTEM.search(below) and not any(_RANGED.match(line) for line in lines):

@@ -22,7 +22,7 @@ from binwitness.archive import BUILD_FILES, GRADLE_PROPERTIES, GRADLE_SCRIPTS, T
 from binwitness.dependencies import SHIPPED, Pom, containers, expand, read_pom
 from binwitness.jar import split_name
 from binwitness.npmtree import in_project
-from binwitness.pypi import FOR_ANOTHER_USE, REQUIREMENTS_FOLDERS, folder_of_requirements, requirement_name
+from binwitness.pypi import FOR_ANOTHER_USE, REQUIREMENTS_FOLDERS, folder_of_requirements, is_list, requirement_name
 from binwitness.versions import maven_accepts, npm_accepts, npm_range, pypi_accepts
 
 _BUILT = ("target/", "build/")
@@ -971,7 +971,8 @@ _FOR_ANOTHER_USE = re.compile(r"/(?:docs?|tests?|testing)/", re.I)
 def lists_what_is_used(listing: str) -> bool:
     """Whether a requirements file may be of what a project is delivered with, by its place and its name."""
     name = posixpath.basename(listing)
-    return not (_NO_PROJECTS_IN.search(listing) or _FOR_ANOTHER_USE.search(listing) or FOR_ANOTHER_USE.search(name) or "constraint" in name.lower())
+    # None is read from a folder called vendor that a package manager filled.
+    return not (_NO_PROJECTS_IN.search(re.sub("/vendor(?=/)", "", listing)) or _FOR_ANOTHER_USE.search(listing) or FOR_ANOTHER_USE.search(name) or "constraint" in name.lower())
 
 
 def lists(brought: dict[str, dict[str, str | None]], together: dict[str, list[str]], stated: dict[str, dict[str, set[str]]],
@@ -1080,7 +1081,7 @@ def without_version(result: dict) -> list[str]:
 
 def listed_for(location: str) -> str:
     """The folder of the project whose requirements, or whose packages, a file has."""
-    if location.lower().endswith((".txt", ".in")) and (above := _above_requirements(location)) is not None:
+    if is_list(location) and (above := _above_requirements(location)) is not None:
         return above
     folder = project_folder(location)
     above, name = posixpath.split(folder)
@@ -1106,13 +1107,13 @@ def _packed_scripts(result: dict) -> set[str]:
     return {*(result.get("bundled_scripts") or ()), *(result.get("packed_scripts") or ())}
 
 
-def packed_places(result: dict) -> set[tuple[str | None, str]]:
-    """Where there are packed scripts of which it is not sure what they were made of: the folder of the nearest lock file
-    or node_modules above them, None if there is none, and the folder in it that they are in or below, or itself. What came
-    in a library is made of that: in a jar as somebody published it. One that was built with the delivery is none, whatever
-    coordinates it gives itself or was merged from."""
+def packed_places(result: dict) -> dict[tuple[str | None, str], set[str]]:
+    """The packed scripts of which it is not sure what they were made of, by where they are: the folder of the nearest lock
+    file or node_modules above them, None if there is none, and the folder in it that they are in or below, or itself. What
+    came in a library is made of that: in a jar as somebody published it. One that was built with the delivery is none,
+    whatever coordinates it gives itself or was merged from."""
     if not (scripts := _packed_scripts(result)):
-        return set()
+        return {}
     folders, libraries, jars = set(), set(), set()
     for item in result["components"]:
         published = {at for file in item.get("files") or [] if file.get("published") in ("identical", "repackaged", "inside-published")
@@ -1127,15 +1128,17 @@ def packed_places(result: dict) -> set[tuple[str | None, str]]:
     # Whoever made an application packed what is in it. One has other jars in it, or its own classes in a folder of theirs.
     libraries -= {folder_in(result, holder + "!/") for at in jars for holder in containers(at)}
     libraries -= {folder_in(result, at[:its_own.start() + 2]) for at in scripts if (its_own := _APPLICATIONS_CLASSES.search(at))}
-    out = set()
-    for folder in {folder_in(result, at) for at in scripts}:
+    by_folder, out = defaultdict(set), defaultdict(set)
+    for at in scripts:
+        by_folder[folder_in(result, at)].add(at)
+    for folder, there in by_folder.items():
         above = folders_above(folder)
         place = next((n for n, up in enumerate(above) if up in folders or up in libraries), None)
         if place is None:
-            out.add((None, folder))
+            out[None, folder] |= there
         elif above[place] not in libraries:
-            out.add((above[place], above[max(place - 1, 0)]))
-    return out
+            out[above[place], above[max(place - 1, 0)]] |= there
+    return dict(out)
 
 
 # ---- what is said of them ----

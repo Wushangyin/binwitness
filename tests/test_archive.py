@@ -370,7 +370,7 @@ def test_an_excluded_directory_is_not_walked(tmp_path, monkeypatch):
 def test_manifests_of_other_ecosystems_are_noted_outside_their_installed_packages(tmp_path):
     project = tmp_path / "mixed"
     for name in ("setup.py", "svc/go.mod", "rs/Cargo.toml", "venv/lib/site-packages/x/setup.py",
-                 "php/vendor/a/composer.json", "Gemfile", "edge/deno.json", "lisp/project.clj", "all/MODULE.bazel"):
+                 "php/vendor/autoload.php", "php/vendor/a/composer.json", "Gemfile", "edge/deno.json", "lisp/project.clj", "all/MODULE.bazel"):
         (project / name).parent.mkdir(parents=True, exist_ok=True)
         (project / name).write_text("x")
     walker = Walker()
@@ -379,6 +379,44 @@ def test_manifests_of_other_ecosystems_are_noted_outside_their_installed_package
     assert walker.not_covered == {"Python": ["mixed/setup.py"], "Go": ["mixed/svc/go.mod"],
                                   "Rust": ["mixed/rs/Cargo.toml"], "Ruby": ["mixed/Gemfile"], "Deno": ["mixed/edge/deno.json"],
                                   "Clojure": ["mixed/lisp/project.clj"], "Bazel": ["mixed/all/MODULE.bazel"]}
+
+
+@pytest.mark.parametrize("filled, beside", [
+    (True, "vendor/modules.txt"), (True, "go.mod"), (True, "vendor/github.com/a/b/b.go"), (True, "vendor/autoload.php"),
+    (True, "vendor/composer/installed.json"), (True, "composer.json"), (True, "vendor/bundle/ruby/3.3.0/gems/a-1/a.rb"),
+    (True, "Gemfile"), (True, "vendor/a/.cargo-checksum.json"), (True, "Cargo.toml"),
+    (False, "readme.txt"), (False, "vendor/api/main.py"), (False, "package.json"), (False, "other/go.mod"), (False, "api/vendor/modules.txt")])
+def test_a_folder_called_vendor_is_passed_over_where_a_package_manager_filled_it(tmp_path, filled, beside):
+    """Where none did, it can be the service of a marketplace that is about its vendors."""
+    held = {"shop/vendor/a/requirements.txt": "x", "shop/vendor/a/poetry.lock": "x", "shop/vendor/a/pom.xml": "x",
+            "shop/vendor/a/api/composer.lock": "x", "shop/vendor/b/requirements.txt": "x"}
+    if not filled:
+        held["shop/vendor/requirements.txt"] = "x"
+    files = {f"shop/{beside}": "x"} | held
+    root = tmp_path / "tree"
+    for name, data in files.items():
+        (root / name).parent.mkdir(parents=True, exist_ok=True)
+        (root / name).write_text(data)
+    manifest = json.dumps([{"Config": "c.json", "RepoTags": ["shop:1"], "Layers": ["0/layer.tar", "1/layer.tar"]}])
+    (tmp_path / "tree.zip").write_bytes(make_zip(files))
+    (tmp_path / "tree.tar").write_bytes(make_tar(files))
+    (tmp_path / "image.tar").write_bytes(make_tar({
+        "manifest.json": manifest, "0/layer.tar": make_tar(held), "1/layer.tar": make_tar({f"shop/{beside}": "x"})}))
+    for path in (root, tmp_path / "tree.zip", tmp_path / "tree.tar", tmp_path / "image.tar"):
+        walker = Walker()
+        found = {item.location.split("shop/", 1)[1] for item in walker.walk(path)}
+        found |= {at.split("shop/", 1)[1] for named in walker.not_covered.values() for at in named}
+        assert {f"shop/{at}" for at in found - {beside}} == (set() if filled else held.keys()), path.name
+
+
+def test_a_copied_library_that_is_published_for_php_as_well_is_no_php_project(tmp_path):
+    """Select2 and Bootstrap have a composer.json in what is copied from them. A project has it at its own top."""
+    for name in ("static/vendor/select2/composer.json", "vendor/composer.json", "vendor/api/composer.lock"):
+        (tmp_path / "app" / name).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / "app" / name).write_text("{}")
+    walker = Walker()
+    list(walker.walk(tmp_path / "app"))
+    assert {language: sorted(at) for language, at in walker.not_covered.items()} == {"PHP": ["app/vendor/api/composer.lock", "app/vendor/composer.json"]}
 
 
 def tar_of(*members):

@@ -139,7 +139,8 @@ a version list, a record cut short. It is not kept in the cache.
 without one of its layers, a rar or 7z when no program that extracts it is installed, a likely decompression bomb.
 `lockfiles_not_read` counts lock files read in part or not at all: cut short, with the marks of a merge conflict, in a
 format that is not known. What could be read of them is in the result, and a warning names the file and the reason.
-`not_read` lists the files of both kinds. What `--exclude` leaves out is not counted. `requirements_not_looked_up` counts the
+`not_read` lists the files of both kinds. A lock file that was read and lists no package of the registry is in
+`lockfiles_without_packages` instead. What `--exclude` leaves out is not counted. `requirements_not_looked_up` counts the
 packages of [requirements files](scanning.md#requirements-files) of which it could not be asked what they bring in; it does
 not change the status of `--fail-on`.
 

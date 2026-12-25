@@ -320,8 +320,7 @@ class Walker:
                 continue
             if "release" in files and any((here / marker).is_file() for marker in JAVA_HOME_MARKERS):
                 homes.append(relative)
-            if "package.json" in files:
-                told |= _told_packages([relative + "package.json"])
+            told |= _told_packages([relative + name for name in files] + [f"{relative}{name}/" for name in dirs])
             for name in sorted(files):
                 full = here / name
                 rel = relative + name
@@ -533,17 +532,19 @@ class Walker:
         parts = inner_name.split("/")
         foreign = FOREIGN_MANIFESTS.get(lower) or next(
             (language for suffix, language in FOREIGN_SUFFIXES.items() if lower.endswith(suffix)), None)
-        if pypi.is_requirements(parts, ".in"):
+        if pypi.is_requirements(parts, (".in",)):
             foreign = "Python"
-        installed_here = ({"node_modules", "site-packages", "dist-packages", "vendor"} & set(parts[:-1])
-                          or any(part.endswith(".egg") for part in parts[:-1]))
+        installed_here = ({"node_modules", "site-packages", "dist-packages"} & set(parts[:-1])
+                          or any(part.endswith(".egg") or part == "vendor" and told and "/".join(parts[:at + 1]) in told
+                                 for at, part in enumerate(parts[:-1])))
         if foreign and not installed_here:
-            return f"foreign:{foreign}"
+            # Libraries of JavaScript that were copied there have a composer.json as well.
+            return None if lower == "composer.json" and "vendor" in parts[:-2] else f"foreign:{foreign}"
         if (lower in BUILD_FILES or lower == GRADLE_PROPERTIES or lower.endswith(GRADLE_SCRIPTS)) and not installed_here and not _NOT_A_PROJECT.search(inner_name):
             return "java-build"
         if lower == "pom.properties" and APPLICATIONS_OWN.search(inner_name) and "classes" not in parts:
             return "java-coordinates"
-        if pypi.is_lock(lower) or pypi.is_requirements(parts):
+        if pypi.is_lock(lower) or lower not in LOCKFILES and pypi.is_requirements(parts):
             return None if installed_here else "python-lock"
         if pypi.is_installed(parts):
             return "python-package"
@@ -1455,9 +1456,23 @@ def _java_homes(names: Iterable[str]) -> tuple[str, ...]:
     return tuple(sorted(homes))
 
 
+# What Go, Composer, Bundler and Cargo leave in the folder that they fill with packages, and what they have beside it.
+_FILLED = re.compile(r"(?:^|.*/)vendor(?=/(?:modules\.txt$|autoload\.php$|(?:github\.com|golang\.org|composer|bundle)/|[^/]+/\.cargo-checksum\.json$))")
+_FILLS = re.compile(r"(?:^|/)(?:go\.mod|composer\.(?:json|lock)|Gemfile|Cargo\.toml)$")
+
+
 def _told_packages(names: Iterable[str]) -> set[str]:
-    """The folders that npm installed a package into and that have its package.json."""
-    return {folder for name in names if name.endswith("/package.json") and _INSTALLED_PACKAGE.search(folder := posixpath.dirname(name))}
+    """The folders that npm installed a package into and that have its package.json, and those called ``vendor`` that another
+    package manager filled. Any other of that name can be a service of the project's own, which is about vendors."""
+    told = set()
+    for name in names:
+        if name.endswith("/package.json") and _INSTALLED_PACKAGE.search(folder := posixpath.dirname(name)):
+            told.add(folder)
+        elif _FILLS.search(name):
+            told.add(posixpath.join(posixpath.dirname(name), "vendor"))
+        elif "vendor/" in name and (filled := _FILLED.match(name)):
+            told.add(filled.group())
+    return told
 
 
 def _is_told_by_nothing(name: str, told: Collection[str]) -> bool:

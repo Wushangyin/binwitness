@@ -832,6 +832,7 @@ def scan(inputs: list[Path], net: Net, options: Options, log=None, db=None, cand
     damaged = []
     not_read = []       # where what was opened could not be read whole, a jar's entry or an installed package's notes
     lockfiles_not_read = 0
+    lockfiles_without_packages = []     # those of npm that list none of the registry
     labels = _input_labels(inputs)
     nothing_in = []
     for path, label in zip(inputs, labels):
@@ -883,6 +884,8 @@ def scan(inputs: list[Path], net: Net, options: Options, log=None, db=None, cand
                     npm_sightings += [(package, item.location) for package in packages]
                     if item.kind == "lockfile" and packages and not problem:
                         npm_projects.locks[item.location] = data
+                    elif item.kind == "lockfile" and not problem:
+                        lockfiles_without_packages.append(item.location)
                 elif item.kind == "npm-project":
                     npm_projects.manifests[posixpath.dirname(item.location)] = item.read()
                 elif item.kind == "npm-workspaces":
@@ -966,6 +969,9 @@ def scan(inputs: list[Path], net: Net, options: Options, log=None, db=None, cand
             if facts.coordinate and not facts.named_by_file and not first_party_group(facts.coordinate[0]):
                 return {"first_party": True, "demoted": facts.coordinate}
             return {"first_party": True}
+        if not facts.size or facts.size < 1000 and entries(facts) == {}:
+            # Some project published a file with nothing in it, which has the digest of every other such file.
+            return {"coordinate": None, "lookup_failure": None, "demoted": None}
         try:
             hit = maven.lookup_hash(net, facts.sha1, facts.filename, db, facts.coordinate,
                                     lambda: _package(facts))
@@ -1578,6 +1584,7 @@ def scan(inputs: list[Path], net: Net, options: Options, log=None, db=None, cand
         "packed_scripts": dict(sorted(packed_scripts.items())),
         "scripts_without_version": sorted(unpinned_scripts, key=lambda x: (x["package"], x["locations"])),
         "project_scripts": sorted([location for entry in project_scripts for location in entry["locations"]] + own_scripts),
+        "lockfiles_without_packages": sorted(lockfiles_without_packages),
         "not_read": sorted({*unread, *npm_projects.not_read, *python.locks_not_read}),
         "not_covered": not_covered,
         "missing_dependencies": missing_dependencies,

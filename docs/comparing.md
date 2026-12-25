@@ -53,7 +53,7 @@ jar. These can leave it `unconfirmed` all the same:
   project that asks only for such ones leaves nothing open; the comparison names it all the same;
 - an archive (a jar, war, zip or tar), an installer, an image or a folder that the new scan could not read, or not in
   full (`not_read`). Anything can have been put into it, so nothing is `fixed` until it can be read, but for a package that
-  was read in it at another version. One that neither scan could read is left aside;
+  was read in it at another version. One that the old scan could not read either is left aside;
 - a lock file or requirements file that only the new scan could not read, when the project does not say what it asks for: no
   package of its ecosystem is `fixed` until it can be read;
 - a jar of your own that has its libraries no longer in it, nor beside it, for what is gone with them;
@@ -96,8 +96,13 @@ package is gone, and the new delivery has such code that may be made of it, the 
 is in a folder above the one that lost its own, or is new, unless something says that it is for the project there. When
 nothing tells any more what the project has, its folder being gone, for one, or only its sources left in it, it is the code of
 any project that had none before. The same goes for a script that was there by itself: it can have been merged into packed code
-that is new, though not into that of another project with a lock file of its own. Code in a jar as Maven Central has it is that
+that is new, though not into that of another project with a lock file of its own. Code that is the same, going by its SHA-256,
+as what the project itself was built into before has the package wherever it is now. Code in a jar as Maven Central has it is that
 library's; in the jar or war of an application it is not.
+
+Where the lock file is still there and does not list the package any more, or at another version, that is what counts. When all
+the packed code of such a project is the same as before, the comparison names it: either it is not made of those packages, or it was not
+built again and the old versions are still in it.
 
 A package in a `node_modules` of which only scripts are left, without its `package.json`, is `unconfirmed` too
 (`file-unidentified`).

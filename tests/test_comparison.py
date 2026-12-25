@@ -392,6 +392,93 @@ def test_a_project_without_its_lock_file_may_be_packed_into_another_though_its_f
     assert told(old, new)["CVE-2026-1", "a"][1] == reason
 
 
+@pytest.mark.parametrize("was, now, packed, reason", [
+    # What the workspace's own lock file told, or one a level up, is told by one for each now, or for the one that is left.
+    ("package-lock.json", ["web/package-lock.json", "admin/package-lock.json"], ["web/dist/app.js", "admin/dist/app.js"], None),
+    ("package-lock.json", ["web/package-lock.json"], ["web/dist/app.js"], None), ("app/yarn.lock", ["app/web/node_modules/b/package.json"], ["app/web/dist/app.js"], None),
+    # Not of what is built into another project, or into a folder with none.
+    ("package-lock.json", ["web/package-lock.json"], ["web/dist/app.js", "admin/dist/app.js"], "only-in-packed-scripts"),
+    ("web/package-lock.json", ["app/package-lock.json"], ["app/dist/app.js"], "only-in-packed-scripts"),
+    ("web/package-lock.json", ["package-lock.json"], ["web/dist/app.js"], "only-in-packed-scripts")])
+@pytest.mark.parametrize("also_now, otherwise", [([], "component-removed"), (["a"], "version-changed")])
+def test_a_lock_file_that_gave_way_to_those_of_the_projects_below_it_is_not_missed(was, now, packed, reason, also_now, otherwise):
+    old = result(["npm:a@1.0.0", "npm:b@1.0.0"], [("CVE-2026-1", "HIGH", ["npm:a@1.0.0"])])
+    new = result(["npm:b@1.0.0", *(f"npm:{name}@2.0.0" for name in also_now)])
+    for item in old["components"]:
+        item["locations"] = [f"release/{was}"]
+    for item in new["components"]:
+        item["locations"] = [f"release/{at}" for at in now]
+    for scan, held in ((old, "aa"), (new, "bb")):
+        scan["bundled_scripts"], scan["packed_scripts"] = [f"release/{at}" for at in packed], {f"release/{at}": held for at in packed}
+    assert told(old, new)["CVE-2026-1", "a"][1] == (reason or otherwise)
+
+
+@pytest.mark.parametrize("was", ["tools/package-lock.json", "tools/node_modules/a/package.json", "package-lock.json"])
+def test_a_lock_file_that_lists_nothing_any_more_tells_that_its_project_has_nothing(was):
+    """Its last package was removed, and there are packed scripts in the project beside it."""
+    old = result(["npm:a@1.0.0", "npm:b@1.0.0"], [("CVE-2026-1", "HIGH", ["npm:a@1.0.0"])])
+    new = result(["npm:b@1.0.0"])
+    for scan, places in ((old, [was, "web/package-lock.json"]), (new, ["web/package-lock.json"])):
+        for item, at in zip(scan["components"], places, strict=True):
+            item["locations"] = [f"release/{at}"]
+        scan["bundled_scripts"], scan["packed_scripts"] = ["release/web/dist/app.js"], {"release/web/dist/app.js": "aa"}
+    assert told(old, new)["CVE-2026-1", "a"] == ("unconfirmed", "only-in-packed-scripts")
+    folder = "tools/" if "tools" in was else ""
+    new["lockfiles_without_packages"] = [f"release/{folder}package-lock.json"]
+    assert told(old, new)["CVE-2026-1", "a"] == ("fixed", "component-removed")
+    # That of another project does not.
+    new["lockfiles_without_packages"] = ["release/docs/package-lock.json"]
+    assert told(old, new)["CVE-2026-1", "a"] == ("unconfirmed", "only-in-packed-scripts")
+
+
+@pytest.mark.parametrize("packed_before, packed, reason", [
+    # The copy in the server's folder is as it was built, or was that before.
+    ({"web/dist/app.js": "aa", "server/public/app.js": "aa"}, {"server/public/app.js": "aa"}, "only-in-packed-scripts"),
+    ({"web/dist/app.js": "aa", "server/public/app.js": "aa"}, {"server/public/app.js": "bb"}, "only-in-packed-scripts"),
+    ({"web/dist/app.js": "aa", "server/public/app.1a2b.js": "cc"}, {"server/public/app.1a2b.js": "aa"}, "only-in-packed-scripts"),
+    # It is the server's own.
+    ({"web/dist/app.js": "aa", "server/public/app.js": "cc"}, {"server/public/app.js": "cc"}, "component-removed"),
+    ({"web/dist/app.js": "aa", "server/public/app.js": "aa", "server/dist/main.js": "cc"}, {"server/dist/main.js": "cc"}, "component-removed")])
+def test_a_copy_of_what_a_project_was_built_into_has_its_packages_when_it_is_gone(packed_before, packed, reason):
+    old = result(["npm:a@1.0.0", "npm:b@1.0.0"], [("CVE-2026-1", "HIGH", ["npm:a@1.0.0"])])
+    new = result(["npm:b@1.0.0"])
+    for scan, places, scripts in ((old, ["web", "server"], packed_before), (new, ["server"], packed)):
+        for item, folder in zip(scan["components"], places, strict=True):
+            item["locations"] = [f"release/{folder}/package-lock.json"]
+        scan["bundled_scripts"], scan["packed_scripts"] = [f"release/{at}" for at in scripts], {f"release/{at}": held for at, held in scripts.items()}
+    assert told(old, new)["CVE-2026-1", "a"][1] == reason
+
+
+def test_packed_scripts_that_are_as_they_were_when_the_lock_file_changed_are_named():
+    """They may not have been built again: what they are packed from is still as it was then."""
+    def scan(version, packed, at="web/package-lock.json"):
+        made = result([f"npm:a@{version}"], [("CVE-2026-1", "HIGH", ["npm:a@1.0.0"])] if version == "1.0.0" else [])
+        made["components"][0]["locations"] = [f"release/{at}"]
+        return made | {"bundled_scripts": [f"release/{at}" for at in packed], "packed_scripts": {f"release/{at}": held for at, held in packed.items()}}
+
+    def named(old, new):
+        compared = compare_results(old, new)
+        assert [(f["status"], f["reason"]) for f in compared["findings"]] == [("fixed", "version-changed")]
+        return [note for note in compared["notes"] if "packed scripts" in note]
+    two = {"web/dist/app.js": "aa", "web/dist/vendor.js": "bb"}
+    note, = named(scan("1.0.0", two), scan("2.0.0", two))
+    assert "fixed: release/web/dist/app.js, release/web/dist/vendor.js. If" in note
+    # In the server's jar, which has no lock file, but not where the front end has its own beside it.
+    of_the_server = {"app.jar!/BOOT-INF/classes/static/app.js": "aa"}
+    note, = named(scan("1.0.0", of_the_server), scan("2.0.0", of_the_server))
+    assert "fixed: release/app.jar!/BOOT-INF/classes/static/app.js. If" in note
+    assert not named(scan("1.0.0", {**two, **of_the_server}), scan("2.0.0", {"web/dist/app.js": "cc", **of_the_server}))
+    # Built again, wholly or in part, or at another place, or of another project, or there are none.
+    assert not named(scan("1.0.0", two), scan("2.0.0", {**two, "web/dist/app.js": "cc"}))
+    assert not named(scan("1.0.0", two), scan("2.0.0", {"docs/dist/app.js": "cc"}))
+    assert not named(scan("1.0.0", {}), scan("2.0.0", {}))
+    assert not named(scan("1.0.0", {}), scan("2.0.0", two))
+    # The old one does not say what they held.
+    old = scan("1.0.0", two)
+    del old["packed_scripts"]
+    assert not named(old, scan("2.0.0", two))
+
+
 @pytest.mark.parametrize("kind", ["unmatched_scripts", "bundled_scripts", "project_scripts"])
 @pytest.mark.parametrize("also_now", [[], ["npm:a@2.0.0"]])
 @pytest.mark.parametrize("script, answer", [
@@ -1002,14 +1089,21 @@ def test_what_the_packages_of_a_list_bring_in_may_be_what_is_gone(was, now, unkn
     ("api/poetry.lock", None, "api/requirements/prod.txt", "api/requirements/prod.txt", "files-not-looked-up"),
     ("api/poetry.lock", None, "tools/requirements.txt", "deploy/requirements.txt", "files-not-looked-up"),
     ("poetry.lock", None, "deploy/requirements.txt", "deploy/requirements.txt", "files-not-looked-up"),
+    # One that was there all along, above it or elsewhere, and has more than it had.
+    ("api/poetry.lock", None, "requirements.txt", "requirements.txt more", "files-not-looked-up"),
+    ("api/poetry.lock", None, "deploy/requirements.txt", "deploy/requirements.txt more", "files-not-looked-up"),
+    ("api/poetry.lock", "api/uv.lock", "requirements.txt", "requirements.txt more", "component-removed"),
     # It says itself that it is left open.
     ("requirements.txt", "requirements.txt", "tools/requirements.txt", "tools/requirements.txt", "files-not-looked-up")])
 def test_a_list_that_was_not_looked_up_leaves_only_its_own_project_open(was, now, beside, beside_now, reason):
     old = python(result(["npm:a@1.0.0", "npm:click@8.0.0", "npm:c@1.0.0"], [("CVE-2026-1", "HIGH", ["npm:a@1.0.0"])]))
     new = python(result(["npm:click@8.0.0", *(["npm:c@1.0.0"] if now else [])], incomplete={"requirements_not_looked_up": 1}))
+    beside_now, _, more = beside_now.partition(" ")
     for scan, places in ((old, [was, beside, was]), (new, [beside_now, now])):
         for item, at in zip(scan["components"], places):
             item["locations"] = [f"release/{at}"]
+    if more:
+        new["components"].append(python(result(["npm:celery@5.0.0"]))["components"][0] | {"locations": [f"release/{beside_now}"]})
     assert told(old, new)["CVE-2026-1", "a"][1] == reason
 
 
@@ -1636,6 +1730,7 @@ def test_a_lock_file_that_only_the_new_scan_could_not_read_may_have_any_package(
     assert set(told(old, new).values()) == {answer}
     # Neither scan could.
     old["not_read"] = [f"release/{unread.replace('2.0', '1.0')}"]
+    old["summary"]["incomplete"] = new["summary"]["incomplete"] = {"lockfiles_not_read": 1}
     assert set(told(old, new).values()) == {FIXED}
     # The project says what it asks for.
     old["not_read"] = []
@@ -1664,7 +1759,31 @@ def test_a_new_archive_that_was_read_in_part_may_hold_the_old_version():
     assert set(told(old, new).values()) == {FIXED}
     # Neither scan could read it.
     new["not_read"], old["not_read"] = ["release/lib/plugin.jar"], ["release/lib/plugin.jar"]
+    new["summary"]["incomplete"] = old["summary"]["incomplete"] = {"files_not_read": 1}
     assert set(told(old, new).values()) == {FIXED}
+
+
+@pytest.mark.parametrize("ecosystem, was", [("npm", "web/yarn.lock"), ("pypi", "api/requirements.txt"), ("pypi", "api/poetry.lock"), ("maven", "lib/a.jar")])
+@pytest.mark.parametrize("unread, counted, leaves_open", [
+    ("test/team.rar", "files_not_read", {"npm", "pypi", "maven"}), ("test/poetry.lock", "lockfiles_not_read", {"pypi"}),
+    ("test/package-lock.json", "lockfiles_not_read", {"npm"}), ("lib/broken.jar", "files_not_read", {"npm", "pypi", "maven"})])
+def test_a_file_that_neither_scan_could_read_does_not_leave_open_what_is_removed(ecosystem, was, unread, counted, leaves_open):
+    old, new = result(["npm:a@1.0.0", "npm:b@1.0.0"], FLAW), result(["npm:b@1.0.0"])
+    for made in (old, new):
+        made["summary"]["incomplete"] = {counted: 1}
+        made["not_read"] = [f"release/{unread}"]
+        for item in made["components"]:
+            item.update(ecosystem=ecosystem, locations=[f"release/{was.replace('a.jar', item['name'] + '.jar')}"])
+    assert told(old, new)["CVE-2026-1", "a"] == ("fixed", "component-removed")
+    # Only the new one could not, or the old one does not tell what it could not read.
+    for was_told in ([], None):
+        old["not_read"] = was_told
+        if was_told is None:
+            del old["not_read"]
+        assert told(old, new)["CVE-2026-1", "a"] == (("unconfirmed", "files-not-looked-up") if ecosystem in leaves_open else ("fixed", "component-removed"))
+    # Nor does the new one: any may be of what is gone.
+    del new["not_read"]
+    assert told(old, new)["CVE-2026-1", "a"][0] == ("fixed" if ecosystem == "maven" and counted == "lockfiles_not_read" else "unconfirmed")
 
 
 @pytest.mark.parametrize("host, a, answer", [
