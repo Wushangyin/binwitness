@@ -1191,6 +1191,28 @@ def missing_warning(ecosystem: str, files: dict[str, dict[str, str | None]]) -> 
             f"accepts: the lock file may be older than what the project asks for, or {why}")
 
 
+def projects_and_packages(not_covered: dict[str, list[str]]) -> tuple[dict[str, list[str]], list[str]]:
+    """What a result does not cover: the files of projects, by ecosystem, and the folders of Python packages that came
+    without their metadata, which are the entries that end in "/"."""
+    files = {ecosystem: of_projects for ecosystem, found_at in not_covered.items() if (of_projects := [at for at in found_at if at[-1:] != "/"])}
+    return files, [at for at in not_covered.get("Python", ()) if at[-1:] == "/"]
+
+
+def without_metadata(folders: list[str]) -> str:
+    """Python packages that came without their metadata, by the names they are imported by."""
+    sites = list(dict.fromkeys(posixpath.dirname(at[:-1]) for at in folders))
+    names = sorted({posixpath.basename(at[:-1]) for at in folders})
+    return f"{len(names)} Python package{'' if len(names) == 1 else 's'} without metadata in {first_few(sites)}: {first_few(names)}"
+
+
+def warnings(not_covered: dict[str, list[str]]) -> list[str]:
+    files, folders = projects_and_packages(not_covered)
+    return [warning(ecosystem, found_at) for ecosystem, found_at in files.items()] + ([
+        f"{without_metadata(folders)}. Installers leave a .dist-info or .egg-info beside each package, and without it nothing "
+        "states which one it is and in which version, so these are not looked up; scan the lock file or the requirements file "
+        "that they were installed from as well. One of them may be the application's own"] if folders else [])
+
+
 def warning(ecosystem: str, found_at: list[str]) -> str:
     listed = first_few(found_at)
     if ecosystem == "Java":

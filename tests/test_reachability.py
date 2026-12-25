@@ -7,7 +7,8 @@ import types
 
 import pytest
 
-from binwitness import classfile, fixes, reachability
+from binwitness import classfile, fixes, output, reachability
+from binwitness.localdb import LocalDb
 from binwitness.net import Net
 from binwitness.reachability import Delivery, Entry, FixReader, Program, Unit, annotate, match_classes
 
@@ -370,7 +371,7 @@ def test_a_finding_whose_named_class_is_called_gets_a_potential_path_and_keeps_i
                                          "component is as identified; not judged: whether input reaches it, "
                                          "privileges, configuration, environment")
     assert summary == {"pairs": 1, "potential_path": 1, "no_path_found": 0, "not_analysed": 0,
-                       "not_analysed_share": 0.0, "not_analysed_by_reason": {}, "paths_by_evidence": {"bytecode": 1},
+                       "not_analysed_share": 0.0, "not_analysed_by_reason": {}, "no_target_because": {}, "paths_by_evidence": {"bytecode": 1},
                        "no_path_found_if_created": 0, "no_path_found_fix_incomplete": 0, "fix_partly_unread": 0,
                        "targets_partly_searched": 0, "applications_partly_searched": 0}
 
@@ -471,8 +472,10 @@ def test_each_reason_not_to_analyse(case, expected):
     found, summary = annotated(graph, {"text": "A flaw in FlawedParser." if case != "no target" else "A flaw."},
                                held=() if case == "classes unknown" else ("org/lib/FlawedParser",),
                                ecosystem="npm" if case == "not java" else "maven")
-    assert found == {"finding": "not_analysed", "reason_code": expected,
-                     "reason": reachability.NOT_ANALYSED[expected], "judged": reachability.JUDGED_NOTHING}
+    kind = {"no_target_because": "nothing_cited"} if expected == "no_target" else {}
+    assert found == {"finding": "not_analysed", "reason_code": expected, **kind,
+                     "reason": reachability.why_not(expected, kind.get("no_target_because")), "judged": reachability.JUDGED_NOTHING}
+    assert found["reason"].startswith(reachability.NOT_ANALYSED[expected])
     assert summary["not_analysed_by_reason"] == {expected: 1} and summary["not_analysed_share"] == 1.0
 
 
@@ -601,7 +604,8 @@ def test_which_commits_and_pull_requests_are_read():
     assert reader._chosen({"references": [COMMIT, commit(1)], "fix_references": [commit(1)]}) == (
         [f"org-lib/lib@{1:040x}"], "typed as the fix by the advisory")
     assert reader._chosen({"references": ["https://github.com/a/b/pull/7", database]}) == (["a/b#7"], "cited, none marked as the fix")
-    assert reader._chosen({"references": [None, 7, database]}) == ([], "")
+    review = "https://github.com/github/advisory-review/pull/12462"
+    assert reader._chosen({"references": [None, 7, database, review]}) == ([], "")
     assert fixes.commit_url("a/b#7") == "https://github.com/a/b/pull/7"
 
 
@@ -819,7 +823,8 @@ def test_a_byte_of_a_service_file_that_is_not_utf_8_is_replaced_as_service_loade
 class Dataset:
     """A local copy of the fixes dataset (and NVD's records) with the commits given."""
 
-    def __init__(self, commits=(), read=None, nvd=None, fixes=None, elsewhere=(), reason=None):
+    def __init__(self, commits=(), read=None, nvd=None, fixes=None, elsewhere=(), reason=None, vendor=None):
+        self.vendor = vendor or {}
         self.commits, self.read, self.nvd, self.elsewhere = list(commits), read or {}, nvd, list(elsewhere)
         self.fixes, self.reason = self.nvd is None if fixes is None else fixes, reason
 
@@ -832,6 +837,9 @@ class Dataset:
 
     def fix_commit(self, key):
         return self.read.get(key)
+
+    def vendor_fix(self, cve):
+        return self.vendor.get(cve, [])
 
     def nvd_record(self, cve):
         return {"fix_refs": self.nvd}
@@ -1703,6 +1711,75 @@ def test_a_spring_boot_snapshot_jar_has_entry_points_and_finds_a_path(tmp_path):
     assert result["reachability"]["entry_classes"] == 1
 
 
+@pytest.mark.parametrize("listed, name, own", [
+    ([], "shop-orders-3.1.jar", True), (["0.9", "1.0"], "Shop-Orders.JAR", True), (["0.9", "1.0", "3.1"], "shop-orders-3.1.jar", False),
+    (None, "shop-orders-3.1.jar", False),
+    # Of what Maven Central has, the index lists the files called .jar alone.
+    ([], "shop-orders-3.1.nar", False), (["0.9", "1.0"], "shop-orders-3.1.nar", False)])
+def test_a_jar_no_repository_could_be_asked_about_is_the_application_s_when_the_index_lists_no_such_version(
+        tmp_path, monkeypatch, listed, name, own):
+    """``listed``: the versions the local index has under the jar's coordinates; None: no index is installed."""
+    path = tmp_path / "shop.zip"
+    path.write_bytes(make_zip({
+        f"lib/{name}": make_jar("com.acme", "shop-orders", "3.1", {"com/acme/web/Orders.class": CONTROLLER}),
+        "lib/lib-1.0.jar": LIBRARY}))
+    db = LocalDb(tmp_path / "db")
+    monkeypatch.setattr(db, "has", lambda name: name == "maven-hashes" and listed is not None)
+    monkeypatch.setattr(db, "coordinates_for_sha1", lambda sha1: [])
+    monkeypatch.setattr(db, "maven_versions", lambda group, artifact: listed if group == "com.acme" else [])
+    result = scanned(tmp_path, path, ScriptedTransport(
+        {"/com/acme/shop-orders/3.1/": (503, b"unavailable"), **application_routes()}), db=db)
+    orders = next(c for c in result["components"] if c["name"] == "com.acme:shop-orders")
+    assert orders["files"][0]["published"] == "unchecked"
+    found = result["vulnerabilities"]["CVE-2023-0001"]["affects"]["pkg:maven/org.example/lib@1.0"]["reachability"]
+    if own:
+        assert found["finding"] == "potential_path" and found["chain"][0]["class"] == "com.acme.web.Orders"
+    else:
+        assert found["finding"] != "potential_path" and result["reachability"]["entry_classes"] == 0
+
+
+@pytest.mark.parametrize("published", [True, False])
+def test_a_jar_inside_a_published_one_is_not_the_application_s_though_nobody_publishes_it(tmp_path, published):
+    host = make_jar("org.example", "host", "2.0", {
+        "org/example/host/Host.class": make_class("org/example/host/Host"),
+        "home/inner.jar": make_jar("org.example.gems", "inner", "0.1", {"com/acme/web/Orders.class": CONTROLLER})})
+    path = tmp_path / "shop.zip"
+    path.write_bytes(make_zip({"host-2.0.jar": host, "lib-1.0.jar": LIBRARY}))
+    result = scanned(tmp_path, path, ScriptedTransport({
+        "/org/example/host/2.0/host-2.0.jar.sha1": hashlib.sha1(host).hexdigest().encode() if published else None,
+        **application_routes()}))
+    assert "org.example.gems:inner" in {component["name"] for component in result["components"]}
+    found = result["vulnerabilities"]["CVE-2023-0001"]["affects"]["pkg:maven/org.example/lib@1.0"]["reachability"]
+    assert (found["finding"] == "potential_path") is not published
+    assert (result["reachability"]["entry_classes"] == 0) is published
+
+
+@pytest.mark.parametrize("name", ["web.jar", "web-3.1.jar"])
+@pytest.mark.parametrize("listed, own", [([], True), (["2.0"], False), (None, False)])
+def test_what_is_merged_into_the_application_s_jar_is_its_own_module_when_the_index_lists_no_version_of_it(
+        tmp_path, monkeypatch, listed, own, name):
+    """The class is in a folder called web, as a library called web would have it."""
+    path = tmp_path / "shop.zip"
+    path.write_bytes(make_zip({name: make_jar("com.acme", "web", "3.1", {
+        "META-INF/maven/com.acme/web/pom.properties": "groupId=com.acme\nartifactId=web\nversion=3.1\n",
+        "META-INF/maven/com.acme/web-core/pom.properties": "groupId=com.acme\nartifactId=web-core\nversion=3.1\n",
+        "META-INF/maven/com.acme.web/orders/pom.properties": "groupId=com.acme.web\nartifactId=orders\nversion=3.1\n",
+        "com/acme/web/Start.class": make_class("com/acme/web/Start"),
+        "com/acme/web/core/orders/Orders.class": make_class("com/acme/web/core/orders/Orders", new=("org/example/Parser",))}),
+        "lib-1.0.jar": LIBRARY}))
+    db = LocalDb(tmp_path / "db")
+    monkeypatch.setattr(db, "has", lambda name: name == "maven-hashes" and listed is not None)
+    monkeypatch.setattr(db, "coordinates_for_sha1", lambda sha1: [])
+    monkeypatch.setattr(db, "maven_versions", lambda group, artifact: listed if group.startswith("com.acme") else [])
+    result = scanned(tmp_path, path, ScriptedTransport(application_routes()), db=db)
+    assert "com.acme.web:orders" in {component["name"] for component in result["components"]}
+    found = result["vulnerabilities"]["CVE-2023-0001"]["affects"]["pkg:maven/org.example/lib@1.0"]["reachability"]
+    assert (found["finding"] == "potential_path") is own
+    if own:
+        assert found["chain"][0]["class"] == "com.acme.web.core.orders.Orders"
+        assert result["reachability"]["entry_classes"] == 2
+
+
 @pytest.mark.parametrize("case", ["identical", "differs", "snapshot", "unidentified"])
 def test_a_spring_boot_jar_treats_only_boot_inf_classes_as_entry_points(tmp_path, case):
     loader = make_class("org/springframework/boot/loader/JarLauncher", calls=(("org/example/Other", "run"),))
@@ -2008,6 +2085,41 @@ def test_classes_directory_shadows_a_library_even_after_a_root_copy():
     outer.take("BOOT-INF/classes/org/lib/Parser.class", make_class("org/lib/Parser"))
     graph = program(outer, unit("lib", [make_class("org/lib/Parser")]), scope="app.jar")
     assert graph.shadowed == {"org/lib/Parser": ["lib0"]}
+
+
+def test_the_vendors_page_gives_the_fix_where_nothing_else_is_cited():
+    listed = {"CVE-1": [f"org-lib/lib@{8:040x}"]}
+    alone = Dataset(fixes=True, vendor=listed)
+    assert FixReader(None, alone)._chosen({"cves": ["CVE-0", "CVE-1"]}) == (
+        listed["CVE-1"], "listed as the fix on the vendor's security page")
+    assert FixReader(None, alone)._chosen({"cves": ["CVE-2"]}) == ([], "")
+    # What the advisory cites goes first, if it is but a pull request.
+    pull = "https://github.com/org-lib/lib/pull/9"
+    assert FixReader(None, alone)._chosen({"cves": ["CVE-1"], "references": [pull]})[0] == ["org-lib/lib#9"]
+    # A patch that is taken for another project's does not stand in its way, and is still told of.
+    other = Dataset(nvd=[[commit(7), True]], fixes=True, elsewhere=[commit(7)], reason=fixes.OTHER_REPOSITORY, vendor=listed)
+    chosen, how = FixReader(None, other)._chosen({"cves": ["CVE-1"]})
+    assert chosen == listed["CVE-1"] and how.startswith("listed as the fix on the vendor's security page; left out as another")
+
+
+@pytest.mark.parametrize("fix, why", [
+    ({}, "nothing_cited"), ({"note": "left out as another repository's"}, "nothing_cited"),
+    ({"not_read": [{"url": COMMIT, "reason": "not found"}]}, "not_read"),
+    # What was read says nothing of what was not.
+    ({"classes": ["org.lib.Elsewhere"], "read": [commit(1)], "not_read": [{"url": COMMIT, "reason": "not found"}]}, "not_read"),
+    ({"classes": ["org.lib.Elsewhere"], "read": [COMMIT]}, "not_in_component"), ({"read": [COMMIT]}, "no_main_class")])
+def test_without_a_target_it_is_told_what_became_of_the_fix(fix, why):
+    reader = types.SimpleNamespace(prepare=lambda wanted: None, fix=lambda advisory, **_: reachability.Fix(**fix))
+    found, summary = annotated(library_graph(), {"text": "A flaw."}, reader=reader)
+    assert (found["reason_code"], found["no_target_because"]) == ("no_target", why)
+    assert found["reason"] == reachability.why_not("no_target", why) and found["reason"].endswith(reachability.NO_TARGET[why])
+    assert summary["not_analysed_by_reason"] == {"no_target": 1} and summary["no_target_because"] == {why: 1}
+    lines = " ".join(output._reach_lines({"options": {"reachability": True}, "summary": {"reachability": summary}}))
+    assert f"no fix or named class 1 ({reachability.NO_TARGET_SHORT[why]} 1)" in lines
+    # A result of a version that did not tell them apart.
+    del summary["no_target_because"]
+    lines = " ".join(output._reach_lines({"options": {"reachability": True}, "summary": {"reachability": summary}}))
+    assert "no fix or named class 1" in lines and "class 1 (" not in lines
 
 
 def test_the_only_marked_patch_left_out_is_explained_without_a_target():

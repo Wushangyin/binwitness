@@ -48,6 +48,6 @@ MCP 服务对外发往公共服务的，只是它所运行的扫描和工具发�
 | [NVD 数据源](https://nvd.nist.gov/vuln/data-feeds) | `nvd` 数据集的 `db sync` |
 | [Spring 安全公告](https://spring.io/security) | `spring` 数据集的 `db sync` |
 | [cvelistV5](https://github.com/CVEProject/cvelistV5) | `cvelist` 数据集的 `db sync`：从 github.com 取快照和改动，从 raw.githubusercontent.com 逐条取记录 |
-| [GitHub 提交](https://github.com) | `fixes` 数据集的 `db sync`：候选的记录或 Tomcat 安全页所引用的每个提交的 diff；扫描时为可达性取发现的公告所引用的每个提交或拉取请求的 diff |
+| [GitHub 提交](https://github.com) | `fixes` 数据集的 `db sync`：候选的记录、OSV 公告或 Tomcat 安全页所引用的每个提交的 diff；扫描时为可达性取发现的公告所引用的每个提交或拉取请求的 diff |
 | [Apache Tomcat 安全页](https://tomcat.apache.org/security.html) | `fixes` 数据集的 `db sync`：每个 CVE 列出的提交 |
 | [GitHub 安全公告](https://github.com/advisories) | 仅 `crosscheck` |

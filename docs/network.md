@@ -69,6 +69,6 @@ To scan a machine with no internet access, copy the dataset directory and, optio
 | [NVD data feeds](https://nvd.nist.gov/vuln/data-feeds) | `db sync` of the `nvd` dataset |
 | [Spring security advisories](https://spring.io/security) | `db sync` of the `spring` dataset |
 | [cvelistV5](https://github.com/CVEProject/cvelistV5) | `db sync` of the `cvelist` dataset: snapshots and changes from github.com, single records from raw.githubusercontent.com |
-| [GitHub commits](https://github.com) | `db sync` of the `fixes` dataset: the diff of each commit a candidate's record or Tomcat's security pages cite; in a scan, for reachability, the diff of each commit or pull request a finding's advisories cite |
+| [GitHub commits](https://github.com) | `db sync` of the `fixes` dataset: the diff of each commit that a candidate's record, an OSV advisory or Tomcat's security pages cite; in a scan, for reachability, the diff of each commit or pull request a finding's advisories cite |
 | [Apache Tomcat security pages](https://tomcat.apache.org/security.html) | `db sync` of the `fixes` dataset: the commits each lists for a CVE |
 | [GitHub advisories](https://github.com/advisories) | `crosscheck` only |

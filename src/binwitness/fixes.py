@@ -17,6 +17,9 @@ PULL = re.compile(r"https?://github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)/pul
 GITHUB = re.compile(r"https?://github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)")
 # github.com paths that are not repositories.
 NOT_OWNERS = {"advisories", "orgs", "users", "topics", "marketplace", "sponsors", "settings", "features", "about"}
+# Repositories of advisories, not of code: a commit or pull request of theirs edits an advisory, not the fix.
+ADVISORY_REPOSITORIES = re.compile(r"https?://github\.com/[^/]+/(?:advisory-(?:database|review)|security-advisories|"
+                                   r"cvelist(?:v5)?|vuln(?:erability)?-?(?:db|list))/", re.I)
 # Maven and Gradle keep main code in src/main/<directory>: java, or a build variant's own (jdk1.4 at Bouncy Castle).
 # Ant builds keep it where the build file says: Tomcat's is java/ at the top of the repository.
 SOURCE_DIRECTORY = re.compile(r"java\d*|jdk\d+(?:\.\d+)*|kotlin|groovy|scala")

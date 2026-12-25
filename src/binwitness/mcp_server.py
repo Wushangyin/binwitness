@@ -67,7 +67,7 @@ SCAN_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,80}$")
 STATEMENT = ("Findings are the advisories OSV attributes to the components that were identified, as of the dates "
              "in data_sources. A component without findings has no such advisory as of then, which is not evidence "
              "that it has no flaws. Jars and scripts counted under not_identified are not covered, nor are the "
-             "projects counted under not_covered and the packages under missing_dependencies (both named in "
+             "projects, and Python packages without metadata, counted under not_covered and the packages under missing_dependencies (named in "
              "overview's warnings), and first-party "
              "jars are not looked up. A finding means the version is affected. Its reachability annotation says "
              "only whether the application's classes can call the classes the finding is about (see "
@@ -1435,10 +1435,11 @@ class Service:
             entry_out = {"component": ref, "kind": of, "scope": component["scope"], "confidence": component["confidence"], "findings": listed,
                          "findings_not_shown": len(found) - len(listed)}
             if of == "not_analysed":
-                why = Counter((pair.get("reachability") or {}).get("reason_code") for _, pair in found)
+                why = Counter((reach.get("reason_code"), reach.get("no_target_because"))
+                              for reach in (pair.get("reachability") or {} for _, pair in found))
                 entry_out["not_analysed_because"] = {
-                    reachability.NOT_ANALYSED.get(code, code) if code else "the result says nothing of reachability": n
-                    for code, n in why.items()}
+                    reachability.why_not(code, kind) if code else "the result says nothing of reachability": n
+                    for (code, kind), n in why.items()}
             if of != "candidate" and component.get("upgrade"):
                 family = families.get(component.get("upgrade_family"))
                 entry_out["upgrade"] = family_text(family) if family else upgrade_text(component["upgrade"])
@@ -1785,7 +1786,7 @@ class Service:
                                "linux_distribution_python_packages": len(result.get("distribution_packages") or []),
                                "first_party_jars": len(result["first_party"])},
             # Projects whose dependencies are absent, by ecosystem: one binwitness does not read, or a project that
-            # came without its build or lock file.
+            # came without its build or lock file; for Python also the installed packages without their metadata.
             "not_covered": {k: len(v) for k, v in (result.get("not_covered") or {}).items()},
             # Packages that a project asks for and that neither its lock file nor what is installed has.
             "missing_dependencies": {k: len({name for asks in files.values() for name in asks})

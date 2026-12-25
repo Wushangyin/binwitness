@@ -23,7 +23,7 @@ binwitness db remove osv-npm
 | `nvd` | NVD CVE records that name an application (CPE), for [candidates](candidates.md) | 235 MB download, 225 MB on disk; then 15 MB a day |
 | `cvelist` | CVE records as their CNAs published them ([cvelistV5](https://github.com/CVEProject/cvelistV5)), for [candidates NVD has given no CPE yet](candidates.md#before-nvd-the-cnas-records); needs `osv-maven` | 650 MB download, 130 MB on disk; then about 5 MB a day |
 | `spring` | The Spring projects' security advisories ([spring.io](https://spring.io/security)), for the modules and versions each names, for [candidates](candidates.md) | 260 kB download, 140 kB on disk |
-| `fixes` | The classes changed by the GitHub commits that CVE records cite as their fix, or that Apache Tomcat's security pages list, for [candidates](candidates.md); needs `nvd` and `osv-maven`, and `cvelist` for the commits the CNAs' records cite | about 4,500 commits from github.com, half an hour or more the first time: 50-90 MB download, 2.2 MB on disk |
+| `fixes` | The classes changed by the GitHub commits that CVE records and OSV's advisories cite as their fix, or that Apache Tomcat's security pages list, for [candidates](candidates.md) and [reachability](reachability.md#which-commits-are-read); needs `nvd` and `osv-maven`, and `cvelist` for the commits the CNAs' records cite | about 6,200 commits from github.com, half an hour or more the first time: 70-120 MB download, 2.9 MB on disk |
 
 Groups: `vulns` (the three OSV datasets and `kev`), `java` (`osv-maven`, `kev`, `maven-hashes`), `all` (these,
 `nvd`, `cvelist`, `spring` and `fixes`). Datasets live in `~/.cache/binwitness/datasets` (`--db-dir`, or
@@ -96,6 +96,10 @@ directory>/` takes precedence over a top-level `java/` tree. The Ant layout appl
 offline, without a new download.
 
 A commit that could not be read (not found, too large) is not fetched again.
+
+The commits of CVEs that OSV already gives to a package are in it since 1.10.1: those that OSV's advisory or NVD's record cites and that
+Tomcat's pages list. A scan with `--offline` or `--lookup local` finds the classes that a fix changed only in this dataset. Pull requests are not in
+it; an online scan fetches them.
 
 The commits the CNAs' records cite are read only when `cvelist` is installed: sync it before `fixes` (`all`
 does). A sync that brings new records of `osv-maven`, `nvd` or `cvelist` without syncing `fixes` says how many

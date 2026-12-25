@@ -43,7 +43,11 @@
 - `no_application_code`：组件所在的应用里没有应用代码
 - `application_unreadable`：应用里有应用代码，但一个类文件也读不了
 - `classes_unknown`：没读到组件的类
-- `no_target`：修复和公告都没点名它含有的类
+- `no_target`：修复和公告都没点名它含有的类。`no_target_because` 写明是哪种情况：
+  - `nothing_cited`：没有引用该项目的任何修复提交或拉取请求
+  - `not_read`：引用了，但没能读到；联网扫描或同步 `fixes` 数据集后可能就有
+  - `not_in_component`：修复改动的类不在这个组件里，例如在同一项目的另一个模块里
+  - `no_main_class`：在已知放主代码的目录（`src/main/java` 及其同类，或仓库顶层的 `java`）里，修复没有改动原有的类：只改了测试、资源文件、新增的类、其他语言的代码，或者类放在项目自定的目录里，例如 Apache Ivy 的 `src/java`
 - `constants_only`：修复或公告点名的类全部只含编译期常量，编译器会把常量复制进调用方
 - `target_shadowed`：每个目标在应用的类目录里都有同名的类，加载的是那个类而不是组件里的
 - `turned_off`：选项关闭。加了 `--no-reachability` 时每一对 Java 的仍给出这个答案，免得把「没有标注」读成「不可达」
@@ -76,7 +80,7 @@ war 还看得到交付物里不在任何 war 或 Spring Boot jar 里的 jar（EA
 
 - 所有 jar 之外的类（`WEB-INF/classes`、`BOOT-INF/classes`）
 - 打包应用的类目录（`BOOT-INF/classes`、`WEB-INF/classes`；归档根目录的 Spring Boot 加载器即使在清单中点名也不算入口）
-- 不属于任何已发布库的非打包 jar（自有的、未识别且不在某个库里面的、或声明的坐标在哪个发布仓库都没有的，包括 `SNAPSHOT` 版本）里的类，shade 进去的库除外
+- 不属于任何已发布库的非打包 jar（自有的；或不在某个已发布的 jar 里面、且未识别或声明的坐标在哪个发布仓库都没有的，包括 `SNAPSHOT` 版本）里的类，shade 进去的库除外。离线时由 `maven-hashes` 数据集判断这个版本有没有人发布过，只管文件名以 `.jar` 结尾的；没装它时，或文件是别的扩展名（`.nar`），声明了坐标的一律当作库，从它出发的路径会漏掉：装上它，或用 `--first-party-group` 指明哪些是自己的。合并进这类 jar 的内容，如果该数据集里一个版本都没有、也没有已知漏洞，同样算应用自己的。只在 Maven Central 以外的仓库发布的库（比如 Confluent 的）会因此被当作应用自己的，路径可能从它里面开始；联网时也一样，除非用 `--maven-repo` 指明那个仓库
 
 另一些入口是推断的，与按名称推断的一步同级：
 
@@ -92,10 +96,11 @@ war 还看得到交付物里不在任何 war 或 Spring Boot jar 里的 jar（EA
 
 #### 读哪些提交
 
-修复从发现的各条记录所引用的 GitHub 提交和拉取请求的 diff 读出，分两层取：
+修复从发现的各条记录所引用的 GitHub 提交和拉取请求的 diff 读出，分三层取：
 
 1. 先取标为补丁（本地 `fixes` 数据集或本地 `nvd` 数据集里 NVD 记录标的）以及 OSV 记录标为修复的全部；
-2. 没有再取引用到的全部。
+2. 没有再取引用到的全部；
+3. 仍没有，取 Apache Tomcat 安全页为该 CVE 列出的（来自本地 `fixes` 数据集）。
 
 取到哪一层，它的提交和拉取请求都读。从不取：漏洞库自己的提交。
 
@@ -210,7 +215,7 @@ OrderController → LogManager → Provider → Log4jProvider → Log4jContextFa
 
 单个条目损坏时，其他条目照常分析。整个 jar 打不开时，因无法确定其中的类数，在 `unreadable_classes` 中计为一个缺口。
 
-摘要的 `reachable` 一行统计各答案的数量，给出未分析的占比及原因、有多少对所依据的修复提交没能读全（JSON 摘要里的 `fix_partly_unread`）、有多少对有目标没被搜索（`targets_partly_searched`），以及有多少对有含该组件的应用没被搜索（`applications_partly_searched`）；最严重的发现标的是它影响的各组件里最强的答案，影响几个组件时再注明各条路径的证据（`[path: bytecode in 1, by name in 1 of 2 components]`、`[no path found; some fix commits unread]`）。
+摘要的 `reachable` 一行统计各答案的数量，给出未分析的占比及原因（`no_target` 的各种情况在 JSON 摘要的 `no_target_because` 里计数）、有多少对所依据的修复提交没能读全（JSON 摘要里的 `fix_partly_unread`）、有多少对有目标没被搜索（`targets_partly_searched`），以及有多少对有含该组件的应用没被搜索（`applications_partly_searched`）；最严重的发现标的是它影响的各组件里最强的答案，影响几个组件时再注明各条路径的证据（`[path: bytecode in 1, by name in 1 of 2 components]`、`[no path found; some fix commits unread]`）。
 
 ## 耗时
 

@@ -22,7 +22,7 @@ binwitness db remove osv-npm
 | `nvd` | 指名了应用（CPE）的 NVD CVE 记录，用于[候选](candidates.md) | 下载 235 MB，占用 225 MB；之后每天 15 MB |
 | `cvelist` | CNA 发布的 CVE 记录原文（[cvelistV5](https://github.com/CVEProject/cvelistV5)），用于 [NVD 还没配 CPE 的候选](candidates.md#nvd-之前cna-的记录)；需先装 `osv-maven` | 下载 650 MB，占用 130 MB；之后每天约 5 MB |
 | `spring` | Spring 各项目的安全公告（[spring.io](https://spring.io/security)），取每条点名的模块和版本，用于[候选](candidates.md) | 下载 260 kB，占用 140 kB |
-| `fixes` | CVE 记录引用为修复的 GitHub 提交、以及 Apache Tomcat 安全页列出的提交改动了哪些类，用于[候选](candidates.md)；需先装 `nvd` 和 `osv-maven`，CNA 记录引用的提交还需 `cvelist` | 从 github.com 取约 4500 个提交，首次需半小时以上：下载 50~90 MB，占用 2.2 MB |
+| `fixes` | CVE 记录和 OSV 公告引用为修复的 GitHub 提交、以及 Apache Tomcat 安全页列出的提交改动了哪些类，用于[候选](candidates.md)和[可达性](reachability.md#读哪些提交)；需先装 `nvd` 和 `osv-maven`，CNA 记录引用的提交还需 `cvelist` | 从 github.com 取约 6200 个提交，首次需半小时以上：下载 70~120 MB，占用 2.9 MB |
 
 分组：`vulns`（三个 OSV 数据集和 `kev`）、`java`（`osv-maven`、`kev`、`maven-hashes`）、`all`（以上全部再加 `nvd`、`cvelist`、`spring` 和 `fixes`）。数据集保存在 `~/.cache/binwitness/datasets`（可用 `--db-dir` 或 `$BINWITNESS_DB` 指定）。
 
@@ -73,6 +73,8 @@ KEV 目录和 Spring 公告都很小，每次整份获取；spring.io 修订公�
 1.3.0 到 1.3.2 读过的提交，1.3.3 只重新获取其中把 `resources`、`webapp` 这类现在不再算主代码的 `src/main` 目录下的文件计为主代码的。路径中有 `src/main/<源码目录>/` 时优先按它认类，只有路径中没有 `src` 目录时才按顶层 `java/` 的 Ant 布局认类。数据集和 diff 缓存中旧规则误认的条目读取时就地纠正，离线也能用，不为此重新下载。
 
 读不了的提交（找不到、太大）不重新获取。
+
+从 1.10.1 起，OSV 已归属到包的 CVE，其修复提交也在这个数据集里：OSV 公告或 NVD 记录引用的，以及 Tomcat 安全页列出的。用 `--offline` 或 `--lookup local` 扫描时，修复改动了哪些类只能从这里得知。拉取请求不在其中，联网扫描时才取。
 
 CNA 记录引用的提交只在装了 `cvelist` 时才读：先同步 `cvelist` 再同步 `fixes`（`all` 就是这个顺序）。同步带来了 `osv-maven`、`nvd` 或 `cvelist` 的新记录、却没有同步 `fixes` 时，会写明这些记录引用了多少个 `fixes` 还没读的提交。
 

@@ -131,6 +131,8 @@ war，以及 war 或 jar 解开后的文件夹，没有仓库能认出的哈希�
 
 Jar 里多出的 `pom.properties` 成为包含在该 jar 中的组件（`contained_in`），放在 jar 内某个子目录下的也算：Java agent 把自带的库放在那里（OpenTelemetry agent 的 `inst/META-INF/maven/…`），ehcache 的私有类路径也是。jar 唯一的 `pom.properties` 在以下情况下也这样处理：jar 的名字没有提到它，并且该构件的发布条目大半缺失（guice 只带有 cglib 的），或 jar 自有的条目比该构件还多（把整个压缩库打进去的数据库驱动）。
 
+合并 jar 时不加检查的构建，可能把一个库的两个版本都放进同一个 jar，每个文件列两次。列为组件的是排在后面的那个版本，因为 Java 加载的是后一份。这样的库会在警告里点名，`merged_in_two_versions` 列出每个库的 `version`、`other_versions` 和所在的 jar。其他版本不查漏洞；只有它们才有的类仍留在 jar 里，所以应当在构建中排除旧版本。
+
 ### 合集构件
 
 `netty-all` 这类合集构件按 `META-INF/io.netty.versions.properties` 中的模块清单展开。漏洞公告登记在模块名下，只按 `netty-all` 自己的名字查会全部漏掉。
@@ -300,6 +302,14 @@ npm 归档包算给它所在文件夹的那个项目及其工作区；放在一�
 只靠其他文件夹的锁文件、环境或 jar 才算覆盖到的项目，列在 `covered_from_elsewhere` 里；如果没有任何内容写明那些东西是给它的，只是恰好有它所要的全部（Java 项目是几乎全部），还会列在 `taken_for_covered` 里。环境里装着这个项目本身，就是给它的。系统自带的环境和名字像环境的（`.venv`、`my-env`、`python`），在镜像里是给所有项目的，在项目文件夹里是给那个项目的；别的名字的环境（`/srv/shop-1.1`）可能属于另一个应用。上层的 `node_modules` 是给那里 `package.json` 所写工作区的。Java 项目文件夹里的 jar，是它构建出来的、或版本与构建文件写明的一致，才算它的。Java 项目自己的 jar 或 war 放在别处、按坐标或名字认得出来的，两处都不列。某次交付里项目没带自己的锁文件或已安装的包时，[`compare`](comparing.md) 会以此为据。
 
 Go、Composer、Bundler 或 Cargo 装进 `vendor` 文件夹的东西略过不读，依据是它们在里面或旁边留下的文件（`modules.txt`、`autoload.php`、`composer.json`）。其他叫 `vendor` 的文件夹和项目的其余部分一样读取，只是里面的 `package.json` 不会当作没带依赖包的项目来点名，拷进来的库自带的 `composer.json` 也不会当作 PHP 项目来点名。
+
+#### 没有元数据的 Python 包
+
+有些应用带着 Python 包，却删掉了 `.dist-info` 或 `.egg-info`。直接放在 `site-packages` 或 `dist-packages` 里、带 `__init__.py` 的文件夹，如果那里的元数据（`RECORD`、`installed-files.txt`、`top_level.txt`）都没有写明是自己的，就在 `not_covered` 的 `Python` 下点名，以 `/` 结尾。它是哪个版本无从得知，也不猜测，所以没有为它查过漏洞。名字是文件夹名，也就是导入时用的名字（PyYAML 是 `yaml`），其中也可能有应用自己的包。
+
+以下不点名：pip 等包自己内部带的包（`pip/_vendor`）、以 `_` 开头的、放测试、示例和文档的文件夹、Linux 发行版装的、只有一个文件的包（`six.py`）、没有 `__init__.py` 的文件夹，以及放在其他名字的文件夹里的包（`pip install --target lib`）。如果某份元数据没有写明哪些文件夹是自己的，名字又和哪个文件夹都对不上（没有 `RECORD` 的 `beautifulsoup4`，文件夹是 `bs4`），那么这个 `site-packages` 里一个也不点名，因为每个都可能就是那个包。
+
+#### 在哪里点名
 
 摘要的 `NOT COVERED` 一行点名这些项目，每个生态列三个并注明还有几个，离顶层最近的排在前面；`not_covered` 里是全部。它们不影响退出状态码，否则仓库里的示例会让每次构建都失败。不需要扫描的，用 `--exclude` 排除。`not_covered_asks` 记录其中 npm、Python 和 Java 项目各自要用的包和版本范围；文件没写范围的是 `null`，来自某个地址的 npm 包也是；Java 一律是 `null`，包名用 artifactId。文件没有写全要用什么、或读不出来的，另有一项 `*`。`taken_for_covered` 里的 Java 项目如果有个别库不在 jar 之中，也记在这里；npm 和 Python 项目的锁文件读不出来时，它要用、别处又没有的包同样记在这里。
 

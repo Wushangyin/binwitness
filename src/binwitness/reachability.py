@@ -115,9 +115,6 @@ FIX_WORKERS = 4
 FIX_FAILURES_TO_STOP = 5
 CHAIN_SHOWN = 6
 LISTED = 20
-# Repositories of advisories, not of code: a commit or pull request of theirs edits an advisory, not the fix.
-_ADVISORY_REPOSITORIES = re.compile(r"https?://github\.com/[^/]+/(?:advisory-database|security-advisories|"
-                                    r"cvelist(?:v5)?|vuln(?:erability)?-?(?:db|list))/", re.I)
 
 
 class Unit:
@@ -958,9 +955,10 @@ class FixReader:
         """The commits and pull requests whose diffs give the fix, and which of the advisories' citations they are.
         In two tiers: everything marked as the patch (in the local fixes dataset or by NVD) or typed as the fix by
         an OSV record, else everything the advisories cite. In whichever tier is taken, both commits and pull
-        requests are read. Never an advisory database's own commits."""
+        requests are read. Never an advisory database's own commits. Where they cite none at all, the commits that the
+        vendor's own security page gives."""
         def code(urls):
-            return [u for u in urls if isinstance(u, str) and not _ADVISORY_REPOSITORIES.match(u)]
+            return [u for u in urls if isinstance(u, str) and not fixes.ADVISORY_REPOSITORIES.match(u)]
         marked: dict[str, list[str]] = {DATASET_MARKED: [], NVD_TAGGED: []}
         cited = code(advisory.get("references") or [])
         own, apart, unconfirmed = set(), set(), set()
@@ -1016,6 +1014,10 @@ class FixReader:
                 if note := omitted(commits):
                     named += "; " + note
                 return [f"{repo}@{sha}" for repo, sha in commits] + [f"{repo}#{num}" for repo, num in pulls], named
+        if self.db is not None and self.db.has("fixes"):
+            listed = dict.fromkeys(key for cve in advisory.get("cves") or [] for key in self.db.vendor_fix(cve))
+            if listed:
+                return list(listed), "; ".join(filter(None, (VENDOR_LISTED, omitted(()))))
         return [], omitted(())
 
     def _held(self, key: str) -> dict | None:
@@ -1064,6 +1066,7 @@ def outdated_warning(count: int) -> str:
 DATASET_MARKED = "marked as the patch in the local fixes dataset"
 NVD_TAGGED = "tagged as the patch by NVD"
 ADVISORY_TYPED = "typed as the fix by the advisory"
+VENDOR_LISTED = "listed as the fix on the vendor's security page"
 
 
 # Git quotes a path with characters it escapes: diff --git "a/caf\303\251.txt" "b/caf\303\251.txt".
@@ -1114,6 +1117,7 @@ def annotate(delivery: Delivery | None, table: dict, items: list[dict],
         reader.prepare(advisories.get(key, {}) for key in sorted({k for k, _ in java}))
     counts = {grade: 0 for grade in FINDINGS}
     reasons: dict[str, int] = {}
+    without_target = dict.fromkeys(NO_TARGET, 0)
     evidence: dict[str, int] = {}
     conditional = incomplete = unread = partly = apart = 0
     for key, ref in pairs:
@@ -1126,6 +1130,8 @@ def annotate(delivery: Delivery | None, table: dict, items: list[dict],
         apart += found["finding"] != "not_analysed" and bool(unsearched(found))
         if found["finding"] == "not_analysed":
             reasons[found["reason_code"]] = reasons.get(found["reason_code"], 0) + 1
+            if why := found.get("no_target_because"):
+                without_target[why] += 1
         elif found["finding"] == "potential_path":
             evidence[found["evidence"]] = evidence.get(found["evidence"], 0) + 1
         else:
@@ -1135,6 +1141,7 @@ def annotate(delivery: Delivery | None, table: dict, items: list[dict],
     summary = {"pairs": total, **counts,
                "not_analysed_share": round(counts["not_analysed"] / total, 3) if total else 0.0,
                "not_analysed_by_reason": dict(sorted(reasons.items())),
+               "no_target_because": {why: n for why, n in without_target.items() if n},
                "paths_by_evidence": {grade: evidence[grade] for grade in EVIDENCE if grade in evidence},
                "no_path_found_if_created": conditional, "no_path_found_fix_incomplete": incomplete,
                "fix_partly_unread": unread, "targets_partly_searched": partly, "applications_partly_searched": apart}
@@ -1160,6 +1167,16 @@ NOT_ANALYSED = {
     "target_shadowed": "the application's classes folder holds a class of the name of each target this component "
                        "holds, which the application's class loader loads instead of the component's copy",
 }
+# Why there was no target, the field no_target_because: the first that holds.
+NO_TARGET = {
+    "nothing_cited": "no fix commit or pull request of its project is cited",
+    "not_read": "a fix commit or pull request that is cited could not be read",
+    "not_in_component": "the classes that the fix changed are not in this component",
+    # A digest holds how many other Java files the diff changed, not which: tests, or main code in a layout of its own.
+    "no_main_class": "in the folders known to hold main code (src/main/java, java), the fix changed no class that was there before",
+}
+NO_TARGET_SHORT = {"nothing_cited": "no fix cited", "not_read": "fix not read", "not_in_component": "fix changed other classes",
+                   "no_main_class": "fix changed no main class"}
 NOT_ANALYSED_SHORT = {"not_java": "not Java", "no_application_code": "no application code",
                       "application_unreadable": "application code unreadable",
                       "classes_unknown": "classes not read", "no_target": "no fix or named class",
@@ -1167,9 +1184,15 @@ NOT_ANALYSED_SHORT = {"not_java": "not Java", "no_application_code": "no applica
                       "turned_off": "turned off", "target_shadowed": "shadowed by the application's class"}
 
 
+def why_not(code: str, no_target_because: str | None = None) -> str:
+    """Why a pair was not analysed, in words."""
+    text = NOT_ANALYSED.get(code, code)
+    return f"{text}: {NO_TARGET[no_target_because]}" if code == "no_target" and no_target_because in NO_TARGET else text
+
+
 def _judge(delivery: Delivery | None, item: dict, advisory: dict, classes_of, reader) -> dict:
     def not_analysed(code, **extra):
-        return {"finding": "not_analysed", "reason_code": code, "reason": NOT_ANALYSED[code], **extra,
+        return {"finding": "not_analysed", "reason_code": code, "reason": why_not(code, extra.get("no_target_because")), **extra,
                 "judged": JUDGED_NOTHING}
     if item.get("ecosystem") != "maven":
         return not_analysed("not_java")
@@ -1196,7 +1219,9 @@ def _judge(delivery: Delivery | None, item: dict, advisory: dict, classes_of, re
     if fix.classes and not from_fix:
         fix_note["classes_not_in_jar"] = [dotted(c) for c in fix.classes[:LISTED]]
     if not targets:
-        return not_analysed("no_target", **({"fix": fix_note} if fix_note else {}))
+        why = ("not_read" if fix.not_read else "not_in_component" if fix.classes else "no_main_class" if fix.read
+               else "nothing_cited")
+        return not_analysed("no_target", no_target_because=why, **({"fix": fix_note} if fix_note else {}))
     # A class holding only compile-time constants has its values copied into callers by javac, so no class refers
     # to it at runtime; searching for it would always report no_path_found regardless of whether it is used.
     constants_only: list[str] = []

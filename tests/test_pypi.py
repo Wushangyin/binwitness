@@ -309,6 +309,7 @@ def test_the_walk_yields_python_files_and_opens_wheels(tmp_path):
     assert walked(root) == {
         ("python-package", "d/venv/site-packages/demo-1.0.dist-info/METADATA"),
         ("python-note", "d/venv/site-packages/demo-1.0.dist-info/INSTALLER"),
+        ("python-note", "d/venv/site-packages/demo-1.0.dist-info/RECORD"),
         ("python-package", "d/venv/site-packages/old-1.0-py3.9.egg-info/PKG-INFO"),
         ("python-package", "d/venv/site-packages/flat-1.0.egg-info"),
         ("python-lock", "d/requirements.txt"), ("python-lock", "d/requirements-dev.txt"),

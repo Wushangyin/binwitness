@@ -120,9 +120,9 @@ not have, because the archive was built before the file was changed, is not name
 ### Python support covers packages, not files
 
 A package is what a lock file, a requirements file or its installed metadata says it is (`declared`):
-installed files are not compared with the published ones, and code copied into a project is not recognised. That goes
-for an application that ships its dependencies as bare folders too, without the `.dist-info` or `.egg-info` that `pip`
-leaves beside each: nothing names them, and nothing in the result tells that they are there.
+installed files are not compared with the published ones, and code copied into a project is not recognised. An application
+that ships its dependencies without the `.dist-info` or `.egg-info` that `pip` leaves beside each has them in the result by name
+only, as [packages without metadata](scanning.md#python-packages-without-metadata), and only those in `site-packages` or `dist-packages`.
 NVD candidates are not looked for in Python packages, and their findings' reachability is not analysed. There
 is no option for your own packages: a private one listed like any other is looked up by name and version.
 

@@ -36,6 +36,9 @@ class JarFacts:
     # brings (OpenTelemetry's inst/, with classes named .classdata) and ehcache's private classpath. Never the jar itself.
     hidden: list[tuple[str, str, str]] = field(default_factory=list)
     merged: list[tuple[str, str, str]] = field(default_factory=list)    # modules of an all-in-one artifact
+    # Libraries that were merged into the jar in two versions, its files listed twice: groupId, artifactId, the version
+    # listed last, which is the one that Java loads and that is among those above, and another.
+    twice: list[tuple[str, str, str, str]] = field(default_factory=list)
     # What libraries merged into the jar say of themselves in their own classes and resources (see traces), and the entry
     # that says it.
     traces: list[tuple[str, str, str, str]] = field(default_factory=list)
@@ -113,12 +116,13 @@ def _read_facts(facts: JarFacts, archive: zipfile.ZipFile, collect=None):
     names = list(by_name)
     failed = {}
 
-    def read(name: str) -> bytes:
+    def read(name: str, info: zipfile.ZipInfo | None = None) -> bytes:
         # A jar with one corrupt or encrypted entry is still a jar: report the entry, keep the rest.
+        info = info or by_name[name]
         try:
-            return archive.read(by_name[name])
+            return archive.read(info)
         except _ENTRY_ERRORS as error:
-            failed[by_name[name]] = error
+            failed[info] = error
             return b""
 
     gavs, hidden = [], set()
@@ -126,6 +130,9 @@ def _read_facts(facts: JarFacts, archive: zipfile.ZipFile, collect=None):
         if name.endswith("/pom.properties") and (name.startswith("META-INF/maven/") or "/META-INF/maven/" in name):
             if not (stated := coordinates(read(name))):
                 continue
+            if len(names) < len(listing):
+                others = {coordinates(read(name, info)) for each, info in listing if each == name and info is not by_name[name]}
+                facts.twice += [(*stated, other[2]) for other in sorted(filter(None, others)) if other[:2] == stated[:2] and other != stated]
             if name.startswith("META-INF/maven/"):
                 gavs.append((*stated, name.rsplit("/", 1)[0]))
             else:

@@ -147,7 +147,7 @@ _JAVA_FOLDER = re.compile(r"/jre/lib/|/jmods/|/lib(32|64)?/jvm/[^/]+/|/jvm/[^/]*
                           r"semeru)[^/]*/")
 # Folders of packages: a link under such a name, or in such a folder, stands for what is installed.
 _PACKAGE_FOLDERS = {"node_modules", "site-packages", "dist-packages"}
-_INSTALLED_KINDS = {"npm-package", "python-package", "python-note"}
+_INSTALLED_KINDS = {"npm-package", "python-package", "python-note", "python-folder"}
 # Beside the package.json of a project, and not in what it publishes.
 _OF_A_PROJECT = ("node_modules", "package-lock.json", "yarn.lock", "pnpm-lock.yaml")
 # Where npm puts a package, or the folder of those of one owner.
@@ -219,6 +219,8 @@ class Walker:
     skipped_runtime_jars: int = 0
     skipped_caches: list[str] = field(default_factory=list)
     not_covered: dict[str, list[str]] = field(default_factory=dict)
+    # The files that make a folder of a Python environment a package, whatever says what it is.
+    python_folders: list[str] = field(default_factory=list)
     # The package.json files that a link puts among the installed packages: the folder it is in by its own name, and whether
     # that looks like a project. It may be one of the repository's own, which the package.json files above it tell.
     linked: dict[str, tuple[str, bool]] = field(default_factory=dict)
@@ -246,7 +248,8 @@ class Walker:
 
     def told(self) -> int:
         """How much there is so far that is told of though it is no item."""
-        return len(self.warnings) + len(self.skipped_caches) + self.skipped_runtime_jars + sum(map(len, self.not_covered.values()))
+        return (len(self.warnings) + len(self.skipped_caches) + self.skipped_runtime_jars + len(self.python_folders)
+                + sum(map(len, self.not_covered.values())))
 
     def _unread(self, location: str, why: str):
         self.warnings.append(f"{location}: {why}")
@@ -418,7 +421,7 @@ class Walker:
             return False    # Debian's JDK links to its sources, which are in a package of their own
         for path in (link, target.replace("\\", "/").rstrip("/")):
             parts = path.split("/")
-            if (self._kind(path, parts[-1].lower()) not in (None, "sniff", "sniff-resource", "resource", "class", "js", "npm-script", "program", "npm-workspaces")
+            if (self._kind(path, parts[-1].lower()) not in (None, "sniff", "sniff-resource", "resource", "class", "js", "npm-script", "program", "npm-workspaces", "python-folder")
                     or parts[-1] in _PACKAGE_FOLDERS or parts[-2:] in (["WEB-INF", "lib"], ["BOOT-INF", "lib"])):
                 return True
         # A package. One that a project links to where it would be installed is the lock file's to tell of.
@@ -440,6 +443,11 @@ class Walker:
             return
         if kind == "runtime-jar" and posixpath.basename(inner_name).lower() in RUNTIME_JARS:
             self.skipped_runtime_jars += 1
+            return
+        if kind == "python-folder":
+            # What is at the top of a wheel or an egg has its metadata beside it there.
+            if pypi.is_package_folder(location.split("/")):
+                self.python_folders.append(location)
             return
         if kind == "foreign:Python" and inner_name.lower().endswith(".in") and self._is_no_requirements(entry, location):
             return
@@ -567,6 +575,8 @@ class Walker:
             return "python-package"
         if pypi.is_note(parts):
             return "python-note"
+        if pypi.is_package_folder(parts):
+            return "python-folder"
         if lower in LOCKFILES:
             return "lockfile" if _is_project_lockfile(parts) else None
         installed_by_npm = "node_modules" in parts[:-1] or bool(_STORED.search(inner_name))

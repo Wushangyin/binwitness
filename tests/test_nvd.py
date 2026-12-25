@@ -1159,7 +1159,7 @@ def test_fix_commits_sync_from_github_and_go_on_where_they_stopped(fix_world, tm
                                f"/acme/web/commit/{C}.diff": (503, b"")})
     assert fix_world.sync(["fixes"], fetcher=localdb.Fetcher(opener=opener(first), sleep=slept.append),
                           log=lambda m: None) == {
-        "fixes": "fetched 4 commits; 4 of the 5 cited by 5 records held; 1 not fetched (downloads failed): "
+        "fixes": "fetched 4 commits; 4 of the 5 cited by 5 records and 2 OSV advisories held; 1 not fetched (downloads failed): "
                  f"sync fixes again later{ALONE}"}
     # GitHub's 429 passes: it is waited out, as a server error is, rather than ending the sync.
     assert slept == [2, 4, 2, 4, 8, 16]
@@ -1180,11 +1180,11 @@ def test_fix_commits_sync_from_github_and_go_on_where_they_stopped(fix_world, tm
     fix_world._write_state()
     rest = ScriptedTransport(DIFF_ROUTES)
     assert fix_world.sync(["fixes"], fetcher=fetcher(rest), log=lambda m: None) == {
-        "fixes": f"fetched 1 commit; 5 of the 5 cited by 5 records held{ALONE}"}
+        "fixes": f"fetched 1 commit; 5 of the 5 cited by 5 records and 2 OSV advisories held{ALONE}"}
     assert [url.rsplit("/", 1)[1] for url in commits_asked(rest)] == [f"{C}.diff"]
     again = ScriptedTransport(DIFF_ROUTES)
     assert fix_world.sync(["fixes"], fetcher=fetcher(again), log=lambda m: None) == {
-        "fixes": f"up to date: 5 commits cited by 5 records{ALONE}"}
+        "fixes": f"up to date: 5 commits cited by 5 records and 2 OSV advisories{ALONE}"}
     assert commits_asked(again) == []
     # Before reader 3 a quoted path could have been read short, even in an otherwise valid digest.
     stored = json.loads(fix_world.path("fixes").read_text("utf-8"))
@@ -1194,7 +1194,7 @@ def test_fix_commits_sync_from_github_and_go_on_where_they_stopped(fix_world, tm
     fix_world._fixes = None
     older = ScriptedTransport({**DIFF_ROUTES, f"/acme/web/commit/{A}.diff": b"<html>Too many requests</html>"})
     assert fix_world.sync(["fixes"], fetcher=fetcher(older), log=lambda m: None) == {
-        "fixes": "fetched 3 commits; 4 of the 5 cited by 5 records held; 1 not fetched (downloads failed): "
+        "fixes": "fetched 3 commits; 4 of the 5 cited by 5 records and 2 OSV advisories held; 1 not fetched (downloads failed): "
                  f"sync fixes again later{ALONE}"}
     assert sorted(url.rsplit("/", 1)[1] for url in commits_asked(older)) == sorted(
         f"{sha}.diff" for sha in (A, B, C, D, E) if DIFFS.get(sha) is not None)
@@ -1206,12 +1206,44 @@ def test_fix_commits_sync_from_github_and_go_on_where_they_stopped(fix_world, tm
     monkeypatch.setattr(localdb, "FIX_FAILURES_TO_STOP", 2)
     refused = ScriptedTransport({"github.com": (429, b"")})
     assert fix_world.sync(["fixes"], fetcher=fetcher(refused), log=lambda m: None) == {
-        "fixes": "fetched 0 commits; 0 of the 5 cited by 5 records held; 5 not fetched (GitHub stopped answering): "
+        "fixes": "fetched 0 commits; 0 of the 5 cited by 5 records and 2 OSV advisories held; 5 not fetched (GitHub stopped answering): "
                  f"sync fixes again later{ALONE}"}
     assert len(commits_asked(refused)) == 2 * localdb.Fetcher.retries
     assert LocalDb(tmp_path / "none").sync(["fixes"], fetcher=fetcher(refused), log=lambda m: None) == {
         "fixes": "failed: fixes are read from the NVD records of Maven packages: install nvd and osv-maven first "
                  "(binwitness db sync nvd osv-maven fixes)"}
+
+
+def test_the_commits_of_attributed_cves_are_read_too_and_are_in_no_record(tmp_path, monkeypatch):
+    # One module alone in its project: no other module's jar can reach its CVEs as candidates, so no record has them.
+    monkeypatch.setattr(nvd, "FIRST_YEAR", YEAR)
+    lone = osv("GHSA-lone", "CVE-2025-0777", "org.lone:only")
+    lone["references"] = [{"type": "FIX", "url": f"{WEB}/commit/{A}"}, {"type": "WEB", "url": f"{WEB}/pull/9"},
+                          {"type": "WEB", "url": f"https://github.com/github/advisory-database/commit/{'9' * 40}"}]
+    page = f'''<p><strong>Important: x</strong> <a href="https://www.cve.org/CVERecord?id=CVE-2025-0778">CVE-2025-0778</a></p>
+        <p>Fixed with <a href="{WEB}/commit/{C}">{C}</a>.</p>'''.encode()
+    routes = {"/Maven/all.zip": osv_zip(lone, osv("GHSA-page", "CVE-2025-0778", "org.other:one")), **DIFF_ROUTES, "/security-9.html": page,
+              **feed_routes(f"nvdcve-2.0-{YEAR}", cites(record("CVE-2025-0777", cpe("lone", "only")), (f"{WEB}/commit/{B}", ["Patch"])))}
+    db = LocalDb(tmp_path / "db")
+    outcomes = db.sync(["osv-maven", "nvd", "fixes"], fetcher=fetcher(ScriptedTransport(routes)), log=lambda m: None)
+    assert outcomes["fixes"] == f"fetched 3 commits; 3 of the 3 cited by 0 records and 1 OSV advisory held{ALONE}"
+    db = LocalDb.open(tmp_path / "db")
+    assert json.loads(db.path("fixes").read_text("utf-8"))["records"] == {}
+    assert db.fix_of("CVE-2025-0777") is None and db.fix_of("CVE-2025-0778") is None
+    assert db.fix_commit(f"acme/web@{B}")["main"] == [["modified", "java", "org.acme.web.servlet.UrlFilenameViewController"]]
+    # What a scan then looks up is there, with no network.
+    from binwitness.net import Net
+    from binwitness.reachability import FixReader
+    reader = FixReader(Net(cache_dir=tmp_path / "cache", offline=True, transport=None), db)
+    fix = reader.fix({"cves": ["CVE-2025-0777"], "references": [f"{WEB}/commit/{A}"], "fix_references": [f"{WEB}/commit/{A}"]})
+    assert not fix.not_read and len(fix.classes) == 2
+    fix = reader.fix({"cves": ["CVE-2025-0778"], "references": [], "fix_references": []})
+    assert fix.classes == ["org.acme.web.core.Server"] and "the vendor's security page" in fix.source
+    # A copy from before these were read lacks them, and the next sync tells so.
+    stored = json.loads(db.path("fixes").read_text("utf-8"))
+    stored["commits"] = {}
+    db.path("fixes").write_text(json.dumps(stored), "utf-8")
+    assert db._fixes_unread() == 3
 
 
 FIX_LISTINGS = Listings({**FAMILY_LISTINGS.entries, "org.acme.web.embed:web-embed": {

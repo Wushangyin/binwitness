@@ -646,10 +646,12 @@ def render_summary(result: dict) -> str:
     incomplete = _incomplete(result)
     if incomplete:
         lines.append("INCOMPLETE   " + "; ".join(incomplete) + " (see warnings)")
-    if result.get("not_covered"):
-        lines.append("NOT COVERED  " + "; ".join(
-            f"{ecosystem}: {uncovered.first_few(found_at)}" for ecosystem, found_at in result["not_covered"].items())
-            + " (what they ask for is not in this result; see warnings)")
+    files, folders = uncovered.projects_and_packages(result.get("not_covered") or {})
+    if files:
+        lines.append("NOT COVERED  " + "; ".join(f"{ecosystem}: {uncovered.first_few(found_at)}" for ecosystem, found_at in files.items())
+                     + " (what they ask for is not in this result; see warnings)")
+    if folders:
+        lines.append(f"NOT COVERED  {uncovered.without_metadata(folders)} (their versions are not known; see warnings)")
     if missing := uncovered.missing_dependencies(result):
         lines.append("MISSING      " + "; ".join(missing) + " (not in this result; see warnings)")
     if nameless := uncovered.without_version(result):
@@ -780,9 +782,10 @@ def gaps(result: dict) -> list[str]:
     concern projects binwitness does not read, packages it has no version of or jars it has no name for."""
     skipped = [] if result["options"].get("vulnerabilities", True) else ["vulnerabilities not looked up (--no-vulns)"]
     unknown = [jar["locations"][0] for jar in result.get("unidentified") or [] if not lookup_failed(jar)]
+    files, folders = uncovered.projects_and_packages(result.get("not_covered") or {})
     return skipped + _incomplete(result) + [
         f"{ecosystem} project files found, whose components are not in this result: {uncovered.first_few(found_at)}"
-        for ecosystem, found_at in (result.get("not_covered") or {}).items()] + uncovered.missing_dependencies(result) + uncovered.without_version(result) + uncovered.packed_unknown(result) + (
+        for ecosystem, found_at in files.items()] + ([uncovered.without_metadata(folders)] if folders else []) + uncovered.missing_dependencies(result) + uncovered.without_version(result) + uncovered.packed_unknown(result) + (
         [f"{len(unknown)} jar{'' if len(unknown) == 1 else 's'} that could not be identified: {uncovered.first_few(unknown)}"]
         if unknown else [])
 
@@ -807,7 +810,9 @@ def _reach_lines(result: dict) -> list[str]:
         return []
     paths = found["potential_path"]
     by_evidence = _listing((_EVIDENCE_TAG[k], n) for k, n in found["paths_by_evidence"].items())
-    reasons = _listing((reachability.NOT_ANALYSED_SHORT.get(k, k), n)
+    kinds = found.get("no_target_because")      # not in the results of earlier versions
+    without_target = " (" + _listing((reachability.NO_TARGET_SHORT.get(k, k), n) for k, n in kinds.items()) + ")" if kinds else ""
+    reasons = _listing((reachability.NOT_ANALYSED_SHORT.get(k, k), f"{n}{without_target if k == 'no_target' else ''}")
                        for k, n in found["not_analysed_by_reason"].items())
     return [f"reachable    of {found['pairs']} finding-component pairs: potential path {paths}"
             + (f" ({by_evidence})" if paths else "") + f", no path found {found['no_path_found']}"

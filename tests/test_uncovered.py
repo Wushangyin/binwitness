@@ -12,7 +12,9 @@ from binwitness import cli
 from binwitness.comparison import compare_results
 from binwitness.uncovered import java
 from helpers import make_image, make_jar, make_tar, make_zip
-from test_pypi import offline
+from test_not_read import folder_of_links, image_of_links, tar_of_links
+from test_pypi import advisory, offline
+from test_pypi import scanned as scanned_with
 
 
 def pom(artifact, *dependencies, packaging="jar", parent=None, extra=""):
@@ -2166,3 +2168,128 @@ def test_what_composer_installed_is_named_where_no_composer_json_tells_of_it(tmp
         assert named(installed, beside) == {"PHP": ["app/" + beside]}
     assert named("cms/composer/installed.json") == {"PHP": ["app/cms/composer/installed.json"]}
     assert named("cms/node_modules/x/vendor/composer/installed.json", "cms/data/installed.json") == {}
+
+
+# ---- Python packages that came without their metadata ----
+
+SITE = "app/python/lib/python3.11/site-packages"
+
+
+def bare(*names, site=SITE):
+    return {f"{site}/{name}/__init__.py": "" for name in names}
+
+
+def with_metadata(name, version, *files, site=SITE, **more):
+    """An installed package with its folders and what its metadata says of them."""
+    info = f"{site}/{name}-{version}.dist-info"
+    return {**{f"{site}/{file}": "" for file in files}, f"{info}/METADATA": metadata(name, version),
+            f"{info}/RECORD": "".join(f"{file},sha256=x,1\n" for file in files) + f"{info.rpartition('/')[2]}/RECORD,,\n", **more}
+
+
+def named(result):
+    return [at.removeprefix("app/") for at in result["not_covered"].get("Python", ())]
+
+
+def test_python_packages_without_metadata_are_named_and_given_no_version(tmp_path, capsys):
+    result = scanned(tmp_path, {**bare("requests", "numpy", "numpy/linalg", "urllib3"), **with_metadata("pip", "24.0", "pip/__init__.py", "pip/_vendor/idna/__init__.py"),
+                                # Said by another name, as a library's own folder, and by the file of the older way.
+                                **with_metadata("PyYAML", "6.0", "yaml/__init__.py", "_yaml/__init__.py"),
+                                **bare("bs4", "dateutil"), f"{SITE}/beautifulsoup4-4.9-py3.11.egg-info/PKG-INFO": metadata("beautifulsoup4", "4.9"),
+                                f"{SITE}/beautifulsoup4-4.9-py3.11.egg-info/top_level.txt": "bs4\n",
+                                f"{SITE}/python_dateutil-2.8-py3.11.egg-info/PKG-INFO": metadata("python-dateutil", "2.8"),
+                                f"{SITE}/python_dateutil-2.8-py3.11.egg-info/installed-files.txt": "../dateutil/__init__.py\nPKG-INFO\n",
+                                # No library: what one left there, a private part of one, a folder without code, a script.
+                                **bare("tests", "_distutils_hack", "pkg_resources", "foo-1.0"), f"{SITE}/numpy.libs/x.so": "", f"{SITE}/six.py": ""})
+    assert named(result) == [f"{SITE}/{name}/" for name in ("numpy", "requests", "urllib3")]
+    assert {item["name"] for item in result["components"]} == {"pip", "pyyaml", "beautifulsoup4", "python-dateutil"}
+    said = f"3 Python packages without metadata in app/{SITE}: numpy, requests, urllib3"
+    assert [text for text in result["warnings"] if text.startswith(said)] and said in capsys.readouterr().out
+    assert not any("project files" in text or "dependency files" in text for text in result["warnings"])
+
+
+def test_python_packages_that_may_be_those_of_metadata_there_are_not_named(tmp_path):
+    # It does not say which folders are its, and no folder goes by its name: any may be its.
+    soup = {f"{SITE}/beautifulsoup4-4.9.dist-info/METADATA": metadata("beautifulsoup4", "4.9")}
+    assert named(scanned(tmp_path / "a", {**bare("bs4", "requests"), **soup})) == []
+    # One that does go by its name, written another way, is no reason to leave the others out.
+    crypto = {f"{SITE}/pycrypto-2.6-py3.11.egg-info": metadata("pycrypto", "2.6")}
+    assert named(scanned(tmp_path / "b", {**bare("Crypto", "requests"), **crypto})) == [f"{SITE}/requests/"]
+    # The compiled part of an environment is in a folder of its own.
+    compiled = SITE.replace("/lib/", "/lib64/")
+    grpc = with_metadata("grpcio", "1.0", "../../../lib64/python3.11/site-packages/grpc/__init__.py")
+    assert named(scanned(tmp_path / "c", {**bare("grpc", "requests", site=compiled), **grpc})) == [f"{compiled}/requests/"]
+    # The distribution's own, and folders that are not an environment's.
+    system = bare("apt", site="usr/lib/python3/dist-packages") | bare("shop", site="srv/shop") | bare("vendored", site=f"{SITE}/pip/_vendor")
+    assert named(scanned(tmp_path / "d", {**system, **with_metadata("pip", "24.0", "pip/__init__.py")})) == []
+
+
+@pytest.mark.parametrize("name, pack", [("image", None), ("image.zip", make_zip), ("image.tar", lambda files: make_image([files]))])
+def test_python_packages_without_metadata_are_named_in_archives_and_images(tmp_path, name, pack):
+    files = {**bare("requests"), **with_metadata("pip", "24.0", "pip/__init__.py")}
+    result = scanned(tmp_path, {name: pack(files)} if pack else {f"{name}/{at}": content for at, content in files.items()})
+    assert [at.rpartition(SITE)[2] for at in result["not_covered"]["Python"]] == ["/requests/"]
+
+
+@pytest.mark.parametrize("name, info", [("requests-2.19.0-py3-none-any.whl", "requests-2.19.0.dist-info/METADATA"),
+                                        ("requests-2.19.0-py3.11.egg", "EGG-INFO/PKG-INFO")])
+def test_a_wheel_or_an_egg_has_its_metadata_in_it(tmp_path, name, info):
+    # With no more than its own folder at its top, and with a second one, as matplotlib has mpl_toolkits.
+    listed = "requests/__init__.py,sha256=x,1\ncerts/__init__.py,sha256=x,1\n"
+    files = {"requests/__init__.py": "", "certs/__init__.py": "", info: metadata("requests", "2.19.0"),
+             "requests-2.19.0.dist-info/RECORD": listed}
+    result = scanned(tmp_path, {name: make_zip(files)})
+    assert result["not_covered"] == {} and [item["name"] for item in result["components"]] == ["requests"]
+    # Without its metadata it is like any other archive: nothing in it is of an environment.
+    del files[info]
+    assert scanned(tmp_path / "bare", {name: make_zip(files)})["not_covered"] == {}
+
+
+def test_a_package_is_not_its_own_for_the_metadata_of_what_it_brings_along(tmp_path):
+    site = f"{SITE}/setuptools/_vendor"
+    brought = {f"{site}/tomli/__init__.py": "", f"{site}/tomli-2.0.1.dist-info/METADATA": metadata("tomli", "2.0.1"),
+               f"{site}/tomli-2.0.1.dist-info/RECORD": "tomli/__init__.py,sha256=x,1\ntomli-2.0.1.dist-info/RECORD,,\n"}
+    result = scanned(tmp_path, {**bare("setuptools"), **brought, **with_metadata("pip", "24.0", "pip/__init__.py")})
+    assert named(result) == [f"{SITE}/setuptools/"]
+
+
+@pytest.mark.parametrize("notes", [
+    {"top_level.txt": ""}, {"top_level.txt": "\n"}, {"RECORD": ""}, {"RECORD": "/opt/built/shop_tools/__init__.py,,\n"},
+    {"installed-files.txt": "/opt/built/shop_tools/__init__.py\n"}, {"top_level.txt": "shop_tools/_native\n"},
+    {"top_level.txt": "shop_tools\\_native\n"}, {"RECORD": "/opt/built/x.py,,\n", "top_level.txt": "shop_tools\n"}])
+def test_metadata_that_does_not_say_which_folders_are_its_goes_by_its_name(tmp_path, notes):
+    info = f"{SITE}/shop_tools-1.0.egg-info"
+    result = scanned(tmp_path, {**bare("shop_tools", "requests"), f"{info}/PKG-INFO": metadata("shop-tools", "1.0"),
+                                **{f"{info}/{name}": text for name, text in notes.items()}})
+    assert named(result) == [f"{SITE}/requests/"]
+
+
+@pytest.mark.parametrize("pack", [tar_of_links, image_of_links, folder_of_links])
+def test_the_folder_that_a_link_makes_an_environment_has_its_own_metadata(tmp_path, pack):
+    there = with_metadata("PyYAML", "6.0", "yaml/__init__.py")
+    files = {at.replace(SITE, "opt/deps"): text.encode() for at, text in {**there, **bare("requests", "yaml")}.items()}
+    links = {f"srv/{SITE}": posixpath.relpath("opt/deps", posixpath.dirname(f"srv/{SITE}"))}
+    if pack is folder_of_links:
+        folder_of_links(files, links, tmp_path / "app")
+    result = scanned(tmp_path, {} if pack is folder_of_links else {"image.tar": pack(files, links)})
+    assert [at.rpartition(SITE)[2] for at in result["not_covered"]["Python"]] == ["/requests/"]
+    assert [item["name"] for item in result["components"]] == ["pyyaml"]
+
+
+def test_a_list_of_files_whose_metadata_was_removed_is_of_no_known_package(tmp_path):
+    files = {**with_metadata("requests", "2.19.0", "requests/__init__.py"), **with_metadata("pip", "24.0", "pip/__init__.py")}
+    del files[f"{SITE}/requests-2.19.0.dist-info/METADATA"]
+    assert named(scanned(tmp_path, files)) == [f"{SITE}/requests/"]
+
+
+def test_compare_does_not_call_a_package_fixed_that_lost_its_metadata(tmp_path):
+    old = {**with_metadata("requests", "2.19.0", "requests/__init__.py"), **with_metadata("pip", "24.0", "pip/__init__.py")}
+    listed = advisory("PYSEC-1", "requests", ["2.19.0"])
+    before = scanned_with(tmp_path / "old", old, listed)
+    for number, (new, expected) in enumerate([
+            ({**bare("requests"), **with_metadata("pip", "24.0", "pip/__init__.py")}, "unconfirmed"),
+            (with_metadata("pip", "24.0", "pip/__init__.py"), "fixed"),
+            # At another version, it is not what is bare beside it.
+            ({**bare("shop"), **with_metadata("requests", "2.32.0", "requests/__init__.py")}, "fixed")]):
+        compared = compare_results(before, scanned_with(tmp_path / f"new{number}", new, listed))
+        assert [finding["status"] for finding in compared["findings"]] == [expected]
+        assert any("a package that is gone may be one of them" in note for note in compared["notes"]) is (number != 1)

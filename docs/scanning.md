@@ -178,6 +178,11 @@ its private class path. So does a jar's only `pom.properties` when the jar's nam
 that artifact's published entries are missing (guice carries only cglib's) or the jar holds more entries of its own than
 the artifact has (a driver that bundles a compression library whole).
 
+A build that merges jars without looking can put two versions of a library into one, each file listed twice. The version
+listed last is the component: that listing is the one that Java loads. A warning names such libraries, and `merged_in_two_versions` has
+each with its `version`, the `other_versions` and the jars. The other versions are not looked up. Classes that only they had are still in the jar,
+so exclude the old version from the build.
+
 ### All-in-one artifacts
 
 Artifacts such as `netty-all` are expanded by the module list in `META-INF/io.netty.versions.properties`.
@@ -490,6 +495,20 @@ What Go, Composer, Bundler or Cargo filled a folder called `vendor` with is pass
 beside it (`modules.txt`, `autoload.php`, `composer.json`). Any other folder of that name is read like the rest of the
 project, though a `package.json` in it does not count as a project that came without its packages, nor the
 `composer.json` of a library copied there as a PHP project.
+
+#### Python packages without metadata
+
+Some applications ship Python packages with the `.dist-info` or `.egg-info` removed. A folder with an `__init__.py` directly in a
+`site-packages` or `dist-packages` that no metadata there gives as its own (`RECORD`, `installed-files.txt`, `top_level.txt`) is named in
+`not_covered`, under `Python`, with a `/` at the end. Which version it is, is not known and not guessed, so no advisory was looked up for it.
+The names are those of the folders, by which the package is imported (`yaml` for PyYAML), and one can be the application's own.
+
+Not named: the packages that pip and others carry inside (`pip/_vendor`), names that begin with `_`, folders of tests, examples and
+documentation, what a Linux distribution installed, packages of a single file (`six.py`), folders without an `__init__.py`, and packages in
+a folder of another name (`pip install --target lib`). Where metadata that does not say which folders are its own matches none of them by name
+(`beautifulsoup4` without a `RECORD`, whose folder is `bs4`), no folder of that `site-packages` is named, since each could be that package.
+
+#### Where they are named
 
 The summary names them on its `NOT COVERED` line, three of each ecosystem and how many more, those nearest the top
 first; `not_covered` has them all. They do not change the exit status: a repository's samples would fail every

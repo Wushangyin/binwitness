@@ -8,6 +8,7 @@ import zipfile
 import pytest
 
 from binwitness import cli, codestore, disassembly
+from binwitness.localdb import LocalDb
 from binwitness.net import Net
 from binwitness.scan import Options, scan
 from helpers import ScriptedTransport, as_bnd_copies, make_class, make_jar, make_zip
@@ -73,6 +74,73 @@ def _sample_war_and_net(tmp_path, packed=lambda data: data):
     })
     net = Net(cache_dir=tmp_path / "cache", transport=transport)
     return war_path, net, lib_sha1
+
+
+@pytest.mark.parametrize("classes, version", [("", "1.0"), ("", "1.0-SNAPSHOT"), ("BOOT-INF/classes/", "1.0")])
+def test_a_module_merged_into_the_delivery_s_own_jar_is_shown_no_more_than_the_rest_of_it(tmp_path, classes, version):
+    """What is shaded into a jar is told by names (core), and an own module has them as a library does."""
+    war_path, net, _ = _sample_war_and_net(tmp_path)
+    with zipfile.ZipFile(war_path) as war:
+        library = war.read("WEB-INF/lib/vulnlib-1.0.0.jar")
+    net.transport.routes["api.osv.dev/v1/querybatch"] = lambda method, url, body: {"results": [
+        {"vulns": [{"id": "GHSA-test-0001"}]} if "vulnlib" in json.dumps(query) else {} for query in json.loads(body)["queries"]]}
+    app = make_jar("com.acme", "app", version, {
+        "META-INF/maven/com.acme/core/pom.properties": f"groupId=com.acme\nartifactId=core\nversion={version}\n",
+        f"{classes}com/acme/Main.class": make_class("com/acme/Main", calls=(("com/acme/core/SecretBilling", "chargeSecret"),)),
+        f"{classes}com/acme/core/SecretBilling.class": make_class(
+            "com/acme/core/SecretBilling", declares=("chargeSecret",), calls=(("org/vulnlib/Parser", "parse"),)),
+        f"{classes}com/acme/core/Unused.class": make_class("com/acme/core/Unused"),
+        # In a package of the published library, as a patch is.
+        "META-INF/maven/com.acme/vulnlib/pom.properties": f"groupId=com.acme\nartifactId=vulnlib\nversion={version}\n",
+        f"{classes}org/vulnlib/OwnPatch.class": make_class("org/vulnlib/OwnPatch"),
+        f"{classes}org/vulnlib/Unrelated.class": make_class("org/vulnlib/Unrelated"),
+        "org/springframework/boot/loader/JarLauncher.class": make_class("org/springframework/boot/loader/JarLauncher"),
+        **({"BOOT-INF/lib/vulnlib-1.0.0.jar": library} if classes else {})})
+    (tmp_path / "delivery.zip").write_bytes(make_zip({f"app-{version}.jar": app, **({} if classes else {"vulnlib-1.0.0.jar": library})}))
+    result = scan([tmp_path / "delivery.zip"], net, Options(scan_js=False, licenses=False, upgrades=False, keep_code=True),
+                  log=lambda _: None, code_dir=tmp_path / "out" / "code")
+    assert "com.acme:core" in {item["name"] for item in result["components"]}
+    found = result["vulnerabilities"]["CVE-2099-0001"]["affects"]["pkg:maven/org.vulnlib/vulnlib@1.0.0"]["reachability"]
+    assert [step["class"] for step in found["chain"]] == ["com.acme.Main", "com.acme.core.SecretBilling", "org.vulnlib.Parser"]
+
+    store = codestore.CodeStore.open(tmp_path / "out")
+    assert not any(package.startswith("com/acme") for package in store.library_packages)
+    assert ("org/springframework/boot/loader" in store.library_packages) is bool(classes)
+    needed = {name: store.required_access(store.classes_by_name[name][0], name)
+              for name in ("com/acme/Main", "com/acme/core/SecretBilling", "org/vulnlib/Parser")}
+    assert needed == {"com/acme/Main": "masked", "com/acme/core/SecretBilling": "masked", "org/vulnlib/Parser": "library"}
+    said = store.masker.scrub_text("com.acme.core.SecretBilling.chargeSecret() and com.acme.core.Unused in com.acme, "
+                                    "org.vulnlib.OwnPatch, org.vulnlib.Unrelated, org.vulnlib.Parser")
+    assert not any(word in said for word in ("acme", "Secret", "Unused", "OwnPatch"))
+    assert "org.vulnlib.Unrelated" in said and "org.vulnlib.Parser" in said
+
+    index = json.loads((tmp_path / "out" / "code" / "index.json").read_text("utf-8"))
+    (tmp_path / "out" / "code" / "index.json").write_text(json.dumps({**index, "format": 1}), "utf-8")
+    if classes:
+        codestore.CodeStore.open(tmp_path / "out")
+    else:
+        # The MCP server goes on as without a store: what this says makes it withhold the names.
+        with pytest.raises(codestore.StoreMissing, match="no code store.* scan again"):
+            codestore.CodeStore.open(tmp_path / "out")
+
+
+def test_a_merged_library_with_known_vulnerabilities_is_no_module_of_the_application_though_the_index_lacks_it(tmp_path, monkeypatch):
+    """Of other repositories than Maven Central the index has nothing."""
+    _, net, _ = _sample_war_and_net(tmp_path)
+    net.transport.routes["api.osv.dev/v1/querybatch"] = lambda method, url, body: {"results": [
+        {"vulns": [{"id": "GHSA-test-0001"}]} if "vulnlib" in json.dumps(query) else {} for query in json.loads(body)["queries"]]}
+    (tmp_path / "app-1.0.jar").write_bytes(make_jar("com.acme", "app", "1.0", {
+        "META-INF/maven/org.vulnlib/vulnlib/pom.properties": "groupId=org.vulnlib\nartifactId=vulnlib\nversion=1.0.0\n",
+        "com/acme/Main.class": make_class("com/acme/Main", calls=(("org/vulnlib/Parser", "parse"),)),
+        "org/vulnlib/Parser.class": make_class("org/vulnlib/Parser", declares=("parse",))}))
+    db = LocalDb(tmp_path / "db")
+    monkeypatch.setattr(db, "has", lambda name: name == "maven-hashes")
+    monkeypatch.setattr(db, "coordinates_for_sha1", lambda sha1: [])
+    monkeypatch.setattr(db, "maven_versions", lambda group, artifact: [])
+    result = scan([tmp_path / "app-1.0.jar"], net, Options(scan_js=False, licenses=False, upgrades=False), log=lambda _: None, db=db)
+    found = result["vulnerabilities"]["CVE-2099-0001"]["affects"]["pkg:maven/org.vulnlib/vulnlib@1.0.0"]["reachability"]
+    assert [step["class"] for step in found["chain"]] == ["com.acme.Main", "org.vulnlib.Parser"]
+    assert result["reachability"]["entry_classes"] == 1
 
 
 def test_keep_code_preserves_binwitness_json_and_writes_expected_store(tmp_path):

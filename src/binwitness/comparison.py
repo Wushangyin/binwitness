@@ -21,8 +21,8 @@ from binwitness.conditions import requirement
 from binwitness.output import _listing, _Sheet
 from binwitness.pypi import requirement_name
 from binwitness.scan import dev_only, known_by_a_trace, scopes_of, trace_only
-from binwitness.uncovered import (INSTALLED_INTO, first_few, folder_in, folders_above, listed_for, lists_what_is_used, nearest_first,
-                                  packed_places, project_folder)
+from binwitness.uncovered import (INSTALLED_INTO, first_few, folder_in, folders_above, listed_for, lists_what_is_used,
+                                  nearest_first, packed_places, project_folder, projects_and_packages, without_metadata)
 from binwitness.versions import compare, identity, npm_accepts, pypi_accepts
 from binwitness.vulns import SEVERITIES
 
@@ -306,7 +306,8 @@ class _Hidden:
         self.above_now = {(kind, up) for kind, folders in self.folders.items() for folder in folders for up in folders_above(folder)}
         # Where they were in the old scan; None for one that was not there, or not there under that name. What a Java
         # project's build made can be anywhere, so that its build file was there says nothing.
-        self.were = {kind: {None if kind == "Java" else same_folders.get(folder) for folder in folders}
+        # The folder of a package that is without its metadata now had nothing to tell of before: its environment had.
+        self.were = {kind: {None if kind == "Java" else same_folders.get(INSTALLED_INTO.sub("", folder)) for folder in folders}
                      for kind, folders in self.folders.items()}
         self.above = {kind: {up for folder in were if folder is not None for up in folders_above(folder)}
                       for kind, were in self.were.items()}
@@ -1097,8 +1098,12 @@ def _notes(old: dict, new: dict, lost: dict[str, list[str]], gained: dict[str, l
             (lost, "new", "old", "what they ask for is not in the new result, so a component of theirs that is gone may "
                                  "still be there"),
             (gained, "old", "new", "what the new scan finds there may have been there before")):
-        if only:
-            listed = "; ".join(f"{ecosystem}: {first_few(found_at)}" for ecosystem, found_at in only.items())
+        files, folders = projects_and_packages(only)
+        if folders:
+            notes.append(f"{without_metadata(folders)}, which only the {this} scan names: "
+                         + ("a package that is gone may be one of them" if only is lost else "one that is new may have been one of them"))
+        if files:
+            listed = "; ".join(f"{ecosystem}: {first_few(found_at)}" for ecosystem, found_at in files.items())
             notes.append(f"not covered by the {this} scan, and not named as such by the {that} one: {listed}; {means}")
     for ecosystem, files in missing.items():
         notes.append(f"{ecosystem} packages that projects of the new delivery ask for and that were not found in it, unlike in the old "

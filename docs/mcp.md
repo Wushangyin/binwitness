@@ -120,7 +120,9 @@ Code inspection reads `<scan dir>/code/` created by `binwitness scan --keep-code
 Code access treats a jar as public library code only when its bytes match a published artifact (`identical`,
 `repackaged`, or `same-artifact`); a scan that could not check (`--offline`, `--lookup=local` without synced
 datasets, or failed lookups) masks such jars at `masked` and refuses them at `library` rather than exposing
-them.
+them. This includes the libraries merged into an application's own jar: they are told from its own modules by
+names alone, so their names are masked too, unless a published jar in the delivery has the same class. A code
+store that 1.10.0 or older wrote for such a jar counts as missing: scan again with `--keep-code`.
 
 At `--code-access masked`, opening an older scan without a code store withholds chain and entry-class names
 rather than risking an unmasked leak.

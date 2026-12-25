@@ -650,6 +650,7 @@ def test_fixes_are_read_for_the_cnas_records_and_from_a_vendors_page(cna_world, 
     transport.routes["/security-9.html"] = security_page(("Important: cookies", "CVE-2026-2001", [B, C]))
     outcome = sync("fixes")["fixes"]
     assert outcome.startswith("fetched 3 commits")
+    assert db.vendor_fix("CVE-2026-2001") == [f"acme/web@{B}", f"acme/web@{C}"] and db.vendor_fix("CVE-2026-2003") == []
     assert any("security-8.html could not be fetched (404)" in line for line in logged)
     # The CNA's record of a CVE NVD has given no CPE: its commit of the project, the other kept apart.
     from_cna = db.fix_of("CVE-2026-2003")

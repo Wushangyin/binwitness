@@ -102,7 +102,7 @@ SPDX 2.3 SBOM，包与 CycloneDX 相同：每个输入、每个文件一个，�
 
 `files_not_read` 统计读不了的压缩包、镜像和已安装的包：损坏或加密的、缺了某一层的镜像、本机没有解压程序的 rar 或 7z、疑似解压炸弹。`lockfiles_not_read` 统计没读全或完全没读出来的锁文件：内容被截断、留有合并冲突标记、格式不认识。其中读得出来的部分仍在结果里，警告会点名文件并写明原因。这两类文件都列在 `not_read` 里。读到了、但没有列出任何包仓库的包的锁文件不算在内，列在 `lockfiles_without_packages` 里。用 `--exclude` 排除的不计入。`requirements_not_looked_up` 统计 [requirements 文件](scanning.md#requirements-文件)中没能查到会带来什么的包，它不影响 `--fail-on` 的状态码。
 
-`NOT COVERED` 一行点名依赖完全不在结果里的项目：没有构建的后端、没有锁文件的前端、binwitness 不读取的生态。见[不读取的依赖文件](scanning.md#不读取的依赖文件)。
+`NOT COVERED` 一行点名依赖完全不在结果里的项目：没有构建的后端、没有锁文件的前端、binwitness 不读取的生态；[没有元数据的 Python 包](scanning.md#没有元数据的-python-包)另起一行。见[不读取的依赖文件](scanning.md#不读取的依赖文件)。
 
 `MISSING` 一行点名这样的包：项目要用它，锁文件或 `node_modules` 里却没有，或只有项目不接受的版本，并给出数目。原因是项目改过之后没有重新生成锁文件，`node_modules` 只交付了一部分，或 [requirements 文件](scanning.md#requirements-文件)只写了项目自己直接用的包。结果里没有它们的那个版本；`missing_dependencies` 按文件列出它们和要求的范围。
 

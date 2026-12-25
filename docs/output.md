@@ -147,7 +147,8 @@ not change the status of `--fail-on`.
 
 A `NOT COVERED` line names the projects whose dependencies are not in the result at all: a back end that was not
 built, a front end without a lock file, an ecosystem binwitness does not read. See [dependency files that are not
-read](scanning.md#dependency-files-that-are-not-read).
+read](scanning.md#dependency-files-that-are-not-read). [Python packages without
+metadata](scanning.md#python-packages-without-metadata) have a line of their own.
 
 A `MISSING` line names packages that projects ask for and that their lock file or `node_modules` does not have, or only in
 versions that the project does not accept, and how many they are: a lock file that was not made again after the project

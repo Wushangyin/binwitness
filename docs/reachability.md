@@ -59,7 +59,13 @@ No search was made, and `reason_code` says why:
 - `no_application_code`: the application it is part of holds no application code
 - `application_unreadable`: that application holds some, but none of its class files could be read
 - `classes_unknown`: the component's classes were not read
-- `no_target`: neither the fix nor the advisory names a class it holds
+- `no_target`: neither the fix nor the advisory names a class it holds. `no_target_because` says how that came:
+  - `nothing_cited`: no fix commit or pull request of the project is cited
+  - `not_read`: one is cited and could not be read, which an online scan or a sync of the `fixes` dataset may change
+  - `not_in_component`: the classes that the fix changed are not in this component, but in another module of the project, for example
+  - `no_main_class`: in the folders known to hold main code (`src/main/java` or its like, or `java` at the top of the repository),
+    the fix changed no class that was there before: only tests, resources, new classes, code in another language, or classes in a
+    folder of the project's own choice, such as the `src/java` of Apache Ivy
 - `constants_only`: every class the fix or advisory names holds only compile-time constants, which the
   compiler copies into callers
 - `target_shadowed`: the application's classes folder holds a class of the name of every target, which is
@@ -113,9 +119,14 @@ servlet, web service, RPC service, `main` method, application class):
 - the classes outside any jar (`WEB-INF/classes`, `BOOT-INF/classes`)
 - a packed application's classes folder (`BOOT-INF/classes`, `WEB-INF/classes`, excluding a Spring Boot loader
   at the root even if the manifest names it)
-- non-packed jars that are no published library's (first-party, unidentified and not packed in a library, or
-  declaring coordinates no release repository has, including `SNAPSHOT` versions), less the libraries shaded
-  into them
+- non-packed jars that are no published library's (first-party, or outside any published jar and either
+  unidentified or declaring coordinates no release repository has, including `SNAPSHOT` versions), less the
+  libraries shaded into them. Offline, the `maven-hashes` dataset tells whether anybody published that version, of files
+  called `.jar`; without it, or of another file (`.nar`), a jar that declares coordinates is taken for a library,
+  and paths from it are missed: install it, or name your own with `--first-party-group`. What is merged into
+  such a jar is the application's as well if that dataset lists no version of it and no vulnerability of it is
+  known. A library that only another repository than Maven Central publishes (Confluent's, say) is taken for the
+  application's own by all of this, online too unless `--maven-repo` names the repository, so paths can start in it
 
 Others are entry points by inference, as a step inferred from a name is:
 
@@ -135,11 +146,12 @@ Targets are the classes the fix changed and the classes the advisory's text name
 #### Which commits are read
 
 The fix is read from the diffs of the GitHub commits and pull requests the finding's records cite, taken in
-two tiers:
+three tiers:
 
 1. everything marked as the patch (by the local `fixes` dataset or by NVD's record in the local `nvd` dataset)
    or typed as the fix by an OSV record;
-2. else every one cited.
+2. else every one cited;
+3. else those that Apache Tomcat's security pages list for the CVE, by the local `fixes` dataset.
 
 In whichever tier is taken, both its commits and its pull requests are read. Never taken: an advisory
 database's own commits.
@@ -311,7 +323,8 @@ their reasons, the files that may name classes (a `web.xml`, a service file) tha
 A damaged entry leaves the others searchable. A jar that cannot be opened counts as one gap in
 `unreadable_classes`, since the class count is unknown.
 
-The summary's `reachable` line counts the answers, gives the share not analysed with its reasons, how many
+The summary's `reachable` line counts the answers, gives the share not analysed with its reasons (`no_target_because` in the JSON
+summary counts those of `no_target`), how many
 pairs rest on fix commits that could not be read (`fix_partly_unread` in the JSON summary), how many had
 targets not searched (`targets_partly_searched`) and how many had an application holding the component not
 searched (`applications_partly_searched`); a finding among the worst is tagged with the strongest answer over

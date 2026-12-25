@@ -1,7 +1,10 @@
 """End-to-end scans against a scripted network."""
 import base64
 import hashlib
+import io
 import json
+import warnings
+import zipfile
 
 import pytest
 
@@ -1498,3 +1501,48 @@ def test_repeated_page_preserves_hits_and_marks_incomplete(tmp_path):
     results, failures, incomplete = vulns.query(net, [package])
     assert results[package] == [{"id": "GHSA-test"}] and incomplete == {package}
     assert "page token" in failures[0]
+
+
+def pom_properties(artifact, version, group="org.example"):
+    return f"META-INF/maven/{group}/{artifact}/pom.properties", f"groupId={group}\nartifactId={artifact}\nversion={version}\n"
+
+
+def merged_jar(*entries):
+    """A jar whose files are listed as given, a name more than once if it is given so."""
+    buffer = io.BytesIO()
+    with warnings.catch_warnings(), zipfile.ZipFile(buffer, "w") as archive:
+        warnings.simplefilter("ignore")
+        for name, content in entries:
+            archive.writestr(name, content)
+    return buffer.getvalue()
+
+
+def test_a_library_merged_into_a_jar_in_two_versions_is_told(tmp_path):
+    app = merged_jar(pom_properties("app", "1.0"), pom_properties("json", "2.9"), pom_properties("yaml", "1.33"), pom_properties("json", "2.11"),
+                     # The same twice is one version, and of an own library nothing is told.
+                     pom_properties("yaml", "1.33"), pom_properties("core", "1", "com.own"), pom_properties("core", "2", "com.own"))
+    (tmp_path / "app-1.0.jar").write_bytes(app)
+    result = scan([tmp_path], Net(tmp_path / "cache", transport=ScriptedTransport({})), Options(first_party_groups=("com.own",)))
+    # The one listed last is what Java loads.
+    assert {(c["name"], c["version"]) for c in result["components"]} == {
+        ("org.example:app", "1.0"), ("org.example:json", "2.11"), ("org.example:yaml", "1.33")}
+    assert result["merged_in_two_versions"] == [{"ecosystem": "maven", "package": "org.example:json", "version": "2.11", "other_versions": ["2.9"],
+                                                 "locations": [f"{tmp_path.name}/app-1.0.jar"]}]
+    told = [text for text in result["warnings"] if "more than one version" in text]
+    assert len(told) == 1 and "1 library was merged into a jar in more than one version (org.example:json 2.11 beside 2.9; in " in told[0]
+    # One that lies in the jar as an agent has its own (inst/) is told of as well.
+    hidden = [(f"inst/{name}", text) for name, text in (pom_properties("json", "2.9"), pom_properties("json", "2.11"))]
+    (tmp_path / "app-1.0.jar").write_bytes(merged_jar(pom_properties("app", "1.0"), *hidden))
+    result = scan([tmp_path], Net(tmp_path / "cache", transport=ScriptedTransport({})), Options())
+    assert [(entry["version"], entry["other_versions"]) for entry in result["merged_in_two_versions"]] == [("2.11", ["2.9"])]
+    # An own jar is not in the result, and what is merged into it is.
+    (tmp_path / "app-1.0.jar").write_bytes(merged_jar(pom_properties("app", "0.9"), pom_properties("app", "1.0"),
+                                                      pom_properties("json", "2.9"), pom_properties("json", "2.11")))
+    result = scan([tmp_path], Net(tmp_path / "cache", transport=ScriptedTransport({})), Options(first_party_jars=("app-",)))
+    assert [item["name"] for item in result["components"]] == ["org.example:json"]
+    assert [entry["package"] for entry in result["merged_in_two_versions"]] == ["org.example:json"]
+    # Two jars with a version each are no such case.
+    (tmp_path / "app-1.0.jar").write_bytes(make_jar("org.example", "json", "2.9"))
+    (tmp_path / "json-2.11.jar").write_bytes(make_jar("org.example", "json", "2.11"))
+    result = scan([tmp_path], Net(tmp_path / "cache", transport=ScriptedTransport({})), Options())
+    assert result["merged_in_two_versions"] == [] and not any("more than one version" in text for text in result["warnings"])

@@ -5,7 +5,8 @@ import json
 import posixpath
 import re
 import urllib.parse
-from collections.abc import Iterator
+from collections import defaultdict
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field
 
 from binwitness import origins
@@ -158,10 +159,72 @@ def is_note(parts: list[str]) -> bool:
     """A file beside a package's metadata that says who installed it, or that somebody asked for it by name. pip's older
     way, for a source package without a wheel, leaves only the list of its files; a distribution's package has none."""
     folder = parts[-2].lower() if len(parts) > 1 else ""
+    if parts[-1] in _TELL_WHAT_IS_ITS and folder.endswith((".dist-info", ".egg-info")) and {"site-packages", "dist-packages"} & set(parts[:-2]):
+        return True
     if parts[-1] in (ASKED_FOR, _ALWAYS) and folder.endswith(".egg-info"):
         return any(_OF_SOURCES.search(part.lower()) for part in parts[:-2])
     return (folder.endswith(".dist-info") and parts[-1] in ("INSTALLER", "REQUESTED", "direct_url.json")) or (
         folder.endswith(".egg-info") and parts[-1] == "installed-files.txt")
+
+
+# Of the files beside a package's metadata, those that say which folders are the package's.
+_TELL_WHAT_IS_ITS = ("RECORD", "installed-files.txt", _ALWAYS)
+_PACKAGE_FOLDER = re.compile(r"((?:^|.*/)(?:site|dist)-packages)/([^/]+)(?=/)")
+# Folders that a package leaves there by mistake, or that are part of another: of setuptools.
+_NO_PACKAGE = {"test", "tests", "doc", "docs", "example", "examples", "samples", "benchmarks", "pkg_resources"}
+
+
+def is_package_folder(parts: list[str]) -> bool:
+    """Whether a file is the one that makes a folder of an environment a package that can be imported."""
+    return parts[-1] in ("__init__.py", "__init__.pyc") and parts[-3:-2] in (["site-packages"], ["dist-packages"])
+
+
+def owned(location: str, data: bytes) -> set[str] | None:
+    """The folders that a package's metadata says are the package's, in lower case; None for a file that does not say, as
+    an empty one, or one that has the files where they were built. That of a package which another one brings along
+    (setuptools/_vendor) says nothing of the other's folder."""
+    info, name = posixpath.split(location)
+    site = posixpath.dirname(info)
+    if name not in _TELL_WHAT_IS_ITS or posixpath.basename(site) not in ("site-packages", "dist-packages"):
+        return None
+    lines = {line.strip().strip('"').replace("\\", "/") for line in text_of(data).splitlines()}
+    if name == _ALWAYS:
+        # Debian's python3-systemd has "systemd/_daemon" there.
+        return {f"{site}/{line.partition('/')[0]}".lower() for line in lines if line} or None
+    # Which files a folder has does not matter, and a large package has thousands.
+    base = site if name == "RECORD" else info
+    return {found.group().lower() for folder in {posixpath.dirname(line.partition(",")[0]) for line in lines}
+            if (found := _PACKAGE_FOLDER.match(posixpath.normpath(posixpath.join(base, folder)) + "/"))} or None
+
+
+def without_metadata(files: Iterable[str], told: Iterable[tuple[str, str | None, set[str] | None]]) -> list[str]:
+    """The folders of packages in environments, each with a "/" at its end, that no metadata there is about. ``files``: those
+    that make a folder a package. ``told``: of each package that has its metadata, where that is, its name, and the folders
+    that it says are its. Where one that does not say cannot be told from the name, any folder there may be its."""
+    owners, claimed = defaultdict(list), set()
+    for info, name, folders in told:
+        if folders is None:
+            owners[posixpath.dirname(info)].append(_squeezed(name or ""))
+        else:
+            claimed |= folders
+    there = defaultdict(set)
+    for at in files:
+        site, folder = posixpath.split(posixpath.dirname(at))
+        if not is_distributions(at) and f"{site}/{folder}".lower() not in claimed:
+            there[site].add(folder)
+    out = []
+    for site, folders in there.items():
+        named = {(name, folder) for name in owners[site] for folder in folders
+                 if (one := _squeezed(folder)) == name or min(len(one), len(name)) > 2 and (one in name or name in one)}
+        if {name for name, _ in named} < set(owners[site]):
+            continue
+        out += [f"{site}/{folder}/" for folder in folders - {folder for _, folder in named}
+                if folder.isidentifier() and folder[0] != "_" and folder.lower() not in _NO_PACKAGE]
+    return sorted(out)
+
+
+def _squeezed(name: str) -> str:
+    return re.sub(r"[-_.]", "", name.lower())
 
 
 # The folder that conda builds a package in: /croot/idna_1714398848350/work. pip notes it as the one the package is from.

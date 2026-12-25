@@ -27,7 +27,8 @@ from binwitness import classfile, disassembly, masking, reachability
 from binwitness.archive import Walker, open_zip
 from binwitness.jar import file_digests
 
-STORE_FORMAT = 1
+STORE_FORMAT = 2     # 1: what is merged into an application's own jar counted as public
+_LAUNCHER = "org/springframework/boot/loader/"
 CODE_DIR_NAME = "code"
 CLASS_MAX = reachability.CLASS_MAX
 RESOURCE_MAX = reachability.RESOURCE_MAX
@@ -231,15 +232,29 @@ def write_store(
             return internal_name in spec
         return False
 
+    def is_unproven_in_unit(uid: str, internal_name: str) -> bool:
+        """Whether a class taken for a library's may be the application's: what is merged into a jar is told by
+        names (com/acme/core for acme's own core), which is enough to look for a path but not to show the class."""
+        return (unit_meta[uid]["kind"] == "jar" and uid not in verified_public_sha1s
+                and not is_app_in_unit(uid, internal_name)
+                and not (unit_meta[uid]["packed"] and internal_name.startswith(_LAUNCHER)))
+
+    unproven: set[str] = set()
+    public: set[str] = set()
     for uid, unit in unit_obj.items():
         for internal_name in unit.classes:
             if is_app_in_unit(uid, internal_name):
                 application_classes.add(internal_name)
                 kept_classes.add((uid, internal_name))
+            elif is_unproven_in_unit(uid, internal_name):
+                unproven.add(internal_name)
             else:
+                public.add(internal_name)
                 pkg = _package_of(internal_name)
                 if pkg:
                     library_packages.add(pkg)
+    # Its name is no secret when a published jar of the delivery has the class as well.
+    application_classes |= unproven - public
 
     # Resolve chain steps, if_created chain steps, reached classes and targets from the scan result.
     def resolve_step_units(internal_name: str, in_label: str | None, app_label: str | None) -> list[str]:
@@ -369,6 +384,7 @@ def write_store(
                                 want_resources,
                                 unit_meta[sha1]["packed"],
                                 is_app_in_unit,
+                                is_unproven_in_unit,
                                 classes_zf,
                                 resources_zf,
                                 written_classes,
@@ -515,6 +531,7 @@ def _extract_from_jar(
     want_resources: bool,
     packed: str | None,
     is_app_in_unit,
+    is_unproven_in_unit,
     classes_zf: zipfile.ZipFile,
     resources_zf: zipfile.ZipFile,
     written_classes: dict[str, dict[str, Any]],
@@ -545,6 +562,7 @@ def _extract_from_jar(
                         "unit": sha1,
                         "class": internal,
                         "application": is_app_in_unit(sha1, internal),
+                        **({"unproven": True} if is_unproven_in_unit(sha1, internal) else {}),
                     }
                 elif want_resources and is_store_resource(name):
                     # In a packed Spring Boot / war jar, keep resources inside WEB-INF/, BOOT-INF/ or META-INF/
@@ -643,7 +661,13 @@ class CodeStore:
             index = json.loads(index_path.read_text("utf-8"))
         except (OSError, ValueError) as error:
             raise StoreError(f"cannot read code store index.json: {error}") from error
-        if not isinstance(index, dict) or index.get("format") != STORE_FORMAT:
+        if isinstance(index, dict) and index.get("format") == 1:
+            if any(meta.get("kind") == "jar" and not meta.get("packed") and isinstance(meta.get("application"), list)
+                   for meta in (index.get("units") or {}).values()):
+                raise StoreMissing("this scan has no code store that can be used: binwitness 1.10.0 or older wrote it, "
+                                   "which could take the application's own modules merged into its jar for public "
+                                   "libraries; scan again with --keep-code")
+        elif not isinstance(index, dict) or index.get("format") != STORE_FORMAT:
             raise StoreError(
                 f"unsupported code store format {index.get('format') if isinstance(index, dict) else type(index).__name__!r}; "
                 f"expected {STORE_FORMAT}"
@@ -692,7 +716,8 @@ class CodeStore:
     def required_access(self, unit_id: str, internal_name: str) -> str:
         """Minimum access level needed to read ``(unit_id, internal_name)``."""
         if not self.is_application_class(unit_id, internal_name):
-            return "library"
+            entry = self.classes.get(f"{unit_id}/{internal_name}.class") or {}
+            return "masked" if entry.get("unproven") else "library"
         if self.is_chain_step_or_nested(internal_name, unit_id):
             return "masked"
         return "full"

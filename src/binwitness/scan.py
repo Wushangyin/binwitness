@@ -9,7 +9,7 @@ import re
 import sys
 import urllib.parse
 from collections import Counter, defaultdict
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from contextlib import closing
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -537,6 +537,7 @@ class _PythonFiles:
         self.read: set[str] = set()         # every Python file seen, one not readable included
         self._installed: dict[str, list[tuple[pypi.PythonPackage, str]]] = {}
         self._notes: dict[str, dict[str, bytes]] = {}
+        self._owned: dict[str, set[str]] = {}       # by the folder of its metadata, those that a package says are its
         self._includes: list[tuple[str, str]] = []
         self._problems: list[str] = []
         self.locks_not_read: set[str] = set()
@@ -555,7 +556,10 @@ class _PythonFiles:
         """Whether it says anything of packages."""
         folder, name = posixpath.split(location)
         if kind == "python-note":
-            self._notes.setdefault(folder, {})[name] = data
+            if (owned := pypi.owned(location, data)) is not None:
+                self._owned.setdefault(folder, set()).update(owned)
+            # The list of its files can be long, and is not needed again.
+            self._notes.setdefault(folder, {})[name] = data if name != "RECORD" else b""
             return False
         if kind == "python-project":
             self.projects.projects[_in_lower_case(location)] = data
@@ -589,9 +593,11 @@ class _PythonFiles:
                 self._limits.add((location, at))
         return True
 
-    def settle(self, not_covered: dict[str, list[str]]) -> list[str]:
+    def settle(self, not_covered: dict[str, list[str]], folders: Iterable[str] = ()) -> list[str]:
         """Adds the installed packages, drops from ``not_covered`` the project files a lock beside them speaks for,
-        and returns the warnings."""
+        adds to it the packages of the ``folders`` that came without their metadata, and returns the warnings."""
+        told = [(package.name, at) for packages in self._installed.values() for package, at in packages] + [
+            (None, at) for at in self.installed_not_read]
         for folder, packages in self._installed.items():
             notes = self._notes.get(folder, {})
             installer = notes.get("INSTALLER", b"").decode("utf-8", "replace").strip().lower()
@@ -613,6 +619,13 @@ class _PythonFiles:
                     self.packages.append((package, location))
         self._settle_spellings()
         not_covered["Python"], self.covered_from_elsewhere, self.taken_for_covered = self._not_covered(not_covered.pop("Python", []))
+        # A folder that a link makes an environment has the metadata under its own name, and the notes under both.
+        known = {posixpath.dirname(at) for _, at in told}
+        by_name = {posixpath.basename(info) for info in known}
+        told += [(None, f"{info}/") for info in self._owned.keys() - known if posixpath.basename(info) in by_name]
+        not_covered["Python"] += pypi.without_metadata(folders, (
+            (info, name, self._owned.get(info)) for name, at in told
+            for info in [at if at.lower().endswith(".egg-info") else posixpath.dirname(at)]))
         warnings = self._problems
         if self.unpinned:
             count = sum(len(entry["requirements"]) for entry in self.unpinned)
@@ -949,7 +962,7 @@ def scan(inputs: list[Path], net: Net, options: Options, log=None, db=None, cand
         loose_unit(location).unreadable[location] = why
     for location, why in walker.skipped_resources:
         loose_unit(location).unreadable_resources[location] = why
-    python_warnings = python.settle(walker.not_covered)
+    python_warnings = python.settle(walker.not_covered, walker.python_folders)
     npm_projects.settle_yarn(npm_sightings)
     packed = npm_projects.settle_packed()
     npm_not_covered, npm_from_elsewhere, npm_taken, npm_missing, npm_unread_for = npm_projects.not_covered(
@@ -1273,6 +1286,21 @@ def scan(inputs: list[Path], net: Net, options: Options, log=None, db=None, cand
                 and verdict.get("published") not in ("not-on-central", "snapshot", "unchecked")
                 and not is_first_party_jar(jars[sha1].facts, verdict["coordinate"]))
 
+    def is_unpublished(verdict, facts):
+        """Whether no release repository has the coordinates a jar declares: they were asked, or, where none could
+        be, the hash index lists no such version. That has the files called .jar alone, not NiFi's .nar. One released
+        after the index was made is then taken for the application's own: too many entry points show a path too many,
+        too few hide one."""
+        published, (group, artifact, version) = verdict.get("published"), verdict["coordinate"]
+        return published in ("not-on-central", "snapshot") or (
+            published == "unchecked" and facts.filename.lower().endswith(".jar") and db is not None and db.has("maven-hashes")
+            and version not in db.maven_versions(group, artifact))
+
+    def is_own_module(item):
+        """Whether what is merged into a jar is no library: nobody published any version of it."""
+        return (item["ecosystem"] == "maven" and not item["vulnerabilities"] and db is not None
+                and db.has("maven-hashes") and not db.maven_versions(*item["name"].split(":", 1)))
+
     # As published: what somebody changed may hold what its publisher never put there.
     third_party_jar_locations = {loc: sha1 for sha1, jar in jars.items() if is_third_party(sha1)
                                  and verdicts[sha1].get("published") in ("identical", "repackaged")
@@ -1301,6 +1329,7 @@ def scan(inputs: list[Path], net: Net, options: Options, log=None, db=None, cand
         return verdict["published"]
 
     jar_hints = {}
+    merged_twice: dict[tuple[str, str, str], dict] = {}
     also_published, namesakes = {}, {}
     resources_of_third_party = 0
     own_jars = set()        # those of the deliverer's own that say what they are shipped with
@@ -1404,6 +1433,13 @@ def scan(inputs: list[Path], net: Net, options: Options, log=None, db=None, cand
                 components.add("maven", f"{group}:{artifact}", version, location=location, scope="runtime",
                                method="module list of an all-in-one artifact (io.netty.versions.properties)",
                                confidence="declared", contained_in=parent_label, host_sha1=sha1)
+        for group, artifact, version, other in facts.twice:
+            # Of what is the delivery's own nothing is told: it is not in the result.
+            if purl("maven", f"{group}:{artifact}", version) in components.items:
+                entry = merged_twice.setdefault((group, artifact, version), {"ecosystem": "maven", "package": f"{group}:{artifact}", "version": version,
+                                                                             "other_versions": [], "locations": []})
+                for key, values in (("other_versions", [other]), ("locations", jar.locations)):
+                    entry[key] += [value for value in values if value not in entry[key]]
         stated = {}
         for group, artifact, version in [*embedded, *facts.merged, *([facts.coordinate] if facts.coordinate else [])]:
             stated.setdefault((group, artifact), []).append(version)
@@ -1418,6 +1454,12 @@ def scan(inputs: list[Path], net: Net, options: Options, log=None, db=None, cand
                 components.add("maven", f"{group}:{artifact}", version, location=location, scope="runtime",
                                method=f"version number that the library left in {entry}, merged into another jar",
                                confidence="trace", contained_in=parent_label, host_sha1=sha1)
+    if merged_twice:
+        listed = [f"{entry['package']} {entry['version']} beside {', '.join(entry['other_versions'])}" for entry in merged_twice.values()]
+        holders = list(dict.fromkeys(at for entry in merged_twice.values() for at in entry["locations"]))
+        warnings.append(f"{len(listed)} librar{'y was' if len(listed) == 1 else 'ies were'} merged into a jar in more than one version "
+                        f"({uncovered.first_few(listed)}; in {uncovered.first_few(holders)}): the one whose files are last in the jar, which "
+                        "Java loads, is in this result, and the other is not looked up, though classes that only it has are still there")
     alone = uncovered.thin_jars(((jar.locations, jar.facts.coordinate, jar.facts.embedded + jar.facts.hidden + jar.facts.merged,
                                   jar.facts.asks if sha1 in own_jars else None) for sha1, jar in jars.items()), java_builds, first_party_group)
     if alone:
@@ -1555,8 +1597,9 @@ def scan(inputs: list[Path], net: Net, options: Options, log=None, db=None, cand
     delivery, every_copy = None, listings
     if reach and vulnerabilities:
         # A library may be both a jar of its own and shaded into another: both copies are its.
-        every_copy = _Listings(jars, components.hosts, items, every_shaded=True)
-        delivery = _delivery(jars, loose, verdicts, every_copy, is_first_party_jar, inside_third_party)
+        every_copy = _Listings(jars, components.hosts, items, every_shaded=True, is_own=is_own_module)
+        delivery = _delivery(jars, loose, verdicts, every_copy, is_first_party_jar, inside_third_party,
+                             is_unpublished)
     fix_reader = reachability.FixReader(net, db, log) if reach else None
     reach_summary = reachability.annotate(
         delivery, vulnerabilities, items, lambda item: _classes_of(item, jars, every_copy), advisories,
@@ -1608,7 +1651,7 @@ def scan(inputs: list[Path], net: Net, options: Options, log=None, db=None, cand
     missing_dependencies = {ecosystem: {at: dict(sorted(files[at].items())) for at in uncovered.nearest_first(files)}
                             for ecosystem, files in (("Python", python.missing), ("npm", npm_missing)) if files}
     # First, for what is missing altogether says more of the result than what one file had wrong with it.
-    warnings[:0] = [uncovered.warning(ecosystem, found_at) for ecosystem, found_at in not_covered.items()] + [
+    warnings[:0] = uncovered.warnings(not_covered) + [
         uncovered.missing_warning(ecosystem, files) for ecosystem, files in missing_dependencies.items()]
     if not (jars or npm_sightings or npm_left_out or scripts or python.read):
         but = " but what a war, or one that was unpacked, states of itself" if java_applications else ""
@@ -1661,6 +1704,7 @@ def scan(inputs: list[Path], net: Net, options: Options, log=None, db=None, cand
         "lockfiles_without_packages": sorted(lockfiles_without_packages),
         "not_read": sorted({*unread, *npm_projects.not_read, *python.locks_not_read}),
         "not_covered": not_covered,
+        "merged_in_two_versions": list(merged_twice.values()),
         "missing_dependencies": missing_dependencies,
         "not_covered_asks": {ecosystem: {at: dict(sorted(asks.items())) for at, asks in sorted(files.items())}
                              for ecosystem, files in not_covered_asks.items() if files},
@@ -1728,8 +1772,9 @@ def scan(inputs: list[Path], net: Net, options: Options, log=None, db=None, cand
     if options.keep_code and code_dir is not None:
         store_delivery = delivery
         if store_delivery is None:
-            store_copy = _Listings(jars, components.hosts, items, every_shaded=True)
-            store_delivery = _delivery(jars, loose, verdicts, store_copy, is_first_party_jar, inside_third_party)
+            store_copy = _Listings(jars, components.hosts, items, every_shaded=True, is_own=is_own_module)
+            store_delivery = _delivery(jars, loose, verdicts, store_copy, is_first_party_jar, inside_third_party,
+                                       is_unpublished)
         codestore.write_store(
             code_dir, list(inputs), labels, options, store_delivery, jars, loose, items, final, log=log
         )
@@ -1765,9 +1810,9 @@ class _Listings:
     """The class entries of the jars at hand, for the classes an NVD record names."""
 
     def __init__(self, jars: dict, hosts: dict[str, set[str]] | None = None, items: list[dict] | None = None,
-                 every_shaded: bool = False):
+                 every_shaded: bool = False, is_own=lambda item: False):
         """``every_shaded``: a library found in a host jar is given its share of the host's classes even when it
-        has a jar of its own as well."""
+        has a jar of its own as well. ``is_own``: whether an item is no library but a module of the application."""
         self.jars = jars
         self.hosts = hosts or {}
         self.every_shaded = every_shaded
@@ -1778,6 +1823,7 @@ class _Listings:
                 for sha1 in self.hosts.get(item["purl"], ()):
                     self._shaded.setdefault(sha1, []).append(item)
         self._shares: dict[str, dict | None] = {}
+        self._own = {item["purl"] for held in self._shaded.values() for item in held if is_own(item)}
 
     def _classes(self, sha1: str) -> list[str] | None:
         listing = entries(self.jars[sha1].facts) if sha1 in self.jars else None
@@ -1833,7 +1879,7 @@ class _Listings:
                     matches = {ref for ref, words in by_word.get(folder, ()) if words <= seen}
                     if matches:
                         owners = matches
-                if owners:
+                if owners - self._own:
                     shaded.add(entry)
                 if len(owners) == 1:
                     owned.setdefault(owners.pop(), set()).add(entry)
@@ -1862,13 +1908,13 @@ class _Listings:
 
 
 def _delivery(jars: dict[str, _Jar], loose: dict[str | None, reachability.Unit], verdicts: dict,
-              listings: _Listings, is_first_party_jar,
-              inside_third_party) -> reachability.Delivery:
+              listings: _Listings, is_first_party_jar, inside_third_party,
+              is_unpublished) -> reachability.Delivery:
     """The delivery's classes by application (see reachability.Delivery), with the application's own told apart:
     the classes outside any jar, a packed application's classes directory (BOOT-INF/classes, WEB-INF/classes;
     never the archive's root classes), and the non-packed jars that are no published library's (first-party,
-    unidentified, or declaring coordinates no release repository has, including SNAPSHOT versions). A jar
-    identified as a library is one, whether or not its publication could be checked."""
+    unidentified, or declaring coordinates no release repository has, including SNAPSHOT versions). A jar whose
+    publication could be checked neither with a repository nor with the hash index is taken for a library."""
     units: dict[str, reachability.Unit] = {}
     applications: dict[str, set[str] | None] = {}
     scopes: dict[str, set[str | None]] = {}
@@ -1903,8 +1949,9 @@ def _delivery(jars: dict[str, _Jar], loose: dict[str | None, reachability.Unit],
             verdict = verdicts[sha1]
             coordinate = verdict.get("coordinate")
             whole = (verdict.get("first_party") or is_first_party_jar(jar.facts, coordinate)
-                     or (not coordinate and not inside_third_party(jar.locations))
-                     or (coordinate and verdict.get("published") in ("not-on-central", "snapshot")))
+                     # What a published jar brings along is its publisher's (jopenssl.jar in jruby-complete).
+                     or ((not coordinate or is_unpublished(verdict, jar.facts))
+                         and not inside_third_party(jar.locations)))
             if whole:
                 # Not the libraries shaded into it: they are found, and judged, as components of their own.
                 shaded = listings.shaded_into(sha1)

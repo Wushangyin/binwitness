@@ -938,6 +938,16 @@ class LocalDb:
             self.used.add("fixes")
         return fixes.corrected(self._fixes["commits"].get(key))
 
+    def vendor_fix(self, cve: str) -> list[str]:
+        """The commits (``owner/name@sha``) that a vendor's security page gives as the fix of a CVE."""
+        if not self.has("fixes"):
+            return []
+        with self._lock:
+            if self._fixes is None:
+                self._fixes = json.loads(self.path("fixes").read_text("utf-8"))
+            self.used.add("fixes")
+        return list(dict.fromkeys(key for found in (self._fixes.get("pages") or {}).values() for key in found.get(cve) or []))
+
     def provenance(self) -> dict:
         return {n: {"data_as_of": self.data_as_of(n), "synced": self.state[n].get("synced")}
                 for n in sorted(self.used)}
@@ -1480,7 +1490,7 @@ class LocalDb:
         with log.work("fixes", doing="looking for the commits the records cite"):
             pages = self._vendor_pages(fetcher, stored.get("pages") or {}, log)
             records = self._fix_records(pages)
-        cited = {key for entry in records.values() for key in entry["commits"]}
+            cited, advisories = self._cited_commits(records, pages)
         # A commit does not change once made: what was read stays, also from a sync that was interrupted, and only
         # commits not read before are fetched; and those an older reader may have read short.
         held = stored.get("commits") or {}
@@ -1511,10 +1521,10 @@ class LocalDb:
         # The CNAs' records cite commits too, of CVEs NVD has given no CPE yet: often the newest.
         alone = "" if self.has("cvelist") else "; without cvelist, the commits the CNAs' records cite are not read"
         if not wanted:
-            return entry, f"up to date: {len(commits)} commits cited by {len(records)} records{alone}"
+            return entry, f"up to date: {len(commits)} commits cited by {len(records)} records and {advisories} OSV advisor{'y' if advisories == 1 else 'ies'}{alone}"
         fetched = len(wanted) - pending
         outcome = f"fetched {fetched} commit{'' if fetched == 1 else 's'}; {len(commits)} of the {len(cited)} cited " \
-                  f"by {len(records)} records held"
+                  f"by {len(records)} records and {advisories} OSV advisor{'y' if advisories == 1 else 'ies'} held"
         if pending:
             outcome += (f"; {pending} not fetched ("
                         + ("GitHub stopped answering" if failures[0] >= FIX_FAILURES_TO_STOP else "downloads failed")
@@ -1525,11 +1535,11 @@ class LocalDb:
         """How many of the commits the records cite now the fixes dataset has not read."""
         try:
             stored = json.loads(self.path("fixes").read_text("utf-8"))
-            records = self._fix_records(stored.get("pages") or {})
+            pages = stored.get("pages") or {}
+            cited, _ = self._cited_commits(self._fix_records(pages), pages)
         except (OSError, ValueError, KeyError, sqlite3.Error):
             return 0
         held = stored.get("commits") or {}
-        cited = {key for entry in records.values() for key in entry["commits"]}
         return sum(1 for key in cited if key not in held or fixes.stale(held[key]))
 
     def _fixes_outdated(self) -> int:
@@ -1581,6 +1591,24 @@ class LocalDb:
                 log(f"fixes: {url} could not be fetched ({status or 'no answer'}); keeping what was read of it before")
                 pages[url] = held.get(url) or {}
         return pages
+
+    def _cited_commits(self, records: dict[str, dict], pages: dict) -> tuple[set[str], int]:
+        """The commits to read: those of the records, and those that a scan looks up for what the fix of a finding changed,
+        which OSV's advisories, NVD's records of their CVEs or a vendor's page cite. And how many advisories cite one.
+        The latter are in no record: what cites them is a finding's, and the records are what tells of candidates."""
+        cited = {key for entry in records.values() for key in entry["commits"]}
+        cited |= {key for found in pages.values() for keys in found.values() for key in keys}
+        advisories = 0
+        for (body,) in self._rows("osv-maven", "SELECT body FROM records WHERE withdrawn = 0", ()):
+            record = json.loads(zlib.decompress(body))
+            urls = [r.get("url") or "" for r in record.get("references") or []]
+            for ident in {record.get("id", ""), *(record.get("aliases") or [])}:
+                if ident.startswith("CVE-"):
+                    urls += [url for url, _ in (self.nvd_record(ident) or {}).get("fix_refs") or []]
+            of_code = fixes.commits_cited(url for url in urls if not fixes.ADVISORY_REPOSITORIES.match(url))
+            cited |= {f"{repository}@{sha}" for repository, sha in of_code}
+            advisories += bool(of_code)
+        return cited, advisories
 
     def _fix_records(self, pages: dict | None = None) -> dict[str, dict]:
         """Record id -> the commits it cites, for the records that can become candidates of a Maven package: not
