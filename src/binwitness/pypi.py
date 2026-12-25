@@ -207,7 +207,13 @@ def joined_lines(text: str) -> list[str]:
 _VERSION = re.compile(r"[\w.!+-]+")
 
 
+# Below the comments that Pants writes above it. A "{{ name }}" or "{% if %}" is of a template.
+_JSON = re.compile(r'\s*(?://.*\n\s*)*\{\s*"')
+
+
 def _requirements(text: str, base: str) -> Found:
+    if _JSON.match(text):
+        return Found(problem="holds JSON, as the lock files of Pex and Pants do, and no list of requirements")
     found = Found(problem=problem_of(text))
     for line in joined_lines(text):
         line = re.sub(r"(^|\s)#.*$", "", line).strip()

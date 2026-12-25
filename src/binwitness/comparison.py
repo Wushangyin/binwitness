@@ -521,14 +521,21 @@ class _Hidden:
     def may_be_packed(self, package: tuple[str, str], location: str) -> bool:
         """Whether what a lock file or a node_modules listed, which is gone, may be in packed scripts now. Those of another
         project are not made of it, unless that is one above it, for what is below often builds into a folder of that, or a
-        new one, which it may have become. A new one below it has the part of it that is there, and tells of that. A project
-        of which nothing tells any more what it has may have been built into any (a server's public folder), but for those
-        that had some when it had its own, and none that was the same."""
+        new one, which it may have become. A new one below it has the part of it that is there, and tells of that: of scripts
+        where that part had some before, if those of the parts that nothing tells of now were others. A project of which
+        nothing tells any more what it has may have been built into any (a server's public folder), but for those that had
+        some when it had its own, and none that was the same."""
         folder = INSTALLED_INTO.sub("", folder_in(self.before.result, location))
         here = self.now_at.get(folder)
-        its_own = {digest for (project, _), scripts in self.packed_before.items() if project == folder
-                   for digest in _held(self.before.result, scripts)}
+        built = {at: folders_above(folder_in(self.before.result, at)) for (project, _), scripts in self.packed_before.items()
+                 if project == folder for at in scripts}
+        its_own = _held(self.before.result, built)
+        untold = {at for at, above in built.items() if not any(self.now_at.get(up) in self.told for up in above[:above.index(folder)])}
         had_its_own = any(project == folder for project, _ in self.packed_before)
+        # The parts of it that nothing tells of now, and that had no script of their own: another may have had theirs.
+        parts = {folder_in(self.before.result, at) for at in (self.before.result.get("covered_from_elsewhere") or {}).get("npm") or ()}
+        went_elsewhere = any(folder in folders_above(part)[1:] and self.now_at.get(part) not in self.told
+                             and not any(part in above for above in built.values()) for part in parts)
         for (project, below), scripts in self.packed.items():
             if project is None:
                 return True
@@ -536,7 +543,10 @@ class _Hidden:
                 continue
             was = self.was_at.get(project)
             if here is not None and here in folders_above(project)[1:] and ("npm", f"{was}/") not in self.before.beside:
-                continue
+                there = {at for at, above in built.items() if self.was_at.get(below) in above}
+                if there and not went_elsewhere and _held(self.before.result, untold).isdisjoint(
+                        _held(self.before.result, there) | _held(self.after.result, scripts)):
+                    continue
             were = self.packed_before.get((was, self.was_at.get(below)))
             if was in folders_above(folder)[1:] or here not in self.told and not (
                     had_its_own and were and its_own.isdisjoint(_held(self.before.result, were) | _held(self.after.result, scripts))):

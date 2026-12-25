@@ -211,7 +211,8 @@ project of, which is packed from that. Your own packages go by `--first-party-np
 
 Applies to `requirements*.txt`, `*requirements.txt` and `requirements/*.txt`, and to those that go by a shorter name
 (`reqs.txt`, `dev-req.txt`, `requirement.txt`, `reqs/*.txt`) unless they turn out to be prose. The same names count with
-`.lock`, as Rye has them (`requirements.lock`, `requirements-dev.lock`), but not the lock file of a Helm chart. The `.txt` files in the
+`.lock`, as Rye has them (`requirements.lock`, `requirements-dev.lock`), but not the lock file of a Helm chart; one of Pex or Pants is not read, and
+said to be so. The `.txt` files in the
 folders of a `requirements/` count as well (`requirements/prod/base.txt`), except those that name the packages of a system
 (`requirements/apt-packages.txt`), and so does a `.txt` file of any name that you give as an input by itself, if its lines
 are requirements.
@@ -393,7 +394,8 @@ Whatever is skipped (a broken link, an archive that cannot be read, a bomb) is l
 is, as its directory is at its end.
 
 Build caches are skipped and listed in `skipped_build_caches`: directories tagged with `CACHEDIR.TAG` (Cargo's
-`target/`), `.next/cache`, `node_modules/.cache`, `.angular/cache`, `.parcel-cache` and the like. A Python virtual
+`target/`), `.next/cache`, `node_modules/.cache`, `.angular/cache`, `.parcel-cache` and the like, and the lists that
+`apt-get update` leaves in an image (`var/lib/apt/lists`). A Python virtual
 environment is read even when it carries that tag, which uv puts in each one it makes.
 
 ### Dependency files that are not read

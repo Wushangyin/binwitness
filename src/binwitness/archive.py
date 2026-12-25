@@ -46,7 +46,9 @@ SKIP_DIRS = {".git", ".svn", ".hg", "__MACOSX"}
 # Directories tagged with CACHEDIR.TAG (Cargo's target/, pytest's cache) count as well.
 CACHEDIR_SIGNATURE = b"Signature: 8a477f597d28d172789f06886806bc55"
 CACHE_DIRS = ((".next", "cache"), (".nuxt", "cache"), (".angular", "cache"), ("node_modules", ".cache"),
-              ("node_modules", ".vite"), (".parcel-cache",), (".turbo",))
+              ("node_modules", ".vite"), (".parcel-cache",), (".turbo",),
+              # What apt-get update downloads: lists of packages, in a compression that Python does not read.
+              ("var", "lib", "apt", "lists"))
 # Manifests of ecosystems binwitness does not read: a delivery holding only these would otherwise look empty.
 # A Python project file states no installed versions: it counts when no file has those it asks for (see uncovered).
 FOREIGN_MANIFESTS = {"pyproject.toml": "Python", "setup.py": "Python", "setup.cfg": "Python", "pipfile": "Python",

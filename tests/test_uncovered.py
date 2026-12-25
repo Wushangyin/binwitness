@@ -1780,6 +1780,25 @@ def test_what_a_wheel_cannot_do_without_and_nothing_has_is_told(tmp_path, files,
     assert missing(result) == ({"Python": {"w/tool-1.0-py3-none-any.whl!/tool-1.0.dist-info/METADATA": expected}} if expected else {})
 
 
+@pytest.mark.parametrize("folder", ["vendor", "Vendor", "deploy/vendor"])
+@pytest.mark.parametrize("beside, expected", [({}, {"requests": ">=2"}), ({"requests-2.19.0-py3-none-any.whl": wheel("requests", "2.19.0")}, None)])
+def test_what_the_wheels_in_a_folder_called_vendor_cannot_do_without_is_told(tmp_path, folder, beside, expected):
+    """``pip download -d vendor``, as Cloud Foundry has it for a machine without a network."""
+    result = scanned(tmp_path, {f"{folder}/{name}": data for name, data in {"tool-1.0-py3-none-any.whl": wheel("tool", "1.0", "requests (>=2)"), **beside}.items()})
+    assert missing(result) == ({"Python": {f"{folder}/tool-1.0-py3-none-any.whl!/tool-1.0.dist-info/METADATA": expected}} if expected else {})
+
+
+@pytest.mark.parametrize("folder, told", [("services/vendor", True), ("vendor/shop", True), ("vendor", True), ("tests/fixtures/shop", False),
+                                          ("vendor/fixtures/shop", False)])
+@pytest.mark.parametrize("beside", [{"package-lock.json": npm_lock("lodash")}, {"node_modules/lodash/package.json": {"name": "lodash", "version": "1.0.0"}}])
+def test_what_an_npm_project_in_a_folder_called_vendor_has_not_all_of_is_told(tmp_path, folder, told, beside):
+    """One without any packages of its own is somebody's library that was copied there."""
+    project = {"package.json": {"name": "shop", "dependencies": {"lodash": "*", "minimist": "^1.2.0"}}}
+    result = scanned(tmp_path, {f"{folder}/{name}": data for name, data in {**project, **beside}.items()})
+    assert missing(result) == ({"npm": {f"{folder}/package.json": {"minimist": "^1.2.0"}}} if told else {})
+    assert left_out(scanned(tmp_path / "bare", {f"{folder}/{name}": data for name, data in project.items()})) == {}
+
+
 def test_what_the_wheels_of_tests_and_of_an_installer_ask_for_is_not_looked_for(tmp_path):
     result = scanned(tmp_path, {
         "tests/fixtures/tool-1.0-py3-none-any.whl": wheel("tool", "1.0", "requests"),

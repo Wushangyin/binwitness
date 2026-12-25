@@ -155,7 +155,7 @@ pnpm 9 起不再逐包写明范围，改为从各 importer 的依赖一路推出
 
 ### requirements 文件
 
-适用于：`requirements*.txt`、`*requirements.txt` 和 `requirements/*.txt`，以及用简称的（`reqs.txt`、`dev-req.txt`、`requirement.txt`、`reqs/*.txt`）；简称的文件如果内容是文章而不是依赖清单，就不读。同样的名字以 `.lock` 结尾的也算，Rye 的锁文件就这样叫（`requirements.lock`、`requirements-dev.lock`），Helm chart 的锁文件除外。`requirements/` 下各级文件夹里的 `.txt` 也算（`requirements/prod/base.txt`），列系统软件包的除外（`requirements/apt-packages.txt`）；单独作为输入给出的 `.txt`，不论叫什么名字，只要内容是依赖清单就读。
+适用于：`requirements*.txt`、`*requirements.txt` 和 `requirements/*.txt`，以及用简称的（`reqs.txt`、`dev-req.txt`、`requirement.txt`、`reqs/*.txt`）；简称的文件如果内容是文章而不是依赖清单，就不读。同样的名字以 `.lock` 结尾的也算，Rye 的锁文件就这样叫（`requirements.lock`、`requirements-dev.lock`），Helm chart 的锁文件除外；Pex、Pants 的锁文件用了这个名字时不读，结果里会说明没读。`requirements/` 下各级文件夹里的 `.txt` 也算（`requirements/prod/base.txt`），列系统软件包的除外（`requirements/apt-packages.txt`）；单独作为输入给出的 `.txt`，不论叫什么名字，只要内容是依赖清单就读。
 
 读取写死版本（`==`）的依赖，范围不明。没写死版本的，在警告里计数，并列入 `unpinned_requirements`：装的是哪个版本无从得知，所以不当作组件；pip 不接受的写法（`django 3.2.0`，漏了 `==`）和版本留待填入的（`django==${DJANGO_VERSION}`）也在其中。写的是地址的（`name @ https://...`，或单独一个 URL、路径），按[其他来源的包](#其他来源的包)处理。
 
@@ -269,7 +269,7 @@ JDK/JRE 安装目录（`bin/java` 或 `lib/modules` 旁边有 `release` 文件�
 
 所有被跳过的内容（失效的链接、读不了的压缩包、解压炸弹）都会列在警告中。不完整的压缩包也会列出：tar 会读取断口之前的部分；zip 的目录在文件末尾，断了就整个读不了。
 
-构建缓存会跳过，并列入 `skipped_build_caches`：带 `CACHEDIR.TAG` 标记的目录（Cargo 的 `target/`）、`.next/cache`、`node_modules/.cache`、`.angular/cache`、`.parcel-cache` 等。Python 虚拟环境即使带有这个标记也会读取：uv 会给它建的每个环境都加上。
+构建缓存会跳过，并列入 `skipped_build_caches`：带 `CACHEDIR.TAG` 标记的目录（Cargo 的 `target/`）、`.next/cache`、`node_modules/.cache`、`.angular/cache`、`.parcel-cache` 等，以及 `apt-get update` 留在镜像里的软件包列表（`var/lib/apt/lists`）。Python 虚拟环境即使带有这个标记也会读取：uv 会给它建的每个环境都加上。
 
 ### 不读取的依赖文件
 

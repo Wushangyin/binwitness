@@ -93,7 +93,9 @@ lock file listed, is gone (`component-removed`) when the new delivery has an ins
 Packed front-end code (`packed_scripts`) does not tell what is in it. When the lock file or `node_modules` that had an npm
 package is gone, and the new delivery has such code that may be made of it, the finding is `unconfirmed`
 (`only-in-packed-scripts`). That is code with no lock file or `node_modules` beside or above it, and code whose nearest one
-is in a folder above the one that lost its own, or is new, unless something says that it is for the project there. When
+is in a folder above the one that lost its own, or is new, unless something says that it is for the project there. Where the
+lock file at the top of a project gave way to one in a part of it (`server/package-lock.json`), the code in that part counts
+when it may be what another part, of which nothing tells now, was built into (a front end in the server's `public` folder). When
 nothing tells any more what the project has, its folder being gone, for one, or only its sources left in it, it is the code of
 any project that had none before. The same goes for a script that was there by itself: it can have been merged into packed code
 that is new, though not into that of another project with a lock file of its own. Code that is the same, going by its SHA-256,

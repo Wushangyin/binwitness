@@ -37,6 +37,12 @@ _NO_PROJECTS_IN = re.compile(
     r"/(vendor|bower_components|site-packages|dist-packages|fixtures|__fixtures__|testdata|src/(test|it)|node_modules/[^!]+!)/", re.I)
 
 
+def _is_a_copy(at: str) -> bool:
+    """Whether a file is among copies of packages or test data. A folder called vendor does not make it one: a project or
+    a delivery's wheels can be in it, and none is read from one that another package manager filled."""
+    return bool(_NO_PROJECTS_IN.search(re.sub("/vendor(?=/)", "", at, flags=re.I)))
+
+
 def nearest_first(locations: Iterable[str]) -> list[str]:
     """Those nearest the top first: a repository's own projects before the samples and test data further down."""
     return sorted(locations, key=lambda at: (at.count("/"), at))
@@ -728,7 +734,8 @@ def npm(manifests: dict[str, object], locks: dict[str, dict[str, set] | None], i
             (unread_for if one_unread else missing)[folder] = gone
 
     for folder, manifest in manifests.items():
-        if not isinstance(manifest, dict | None) or _NO_PROJECTS_IN.search(folder + "/"):
+        if not isinstance(manifest, dict | None) or _NO_PROJECTS_IN.search(folder + "/") and (
+                _is_a_copy(folder + "/") or folder not in locks and folder not in installed):
             continue
         unread, own = manifest is None, own_to(folder)      # what one asks for that is not read is not known: it may be anything
         shipped = _shipped(manifest or {}, own)
@@ -966,7 +973,7 @@ def wheels(asks: dict[str, dict[str, str | None]], stated: dict[str, dict[str, s
         by_folder[posixpath.dirname(at)].append(names)
     missing = {}
     for at, wanted in asks.items():
-        if re.search(r"\.whl!/[^/]+/[^/]+$", at, re.I) and not _NO_PROJECTS_IN.search(at):
+        if re.search(r"\.whl!/[^/]+/[^/]+$", at, re.I) and not _is_a_copy(at):
             there = [names for up in folders_above(project_folder(at)) for names in (*by_folder.get(up, ()), *installed.get(up, ()))]
             if gone := {name: asked for name, asked in wanted.items() if name not in own and not any(has_python(names, name, asked) for names in there)}:
                 missing[at] = gone
@@ -980,8 +987,7 @@ _FOR_ANOTHER_USE = re.compile(r"/(?:docs?|tests?|testing)/", re.I)
 def lists_what_is_used(listing: str) -> bool:
     """Whether a requirements file may be of what a project is delivered with, by its place and its name."""
     name = posixpath.basename(listing)
-    # None is read from a folder called vendor that a package manager filled.
-    return not (_NO_PROJECTS_IN.search(re.sub("/vendor(?=/)", "", listing)) or _FOR_ANOTHER_USE.search(listing) or FOR_ANOTHER_USE.search(name) or "constraint" in name.lower())
+    return not (_is_a_copy(listing) or _FOR_ANOTHER_USE.search(listing) or FOR_ANOTHER_USE.search(name) or "constraint" in name.lower())
 
 
 def lists(brought: dict[str, dict[str, str | None]], together: dict[str, list[str]], stated: dict[str, dict[str, set[str]]],

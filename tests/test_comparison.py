@@ -413,6 +413,30 @@ def test_a_lock_file_that_gave_way_to_those_of_the_projects_below_it_is_not_miss
     assert told(old, new)["CVE-2026-1", "a"][1] == (reason or otherwise)
 
 
+@pytest.mark.parametrize("packed_before, packed, web_now, reason", [
+    # Only the server of a workspace is delivered now, with what the front end was built into: as it was, or built again.
+    ({"web/dist/app.js": "aa"}, {"server/public/app.js": "aa"}, None, "only-in-packed-scripts"),
+    ({"web/dist/app.js": "aa"}, {"server/public/app.js": "bb"}, None, "only-in-packed-scripts"),
+    ({}, {"server/public/app.js": "bb"}, None, "only-in-packed-scripts"), ({"dist/app.js": "aa"}, {"server/public/app.js": "bb"}, None, "only-in-packed-scripts"),
+    # It was built into there before as well.
+    ({"server/public/app.js": "aa"}, {"server/public/app.js": "aa"}, None, "only-in-packed-scripts"),
+    ({"server/public/app.js": "aa"}, {"server/public/app.js": "bb"}, None, "only-in-packed-scripts"),
+    ({"web/dist/app.js": "aa", "server/public/app.js": "aa"}, {"server/public/app.js": "bb"}, None, "only-in-packed-scripts"),
+    ({"web/dist/app.js": "aa", "server/dist/main.js": "cc"}, {"server/dist/main.js": "cc", "server/public/app.js": "bb"}, None, "only-in-packed-scripts"),
+    # The server's own: the front end was built into a folder of its own, or has a lock file of its own now.
+    ({"web/dist/app.js": "aa", "server/dist/main.js": "cc"}, {"server/dist/main.js": "dd"}, None, "component-removed"),
+    ({"server/dist/main.js": "cc"}, {"server/dist/main.js": "dd"}, "web/package-lock.json", "component-removed")])
+def test_the_part_of_a_workspace_that_is_left_does_not_tell_of_what_another_part_was_built_into(packed_before, packed, web_now, reason):
+    old = result(["npm:a@1.0.0", "npm:b@1.0.0"], [("CVE-2026-1", "HIGH", ["npm:a@1.0.0"])])
+    new = result(["npm:b@1.0.0"])
+    old["covered_from_elsewhere"] = {"npm": ["release/server/package.json", "release/web/package.json"]}
+    for scan, locks, scripts in ((old, ["package-lock.json"], packed_before), (new, ["server/package-lock.json"] + [web_now] * bool(web_now), packed)):
+        for item in scan["components"]:
+            item["locations"] = [f"release/{at}" for at in locks]
+        scan["bundled_scripts"], scan["packed_scripts"] = [f"release/{at}" for at in scripts], {f"release/{at}": held for at, held in scripts.items()}
+    assert told(old, new)["CVE-2026-1", "a"][1] == reason
+
+
 @pytest.mark.parametrize("was", ["tools/package-lock.json", "tools/node_modules/a/package.json", "package-lock.json"])
 def test_a_lock_file_that_lists_nothing_any_more_tells_that_its_project_has_nothing(was):
     """Its last package was removed, and there are packed scripts in the project beside it."""
