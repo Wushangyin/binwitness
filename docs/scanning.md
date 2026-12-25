@@ -292,7 +292,8 @@ out the user, the password and the query.
 
 ### Vendored JavaScript files
 
-Applies to vendored `.js` files outside `node_modules`.
+Applies to vendored `.js` files. Those of a package in `node_modules` count only if it came without its `package.json`, which
+some products leave out of a release: with it, the [package itself](#installed-npm-packages) is listed.
 
 A script is identified by a byte-identical match with a file of an npm release (jsDelivr). A hash hit can name
 an npm release or a GitHub tag. For a tag, binwitness first verifies the file against the corresponding npm
@@ -397,7 +398,8 @@ So is a project that came without what binwitness reads its versions from:
   those of `api`, `implementation`, `compile`, `runtime` and `runtimeOnly`, of the configurations that end in one of these
   (`releaseImplementation`), and of `shade`, `shadow`, `embed`, `include` and `bundle`, unless the name is one for tests,
   benchmarks, debugging, samples or documentation. A jar of your own that has its `pom.xml` in it is named as well when it
-  came without most of the libraries that this asks for, in it or in its folder: it is yours when its groupId is one of
+  came without most of the libraries that this asks for: what is in another application, which does not have this jar in it,
+  is not what it came with. It is yours when its groupId is one of
   your own packages, or when Maven Central does not have it. An offline scan tells the latter from the
   [hash index](datasets.md), and without that only knows a snapshot for yours.
 - a `package.json` with no `package-lock.json`, `yarn.lock` or `pnpm-lock.yaml`, its own or its workspace's, and no

@@ -155,13 +155,17 @@ project itself uses. They are not in the result in that version. `missing_depend
 A `NO VERSION` line counts what is known by name only and was therefore not looked up: requirements without an exact
 version, unless the package is in the result from the same project or one above it; scripts of a package whose version
 could not be told; packages that come from a repository or an archive instead of the registry. It does not change the
-exit status, nor do `NOT COVERED` and `MISSING`. Jars that could not be identified are on the summary's `jars` line, and the
+exit status, nor do `NOT COVERED` and `MISSING`.
+
+A `NOT KNOWN` line counts the [packed scripts](scanning.md#vendored-javascript-files) whose contents nothing in the
+delivery tells. It does not change the exit status either. Jars that could not be identified are on the summary's `jars` line, and the
 other outputs name them where they say what was not checked.
 
 The same goes for a record of the local OSV copy that is not read as affecting the version in use but lists
 the versions it affects in a form that cannot be read (a version that is not text, a range without its events
 or without an `introduced` event, an entry of the package with neither versions nor a version range): it
-cannot be read as leaving that version out, so the package is not checked.
+cannot be read as leaving that version out, so the package is not checked. An entry that gives commits instead does not count,
+as osv.dev does not find it by a version either, nor one of a record whose alias states the versions.
 
 If OSV repeats a page token, the scan keeps findings already read and marks the lookup incomplete. Upgrade
 advice needs all pages of the package's advisories.

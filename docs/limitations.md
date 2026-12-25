@@ -87,10 +87,12 @@ compared only with the main artifact.
 Code that webpack or rollup merged into chunks cannot be matched by hash. Ship the lockfile, or the
 `node_modules` the build used, alongside the bundle. Banner comments give only partial coverage. Recognised
 bundles are counted apart (`bundled_scripts`) so that they are not taken for unknown libraries, and those with nothing beside
-them that tells their contents are [named](scanning.md#vendored-javascript-files).
+them that tells their contents are [named](scanning.md#vendored-javascript-files). Two kinds are not: scripts in a jar as Maven
+Central has it, which are that library's own, and what rollup made of ES modules alone without making it smaller, which has
+nothing in it that a bundler leaves.
 
-Only `.js` files of 1 KB and more are looked at: not `.mjs` or `.cjs` files outside `node_modules`, not `.js.gz` files, and
-not scripts inside a page.
+Only `.js` files of 1 KB and more are looked at: not `.mjs` or `.cjs` files, not `.js.gz` files, and not scripts inside a
+page. A package in `node_modules` is read from its `package.json`; one that came without it is known only by such files.
 
 ### Programs in one file
 

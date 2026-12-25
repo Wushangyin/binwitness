@@ -1,5 +1,6 @@
 """Copied JavaScript files: which are looked up, and when a hash-index hit names a version."""
 import base64
+import gzip
 import hashlib
 import json
 
@@ -10,7 +11,8 @@ from binwitness.net import Net
 from binwitness.output import gaps, render_summary
 from binwitness.scan import Options, _NpmProjects, scan
 
-from helpers import ScriptedTransport, make_zip
+from helpers import ScriptedTransport, make_image, make_tar, make_zip
+from test_not_read import asar
 
 # Minified: one long line, the way published dist files look.
 POLYFILL = ("!function(){" + "var a=1;" * 200 + "}();").encode()
@@ -197,6 +199,10 @@ def test_the_scripts_that_others_may_be_packed_into_are_listed_with_what_they_ho
         "dist/dev.js": lines + b"var __webpack_modules__ = ({\n",
         "dist/webpack.js": b"/******/ (() => { // webpackBootstrap\n" + lines,
         "dist/esbuild.js": b'"use strict";\n(() => {\n  var __create = Object.create;\n  var __commonJS = (cb, mod) => function __require() {};\n' + lines,
+        # Of modules alone it leaves no more than the names of the files, and rollup what it gives those of Node.
+        "dist/modules.js": lines + b"\n// node_modules/lodash-es/_freeGlobal.js\nvar freeGlobal = 1;\n",
+        "dist/iife.js": b'"use strict";\n(() => {\n  // ../../node_modules/left-pad/index.js\n' + lines,
+        "dist/rollup.js": lines + b"function getDefaultExportFromCjs (x) {\n",
         "dist/browserify.js": lines + b"({1:[function(require,module,exports){\n",
         "dist/app.js": BUNDLE, "js/chart.min.js": MINIFIED_UNKNOWN,
         # Where a copy of a library is told by what it says of itself, that is what is at the top of the file.
@@ -207,7 +213,8 @@ def test_the_scripts_that_others_may_be_packed_into_are_listed_with_what_they_ho
     result, _ = scan_tree(tmp_path, packed | others)
     assert result["packed_scripts"] == {f"app/{at}": hashlib.sha256(data).hexdigest() for at, data in sorted(packed.items())}
     assert named(result) == {("jquery", "3.6.0")}
-    assert set(result["bundled_scripts"]) == {"app/dist/webpack.js", "app/dist/esbuild.js", "app/dist/app.js", "app/dist/dev.js", "app/dist/browserify.js"}
+    assert set(result["bundled_scripts"]) == {"app/dist/webpack.js", "app/dist/esbuild.js", "app/dist/app.js", "app/dist/dev.js", "app/dist/browserify.js",
+                                              "app/dist/modules.js", "app/dist/iife.js", "app/dist/rollup.js"}
 
 
 LOCK_OF_WEB = json.dumps({"name": "web", "lockfileVersion": 3, "packages": {
@@ -219,7 +226,7 @@ LOCK_OF_WEB = json.dumps({"name": "web", "lockfileVersion": 3, "packages": {
     ({"dist/app.js": BUNDLE, "dist/chart.min.js": MINIFIED_UNKNOWN, "dist/own.js": OWN_SOURCE, "js/jquery.min.js": JQUERY},
      ["app/dist/app.js", "app/dist/chart.min.js"]),
     # What a lock file above them says of the project, they are made of; another one's says nothing.
-    ({"web/dist/app.js": BUNDLE, "web/package-lock.json": LOCK_OF_WEB}, []),
+    ({"web/dist/app.js": BUNDLE, "web/package-lock.json": LOCK_OF_WEB}, []), ({"app.js": BUNDLE, "package-lock.json": LOCK_OF_WEB}, []),
     ({"portal/app.js": BUNDLE, "web/package-lock.json": LOCK_OF_WEB}, ["app/portal/app.js"])])
 def test_every_output_names_the_packed_scripts_that_nothing_tells_the_contents_of(tmp_path, files, told):
     """A front end that came as it was built looks like one without a finding."""
@@ -227,6 +234,50 @@ def test_every_output_names_the_packed_scripts_that_nothing_tells_the_contents_o
     said = [text for text in gaps(result) if "packed script" in text]
     assert said == ([f"{len(told)} packed script{'' if len(told) == 1 else 's'} whose contents are not known: {', '.join(told)}"] if told else [])
     assert [text for text in _not_vouched_for(result) if "packed script" in text] == said
+    # A plugin of Grafana's is one minified file: "0 distinct" vulnerabilities, and "unmatched 1" was all that was said.
+    assert [line for line in render_summary(result).splitlines() if "packed script" in line] == [f"NOT KNOWN    {text} (see binwitness.json)" for text in said]
+
+
+MANIFEST = b'{"name": "left-pad", "version": "1.3.0"}'
+IN_CONTAINERS = {
+    "folder": lambda files: files,
+    "zip": lambda files: {"web.zip": make_zip(files)},
+    "tar": lambda files: {"web.tar": make_tar(files)},
+    "asar": lambda files: {"app.asar": asar(files)},
+    "image": lambda files: {"image.tar": make_image([files])},
+    "Spring Boot": lambda files: {"shop.jar": make_zip({
+        "META-INF/MANIFEST.MF": "Manifest-Version: 1.0\r\nSpring-Boot-Version: 3.2.0\r\n\r\n", "BOOT-INF/classes/shop/Shop.class": b"\xca\xfe\xba\xbe",
+        **{f"BOOT-INF/classes/static/{name}": data for name, data in files.items()}})},
+}
+
+
+@pytest.mark.parametrize("packed", IN_CONTAINERS.values(), ids=IN_CONTAINERS)
+@pytest.mark.parametrize("at", ["node_modules/jquery/dist", "node_modules/@acme/shop/node_modules/jquery/dist",
+                                "node_modules/.pnpm/jquery@3.6.0/node_modules/jquery/dist"])
+def test_the_scripts_of_packages_that_were_delivered_without_their_package_json_are_looked_up(tmp_path, packed, at):
+    """Matomo takes every package.json out of the node_modules it publishes: twenty packages were there and none was named."""
+    result, _ = scan_tree(tmp_path, packed({
+        f"{at}/jquery.js": JQUERY, f"{at}/own.js": MINIFIED_UNKNOWN, "node_modules/.bin/tool.js": OLDER_JQUERY,
+        "node_modules/.cache/x/1.js": OLDER_JQUERY, "node_modules/left-pad/package.json": MANIFEST,
+        "node_modules/left-pad/index.js": OLDER_JQUERY, "node_modules/left-pad/dist/more/a.js": OLDER_JQUERY,
+        "node_modules/left-pad/node_modules/jquery/jquery.js": OLDER_JQUERY}))
+    assert {c["purl"]: len(c["locations"]) for c in result["components"]} == {"pkg:npm/jquery@3.6.0": 1, "pkg:npm/left-pad@1.3.0": 1}
+    assert [at.rpartition("/")[2] for at in result["unmatched_scripts"]] == ["own.js"]
+
+
+def test_the_sources_of_a_package_are_looked_up_where_nothing_else_tells_it_and_its_tests_never(tmp_path):
+    """Yarn 1 keeps the archive of a package beside it, in a node_modules: 80 test files in an image of Umami were looked up,
+    and four packages listed that had the same file somewhere. Of qs 6.7.0 a test file is that of 6.8.0."""
+    kept = {name: OWN_SOURCE + name.encode() for name in ("src", "test", "archive")}
+    result, transport = scan_tree(tmp_path, {
+        "node_modules/qs/src/parse.js": kept["src"], "node_modules/qs/test/utils.js": kept["test"],
+        "node_modules/left-pad/package.json": MANIFEST, "node_modules/left-pad/.yarn-tarball.tgz": gzip.compress(make_tar({
+            "package/package.json": MANIFEST, "package/test/index.js": kept["archive"], "package/src/index.js": kept["archive"]}))})
+    asked = {url.rsplit("/", 1)[1] for _, url, _ in transport.calls if "/lookup/hash/" in url}
+    assert [name for name, data in kept.items() if hashlib.sha256(data).hexdigest() in asked] == ["src"]
+    assert result["project_scripts"] == ["app/node_modules/left-pad/.yarn-tarball.tgz!/package/src/index.js",
+                                         "app/node_modules/left-pad/.yarn-tarball.tgz!/package/test/index.js",
+                                         "app/node_modules/qs/test/utils.js"]
 
 
 def test_bundler_output_is_told_apart_from_an_unknown_library(tmp_path):

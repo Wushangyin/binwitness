@@ -33,8 +33,8 @@ CONFIG_FILE = re.compile(r"(?:^|[.-])(?:config|conf)\.[cm]?js$|^\.[\w.-]+rc\.[cm
                          re.I)
 # Where projects keep their own sources, and where copied libraries and web assets go. A file under both
 # (src/main/webapp/js/) counts as an asset.
-SOURCE_DIRS = {"src", "source", "sources", "scripts", "test", "tests", "__tests__", "spec", "specs", "e2e", "mock",
-               "mocks", "__mocks__"}
+TEST_DIRS = {"test", "tests", "__tests__", "spec", "specs", "e2e", "mock", "mocks", "__mocks__"}
+SOURCE_DIRS = {"src", "source", "sources", "scripts", *TEST_DIRS}
 ASSET_DIRS = {"vendor", "vendors", "lib", "libs", "plugin", "plugins", "third-party", "thirdparty", "third_party",
               "3rdparty", "bower_components", "webjars", "external", "externals", "static", "assets", "public",
               "webapp", "webroot", "wwwroot", "resources", "js", "javascript", "javascripts", "dist"}
@@ -48,7 +48,9 @@ MINIFIED_LINE = 500
 # What bundlers write around what they pack: webpack, Vite, SystemJS, Parcel, Turbopack, ncc, esbuild, browserify.
 BUNDLERS = (b"webpackJsonp", b"webpackChunk", b"webpackBootstrap", b"__webpack_require__", b"__webpack_modules__", b"__vite",
             b"System.register(", b"parcelRequire", b"TURBOPACK", b"__nccwpck_require__", b"__create = Object.create", b"__commonJS",
-            b"__toESM", b"[function(require,module,exports){")
+            b"__toESM", b"[function(require,module,exports){", b"getDefaultExportFromCjs")
+# What esbuild merged and did not minify has the name of each file above what was in it.
+MERGED_FILE = re.compile(rb"^[ \t]*// (?:\.\./)*node_modules/", re.M)
 CONTENT_HASH = re.compile(r"[.-]([A-Za-z0-9_]{8,})(?:\.min)?\.[cm]?js$")
 # "/*! jQuery v3.6.0 | ..." or "/** @license React v16.14.0" style banners.
 BANNER = re.compile(r"/\*[*!]\s*(?:@license\s+)?([A-Za-z@][\w.@/-]{0,60}?)\s+v?(\d+\.\d+\.\d+[\w.+-]*)")
@@ -63,7 +65,10 @@ def worth_looking_up(locations: list[str], head: bytes) -> bool:
         return False
     for location in locations:
         parts = {part.lower() for part in location.replace("!/", "/").split("/")[:-1]}
-        if parts & ASSET_DIRS or not parts & SOURCE_DIRS:
+        # Of a package in node_modules that came without its package.json, the sources are all there is to tell it by. Its
+        # tests are often those of another release or package as well.
+        installed = "node_modules" in location.rpartition("!/")[2].split("/")[:-1] and not parts & TEST_DIRS
+        if installed or parts & ASSET_DIRS or not parts & SOURCE_DIRS:
             return True
     return bool(LIBRARY_SIGNS.search(head)) or any(len(line) >= MINIFIED_LINE for line in head.split(b"\n"))
 
@@ -76,7 +81,7 @@ class Look(NamedTuple):
 
 
 def look(data: bytes) -> Look:
-    return Look(any(mark in data for mark in BUNDLERS), any(len(line) >= MINIFIED_LINE for line in data.split(b"\n")),
+    return Look(any(mark in data for mark in BUNDLERS) or bool(MERGED_FILE.search(data)), any(len(line) >= MINIFIED_LINE for line in data.split(b"\n")),
                 frozenset(name for name, _ in _banners(data)))
 
 

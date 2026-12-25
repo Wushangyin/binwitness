@@ -216,6 +216,8 @@ def test_a_package_whose_lock_file_gave_way_to_packed_scripts_is_not_called_remo
     new = result([f"npm:b{n}@1.0.0" for n in range(len(others))])
     for item, (ecosystem, at) in zip(new["components"], others):
         item["ecosystem"], item["locations"] = ecosystem, [f"release/{at}"]
+        if ecosystem == "maven":
+            item["files"] = [{"filename": at.rpartition("/")[2], "sha1": at, "published": "identical", "locations": item["locations"]}]
     new["bundled_scripts"] = [f"release/{bundle}"]
     for at in ("web/package-lock.json", "web/node_modules/a/package.json"):
         old["components"][0]["locations"] = [f"release/{at}"]
@@ -276,6 +278,23 @@ def test_a_script_that_is_gone_may_have_been_merged_into_a_packed_one(packed_bef
         assert told(old, new)["CVE-2026-1", "a"] == ("fixed", "component-removed")
 
 
+@pytest.mark.parametrize("beside, packed, reason", [
+    # A lock file that listed another version of it all along is not what became of the script.
+    ({"admin/package-lock.json": "a@2.0.0"}, "public/js/all.min.js", "only-in-packed-scripts"),
+    # One above both lists what its project installs, which a script that lay in it never was.
+    ({"package-lock.json": "b@1.0.0"}, "public/js/all.min.js", "only-in-packed-scripts"),
+    ({"package-lock.json": "b@1.0.0"}, "dist/app.min.js", "only-in-packed-scripts"),
+    # Of another project than the one it lay in.
+    ({"admin/package-lock.json": "b@1.0.0"}, "admin/dist/app.min.js", "component-removed")])
+def test_a_lock_file_that_was_there_does_not_speak_for_a_script_that_was_merged(beside, packed, reason):
+    old = result(["npm:a@1.0.0", *(f"npm:{each}" for each in beside.values())], [("CVE-2026-1", "HIGH", ["npm:a@1.0.0"])])
+    new = result([f"npm:{each}" for each in beside.values()])
+    for item, at in zip(old["components"] + new["components"], ["public/js/a.min.js", *beside, *beside], strict=True):
+        item["locations"] = [f"release/{at}"]
+    old["packed_scripts"], new["packed_scripts"], new["unmatched_scripts"] = {}, {f"release/{packed}": "bb"}, [f"release/{packed}"]
+    assert told(old, new)["CVE-2026-1", "a"][1] == reason
+
+
 def test_a_second_copy_that_is_gone_is_not_made_up_for_by_the_upgrade_of_the_first():
     old, new = result(["npm:a@1.0.0"], [("CVE-2026-1", "HIGH", ["npm:a@1.0.0"])]), result(["npm:a@2.0.0"])
     old["components"][0]["locations"] = ["release/js/a.min.js", "release/admin/js/a.min.js"]
@@ -292,7 +311,8 @@ def test_a_second_copy_that_is_gone_is_not_made_up_for_by_the_upgrade_of_the_fir
     # A project of its own often builds into a folder of the one above it.
     ("web/package-lock.json", ["public/app.js"], [], "only-in-packed-scripts"), ("web/package-lock.json", ["public/web/app.js"], [], "only-in-packed-scripts"),
     ("web/package-lock.json", ["docs/dist/app.js"], ["docs/x.js"], "only-in-packed-scripts"),
-    ("web/package-lock.json", ["docs/dist/app.js"], ["docs/yarn.lock"], "component-removed"),       # of one beside it, with its own
+    # And as well into one of another beside it, with a lock file of its own.
+    ("web/package-lock.json", ["docs/dist/app.js"], ["docs/yarn.lock"], "only-in-packed-scripts"),
     ("package-lock.json", ["web/dist/app.js"], [], "component-removed"),     # read again, without it
     ("web/package-lock.json", ["web/dist/app.js", "docs/dist/app.js"], ["web/package-lock.json"], "component-removed")])
 def test_a_lock_file_above_speaks_for_the_packed_scripts_that_are_its_own(gone_from, scripts, beside, reason):
@@ -306,13 +326,44 @@ def test_a_lock_file_above_speaks_for_the_packed_scripts_that_are_its_own(gone_f
 
 
 @pytest.mark.parametrize("published, reason", [
-    ("identical", "component-removed"), ("differs", "component-removed"), ("not-checked", "component-removed"), ("not-on-central", "only-in-packed-scripts")])
+    *((as_it_was, "component-removed") for as_it_was in ("identical", "repackaged", "inside-published")),
+    *((anybodys, "only-in-packed-scripts") for anybodys in ("differs", "not-on-central", "snapshot", "unchecked"))])
 def test_a_jar_that_nobody_published_is_not_taken_for_a_library_with_scripts_of_its_own(published, reason):
     old = result(["npm:a@1.0.0"], [("CVE-2026-1", "HIGH", ["npm:a@1.0.0"])])
     old["components"][0]["locations"] = ["release/web/yarn.lock"]
     new = delivered(("ui", "1.0", "release/app/ui.jar", "a"), ("log", "1.0", "release/lib/log.jar", "b")) | {
         "bundled_scripts": ["release/app/ui.jar!/META-INF/resources/main.js"]}
     new["components"][0]["files"][0]["published"], new["components"][1]["files"][0]["published"] = published, "identical"
+    assert told(old, new)["CVE-2026-1", "a"][1] == reason
+
+
+def test_an_application_with_its_libraries_unpacked_into_it_is_not_one_of_them():
+    """Quarkus and Maven's shade plugin put all into one jar: what they merged is said to be in that."""
+    old = result(["npm:a@1.0.0"], [("CVE-2026-1", "HIGH", ["npm:a@1.0.0"])])
+    old["components"][0]["locations"] = ["release/ui/package-lock.json"]
+    new = delivered(("log", "1.0", "release/app.jar", "b")) | {"bundled_scripts": ["release/app.jar!/META-INF/resources/static/js/main.js"]}
+    new["components"][0] |= {"files": [], "contained_in": ["app.jar"]}
+    assert told(old, new)["CVE-2026-1", "a"] == ("unconfirmed", "only-in-packed-scripts")
+
+
+@pytest.mark.parametrize("packed_before, packed, reason", [
+    # A front end is often built into the folder that the server beside it serves.
+    ([], ["server/public/app.js"], "only-in-packed-scripts"), (["server/dist/main.js"], ["server/dist/main.js", "server/public/app.js"], "only-in-packed-scripts"),
+    # Or into the top one, with the lock file of something else.
+    ([], ["app.js"], "only-in-packed-scripts"), ([], ["public/app.js"], "only-in-packed-scripts"),
+    # As it was all along, when what it was built into is delivered without it.
+    (["server/public/app.js"], ["server/public/app.js"], "only-in-packed-scripts"),
+    # What was packed there beside what it was built into itself was of the server's.
+    (["client/dist/app.js", "server/public/app.1a2b3c4d.js"], ["server/public/app.5e6f7a8b.js"], "component-removed"),
+    (["client/dist/app.js", "server/dist/main.js"], ["server/dist/main.js", "server/public/app.js"], "only-in-packed-scripts"),
+    ([], [], "component-removed")])
+def test_a_project_that_is_gone_may_be_packed_into_the_one_beside_it(packed_before, packed, reason):
+    old = result(["npm:a@1.0.0", "npm:b@1.0.0", "npm:c@1.0.0"], [("CVE-2026-1", "HIGH", ["npm:a@1.0.0"])])
+    new = result(["npm:b@1.0.0", "npm:c@1.0.0"])
+    for scan, places, scripts in ((old, ["client", "server", ""], packed_before), (new, ["server", ""], packed)):
+        for item, folder in zip(scan["components"], places, strict=True):
+            item["locations"] = [f"release/{folder}/package-lock.json".replace("//", "/")]
+        scan["bundled_scripts"], scan["packed_scripts"] = [f"release/{at}" for at in scripts], {f"release/{at}": at for at in scripts}
     assert told(old, new)["CVE-2026-1", "a"][1] == reason
 
 
@@ -872,6 +923,19 @@ def with_finding(made, purl="pkg:maven/org.example/x@1.0"):
     made["vulnerabilities"] = result([], [("CVE-2026-1", "HIGH", [])])["vulnerabilities"]
     made["vulnerabilities"]["CVE-2026-1"]["affects"] = {purl: {"fixed": []}}
     return made
+
+
+@pytest.mark.parametrize("was, now, unknown, reason", [
+    ("requirements.txt", "requirements.txt", 1, "files-not-looked-up"), ("requirements.txt", "requirements.txt", 0, "component-removed"),
+    # A lock file or an environment gave way to a list, which has less of what is installed.
+    ("poetry.lock", "requirements.txt", 1, "files-not-looked-up"), ("venv/lib/python3.11/site-packages/a-1.0.0.dist-info", "requirements.txt", 1, "files-not-looked-up"),
+    # Read again, it has everything.
+    ("poetry.lock", "poetry.lock", 1, "component-removed")])
+def test_what_the_packages_of_a_list_bring_in_may_be_what_is_gone(was, now, unknown, reason):
+    old, new = python(result(["npm:a@1.0.0"], [("CVE-2026-1", "HIGH", ["npm:a@1.0.0"])])), python(result(["npm:b@1.0.0"]))
+    old["components"][0]["locations"], new["components"][0]["locations"] = [f"release/{was}"], [f"release/{now}"]
+    new["summary"]["incomplete"] = {"requirements_not_looked_up": unknown} if unknown else {}
+    assert told(old, new)["CVE-2026-1", "a"][1] == reason
 
 
 FIRST, SECOND = "release/one.war!/WEB-INF/lib/", "release/two.war!/WEB-INF/lib/"

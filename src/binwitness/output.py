@@ -645,6 +645,8 @@ def render_summary(result: dict) -> str:
         lines.append("MISSING      " + "; ".join(missing) + " (not in this result; see warnings)")
     if nameless := uncovered.without_version(result):
         lines.append("NO VERSION   " + "; ".join(nameless) + " (see binwitness.json)")
+    if packed := uncovered.packed_unknown(result):
+        lines.append("NOT KNOWN    " + "; ".join(packed) + " (see binwitness.json)")
     unknown_offline = sum(1 for u in result["unidentified"] if u["reason"] == OFFLINE_UNKNOWN)
     if unknown_offline and options.get("lookup") != "online" \
             and "maven-hashes" not in (result.get("data_sources") or {}).get("local", {}):

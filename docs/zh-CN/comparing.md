@@ -33,6 +33,7 @@ binwitness compare first/ second/ -o comparison
 - 自家的 jar 这次不再装着它的库，旁边也没有，而这个包是和那些库一起消失的；
 - 某个项目要用这个包，或要用带来它的另一个包，要求的范围包含有漏洞的版本，它自己的锁文件或 `node_modules` 里却没有（[`missing_dependencies`](scanning.md#不读取的依赖文件)），而上次并不缺；
 - requirements 文件写了这个包，或带来它的另一个包，却没写死版本，范围包含有漏洞的版本，而项目上次并没有这样要求它；
+- requirements 文件不再写这个包，却新写了一个来自文件夹、代码仓库或归档包的包：它叫什么、会带来什么，要等 pip 构建时才知道（`not-from-the-registry`）；
 - requirements 文件里仍有带来这个包的那个包，版本也没变，却不再写这个包本身；
 - requirements 文件不再写这个包，而新扫描没能向 PyPI 查到这类文件里的包会带来什么（`requirements_not_looked_up`）；
 - 两次都没扫到的项目，这次要用这个包，或要用带来它的另一个包，要求的范围包含有漏洞的版本，而上次并没有这样要求它。
@@ -45,7 +46,7 @@ binwitness compare first/ second/ -o comparison
 
 `node_modules` 里有什么，就算这个项目交付了什么。旧锁文件里列出的、只供开发用的包，如果新交付换成了不含开发依赖的 `node_modules`，就算已经没有了（`component-removed`）。
 
-打包后的前端代码（`packed_scripts`）看不出里面有什么。原来带着某个 npm 包的锁文件或 `node_modules` 不在了，而新交付里有可能由它打包而成的代码时，这条发现是 `unconfirmed`（`only-in-packed-scripts`）。这样的代码指：旁边和上层都没有锁文件或 `node_modules` 的；或者离它最近的那一份在丢了锁文件的文件夹的上层，或是新出现的，又没有内容写明那一份是给那个项目的。Maven Central 上的库自带的脚本算库自己的，应用的 jar 或 war 里的不算。
+打包后的前端代码（`packed_scripts`）看不出里面有什么。原来带着某个 npm 包的锁文件或 `node_modules` 不在了，而新交付里有可能由它打包而成的代码时，这条发现是 `unconfirmed`（`only-in-packed-scripts`）。这样的代码指：旁边和上层都没有锁文件或 `node_modules` 的；或者离它最近的那一份在丢了锁文件的文件夹的上层，或是新出现的，又没有内容写明那一份是给那个项目的。项目的整个文件夹都不在了时，任何一个原来没有这种代码的项目里新出现的都算。单独放着的脚本也一样：它可能被合并进了新出现的打包代码。与 Maven Central 上的发布一致的 jar，里面的脚本算那个库自己的，应用的 jar 或 war 里的不算。
 
 库还在交付、但换成了 binwitness 认不出的形式时（见[局限](limitations.md)），算已经没有了，它的发现因此是 `fixed`：类文件并入了别的 jar 而没带 `pom.properties`；脚本写进了网页，改成了 `.mjs`、`.cjs` 文件，或单独压缩成了 `.js.gz`；或者装进了单文件程序，或没被认出来的安装程序。
 

@@ -52,9 +52,9 @@ GitHub 的公告写着 `< 4.0.0`、却没给出修复版本时，OSV 会让它�
 
 ### 前端打包产物是不透明的
 
-webpack 或 rollup 合并进 chunk 的代码无法按哈希匹配。请把锁文件，或构建时用的 `node_modules`，随打包产物一起交付。文件头注释只能覆盖一部分。认出的打包产物单独计数（`bundled_scripts`），不当作未知的库；旁边没有任何东西能说明内容的，会[点名](scanning.md#随项目拷入的-javascript-文件)。
+webpack 或 rollup 合并进 chunk 的代码无法按哈希匹配。请把锁文件，或构建时用的 `node_modules`，随打包产物一起交付。文件头注释只能覆盖一部分。认出的打包产物单独计数（`bundled_scripts`），不当作未知的库；旁边没有任何东西能说明内容的，会[点名](scanning.md#随项目拷入的-javascript-文件)。有两种不会：与 Maven Central 上的发布一致的 jar 里的脚本，算那个库自己的；rollup 只用 ES 模块合并、又没有压缩的代码，里面没有打包工具留下的痕迹。
 
-只看 1 KB 以上的 `.js` 文件：`node_modules` 以外的 `.mjs`、`.cjs` 文件，`.js.gz` 文件，以及写在网页里的脚本都不看。
+只看 1 KB 以上的 `.js` 文件：`.mjs`、`.cjs` 文件，`.js.gz` 文件，以及写在网页里的脚本都不看。`node_modules` 里的包读的是它的 `package.json`；交付时缺了这个文件的包，只能靠这样的 `.js` 文件认出。
 
 ### 单文件程序
 

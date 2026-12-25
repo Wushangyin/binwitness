@@ -24,7 +24,7 @@ from pathlib import Path
 from urllib.parse import unquote
 
 from binwitness import (__version__, codestore, disassembly, evidence as checks, facts, licenses, masking, reachability, reviews,
-                        upgrades, vulns)
+                        uncovered, upgrades, vulns)
 from binwitness.crosscheck import CLASSES, crosscheck, load_other
 from binwitness.localdb import LocalDb
 from binwitness.maven import CENTRAL
@@ -1775,6 +1775,7 @@ class Service:
             "not_identified": {"unidentified_jars": len(result["unidentified"]),
                                "unmatched_scripts": len(result["unmatched_scripts"]),
                                "bundled_scripts": len(result.get("bundled_scripts") or []),
+                               "packed_scripts_of_unknown_contents": len(uncovered.packed_alone(result)),
                                "scripts_without_version": len(result.get("scripts_without_version") or []),
                                "requirements_without_version": sum(
                                    len(entry["requirements"]) for entry in result.get("unpinned_requirements") or []),

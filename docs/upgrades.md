@@ -34,11 +34,16 @@ property in the SBOM; the summary's worst findings show it too.
   11.0, and by its ranges 10.0.27, of 2022, is not affected. A version whose major line is passed over in this way, with
   releases before and after it named, counts as affected still; if it is the best there is all the same, a caveat
   (`line-not-named`) says so.
+- An advisory often gives one build of a release as its bound: `12.8.2.jre11` as the fix, and nothing of `12.8.2.jre8`. The builds
+  of a release for different Java versions have the same fixes, so the bound holds for each of them.
 - A fixed version that an advisory names but that was never published (a branch that stopped receiving
   releases, or a fix filed under the package's old name after it moved) is listed in
-  `fix_versions_not_published` and never proposed.
-- Variant builds keep their variant even after a move to new coordinates. Guava `-jre` stays on `-jre` and a
-  driver built for `.jre11` stays on `.jre11`. A target without the suffix gets `flavor-dropped`. When the
+  `fix_versions_not_published` and never proposed. Nor is a version that Maven's list of versions has and
+  that holds nothing but previews (`mssql-jdbc` 12.7.0): the repository is asked for the POM of what is proposed.
+- Variant builds keep their variant even after a move to new coordinates. Guava `-jre` stays on `-jre`, a
+  driver built for `.jre11` on `.jre11`, and a library built for `-hadoop3` on `-hadoop3`. Where no such build has the fix, one of the same package for an older Java
+  that has it is taken (`11.2.4.jre11` for `11.2.2.jre17`): a newer Java runs it, and not the reverse. That, like
+  a target without the suffix, gets `flavor-dropped`. When the
   version in use has no variant and the best target is one (`1.2.83_noneautotype`), a caveat says so and names
   the alternatives. Variant builds that do equally well are all named (`33.7.2-android or 33.7.2-jre`).
 - Maven artifacts of one group at one version (`spring-core`, `spring-web` and `spring-webmvc` 5.3.4) are

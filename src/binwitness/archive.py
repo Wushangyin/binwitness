@@ -25,7 +25,7 @@ import tarfile
 import tempfile
 import zipfile
 import zlib
-from collections.abc import Callable, Iterable, Iterator, Sequence
+from collections.abc import Callable, Collection, Iterable, Iterator, Sequence
 from dataclasses import dataclass, field
 from fnmatch import fnmatch
 from pathlib import Path
@@ -141,6 +141,7 @@ _INSTALLED_KINDS = {"npm-package", "python-package", "python-note"}
 _OF_A_PROJECT = ("node_modules", "package-lock.json", "yarn.lock", "pnpm-lock.yaml")
 # Where npm puts a package, or the folder of those of one owner.
 _INSTALLED_PACKAGE = re.compile(r"(?:^|/)node_modules/(?!node_modules$)(?:@[^/]+/)?[^/.][^/]*$")
+_IN_A_PACKAGE = re.compile(r"(?:^|/)node_modules/(?!node_modules/)(?:@[^/]+/)?[^/.@][^/]*(?=/)")
 # Where Yarn keeps a package that it installs as pnpm does (nodeLinker: pnpm), in node_modules or beside it: by the name of
 # its place alone, so that it is the links to it that say what it is.
 _STORED = re.compile(r"(?:^|/)\.store/[^/]+-[0-9a-f]{10}/package(?:/|$)")
@@ -247,6 +248,7 @@ class Walker:
         could point anywhere on the scanning machine. ``only``: the folder in it that is walked, and nothing beside it."""
         visited: dict[object, str] = {}
         homes: list[str] = []
+        told: set[str] = set()
         links: dict[str, str] = {}      # those of an archive, which are looked at when all of it was walked
         again: list[tuple[str, str]] = []       # folders of packages that were walked under another name
         def unread(error: OSError):
@@ -318,6 +320,8 @@ class Walker:
                 continue
             if "release" in files and any((here / marker).is_file() for marker in JAVA_HOME_MARKERS):
                 homes.append(relative)
+            if "package.json" in files:
+                told |= _told_packages([relative + "package.json"])
             for name in sorted(files):
                 full = here / name
                 rel = relative + name
@@ -335,7 +339,7 @@ class Walker:
                         continue
                 if not full.is_file():
                     continue
-                yield from self._file(prefix + rel, rel, _disk_entry(full), depth, tuple(homes))
+                yield from self._file(prefix + rel, rel, _disk_entry(full), depth, tuple(homes), told)
         def under(folder: str) -> Iterator[str]:
             for at, _, names in os.walk(root / folder):
                 yield from (Path(at, name).relative_to(root).as_posix() for name in names if not Path(at, name).is_symlink())
@@ -346,7 +350,7 @@ class Walker:
         for name, target in [*self._linked(links, is_there, under, prefix),
                              *(made for link, folder in again for made in self._made_packages(link, folder, under, is_there, prefix))]:
             if (root / target).is_file():
-                yield from self._file(prefix + name, name, _disk_entry(root / target), depth, tuple(homes))
+                yield from self._file(prefix + name, name, _disk_entry(root / target), depth, tuple(homes), told)
 
     def _made_packages(self, link: str, folder: str, under: Callable[[str], Iterable[str]], is_there: Callable[[str], bool],
                        prefix: str) -> Iterator[tuple[str, str]]:
@@ -412,7 +416,8 @@ class Walker:
         return parts[-2:-1] == ["node_modules"] and parts[-1] != ".bin" or parts[-3:-2] == ["node_modules"] and parts[-2][:1] == "@"
 
     def _file(self, location: str, inner_name: str, entry: _Entry, depth: int,
-              homes: tuple[str, ...] = ()) -> Iterator[Item]:
+              homes: tuple[str, ...] = (), told: Collection[str] | None = None) -> Iterator[Item]:
+        """``homes``: see _java_homes. ``told``: see _told_packages; None where nobody looked."""
         if any(fnmatch(location, pattern) for pattern in self.exclude):
             return
         # macOS archivers add __MACOSX/ and ._name AppleDouble entries: metadata, never content.
@@ -420,7 +425,7 @@ class Walker:
         *folders, name = inner_name.split("/")
         if SKIP_DIRS & set(folders) or name.startswith(("._", ".wh.")) or _is_cache(folders):
             return
-        kind = self._kind(inner_name, posixpath.basename(inner_name).lower(), homes)
+        kind = self._kind(inner_name, posixpath.basename(inner_name).lower(), homes, told)
         if kind is None:
             return
         if kind == "runtime-jar" and posixpath.basename(inner_name).lower() in RUNTIME_JARS:
@@ -524,7 +529,7 @@ class Walker:
                 return
             self._unread(location, f"cannot open ({error.__class__.__name__}: {error})")
 
-    def _kind(self, inner_name: str, lower: str, homes: tuple[str, ...] = ()) -> str | None:
+    def _kind(self, inner_name: str, lower: str, homes: tuple[str, ...] = (), told: Collection[str] | None = None) -> str | None:
         parts = inner_name.split("/")
         foreign = FOREIGN_MANIFESTS.get(lower) or next(
             (language for suffix, language in FOREIGN_SUFFIXES.items() if lower.endswith(suffix)), None)
@@ -565,8 +570,8 @@ class Walker:
         if lower.endswith(".asar"):
             return "asar"
         if lower.endswith(".js"):
-            return ("js" if self.scan_js and not installed_by_npm
-                    and not lower.endswith((".map.js", ".d.js")) else None)
+            return ("js" if self.scan_js and not lower.endswith((".map.js", ".d.js"))
+                    and (not installed_by_npm or told is not None and _is_told_by_nothing(inner_name, told)) else None)
         extension = posixpath.splitext(lower)[1][1:]
         if extension in ("exe", "sh", "bash"):
             return "program"
@@ -664,10 +669,13 @@ class Walker:
     def _zip(self, source: bytes | Path, location: str, depth: int, inside_jar: bool = False) -> Iterator[Item]:
         with open_zip(source) as archive:
             infos = [(name, info) for name, info in listed_once(archive) if not name.endswith("/")]
-            # A jar's own lockfiles or package.json (webjars) describe the jar, which is identified itself.
+            # A jar's own lockfiles or package.json (webjars) describe the jar, which is identified itself. What npm
+            # installed among the static files of a Spring Boot application is no part of it.
             if inside_jar:
-                infos = [(name, info) for name, info in infos if name.lower().endswith(IN_A_JAR)]
+                infos = [(name, info) for name, info in infos if name.lower().endswith(IN_A_JAR)
+                         or name.endswith("/package.json") and _is_node_module_manifest(name.split("/"))]
             homes = () if inside_jar else _java_homes(name for name, _ in infos)
+            told = _told_packages(name for name, _ in infos)
             # A wheel is what pip unpacks into site-packages, and an egg lies there: a requirements file in it is no
             # more the project's.
             folder = "site-packages/" if location.lower().endswith((".whl", ".egg")) else ""
@@ -677,12 +685,12 @@ class Walker:
             entries = [(name, _Entry(info.file_size, lambda info=info: archive.open(info), compressed=info.compress_size))
                        for name, info in infos if name not in links]
             for name, entry in entries:
-                yield from self._file(f"{location}!/{name}", folder + name, entry, depth, homes)
+                yield from self._file(f"{location}!/{name}", folder + name, entry, depth, homes, told)
             files = dict(entries) if links else {}
             held = _with_folders(files)
             for name, target in self._linked(links, held.__contains__, _under(files), f"{location}!/"):
                 if target in files:
-                    yield from self._file(f"{location}!/{name}", folder + name, files[target], depth, homes)
+                    yield from self._file(f"{location}!/{name}", folder + name, files[target], depth, homes, told)
 
     def _asar(self, source: bytes | Path, location: str, depth: int) -> Iterator[Item]:
         with open(source, "rb") if isinstance(source, Path) else io.BytesIO(source) as archive:
@@ -711,12 +719,12 @@ class Walker:
                             damaged += 1
             if damaged:
                 self._unread(location, f"{damaged} of the files it lists are not whole in it: it is cut short or damaged")
-            homes = _java_homes(files)
+            homes, told = _java_homes(files), _told_packages(files)
             for name, entry in files.items():
-                yield from self._file(f"{location}!/{name}", name, entry, depth, homes)
+                yield from self._file(f"{location}!/{name}", name, entry, depth, homes, told)
             for name, target in self._linked(links, _with_folders(files).__contains__, _under(files), f"{location}!/"):
                 if target in files:
-                    yield from self._file(f"{location}!/{name}", name, files[target], depth, homes)
+                    yield from self._file(f"{location}!/{name}", name, files[target], depth, homes, told)
 
     def _tar(self, source: bytes | Path, location: str, depth: int) -> Iterator[Item]:
         stored = source.stat().st_size if isinstance(source, Path) else len(source)
@@ -755,17 +763,17 @@ class Walker:
                         yield from self._image(lambda layer: _open_layer(archive, named[layer]), layers, label,
                                                depth)
                 return
-            homes = _java_homes(files)
+            homes, told = _java_homes(files), _told_packages(files)
             for member in members:
                 name = _clean(member.name)
                 # A name stored twice unpacks to its last member.
                 if name not in unreadable and named[name] is member and (member.isfile() or member.islnk()):
-                    yield from self._file(f"{location}!/{name}", name, _tar_entry(archive, member), depth, homes)
+                    yield from self._file(f"{location}!/{name}", name, _tar_entry(archive, member), depth, homes, told)
             links = {name: m.linkname for name, m in named.items() if m.issym() and name not in unreadable}
             held = _with_folders(name for name, m in named.items() if not m.issym()) if links else set()
             for name, target in self._linked(links, held.__contains__, _under(files), f"{location}!/"):
                 if target in files and target not in unreadable:
-                    yield from self._file(f"{location}!/{name}", name, _tar_entry(archive, files[target]), depth, homes)
+                    yield from self._file(f"{location}!/{name}", name, _tar_entry(archive, files[target]), depth, homes, told)
 
     # ---- container images -----------------------------------------------------------------------------
 
@@ -900,14 +908,14 @@ class Walker:
         except (tarfile.TarError, OSError, EOFError, zlib.error, lzma.LZMAError, _Unsupported) as error:
             self._unread(location, f"a layer cannot be read ({error}), image skipped")
             return
-        homes = _java_homes(final)
+        homes, told = _java_homes(final), _told_packages(final)
         named_by_links: dict[str, list[str]] = {}
         held = _with_folders([*final, *folders]) if links else set()
         for name, target in self._linked(links, held.__contains__, _under(final), f"{location}/", whole_system=True):
             named_by_links.setdefault(target, []).append(name)
         for index, layer in enumerate(layers):
             wanted = {p for p, i in final.items() if i == index and (
-                p in named_by_links or self._kind(p, posixpath.basename(p).lower(), homes) is not None)}
+                p in named_by_links or self._kind(p, posixpath.basename(p).lower(), homes, told) is not None)}
             if not wanted:
                 continue
             with open_layer(layer) as layer_tar:
@@ -916,7 +924,7 @@ class Walker:
                 for path, member in last.items():
                     if member.isfile() or member.islnk():
                         for name in [path, *named_by_links.get(path, [])]:
-                            yield from self._file(f"{location}/{name}", name, _tar_entry(layer_tar, member), depth, homes)
+                            yield from self._file(f"{location}/{name}", name, _tar_entry(layer_tar, member), depth, homes, told)
 
     def _external(self, source: bytes | Path, location: str, depth: int) -> Iterator[Item]:
         tool = self.unpacker or next((t for t in ("unrar", "7zz", "7z", "bsdtar") if shutil.which(t)), None)
@@ -1443,6 +1451,18 @@ def _java_homes(names: Iterable[str]) -> tuple[str, ...]:
             if any(home + marker in present for marker in JAVA_HOME_MARKERS):
                 homes.append(home)
     return tuple(sorted(homes))
+
+
+def _told_packages(names: Iterable[str]) -> set[str]:
+    """The folders that npm installed a package into and that have its package.json."""
+    return {folder for name in names if name.endswith("/package.json") and _INSTALLED_PACKAGE.search(folder := posixpath.dirname(name))}
+
+
+def _is_told_by_nothing(name: str, told: Collection[str]) -> bool:
+    """Whether a file is of a package in node_modules and no package.json there is of a package it is in: some take
+    these out of what they publish. What is in no package (.bin, .cache) tools made there."""
+    packages = [name[:found.end()] for found in _IN_A_PACKAGE.finditer(name)]
+    return bool(packages) and not any(folder in told for folder in packages)
 
 
 def _is_project_lockfile(parts: list[str]) -> bool:

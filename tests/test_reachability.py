@@ -1659,7 +1659,6 @@ def locally_attached(affected):
     [{"package": LIB_PACKAGE, "versions": "1.0"}], [{"package": LIB_PACKAGE, "versions": [1.0]}],
     [{"package": LIB_PACKAGE}], [{"package": LIB_PACKAGE, "versions": None, "ranges": None}],
     [{"package": LIB_PACKAGE, "versions": [], "ranges": []}],
-    [{"package": LIB_PACKAGE, "ranges": [{"type": "GIT", "events": [{"introduced": "abc"}]}]}],
     [{"package": LIB_PACKAGE, "ranges": [{"type": "ECOSYSTEM", "events": None}]}],
     [{"package": LIB_PACKAGE, "ranges": [{"type": "ECOSYSTEM", "events": []}]}],
     [{"package": LIB_PACKAGE, "ranges": [{"type": "ECOSYSTEM", "events": [{}]}]}],
@@ -1681,6 +1680,8 @@ def test_a_local_record_whose_affected_versions_cannot_be_read_leaves_its_packag
     [{"package": LIB_PACKAGE, "versions": ["2.0"]}],
     [{"package": LIB_PACKAGE, "versions": ["2.0"], "ranges": [{"type": "GIT", "events": None}]}],
     [{"package": LIB_PACKAGE, "ranges": [{"type": "ECOSYSTEM", "events": [{"introduced": "2.0"}]}]}],
+    # Of commits alone: osv.dev finds it by no version either.
+    [{"package": LIB_PACKAGE, "ranges": [{"type": "GIT", "events": [{"introduced": "abc"}]}]}],
     [{"package": {"ecosystem": "Maven", "name": "org.other:lib"}, "versions": "1.0"}], [{"ranges": "x"}], []])
 def test_a_local_record_read_whole_or_naming_another_package_leaves_the_package_checked(affected):
     table, item, warnings = locally_attached(affected)

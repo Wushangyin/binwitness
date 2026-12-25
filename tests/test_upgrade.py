@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from binwitness import upgrades
+from binwitness import upgrades, vulns
 from binwitness.maven import CENTRAL
 from binwitness.net import Net, NetError
 from binwitness.upgrades import Listing, advise, context_caveats, is_published, line_of, published_versions
@@ -121,6 +121,70 @@ def test_an_underscore_suffix_is_a_variant_build_too():
     block = advise("maven", "com.alibaba:fastjson", "1.2.80", records,
                    Listing(["1.2.80", "1.2.83", "1.2.83_noneautotype"]))
     assert block["target"] == "1.2.83_noneautotype" and "flavor-choice" in codes(block)
+
+
+@pytest.mark.parametrize("version, verdict, target", [
+    # The advisory names the builds for Java 11, which come after those for Java 8 of the same release.
+    ("12.8.1.jre8", "upgrade", "12.8.2.jre8"), ("10.2.1.jre8", "upgrade", "10.2.4.jre8"), ("11.2.1.jre8", "upgrade", "11.2.4.jre8"),
+    ("12.8.1.jre11", "upgrade", "12.8.2.jre11"),
+    # Those for Java 17 ended before the fix. One for an older Java runs there.
+    ("11.2.2.jre17", "upgrade", "11.2.4.jre11"), ("10.2.1.jre18", "upgrade", "10.2.4.jre11"),
+    ("9.4.1.jre16", "upgrade-across-major", "10.2.4.jre11")])
+def test_the_builds_of_a_driver_for_each_java_are_one_release(version, verdict, target):
+    data = json.loads((DATA / "mssql-jdbc.json").read_text())
+    # 12.7.0 is listed and was never put there: see the test of the versions without a POM.
+    block = case("mssql-jdbc", version, versions=[v for v in data["versions"] if v != "12.7.0"])
+    assert (block["verdict"], block["target"], block["remaining"]) == (verdict, target, [])
+    assert ("flavor-dropped" in codes(block)) is (upgrades.variant("maven", version) != upgrades.variant("maven", target))
+
+
+def test_a_release_is_affected_in_every_build_or_in_none():
+    record, = json.loads((DATA / "mssql-jdbc.json").read_text())["records"]
+
+    def affected(version):
+        return vulns.affects(vulns.cleaned(record), "maven", "com.microsoft.sqlserver:mssql-jdbc", version)
+    for release, expected in (("12.10.0", True), ("12.10.1", True), ("12.10.2", False), ("11.2.4", False), ("13.4.0", False)):
+        assert {affected(f"{release}.jre8"), affected(f"{release}.jre11")} == {expected}, release
+    # Builds for another platform are read as OSV reads them: a fix can be in one of them alone.
+    guava = advisory("GHSA-g", "1.0", "32.0.0-jre")
+    assert vulns.affects(guava, "maven", "org.example:lib", "32.0.0-android")
+
+
+def test_a_build_for_a_later_java_is_no_target():
+    records = [advisory("GHSA-x", "0", "1.1")]
+
+    def told(version, *versions):
+        block = advise("maven", "org.example:lib", version, records, Listing(list(versions)))
+        return block["verdict"], block["target"]
+    assert told("1.0.jre8", "1.0.jre8", "1.1.jre11") == ("no-published-fix", None)
+    # Its own comes first, though later: it was made for that Java.
+    assert told("1.0.jre17", "1.0.jre17", "1.1.jre11", "1.2.jre17") == ("upgrade", "1.2.jre17")
+    # A build that says no Java is one for all.
+    assert told("1.0.jre17", "1.0.jre17", "1.1", "1.1.jre11") == ("upgrade", "1.1")
+    assert told("1.0-android", "1.0-android", "1.1-jre") == ("no-published-fix", None)
+
+
+@pytest.mark.parametrize("version, versions, target, dropped", [
+    # HBase is published for Hadoop 2 without a word on it, and for Hadoop 3 beside that.
+    ("2.6.5-hadoop3", ["2.6.5-hadoop3", "2.6.6", "2.6.6-hadoop3"], "2.6.6-hadoop3", False),
+    ("42.2.5.jre7", ["42.2.5.jre7", "42.2.6", "42.2.6.jre6", "42.2.6.jre7"], "42.2.6.jre7", False),
+    # XStream ended the one for Java 7, and what came after does not run there.
+    ("1.4.14-java7", ["1.4.14-java7", "1.4.15"], "1.4.15", True)])
+def test_a_release_with_a_build_like_the_one_in_use_is_taken_in_that(version, versions, target, dropped):
+    block = advise("maven", "org.example:lib", version, [advisory("GHSA-x", "0", versions[1])], Listing(versions))
+    assert (block["verdict"], block["target"], "flavor-dropped" in codes(block)) == ("upgrade", target, dropped)
+
+
+def test_the_family_and_the_new_coordinates_take_a_build_for_an_older_java_too():
+    records = [rated("GHSA-1", "CVE-2026-0001", "HIGH", "one", "0", "1.1"), rated("GHSA-2", "CVE-2026-0001", "HIGH", "two", "0", "1.1")]
+    versions = Listing(["1.0.jre17", "1.1.jre8", "1.1.jre11", "1.1.jre21"])
+    members = [(name, upgrades._Advisories("maven", f"org.example:{name}", "1.0.jre17", records), versions) for name in ("one", "two")]
+    block = upgrades.family_advice("maven", "org.example", "1.0.jre17", members, {})
+    assert (block["verdict"], block["target"]) == ("upgrade", "1.1.jre11") and "flavor-dropped" in codes(block)
+    _, old, _ = members[0]
+    staying = advise("maven", "org.example:one", "1.0.jre17", records, Listing(["1.0.jre17"]))
+    moved = upgrades.relocated("maven", "1.0.jre17", staying, old, "org.moved:one", [], Listing(["1.1.jre8", "1.1.jre11", "1.1.jre21"]), "x")
+    assert moved["target"] == "1.1.jre11" and "flavor-dropped" in codes(moved)
 
 
 def test_variant_rule_mutation_picks_the_other_platform(monkeypatch):
@@ -378,6 +442,44 @@ def test_artifacts_of_one_release_get_one_target_that_suits_them_all(tmp_path):
     assert "upgrade_family" not in named["org.other:lib"] and "upgrade" not in named["org.example:jdbc"]
 
 
+def without_pom(tmp_path, answers, names=("core",), offline=False, index=None, more=()):
+    """The advice where maven-metadata.xml lists 1.0 to 1.4 and ``more``, 1.1 fixes, and a POM's address answers as told (default: found)."""
+    records = [record(f"CVE-2026-000{n}", f"org.example:{name}", [{"introduced": "0"}, {"fixed": "1.1"}]) for n, name in enumerate(names)]
+    items = [item(f"org.example:{name}", "1.0", [f"CVE-2026-000{n}"]) for n, name in enumerate(names)]
+    transport = ScriptedTransport({"maven-metadata.xml": metadata("1.0", "1.1", "1.2", "1.3", "1.4", *more),
+                                   **{f"-{version}.pom": answer for version, answer in answers.items()}, ".pom": pom()})
+    families = []
+    net = Net(cache_dir=tmp_path / str(len(list(tmp_path.iterdir()))), offline=offline, transport=transport, sleep=lambda seconds: None)
+    upgrades.attach(net, Store(records, index or {}), items, table_for(items), families=families)
+    return items, families, [url.rsplit("-", 1)[1] for _, url, _ in transport.calls if url.endswith(".pom")]
+
+
+def test_a_version_that_is_listed_and_was_never_put_there_is_no_target(tmp_path):
+    [found], _, asked = without_pom(tmp_path, {"1.1": None, "1.2": None})
+    assert (found["upgrade"]["verdict"], found["upgrade"]["target"]) == ("upgrade", "1.3")
+    assert asked == ["1.1.pom", "1.4.pom", "1.2.pom", "1.3.pom"]
+    # One that could not be asked for is not one that is not there.
+    [found], _, _ = without_pom(tmp_path, {"1.1": (503, b"")})
+    assert found["upgrade"]["target"] == "1.1"
+    # Nor is the last one there: a repository that gives out no POMs says nothing of the versions.
+    [found], _, asked = without_pom(tmp_path, {"1.1": None, "1.4": None})
+    assert found["upgrade"]["target"] == "1.1" and asked == ["1.1.pom", "1.4.pom"]
+    # The index holds what has a jar; or a jar of something else in its directory, 1.1/core-1.1.jre11-preview.jar.
+    [found], _, asked = without_pom(tmp_path, {"1.1": None}, index={"org.example:core": ["1.0", "1.1"]})
+    assert found["upgrade"]["target"] == "1.1" and asked == []
+    for more in ("1.1.jre11-preview", "1.1-dev-2"):
+        index = ["1.0", "1.1", more, "1.2"]
+        [found], _, asked = without_pom(tmp_path, {"1.1": None}, index={"org.example:core": index}, more=[more])
+        assert found["upgrade"]["target"] == "1.2" and asked[0] == "1.1.pom"
+
+
+def test_a_family_does_not_go_to_a_version_that_one_member_was_never_put_there_at(tmp_path):
+    items, [family], _ = without_pom(tmp_path, {}, ("core", "web"))
+    assert family["target"] == "1.1"
+    items, [family], _ = without_pom(tmp_path, {"1.1": lambda method, url, body: None if "/web/" in url else pom()}, ("core", "web"))
+    assert family["target"] == "1.2" and [i["upgrade"]["target"] for i in items] == ["1.1", "1.2"]
+
+
 def test_a_member_that_stops_being_published_bounds_the_family(tmp_path):
     _, [family] = family_scan(tmp_path, ["1.0", "1.1", "1.2", "1.3"])
     assert (family["verdict"], family["target"], family["remaining"]) == ("partial", "1.1", ["CVE-2026-0002"])
@@ -575,6 +677,26 @@ def advice_with(tmp_path, listed):
 def test_advice_resting_on_a_record_that_cannot_be_read_is_unverified(tmp_path, listed, said):
     block = advice_with(tmp_path, listed)
     assert (block["verdict"], block["target"]) == ("unverified", None) and said in block["reason"]
+
+
+COMMITS = [{"type": "GIT", "repo": "https://example.com/r", "events": [{"introduced": "08a4"}, {"fixed": "76f1"}]}]
+
+
+@pytest.mark.parametrize("silent, alone", [
+    # OSS-Fuzz names commits alone (OSV-2021-449 of tensorflow): OSV says of no version that it is affected.
+    (odd(ranges=COMMITS), set()),
+    # A record of PyPI's own is often there before anybody states the versions in it. GitHub's on the same thing does.
+    (odd() | {"aliases": ["CVE-2026-0001"]}, {("maven", "org.example:core", "1.1")}),
+    (odd() | {"aliases": ["GHSA-core-1"]}, {("maven", "org.example:core", "1.1")})])
+def test_a_record_that_leaves_the_versions_to_another_is_no_reason_to_give_no_advice(tmp_path, silent, alone):
+    told = {**FAMILY_RECORDS[0], "id": "GHSA-core-1", "aliases": ["CVE-2026-0001"]}
+    items, clean = [item("org.example:core", "1.0", ["CVE-2026-0001"])], ("maven", "org.example:core", "1.1")
+    both = Mirror([told, silent], CORE_VERSIONS)
+    upgrades.attach(Net(cache_dir=tmp_path, offline=True, transport=ScriptedTransport({})), both, items, table_for(items))
+    assert (items[0]["upgrade"]["verdict"], items[0]["upgrade"]["target"]) == ("upgrade", "1.1")
+    assert vulns.query_local(both, [clean]) == ({clean: []}, set())
+    # Where no other says them, that is known of none.
+    assert vulns.query_local(Mirror([{**told, "aliases": [], "id": "GHSA-core-2"}, silent], CORE_VERSIONS), [clean])[1] == alone
 
 
 def test_a_record_read_whole_moves_the_advice_past_the_versions_it_lists(tmp_path):

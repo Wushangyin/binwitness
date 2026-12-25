@@ -7,7 +7,7 @@ import re
 from collections.abc import Iterator
 
 from binwitness.net import Kind, Net, NetError, map_parallel
-from binwitness.versions import compare, pypi_key
+from binwitness.versions import compare, java_build, pypi_key, without_variant
 
 OSV = "https://api.osv.dev/v1"
 KEV = "https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json"
@@ -127,18 +127,20 @@ def later_pages(net: Net, body: dict, page: dict) -> Iterator[dict]:
 
 def query_local(db, packages: list[tuple[str, str, str]]) -> tuple[dict, set]:
     """Same answer as :func:`query`, from a local copy of OSV; and the packages a record of which lists the versions
-    it affects in a form that cannot be read (see :func:`unreadable_affected`), which were not all checked."""
-    by_name: dict[tuple[str, str], list[dict]] = {}
+    it affects in a form that cannot be read (see :func:`unreadable_records`), which were not all checked."""
+    by_name: dict[tuple[str, str], list[tuple[dict, bool]]] = {}
     results, unread = {}, set()
     for ecosystem, name, version in packages:
         if (ecosystem, name) not in by_name:
-            by_name[(ecosystem, name)] = db.osv_records(ecosystem, name)
+            records = db.osv_records(ecosystem, name)
+            unreadable = unreadable_records(records, ecosystem, name)
+            by_name[(ecosystem, name)] = [(record, record in unreadable) for record in records]
         kept = []
-        for record in by_name[(ecosystem, name)]:
+        for record, is_unreadable in by_name[(ecosystem, name)]:
             # One that is not a record is kept, so that the scan says the package was not all checked.
             if not isinstance(record, dict) or affects(record, ecosystem, name, version):
                 kept.append(record)
-            elif unreadable_affected(record, ecosystem, name):
+            elif is_unreadable:
                 unread.add((ecosystem, name, version))
         results[(ecosystem, name, version)] = kept
     return results, unread
@@ -148,8 +150,8 @@ def unreadable_affected(record: dict, ecosystem: str, name: str) -> bool:
     """Whether the record may list the package's versions in a part that is not of the type it is read in: its
     ``affected`` not a list, an entry or its package not a record, or, in an entry of the package, versions that are
     not a list of text, ranges (of a version type) whose events are not records of text or lack an ``introduced``
-    event, or neither versions nor a version range. :func:`affects` leaves such a part out, so the record cannot be
-    read as not affecting a version."""
+    event, or neither versions nor a range. :func:`affects` leaves such a part out, so the record cannot be
+    read as not affecting a version. One of commits alone (OSS-Fuzz has such) can: it says so of no version."""
     value = record.get("affected")
     if not isinstance(value, list):
         return True
@@ -180,9 +182,39 @@ def unreadable_affected(record: dict, ecosystem: str, name: str) -> bool:
                         isinstance(e, dict) and all(isinstance(v, str) for v in e.values()) for e in events)) \
                         or not any("introduced" in e for e in events):
                     return True
-        if not versions and not version_ranges:
+        if not versions and not version_ranges and not (ranges and _of_commits(ranges)):
             return True
     return False
+
+
+def _of_commits(ranges) -> bool:
+    return isinstance(ranges, list) and all(isinstance(range_, dict) and range_.get("type") == "GIT" for range_ in ranges)
+
+
+def _gives_versions(record: dict, name: str) -> bool:
+    """Whether the record has versions of the package or ranges of them, in whatever form."""
+    affected = record.get("affected")
+    for entry in affected if isinstance(affected, list) else [None]:
+        package = entry.get("package") if isinstance(entry, dict) else ""
+        if package is None or isinstance(package, dict) and package.get("name") != name:
+            continue
+        if not isinstance(package, dict) or entry.get("versions") or not _of_commits(entry.get("ranges") or []):
+            return True
+    return False
+
+
+def unreadable_records(records: list, ecosystem: str, name: str) -> list[dict]:
+    """Those of a package's records of which :func:`unreadable_affected` holds. One that gives no versions at all, as
+    PyPI's own often do at first, is none of them where another record on the same thing gives them."""
+    records = [record for record in records if isinstance(record, dict)]
+    unreadable = [record for record in records if unreadable_affected(record, ecosystem, name)]
+    if not unreadable:
+        return []
+
+    def names(record):
+        return {record["id"], *cleaned(record)["aliases"]} if isinstance(record.get("id"), str) else set()
+    told = {one for record in records if _gives_versions(record, name) and record not in unreadable for one in names(record)}
+    return [record for record in unreadable if _gives_versions(record, name) or not told & names(record)]
 
 
 def unread_records(records: list, ecosystem: str, name: str) -> str | None:
@@ -190,7 +222,7 @@ def unread_records(records: list, ecosystem: str, name: str) -> str | None:
     they can."""
     if any(not isinstance(r, dict) or not isinstance(r.get("id"), str) for r in records):
         return "one is not a record, or has no id that can be read"
-    if any(unreadable_affected(r, ecosystem, name) for r in records):
+    if unreadable_records(records, ecosystem, name):
         return "one lists the versions it affects in a form that cannot be read"
     return None
 
@@ -199,7 +231,9 @@ def affects(record: dict, ecosystem: str, name: str, version: str, archive: bool
     """OSV's matching rule (see :func:`_covers`), less what :func:`past_its_end` tells. ``archive``: the version is not
     from the registry, but from an archive kept somewhere else."""
     entries, covering = _covering(record, ecosystem, name, version)
-    return any(not _ended(ecosystem, entry, entries, version, archive) for entry in covering)
+    return any(not _ended(ecosystem, entry, entries, version, archive) for entry in covering) or any(
+        _is_in_another_build(ecosystem, entry, version, "introduced") and not _is_in_another_build(ecosystem, entry, version, "fixed")
+        for entry in entries)
 
 
 def lists(record: dict, ecosystem: str, name: str, version: str) -> bool:
@@ -208,9 +242,9 @@ def lists(record: dict, ecosystem: str, name: str, version: str) -> bool:
 
 
 def past_its_end(record: dict, ecosystem: str, name: str, version: str, archive: bool = False) -> bool:
-    """Whether OSV has the record affect a version only for want of the end its advisory gives the range."""
-    entries, covering = _covering(record, ecosystem, name, version)
-    return bool(covering) and all(_ended(ecosystem, entry, entries, version, archive) for entry in covering)
+    """Whether OSV has the record affect a version only for want of the end its advisory gives the range, or as it is an
+    earlier build of the release that has the fix."""
+    return bool(_covering(record, ecosystem, name, version)[1]) and not affects(record, ecosystem, name, version, archive)
 
 
 def _covering(record: dict, ecosystem: str, name: str, version: str) -> tuple[list[dict], list[dict]]:
@@ -243,6 +277,8 @@ def _ended(ecosystem: str, entry: dict, entries: list[dict], version: str, archi
     affected too, and nobody wrote them down. It is where the advisory itself goes on to speak of 4.0.0 or later, as one
     that treats each line of releases apart does, and for a version that is not from the registry, whose fixes the
     advisory has no way to name."""
+    if _is_in_another_build(ecosystem, entry, version, "fixed"):
+        return True
     aside = entry.get("database_specific")
     stated = aside.get("last_known_affected_version_range") if isinstance(aside, dict) else None
     end = re.fullmatch(r"<\s*([^\s,=]+)", stated) if isinstance(stated, str) else None
@@ -253,6 +289,16 @@ def _ended(ecosystem: str, entry: dict, entries: list[dict], version: str, archi
         return False        # the entry speaks of more than that range
     return archive or any(_event_order(ecosystem, bound, end.group(1)) >= 0 for other in entries if other is not entry
                           for bound in _bounds(other, "introduced", "fixed", "last_affected"))
+
+
+def _is_in_another_build(ecosystem: str, entry: dict, version: str, kind: str) -> bool:
+    """Whether the entry names the version's release as one where a range begins or ends, by its build for another Java.
+
+    What Microsoft fixed in 12.8.2 of its driver GitHub's advisory calls fixed in 12.8.2.jre11. In Maven's order 12.8.2.jre8
+    comes before that, and 12.8.0.jre8 before the 12.8.0.jre11 that is the first one affected."""
+    return ecosystem == "maven" and java_build(version) is not None and any(
+        bound != version and java_build(bound) is not None and without_variant(bound) == without_variant(version)
+        for bound in _bounds(entry, kind))
 
 
 def _bounds(entry: dict, *kinds: str) -> list[str]:

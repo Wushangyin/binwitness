@@ -10,7 +10,7 @@ from binwitness.net import Net
 from binwitness.origins import ARCHIVE, FOLDER, REGISTRY, REPOSITORY, of_address, without_credentials
 from binwitness.scan import Options, scan
 
-from helpers import ScriptedTransport, make_image
+from helpers import ScriptedTransport, make_image, make_jar
 from test_comparison import told as became_of
 from test_comparison import with_finding
 
@@ -459,6 +459,23 @@ def test_a_package_that_now_comes_from_a_folder_of_the_project_is_not_fixed(tmp_
     assert became_of(with_finding(old, f"pkg:{ecosystem}/x@1.0.0"), new) == {("CVE-2026-1", "x"): ("unconfirmed", "not-from-the-registry")}
 
 
+@pytest.mark.parametrize("before, after, told_as", [
+    # pip learns the name of what is in a folder or a repository, and what that requires, when it builds it.
+    *(("", line, ("unconfirmed", "not-from-the-registry")) for line in (
+        "-e ./vendor/x-src", "./libs/ours", "git+https://github.com/example/x-fork@v1", "ours @ git+https://github.com/example/ours")),
+    # As it was when x was stated beside it.
+    *((line, line, ("fixed", "component-removed")) for line in ("-e ./vendor/x-src", "git+https://github.com/example/x-fork@v1")),
+    ("", "-e .", ("fixed", "component-removed"))])
+def test_what_a_list_has_from_elsewhere_now_may_be_or_bring_in_what_is_gone_from_it(tmp_path, before, after, told_as):
+    beside = {"job/requirements.txt": "z==1.0.0\n"}
+    old = with_finding(scanned(tmp_path / "old", {"requirements.txt": f"x==1.0.0\ny==1.0.0\n{before}\n", **beside}), "pkg:pypi/x@1.0.0")
+    new = {"requirements.txt": f"y==1.0.0\n{after}\n", **beside}
+    assert became_of(old, scanned(tmp_path / "new", new)) == {("CVE-2026-1", "x"): told_as}
+    # In the list of another project it is that one's.
+    new = {"requirements.txt": f"y==1.0.0\n{before}\n", "job/requirements.txt": f"z==1.0.0\n{after}\n"}
+    assert became_of(old, scanned(tmp_path / "beside", new)) == {("CVE-2026-1", "x"): ("fixed", "component-removed")}
+
+
 def test_yarn_has_a_link_to_a_folder_in_no_lock_file(tmp_path):
     def files(asked, lock):
         return {"package.json": json.dumps({"name": "web", "dependencies": {"x": asked, "y": "1.0.0"}}), "yarn.lock": YARN_1.format(x=lock)}
@@ -593,6 +610,20 @@ def test_an_archive_past_the_versions_an_advisory_names_is_not_affected(tmp_path
     assert (component["name"], component["version"], component["vulnerabilities"]) == ("xlsx", version, expected)
     if expected:
         assert component["upgrade"]["verdict"] == "no-published-fix" and component["upgrade"]["remaining"] == expected
+
+
+@pytest.mark.parametrize("version, affected", [("11.2.4.jre8", False), ("11.2.3.jre8", True), ("11.2.3.jre17", True)])
+def test_the_build_for_an_older_java_has_the_fix_of_its_release(tmp_path, version, affected):
+    """GitHub's advisory on Microsoft's driver has it fixed in 11.2.4.jre11, and for OSV 11.2.4.jre8 comes before that."""
+    name = "com.microsoft.sqlserver:mssql-jdbc"
+    record = {"id": "GHSA-m494-w24q-6f7w", "modified": "2026-01-01T00:00:00Z", "affected": [{
+        "package": {"ecosystem": "Maven", "name": name}, "versions": ["11.2.3.jre8", "11.2.3.jre11", "11.2.3.jre17", "11.2.4.jre8"],
+        "ranges": [{"type": "ECOSYSTEM", "events": [{"introduced": "11.2.0.jre11"}, {"fixed": "11.2.4.jre11"}]}]}]}
+    result = scanned(tmp_path, {f"lib/mssql-jdbc-{version}.jar": make_jar(*name.split(":"), version)}, {
+        "querybatch": lambda m, u, b: {"results": [{"vulns": [{"id": record["id"], "modified": record["modified"]}]} for _ in json.loads(b)["queries"]]},
+        "/vulns/": record, "api.osv.dev/v1/query": {"vulns": [record]}})
+    component, = result["components"]
+    assert (component["version"], bool(component["vulnerabilities"])) == (version, affected)
 
 
 def test_what_holds_for_an_archive_does_not_for_the_registrys_versions():

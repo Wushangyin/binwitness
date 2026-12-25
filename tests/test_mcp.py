@@ -76,7 +76,7 @@ def test_without_a_root_only_opening_a_result_works(tmp_path, result_dir):
     assert coverage["not_identified"] == {"unidentified_jars": 1, "unmatched_scripts": 0, "bundled_scripts": 0,
                                           "scripts_without_version": 0, "first_party_jars": 1,
                                           "requirements_without_version": 0, "packages_outside_registries": 0,
-                                          "linux_distribution_python_packages": 0}
+                                          "linux_distribution_python_packages": 0, "packed_scripts_of_unknown_contents": 0}
     assert coverage["not_covered"] == {}
     assert coverage["lookups_complete"] and coverage["statement"] == STATEMENT
     assert coverage["result"] == str((result_dir / "binwitness.json").resolve())
@@ -182,6 +182,7 @@ def test_the_worklist_says_what_the_scan_covered(tmp_path, result_dir):
     result["options"]["vulnerabilities"], result["vulnerabilities"], result["candidates"] = False, {}, {}
     result["not_covered"] = {"npm": ["app/package.json"]}
     result["missing_dependencies"] = {"npm": {"web/package.json": {"axios": "1", "x": "1"}, "api/package.json": {"axios": "2"}}}
+    result["packed_scripts"] = {"web/dist/main.js": "aa", "web/dist/chunk.js": "bb"}
     for component in result["components"]:
         component["vulnerabilities"], component["vulnerabilities_checked"] = [], False
     at.write_text(json.dumps(result))
@@ -190,6 +191,7 @@ def test_the_worklist_says_what_the_scan_covered(tmp_path, result_dir):
     assert (next(iter(queue)), queue["total"]) == ("coverage", 0) and queue["coverage"] == whole["coverage"]
     assert "vulnerability lookup" in queue["coverage"]["turned_off"] and queue["coverage"]["not_covered"] == {"npm": 1}
     assert queue["coverage"]["missing_dependencies"] == {"npm": 2}
+    assert queue["coverage"]["not_identified"]["packed_scripts_of_unknown_contents"] == 2
     # An answer about one item names what was turned off as well.
     assert served.get_component(whole["scan_id"], "org.example:lib")["coverage"]["turned_off"] == whole["coverage"]["turned_off"]
 

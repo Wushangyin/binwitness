@@ -254,29 +254,52 @@ def thin_jars(jars: Iterable[tuple[list[str], tuple | None, list[tuple], list[tu
     if not own:
         return {}
     projects, groups = {module.name for module in _modules(files)}, tuple(coordinate[0] for _, coordinate, _ in own)
-    there, others, has_spring_boot = set(), [], False
+    modules = {coordinate[:2] for _, coordinate, _ in own}
+    # By the application that has them in it, "" for none: the names of the libraries, with _STARTER for Spring Boot itself,
+    # and which of the deliverer's own jars it is made of.
+    there, made_of, others = defaultdict(set), defaultdict(set), []
     for locations, coordinate, embedded, needs in jars:
-        names = {artifact for _, artifact, _ in [*embedded, *([coordinate] if coordinate else [])]}.union(*map(_file_names, locations))
-        there |= names
+        itself = ({coordinate[1]} if coordinate else set()).union(*map(_file_names, locations))
+        inside = {artifact for _, artifact, _ in embedded}
         # One of the deliverer's own is not Spring Boot, whatever it is called.
-        has_spring_boot |= not _SPRING_BOOT.isdisjoint(names if needs is None else {
-            artifact for group, artifact, _ in embedded if coordinate is None or (group, artifact) != coordinate[:2]})
+        if not _SPRING_BOOT.isdisjoint(itself | inside if needs is None else {
+                artifact for group, artifact, _ in embedded if coordinate is None or (group, artifact) != coordinate[:2]}):
+            inside.add(_STARTER)
+        for at in locations:
+            applications = _applications(at)
+            for place in applications or [""]:
+                there[place] |= itself | inside if needs is None or applications else itself
+            if needs is not None:
+                there[at] |= inside
+            for place in [*applications, at]:
+                made_of[place] |= modules & {known[:2] for known in [*embedded, *([coordinate] if coordinate else [])]}
         if needs is None:
             others += locations
-    together: dict[str, dict[str, set[str]]] = defaultdict(dict)
-    for locations, (_, artifact, _), needs in own:
+    applications_of = defaultdict(list)
+    for place, known in made_of.items():
+        for module in known:
+            applications_of[module].append(place)
+    # Those of a folder are judged together, one that has libraries in it by itself.
+    together: dict[tuple[str, str], dict[str, tuple[set[str], set[str]]]] = defaultdict(dict)
+    for locations, coordinate, needs in own:
         asks = {name for group, name in needs if name not in _BUILD_ONLY and not is_ours(group)
                 and not any(group == ours or group.startswith(ours + ".") for ours in groups)}
-        for at in locations if artifact not in projects else ():
-            together[at[:at.rfind("/") + 1]][at] = asks
+        shipped = there[""].union(*(there[place] for place in applications_of[coordinate[:2]]))
+        missing = {name for name in asks if (_STARTER if name.startswith(_STARTER) else name) not in shipped}
+        for at in locations if coordinate[1] not in projects else ():
+            together[at[:at.rfind("/") + 1], at if there[at] else ""][at] = asks, missing
     out = {}
-    for folder, asked_by in together.items():
-        asked = set().union(*asked_by.values())
-        missing = {name for name in asked if (not has_spring_boot if name.startswith(_STARTER) else name not in there)}
+    for (folder, _), found in together.items():
+        asked, missing = (set().union(*names) for names in zip(*found.values()))
         # What a build put together lacks what it was told to leave out, or what a parent says that the server has.
         if 2 * len(missing) > len(asked) and sum(at.startswith(folder) and "!/" not in at[len(folder):] for at in others) < len(missing):
-            out |= {at: asks & missing for at, asks in asked_by.items() if asks & missing}
+            out |= {at: missing for at, (_, missing) in found.items() if missing}
     return out
+
+
+def _applications(at: str) -> list[str]:
+    """The jars and web applications that something is in."""
+    return [archive for archive in containers(at) if archive.lower().endswith((".jar", ".war", ".ear"))]
 
 
 def _nearest(user: _Module, path: str, known: list[_Module]) -> list[_Module]:
@@ -1062,19 +1085,21 @@ def _packed_scripts(result: dict) -> set[str]:
 
 def packed_places(result: dict) -> set[tuple[str | None, str]]:
     """Where there are packed scripts of which it is not sure what they were made of: the folder of the nearest lock file
-    or node_modules above them, None if there is none, and the folder in it that they are in or below. What came in a
-    library, or lies beside the lock file, is made of that."""
+    or node_modules above them, None if there is none, and the folder in it that they are in or below, or itself. What came
+    in a library is made of that: in a jar as somebody published it. One that was built with the delivery is none, whatever
+    coordinates it gives itself or was merged from."""
     if not (scripts := _packed_scripts(result)):
         return set()
     folders, libraries, jars = set(), set(), set()
     for item in result["components"]:
-        unpublished = {at for file in item.get("files") or [] if file.get("published") == "not-on-central" for at in file["locations"]}
+        published = {at for file in item.get("files") or [] if file.get("published") in ("identical", "repackaged", "inside-published")
+                     for at in file["locations"]}
         for at in item["locations"]:
             if item["ecosystem"] == "npm" and not at.lower().endswith(".js"):
                 folders.add(INSTALLED_INTO.sub("", folder_in(result, at)))
             elif item["ecosystem"] == "maven":
                 jars.add(at)
-                if at not in unpublished:
+                if at in published:
                     libraries.add(folder_in(result, at + "!/"))
     # Whoever made an application packed what is in it. One has other jars in it, or its own classes in a folder of theirs.
     libraries -= {folder_in(result, holder + "!/") for at in jars for holder in containers(at)}
@@ -1085,17 +1110,21 @@ def packed_places(result: dict) -> set[tuple[str | None, str]]:
         place = next((n for n, up in enumerate(above) if up in folders or up in libraries), None)
         if place is None:
             out.add((None, folder))
-        elif place and above[place] not in libraries:
-            out.add((above[place], above[place - 1]))
+        elif above[place] not in libraries:
+            out.add((above[place], above[max(place - 1, 0)]))
     return out
 
 
 # ---- what is said of them ----
 
-def packed_unknown(result: dict) -> list[str]:
+def packed_alone(result: dict) -> list[str]:
     """The packed scripts that no lock file, installed package or library says the contents of."""
     alone = {folder for project, folder in packed_places(result) if project is None}
-    scripts = nearest_first(at for at in _packed_scripts(result) if folder_in(result, at) in alone) if alone else []
+    return nearest_first(at for at in _packed_scripts(result) if folder_in(result, at) in alone) if alone else []
+
+
+def packed_unknown(result: dict) -> list[str]:
+    scripts = packed_alone(result)
     return [f"{len(scripts)} packed script{'' if len(scripts) == 1 else 's'} whose contents are not known: {first_few(scripts)}"] if scripts else []
 
 

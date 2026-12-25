@@ -14,7 +14,9 @@ _MAVEN_SHORT = {"a": "alpha", "b": "beta", "m": "milestone"}
 # Stages Maven has no rank for and orders after the release, which projects nonetheless publish ahead of it:
 # 2.0.0-preview, 21-ea, 4.0.0-dev-123. They change what counts as a release to move to, not the order.
 _EARLY = {"pre", "preview", "dev", "ea", "eap", "next", "nightly", "canary", "experimental"}
-_VARIANT = re.compile(r"(?:[.-](?:jre|jdk)\d*|[-_][a-z]+)$", re.I)
+_VARIANT = re.compile(r"(?:[.-](?:jre|jdk|java|hadoop)\d*|[-_][a-z]+)$", re.I)
+# The commit that a plugin of Jenkins's is released from ends its version: 166.v0cc6208295b5, 1160.vf1f01a_a_ea_b_7f.
+_JENKINS_COMMIT = re.compile(r"\.v(?:[0-9a-f]_?){5,12}(?![0-9a-z])")
 # Each part of a Maven version may nest one level deeper: more characters than any real version has are not read.
 _MAVEN_LENGTH = 200
 
@@ -372,7 +374,7 @@ def prerelease(ecosystem: str, version: str) -> bool:
         if key is not None:
             return key[2] != (1,) or key[4] != (1,)
     return any(word in _MAVEN_STAGES or word in _EARLY or (digit and word in _MAVEN_SHORT)
-               for word, digit in re.findall(r"([a-z]+)(\d?)", version.lower()))
+               for word, digit in re.findall(r"([a-z]+)(\d?)", _JENKINS_COMMIT.sub("", version.lower())))
 
 
 def variant(ecosystem: str, version: str) -> str | None:
@@ -388,3 +390,9 @@ def variant(ecosystem: str, version: str) -> str | None:
 
 def without_variant(version: str) -> str:
     return _VARIANT.sub("", version)
+
+
+def java_build(version: str) -> int | None:
+    """The Java that a Maven version says it was built for: 11 for mssql-jdbc 12.8.2.jre11."""
+    match = re.search(r"[.-](?:jre|jdk|java)(\d+)$", version, re.I)
+    return int(match.group(1)) if match else None

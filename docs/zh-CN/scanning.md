@@ -213,7 +213,7 @@ Linux 发行版装在 `/usr/lib` 下的不报告：发行版给它们打补丁�
 
 ### 随项目拷入的 JavaScript 文件
 
-适用于：`node_modules` 以外随项目拷入的 `.js` 文件。
+适用于：随项目拷入的 `.js` 文件。`node_modules` 里的包，只有交付时缺了 `package.json`（有的产品发布时会删掉）才按这里的办法查；有 `package.json` 的，列出的是[包本身](#已安装的-npm-包)。
 
 脚本凭与某个 npm 发布版中的文件逐字节相同来识别（jsDelivr）。哈希索引可能返回 npm 发布版或 GitHub 标签。遇到标签时，先核对对应 npm 发布版中的文件。
 
@@ -271,7 +271,7 @@ JDK/JRE 安装目录（`bin/java` 或 `lib/modules` 旁边有 `release` 文件�
 
 项目缺少 binwitness 用来读取版本的文件时，同样会点名：
 
-- `pom.xml`、`build.gradle`、`build.gradle.kts`、`build.sbt` 或 `ivy.xml` 所要的库不在输入的 jar 之中。请先构建项目（`mvn package`、`gradle build`），再扫描带有依赖库的 war 或 jar；如果构建出的 jar 不含依赖库，就把它们复制到旁边（`mvn dependency:copy-dependencies`）。Gradle 脚本也可以与所在文件夹同名（`core/core.gradle`），用 `apply from:` 引入的脚本一并读取；算作库的是这些配置里的依赖：`api`、`implementation`、`compile`、`runtime`、`runtimeOnly`，以它们结尾的配置（`releaseImplementation`），以及 `shade`、`shadow`、`embed`、`include`、`bundle`；从名字看是给测试、基准测试、调试、示例或文档用的除外。自家的 jar 里带着 `pom.xml`、而其中所要的库大半既不在 jar 里、也不在它所在的文件夹里时，这个 jar 也会点名；groupId 属于自有包的，或 Maven Central 上没有的，就是自家的 jar。离线扫描靠[哈希索引](datasets.md)判断 Central 上有没有；没装索引时，只有快照版本能确定是自家的。
+- `pom.xml`、`build.gradle`、`build.gradle.kts`、`build.sbt` 或 `ivy.xml` 所要的库不在输入的 jar 之中。请先构建项目（`mvn package`、`gradle build`），再扫描带有依赖库的 war 或 jar；如果构建出的 jar 不含依赖库，就把它们复制到旁边（`mvn dependency:copy-dependencies`）。Gradle 脚本也可以与所在文件夹同名（`core/core.gradle`），用 `apply from:` 引入的脚本一并读取；算作库的是这些配置里的依赖：`api`、`implementation`、`compile`、`runtime`、`runtimeOnly`，以它们结尾的配置（`releaseImplementation`），以及 `shade`、`shadow`、`embed`、`include`、`bundle`；从名字看是给测试、基准测试、调试、示例或文档用的除外。自家的 jar 里带着 `pom.xml`、而其中所要的库大半没有随它一起来时，这个 jar 也会点名；装在另一个应用里、而那个应用又不含这个 jar 的库，不算随它来的。groupId 属于自有包的，或 Maven Central 上没有的，就是自家的 jar。离线扫描靠[哈希索引](datasets.md)判断 Central 上有没有；没装索引时，只有快照版本能确定是自家的。
 - `package.json` 自己和所属工作区都没有 `package-lock.json`、`yarn.lock` 或 `pnpm-lock.yaml`，也没有 `node_modules`。`npm install --package-lock-only` 可以生成锁文件，其中的版本以运行当天为准。上层文件夹的锁文件或 `node_modules` 在两种情况下算数：那里的锁文件列出了这个项目（`pnpm-lock.yaml` 会列，`package-lock.json` 会列工作区和 `file:` 指向的文件夹），或项目所要的包在那里全都有、版本也符合它的要求。
 - `pyproject.toml`、`setup.py`、`setup.cfg`、`Pipfile`、`environment.yml`、`pixi.toml` 或 `requirements.in` 旁边没有由它生成的锁文件。如果它必需的包在旁边（或 `requirements/` 里）的 requirements 文件中都有，或者在本文件夹或上层文件夹的某一个环境、某一份锁文件中都有（上层文件夹的还要版本符合它的要求），就不点名；可选依赖和开发依赖不作要求，只在部分系统或 Python 版本上才安装的（`tomli; python_version < "3.11"`）也不作要求；项目只有这类依赖时，有其中一个就算有。看不出它需要什么的（`setup.py` 运行时才算出依赖），旁边有锁文件或 requirements 文件就算有，只用于测试或文档的除外；源码包里 `setup.py` 算出的依赖，看其中的 `requires.txt`。
 

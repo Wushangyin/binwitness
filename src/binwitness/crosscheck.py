@@ -206,7 +206,7 @@ def _cited_in_project(group_advisories, ecosystem: str, name: str, version: str,
     for record in cited:
         if vulns.affects(record, ecosystem, name, version):
             return "confirmed", f"{record['id']} (OSV lists it as related to {cve})"
-    if any(vulns.unreadable_affected(record, ecosystem, name) for record in cited):
+    if vulns.unreadable_records(cited, ecosystem, name):
         return "lookup-failed", "OSV: the affected versions cannot be read"
     modules = sorted({a["package"]["name"] for r in cited for a in r.get("affected", [])
                       if (a.get("package") or {}).get("ecosystem") == "Maven"

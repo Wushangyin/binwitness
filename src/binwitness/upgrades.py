@@ -17,14 +17,15 @@ import posixpath
 import re
 import urllib.parse
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 from binwitness import maven, pypi, vulns
 from binwitness.licenses import FAMILIES, UNKNOWN
 from binwitness.localdb import OSV_DATASET
 from binwitness.maven import CENTRAL
 from binwitness.net import Kind, Net, NetError, OfflineMiss, map_parallel
-from binwitness.versions import compare, npm_accepts, prerelease, pypi_accepts, pypi_key, variant, without_variant
+from binwitness.versions import (compare, java_build, npm_accepts, prerelease, pypi_accepts, pypi_key, variant,
+                                 without_variant)
 
 NPM_REGISTRY = "https://registry.npmjs.org"
 PYPI_SIMPLE = "https://pypi.org/simple"
@@ -231,6 +232,28 @@ def _same_flavor(ecosystem: str, own_variant: str | None, candidate: str) -> boo
     return own_variant is None or variant(ecosystem, candidate) in (None, own_variant)
 
 
+def _that_run(ecosystem: str, version: str, candidates: list[str], hits, severity_of) -> list[str]:
+    """Those of ``candidates``, in their ascending order, that can take the place of ``version``: its own build, and what
+    is none of several in a release without that (HBase 2.6.6 is for Hadoop 2, beside 2.6.6-hadoop3). Where these leave more advisories in, the builds for an older Java too, of each release the
+    latest: mssql-jdbc ended its .jre17 with 11.2.3, and the .jre11 that has the fix runs there."""
+    own_variant, java = variant(ecosystem, version), java_build(version)
+    same = [v for v in candidates if _same_flavor(ecosystem, own_variant, v)]
+    if own_variant is not None:
+        in_its_build = {without_variant(v) for v in same if variant(ecosystem, v) is not None}
+        same = [v for v in same if v not in in_its_build]
+    if own_variant is None or java is None:
+        return same
+    older: dict[str, str] = {}
+    for candidate in candidates:
+        built = java_build(candidate)
+        if built is not None and built < java and built > (java_build(older.get(without_variant(candidate), "")) or 0):
+            older[without_variant(candidate)] = candidate
+    chosen = {**older, **{without_variant(v): v for v in same}}
+    wider = [v for v in candidates if v in same or chosen.get(without_variant(v)) == v]
+    best, among_all = _best(same, hits, severity_of), _best(wider, hits, severity_of)
+    return wider if among_all and (not best or among_all[1] < best[1]) else same
+
+
 def _note_line(block: dict, passed_over: frozenset) -> None:
     left = [key for key in block["remaining"] if key in passed_over]
     if left:
@@ -280,9 +303,8 @@ def advise(ecosystem: str, name: str, version: str, records: list[dict], listing
     newer = sorted({v for v in listing.versions if compare(ecosystem, v, version) > 0} - listing.deprecated, key=order)
     own_variant = variant(ecosystem, version)
 
-    newer = [v for v in newer if _same_flavor(ecosystem, own_variant, v)]
     on_prerelease = prerelease(ecosystem, version)
-    pool = [v for v in newer if on_prerelease or not prerelease(ecosystem, v)]
+    pool = _that_run(ecosystem, version, [v for v in newer if on_prerelease or not prerelease(ecosystem, v)], hits, severity_of)
     verdict, target, same_line = _choose(ecosystem, version, pool, hits, severity_of)
     now = _weight(current, severity_of)
 
@@ -302,7 +324,7 @@ def advise(ecosystem: str, name: str, version: str, records: list[dict], listing
     _note_flavor(block, ecosystem, own_variant, pool, hits)
     if verdict != "upgrade" and not on_prerelease:
         leftover = _weight(hits(target), severity_of) if target else now
-        early = _best([v for v in newer if prerelease(ecosystem, v)], hits, severity_of)
+        early = _best([v for v in newer if prerelease(ecosystem, v) and _same_flavor(ecosystem, own_variant, v)], hits, severity_of)
         if early and early[1] < leftover:
             block["caveats"].append(caveat("prerelease-only", version=early[0]))
     if verdict == "no-published-fix":
@@ -337,9 +359,8 @@ def relocated(ecosystem: str, version: str, block: dict, old: _Advisories, new_n
 
     order = functools.cmp_to_key(lambda a, b: compare(ecosystem, a, b))
     own_variant = variant(ecosystem, version)
-    pool = sorted((v for v in set(listing.versions) - listing.deprecated
-                   if compare(ecosystem, v, version) > 0 and not prerelease(ecosystem, v)
-                   and _same_flavor(ecosystem, own_variant, v)), key=order)
+    pool = _that_run(ecosystem, version, sorted((v for v in set(listing.versions) - listing.deprecated if compare(
+        ecosystem, v, version) > 0 and not prerelease(ecosystem, v)), key=order), hits, severity_of)
     found = _best(pool, hits, severity_of)
     staying = _weight(block["remaining"] + block["introduced"] if block.get("target") else current, severity_of)
     if not found or not found[1] < staying:
@@ -395,9 +416,8 @@ def family_advice(ecosystem: str, group: str, version: str, members: list[tuple[
     common = set.intersection(*lists)
     own_variant = variant(ecosystem, version)
     on_prerelease = prerelease(ecosystem, version)
-    pool = sorted((v for v in common if compare(ecosystem, v, version) > 0
-                   and _same_flavor(ecosystem, own_variant, v)
-                   and (on_prerelease or not prerelease(ecosystem, v))), key=order)
+    pool = _that_run(ecosystem, version, sorted((v for v in common if compare(ecosystem, v, version) > 0 and (
+        on_prerelease or not prerelease(ecosystem, v))), key=order), hits, severity_of)
     verdict, target, same_line = _choose(ecosystem, version, pool, hits, severity_of)
     block.update(verdict=verdict, target=target)
     if target:
@@ -765,6 +785,52 @@ def _families(items: list[dict], table: dict) -> dict[tuple[str, str], list[dict
             if len(members) > 1 and any(_own(m, table) for m in members)}
 
 
+def _named(block: dict) -> set[str]:
+    """The versions that a block sends anybody to."""
+    return {v for v in (block["target"], (block.get("same_line") or {}).get("target"), *(block.get("alternatives") or ()),
+                        *(c["version"] for c in block["caveats"] if c["code"] == "prerelease-only")) if v}
+
+
+class _Repositories:
+    """Whether the versions of a list were put in the repository. One in some thousands was not: mssql-jdbc 12.7.0 has a
+    directory with nothing in it but jars of its previews (mssql-jdbc-12.7.0.jre11-preview.jar)."""
+
+    def __init__(self, net: Net, db, repositories: tuple[str, ...]):
+        self.net, self.db, self.repositories = net, db, repositories
+        self.has_pom = functools.cache(self._has_pom)
+
+    def _has_pom(self, name: str, version: str) -> bool:
+        """True where it cannot be told."""
+        try:
+            return maven.published_pom(self.net, (*name.split(":", 1), version), self.repositories) is not None
+        except NetError:
+            return True
+
+    def lacks(self, name: str, version: str, listing: Listing) -> bool:
+        """Not of a repository that has no POM for its last version either: it gives out none."""
+        if ":" not in name or version not in listing.versions:      # npm and PyPI list what they have
+            return False
+        if self.db is not None and self.db.has("maven-hashes") and version in self.db.maven_versions(*name.split(":", 1)) and not any(
+                other.startswith((f"{version}.", f"{version}-")) for other in listing.versions):
+            return False        # the index has a jar of it, and there is nothing else that this could be a jar of
+        if self.has_pom(name, version):
+            return False
+        others = [v for v in listing.versions if v != version]
+        return bool(others) and self.has_pom(name, max(others, key=functools.cmp_to_key(functools.partial(compare, "maven"))))
+
+    def settle(self, advice: Callable[[list[Listing]], dict | None], names: list[str], listings: list[Listing]
+               ) -> tuple[dict | None, list[Listing]]:
+        """What ``advice`` says when it is given the ``listings`` of the ``names`` without what is not there."""
+        while True:
+            block = advice(listings)
+            gone = [{v for v in _named(block) if self.lacks(name, v, listing)} if block and listing.versions else set()
+                    for name, listing in zip(names, listings)]
+            if not any(gone):
+                return block, listings
+            listings = [replace(listing, versions=[v for v in listing.versions if v not in without]) if without else listing
+                        for listing, without in zip(listings, gone)]
+
+
 def attach(net: Net, db, items: list[dict], table: dict, repositories: tuple[str, ...] = (), workers: int = 16,
            warnings: list[str] | None = None, log=None, families: list[dict] | None = None,
            archives: frozenset[str] = frozenset()) -> int:
@@ -807,9 +873,22 @@ def attach(net: Net, db, items: list[dict], table: dict, repositories: tuple[str
         return records, published_versions(net, db, ecosystem, name, repositories, expected, suffice)
 
     gathered = dict(zip(packages, map_parallel(gather, packages, max(workers, 4))))
-    not_checked = 0
-    for item in wanted:
+    there = _Repositories(net, db, repositories)
+
+    def advised(item):
         records, listing = gathered[(item["ecosystem"], item["name"])]
+        own = _own(item, table)
+        if records is None or not own:
+            return None, listing
+        block, [listing] = there.settle(lambda listings: advise(
+            item["ecosystem"], item["name"], item["version"], records, *listings, own, item["purl"],
+            item["purl"] in archives), [item["name"]], [listing])
+        return block, listing
+
+    settled = map_parallel(advised, wanted, max(workers, 4))
+    not_checked = 0
+    for item, (block, listing) in zip(wanted, settled):
+        records, _ = gathered[(item["ecosystem"], item["name"])]
         own = _own(item, table)
         aliases = alias_findings(item, table)
         if records is None and _malicious(own, item["purl"]):
@@ -824,9 +903,6 @@ def attach(net: Net, db, items: list[dict], table: dict, repositories: tuple[str
         elif not own:
             block = {"verdict": "unverified", "target": None, "clears": [], "remaining": [], "introduced": [],
                      "caveats": [], "reason": "every finding comes from another coordinate of the same file"}
-        else:
-            block = advise(item["ecosystem"], item["name"], item["version"], records, listing, own, item["purl"],
-                           item["purl"] in archives)
         if block["verdict"] == "unverified" and own:
             not_checked += 1
             warnings.append(f"upgrade advice for {item['purl']}: {block.get('reason')}")
@@ -862,7 +938,8 @@ def attach(net: Net, db, items: list[dict], table: dict, repositories: tuple[str
             continue
         old = _Advisories("maven", item["name"], item["version"], gathered[("maven", item["name"])][0],
                           _own(item, table))
-        block = relocated("maven", item["version"], item["upgrade"], old, new_name, records, listing, moved_by)
+        block, _ = there.settle(lambda listings: relocated(
+            "maven", item["version"], item["upgrade"], old, new_name, records, *listings, moved_by), [new_name], [listing])
         if block:
             item["upgrade"] = block
 
@@ -879,12 +956,17 @@ def attach(net: Net, db, items: list[dict], table: dict, repositories: tuple[str
             records, listing = gathered[(member["ecosystem"], member["name"])]
             package = _Advisories(member["ecosystem"], member["name"], version, records or [], _own(member, table))
             entries.append((member["purl"], package, listing))
-        block = family_advice("maven", group, version, entries, own_targets)
+        def together(entries):
+            purls, packages, listings = zip(*entries)
+            return there.settle(lambda now: family_advice("maven", group, version, list(zip(purls, packages, now)), own_targets),
+                                [names[purl] for purl in purls], list(listings))[0]
+
+        block = together(entries)
         # The index was enough for each by itself. A version they share may be a later one than it has.
         if block["verdict"] != "upgrade" and any(listing.source.get("as_of") for _, _, listing in entries):
             entries = list(zip(*list(zip(*entries))[:2], map_parallel(
                 lambda entry: latest(names[entry[0]]) if entry[2].source.get("as_of") else entry[2], entries, max(workers, 4))))
-            block = family_advice("maven", group, version, entries, own_targets)
+            block = together(entries)
         families.append(block)
         for member in members:
             member["upgrade_family"] = block["family"]

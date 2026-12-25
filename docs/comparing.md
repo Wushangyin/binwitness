@@ -59,6 +59,8 @@ jar. These can leave it `unconfirmed` all the same:
 - a project that asks for the package, or for one that brought it, while its lock file or `node_modules` does not have it
   ([`missing_dependencies`](scanning.md#dependency-files-that-are-not-read)), in a range that takes the affected version,
   when it did not lack it before;
+- a requirements file that no longer names the package and has another one from a folder, a repository or an archive that it
+  did not have before: what that is called and what it brings is told only where pip builds it (`not-from-the-registry`);
 - a requirements file that names, without its version, the package or one that brought it, in a range that takes the affected
   version, when the project did not ask for it in such a range before;
 - a requirements file that still has what brought the package, in the same version, and no longer states the package itself;
@@ -89,8 +91,10 @@ lock file listed, is gone (`component-removed`) when the new delivery has an ins
 Packed front-end code (`packed_scripts`) does not tell what is in it. When the lock file or `node_modules` that had an npm
 package is gone, and the new delivery has such code that may be made of it, the finding is `unconfirmed`
 (`only-in-packed-scripts`). That is code with no lock file or `node_modules` beside or above it, and code whose nearest one
-is in a folder above the one that lost its own, or is new, unless something says that it is for the project there. Code in a
-library from Maven Central is that library's; in the jar or war of an application it is not.
+is in a folder above the one that lost its own, or is new, unless something says that it is for the project there. When the
+whole folder of the project is gone, it is the code of any project that had none before. The same goes for a script that was
+there by itself: it can have been merged into packed code that is new. Code in a
+jar as Maven Central has it is that library's; in the jar or war of an application it is not.
 
 A library that is still delivered, but in a form that binwitness cannot tell ([limitations](limitations.md)), counts as
 gone, and its findings as `fixed`: its classes in another jar without their `pom.properties`, a script inside a page, in an

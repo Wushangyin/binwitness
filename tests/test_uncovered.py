@@ -758,7 +758,7 @@ def test_a_large_repository_is_matched_in_time(folder):
             for k in range(60)]
     started = time.process_time()
     assert sorted(java(files, jars)[0]) == sorted(f"s{n}/pom.xml" for n in range(1, 300, 2))
-    assert time.process_time() - started < 1.5
+    assert time.process_time() - started < 2.5     # 0.6 here, 1.5 on a slow machine; 3 if every jar is looked at for each module
 
 
 def test_test_data_is_no_project(tmp_path):
@@ -1874,6 +1874,43 @@ def test_a_jar_of_ones_own_that_came_without_its_libraries_is_named(tmp_path, fi
     result = scanned(tmp_path, files, "--first-party-group", "com.acme")
     assert left_out(result) == ({"Java": named} if named else {})
     assert any("without the libraries they ask for" in told for told in result["warnings"]) == bool(named)
+
+
+LOG_AND_WEB = ("org.lib:log", "org.lib:web")
+COMMON = thin("common", *LOG_AND_WEB)
+
+
+def boot_jar(artifact, *names, **more):
+    """One that Spring Boot put together of the libraries ``names``."""
+    return thin(artifact, *(f"org.lib:{name}" for name in names), inside={**libraries(*names, folder="BOOT-INF/lib/"), **more})
+
+
+def shade_jar(artifact, *others):
+    return thin(artifact, *LOG_AND_WEB, inside={f"META-INF/maven/{group}/{name}/pom.properties": f"groupId={group}\nartifactId={name}\nversion=1.0\n"
+                                                for group, name in (("org.lib", "log"), ("org.lib", "web"), *others)})
+
+
+@pytest.mark.parametrize("files, named", [
+    # What another service has in it is that one's.
+    ({"cart/cart-1.jar": boot_jar("cart", "log", "web"), "shop/shop-1.jar": thin("shop", *LOG_AND_WEB)}, ["shop/shop-1.jar"]),
+    ({"cart/cart-1.jar": shade_jar("cart"), "shop/shop-1.jar": thin("shop", *LOG_AND_WEB)}, ["shop/shop-1.jar"]),
+    ({"cart.war": make_zip(libraries("log", "web", folder="WEB-INF/lib/")), "shop/shop-1.jar": thin("shop", *LOG_AND_WEB)}, ["shop/shop-1.jar"]),
+    ({"cart/cart-1.jar": boot_jar("cart", "spring-boot"), "shop/shop-1.jar": thin("shop", *STARTERS)}, ["shop/shop-1.jar"]),
+    ({"all.zip": make_zip({"cart-1.jar": boot_jar("cart", "log", "web"), "shop-1.jar": thin("shop", *LOG_AND_WEB)})}, ["all.zip!/shop-1.jar"]),
+    # However many of those there are beside it.
+    ({**{f"{name}-1.jar": boot_jar(name, f"{name}-a", f"{name}-b", "log", "web") for name in ("cart", "mail", "user")}, "shop-1.jar": thin("shop", *LOG_AND_WEB)},
+     ["shop-1.jar"]),
+    # A module is shipped in the application that has it, and what a build made before it put the libraries in is that application.
+    ({"common/common-1.jar": COMMON, "shop/shop-1.jar": boot_jar("shop", "log", "web", **{"BOOT-INF/lib/common-1.jar": COMMON})}, []),
+    ({"common/common-1.jar": COMMON, "shop.war": make_zip({**libraries("log", "web", folder="WEB-INF/lib/"), "WEB-INF/lib/common-1.jar": thin("common")})}, []),
+    ({"common/common-1.jar": COMMON, "shop/shop-1.jar": shade_jar("shop", ("com.acme", "common"))}, []),
+    ({"shop-1.jar": thin("shop", *LOG_AND_WEB), "shop-1-exec.jar": boot_jar("shop", "log", "web")}, []),
+    # Libraries that are in no application may be for any.
+    ({"cart/cart-1.jar": boot_jar("cart", "log"), "lib/libs.zip": make_zip(libraries("log", "web", folder="")), "shop/shop-1.jar": thin("shop", *LOG_AND_WEB)}, []),
+])
+def test_what_another_application_has_in_it_is_not_what_a_jar_came_with(tmp_path, files, named):
+    result = scanned(tmp_path, files, "--first-party-group", "com.acme")
+    assert left_out(result) == ({"Java": named} if named else {})
 
 
 def test_what_a_thin_jar_asks_for_is_in_the_result(tmp_path):

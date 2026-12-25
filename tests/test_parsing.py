@@ -696,7 +696,9 @@ def test_a_stage_in_a_letter_is_no_build_for_a_platform(version):
     assert variant("maven", version) is None
 
 
-@pytest.mark.parametrize("version", ["31.1-jre", "1.2.83_noneautotype", "1.0-incubating", "5.2.8.RELEASE", "1.0-sp1"])
+@pytest.mark.parametrize("version", ["31.1-jre", "1.2.83_noneautotype", "1.0-incubating", "5.2.8.RELEASE", "1.0-sp1",
+                                     # A plugin of Jenkins's is named by its commit, whose digits read as a stage in one of three.
+                                     "166.v0cc6208295b5", "720.v3f6decef43ea", "1160.vf1f01a_a_ea_b_7f"])
 def test_a_build_or_a_release_by_another_name_is_a_release(version):
     assert not prerelease("maven", version)
 
@@ -737,7 +739,7 @@ def test_short_stage_needs_an_adjacent_digit(letter, stage):
     assert prerelease("maven", "1.0.2" + letter + "1")
 
 
-@pytest.mark.parametrize("suffix", [".jre11", ".jre8", "-jdk15", ".JDK"])
+@pytest.mark.parametrize("suffix", [".jre11", ".jre8", "-jdk15", ".JDK", "-java7", "-hadoop3"])
 def test_runtime_variant_and_base_version(suffix):
     from binwitness.versions import without_variant
     version = "1.2" + suffix
