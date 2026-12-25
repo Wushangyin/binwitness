@@ -595,7 +595,8 @@ def render_summary(result: dict) -> str:
     if any(scripts.values()):
         lines.append("scripts      " + _listing([("matched", scripts["matched"]),
                                                   ("version not determined", scripts["version_not_determined"]),
-                                                  ("bundles", scripts["bundles"]), ("unmatched", scripts["unmatched"]),
+                                                  ("bundles", scripts["bundles"] and f"{scripts['bundles']} (what is packed into them is not known)"),
+                                                  ("unmatched", scripts["unmatched"]),
                                                   ("project files not looked up",
                                                    scripts["project_files_not_looked_up"])]))
     if j["differ_from_published"] or j["not_on_central"] or j["repackaged"]:
@@ -640,6 +641,8 @@ def render_summary(result: dict) -> str:
         lines.append("NOT COVERED  " + "; ".join(
             f"{ecosystem}: {uncovered.first_few(found_at)}" for ecosystem, found_at in result["not_covered"].items())
             + " (what they ask for is not in this result; see warnings)")
+    if missing := uncovered.missing_dependencies(result):
+        lines.append("MISSING      " + "; ".join(missing) + " (not in this result; see warnings)")
     if nameless := uncovered.without_version(result):
         lines.append("NO VERSION   " + "; ".join(nameless) + " (see binwitness.json)")
     unknown_offline = sum(1 for u in result["unidentified"] if u["reason"] == OFFLINE_UNKNOWN)
@@ -747,6 +750,7 @@ INCOMPLETE = {
     "upgrade_versions_not_checked": "upgrade targets not checked for {n} components",
     "upgrade_advisories_not_read": "upgrade advisories not read for {n} components marked for removal",
     "dependencies_not_read": "dependencies not read for {n} jars",
+    "requirements_not_looked_up": "what {n} package(s) of the requirements files bring in not looked up",
 }
 _VERDICT_LABEL = {"remove-malicious": "remove (malicious)", "upgrade": "upgrade on the same line",
                   "upgrade-across-major": "only across a major version", "relocated": "at new coordinates",
@@ -767,7 +771,7 @@ def gaps(result: dict) -> list[str]:
     unknown = [jar["locations"][0] for jar in result.get("unidentified") or [] if not lookup_failed(jar)]
     return skipped + _incomplete(result) + [
         f"{ecosystem} project files found, whose components are not in this result: {uncovered.first_few(found_at)}"
-        for ecosystem, found_at in (result.get("not_covered") or {}).items()] + uncovered.without_version(result) + (
+        for ecosystem, found_at in (result.get("not_covered") or {}).items()] + uncovered.missing_dependencies(result) + uncovered.without_version(result) + (
         [f"{len(unknown)} jar{'' if len(unknown) == 1 else 's'} that could not be identified: {uncovered.first_few(unknown)}"]
         if unknown else [])
 

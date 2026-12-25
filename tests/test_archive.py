@@ -370,14 +370,15 @@ def test_an_excluded_directory_is_not_walked(tmp_path, monkeypatch):
 def test_manifests_of_other_ecosystems_are_noted_outside_their_installed_packages(tmp_path):
     project = tmp_path / "mixed"
     for name in ("setup.py", "svc/go.mod", "rs/Cargo.toml", "venv/lib/site-packages/x/setup.py",
-                 "php/vendor/a/composer.json", "Gemfile"):
+                 "php/vendor/a/composer.json", "Gemfile", "edge/deno.json", "lisp/project.clj", "all/MODULE.bazel"):
         (project / name).parent.mkdir(parents=True, exist_ok=True)
         (project / name).write_text("x")
     walker = Walker()
     # What a Python project asks for is compared with what the inputs have.
     assert [(item.kind, item.location) for item in walker.walk(project)] == [("python-project", "mixed/setup.py")]
     assert walker.not_covered == {"Python": ["mixed/setup.py"], "Go": ["mixed/svc/go.mod"],
-                                  "Rust": ["mixed/rs/Cargo.toml"], "Ruby": ["mixed/Gemfile"]}
+                                  "Rust": ["mixed/rs/Cargo.toml"], "Ruby": ["mixed/Gemfile"], "Deno": ["mixed/edge/deno.json"],
+                                  "Clojure": ["mixed/lisp/project.clj"], "Bazel": ["mixed/all/MODULE.bazel"]}
 
 
 def tar_of(*members):
@@ -413,6 +414,27 @@ def test_a_name_a_layer_stores_twice_is_read_as_it_unpacks(tmp_path):
     path = tmp_path / "image.tar"
     path.write_bytes(tar_of(("l/layer.tar", layer), ("manifest.json", manifest)))
     assert [item.source for item in Walker().walk(path) if item.kind == "jar"] == [last]
+
+
+@pytest.mark.parametrize("none", [[], None])
+def test_an_image_without_a_layer_does_not_keep_those_saved_with_it_from_being_read_as_images(tmp_path, none):
+    """FROM scratch with nothing but labels, in one ``docker save`` with the others."""
+    library, removed = make_jar("org.example", "lib", "1.0"), make_jar("org.example", "gone", "1.0")
+    layers = {"a/layer.tar": tar_of(("app/lib.jar", library), ("app/gone.jar", removed)), "b/layer.tar": tar_of(("app/.wh.gone.jar", b""))}
+    entries = [{"Config": "e.json", "RepoTags": ["empty:1"], "Layers": none},
+               {"Config": "c.json", "RepoTags": ["app:1"], "Layers": list(layers)}]
+    path = tmp_path / "images.tar"
+
+    def read(*listed):
+        path.write_bytes(tar_of(*layers.items(), ("c.json", b"{}"), ("e.json", b"{}"), ("manifest.json", json.dumps(listed).encode())))
+        walker = Walker()
+        found = [item.location for item in walker.walk(path) if item.kind == "jar"]
+        return found, walker.warnings, walker.not_read
+    assert read(*entries) == read(*entries[::-1]) == (["images.tar!/<app:1>/app/lib.jar"], [], [])
+    # Where no image has any, what else is in there is read as it lies, as it is beside another program's manifest.json.
+    plain = ["images.tar!/a/layer.tar!/app/lib.jar", "images.tar!/a/layer.tar!/app/gone.jar"]
+    assert read(entries[0])[0] == plain
+    assert read({"Config": "other.json", "Layers": none}, entries[1])[0] == plain
 
 
 def test_links_to_what_a_tar_does_not_hold_are_reported_and_the_rest_read(tmp_path):

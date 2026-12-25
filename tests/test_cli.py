@@ -249,6 +249,19 @@ def test_every_output_names_the_jars_that_were_not_identified():
     assert gaps(result) == ["2 jars not looked up", "1 jar that could not be identified: app/0.jar"]
 
 
+def test_every_output_names_what_a_project_asks_for_and_nothing_has(tmp_path, capsys):
+    assert cli.main(with_python(tmp_path, {
+        "package.json": '{"dependencies": {"axios": "^1.0.0", "left-pad": "1.3.0", "x": "1"}}',
+        "node_modules/x/package.json": '{"name": "x", "version": "1.0.0"}',
+        "api/pyproject.toml": '[project]\nname = "api"\ndependencies = ["idna", "flask"]\n',
+        "api/poetry.lock": '[[package]]\nname = "idna"\nversion = "2.7"\n\n[metadata]\nlock-version = "2.0"\n'}) + ["--fail-on", "critical"]) == 0
+    told = ["1 Python package asked for and not found: flask", "2 npm packages asked for and not found: axios, left-pad"]
+    assert told_by_every_output(tmp_path / "out") == told
+    shown = capsys.readouterr()
+    assert "MISSING      " + "; ".join(told) + " (not in this result; see warnings)" in shown.out.splitlines()
+    assert all(text in shown.err.rpartition("--fail-on")[2] for text in told)
+
+
 FLASK = "Metadata-Version: 2.1\nName: Flask\nVersion: 2.0.0\n"
 
 
@@ -265,7 +278,7 @@ FLASK = "Metadata-Version: 2.1\nName: Flask\nVersion: 2.0.0\n"
 def test_a_requirement_whose_version_the_project_states_elsewhere_is_no_gap(tmp_path, capsys, files, told):
     assert cli.main(with_python(tmp_path, files) + ["--fail-on", "critical"]) == 0
     shown = capsys.readouterr()
-    assert ["requirement without an exact version" in text for text in told_by_every_output(tmp_path / "out")] == [True] * told
+    assert sum("requirement without an exact version" in text for text in told_by_every_output(tmp_path / "out")) == told
     assert ("NO VERSION" in shown.out, "1 requirement without an exact version" in shown.err.rpartition("--fail-on")[2]) == (
         bool(told), bool(told))
 

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import codecs
 import re
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 
 REGISTRY = "registry"
@@ -25,6 +26,7 @@ class Found:
     # that name and has advisories of its own, or from an archive of a version nobody states.
     left_out: list[tuple[str, str | None]] = field(default_factory=list)
     problem: str | None = None      # why the file, or a part of it, could not be read
+    guessed: set[str] = field(default_factory=set)      # names among them that only the address of a repository tells
 
     def take(self, origin: str, package) -> None:
         if origin == FOLDER:
@@ -64,6 +66,15 @@ def problem_of(text: str) -> str | None:
         return "is not text in UTF-8"
     if re.search(r"(?m)^(<{7}|>{7}|\|{7})( |$)", text):
         return "has the marks of a merge that was not finished in it"
+    return None
+
+
+def not_all_listed(named: Iterable[str], listed: Iterable[str]) -> str | None:
+    """What is wrong with a lock file that leads to packages it has no entries of. A copy that was broken off reads like
+    a shorter one, and only this tells."""
+    if left := sorted(set(named) - set(listed)):
+        few = ", ".join(map(without_credentials, left[:3])) + (f" and {len(left) - 3} more" if len(left) > 3 else "")
+        return f"names packages that it does not list ({few}): it may have been cut short"
     return None
 
 

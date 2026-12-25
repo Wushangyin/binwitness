@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from binwitness.pypi import normalized
 from binwitness.versions import pypi_accepts
 
-_REQUIREMENT = re.compile(r"\s*([A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?)\s*(?:\[([^\]]*)\])?\s*(?=[(<>=!~@;]|$)(.*)", re.S)
+_REQUIREMENT = re.compile(r"\s*([A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?)(?:\s*\[([^\]]*)\])?\s*(?=[(<>=!~@;]|$)(.*)", re.S)
 
 
 def requirement(text) -> tuple[str, tuple[str, ...], str | None, str | None] | None:

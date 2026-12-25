@@ -729,6 +729,31 @@ def test_a_renamed_rezipped_copy_takes_the_coordinate_of_the_identified_jar_with
     assert not any("fc%3A" in url for _, url, _ in transport.calls)
 
 
+def stated(artifact, version, under=""):
+    return {f"{under}META-INF/maven/org.example/{artifact}/pom.properties": f"groupId=org.example\nartifactId={artifact}\nversion={version}\n"}
+
+
+@pytest.mark.parametrize("own", [{}, stated("agent", "2.0")])
+def test_libraries_kept_below_a_folder_of_a_jar_are_in_it(tmp_path, own):
+    """Java agents (OpenTelemetry's inst/, Elastic's agent/, Datadog's shared/) and ehcache's private classpath hide what
+    they bring from the application's class loader so."""
+    jar = make_zip({"META-INF/MANIFEST.MF": "Manifest-Version: 1.0\r\n\r\n", "org/example/Agent.class": b"agent", **own,
+                    **stated("json", "2.11.1", "inst/"), "inst/org/example/json/Json.classdata": b"json",
+                    **stated("yaml", "1.33", "a/private classpath/"),
+                    # It is what the jar itself is, or has at its top, said again.
+                    **(stated("agent", "2.0", "inst/") if own else {})})
+    (tmp_path / "lib").mkdir()
+    (tmp_path / "lib/agent-2.0.jar").write_bytes(jar)
+    result = offline_inventory(tmp_path, [tmp_path / "lib"])
+    host = "pkg:maven/org.example/agent@2.0" if own else "agent-2.0.jar"
+    assert {(c["name"], c["version"], tuple(c["contained_in"])) for c in result["components"]} == {
+        ("org.example:json", "2.11.1", (host,)), ("org.example:yaml", "1.33", (host,)),
+        *([("org.example:agent", "2.0", ())] if own else [])}
+    # None of them is what the jar is, however few it has.
+    assert [u["embedded_coordinates"] for u in result["unidentified"]] == (
+        [] if own else [["org.example:json:2.11.1", "org.example:yaml:1.33"]])
+
+
 def test_a_copy_whose_only_pom_properties_nothing_can_check_takes_the_coordinate_of_the_jar_it_copies(tmp_path):
     # It carries the pom.properties of a library shaded into it, and no registry answers for that library.
     shaded = {"META-INF/maven/org.example/inner/pom.properties": "groupId=org.example\nartifactId=inner\nversion=3.2\n"}

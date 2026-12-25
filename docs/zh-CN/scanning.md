@@ -6,7 +6,7 @@
 binwitness scan INPUT... -o OUTDIR [options]
 ```
 
-输入名和发现位置共用能区分各输入的最短尾部路径，例如 `a/app.war`、`b/app.war`。`.` 用当前目录名表示。ZIP 条目路径在各平台上都使用 `/`。
+输入名和发现位置共用能区分各输入的最短尾部路径，例如 `a/app.war`、`b/app.war`。`.` 用当前目录名表示。ZIP 条目路径在各平台上都使用 `/`。`node_modules`、`site-packages`、`requirements` 这些文件夹本身也可以作为输入。某个输入里没有任何 binwitness 能识别的内容时，会在警告里点名。
 
 ## 选项
 
@@ -41,7 +41,7 @@ binwitness scan INPUT... -o OUTDIR [options]
 
 公告没有给出严重等级的发现（`UNKNOWN`）只在 `--fail-on low` 时计入。
 
-状态码 0 只说明识别出来的内容。输入中的其他内容在错误输出里点名，不改变状态码，否则这类项目每次构建都会失败：没有严重等级的发现、[不读取的依赖文件](#不读取的依赖文件)、没写死版本的依赖、没能识别的 jar、版本无法确定的脚本，以及[其他来源的包](#其他来源的包)。
+状态码 0 只说明识别出来的内容。输入中的其他内容在错误输出里点名，不改变状态码，否则这类项目每次构建都会失败：没有严重等级的发现、[不读取的依赖文件](#不读取的依赖文件)、没写死版本的依赖、没能识别的 jar、版本无法确定的脚本、[其他来源的包](#其他来源的包)，以及 [requirements 文件](#requirements-文件)中不知道会带来什么的包。
 
 有文件注定读不了时（例如测试目录里的 rar，而本机没有解压程序），状态码会一直是 4，用 `--exclude` 排除它即可。
 
@@ -113,7 +113,7 @@ jar 里的 jar 和压缩包同样会打开。已识别的 jar 里有识别不出
 
 ### shade 过的 jar
 
-Jar 里多出的 `pom.properties` 成为包含在该 jar 中的组件（`contained_in`）。jar 唯一的 `pom.properties` 在以下情况下也这样处理：jar 的名字没有提到它，并且该构件的发布条目大半缺失（guice 只带有 cglib 的），或 jar 自有的条目比该构件还多（把整个压缩库打进去的数据库驱动）。
+Jar 里多出的 `pom.properties` 成为包含在该 jar 中的组件（`contained_in`），放在 jar 内某个子目录下的也算：Java agent 把自带的库放在那里（OpenTelemetry agent 的 `inst/META-INF/maven/…`），ehcache 的私有类路径也是。jar 唯一的 `pom.properties` 在以下情况下也这样处理：jar 的名字没有提到它，并且该构件的发布条目大半缺失（guice 只带有 cglib 的），或 jar 自有的条目比该构件还多（把整个压缩库打进去的数据库驱动）。
 
 ### 合集构件
 
@@ -141,13 +141,25 @@ pnpm 9 起不再逐包写明范围，改为从各 importer 的依赖一路推出
 
 读取的是已安装的包。范围由它所属项目的锁文件说明：与那个 `node_modules` 同目录的，或者在上层、且根 `package.json` 把该目录列为工作区的。没有列出它的锁文件时，范围不明。
 
+### npm 归档包
+
+适用于：`.tgz`、`.tar.gz` 或 `.tar` 里的 `package/package.json`，归档叫什么名字都可以，也就是 `npm pack` 打出来的、包仓库、镜像或 yarn 离线缓存里存放的那种。
+
+这样的包列为组件。以下几种不列：标了 `private` 的；没写版本的；输入里另有它的项目的，它就是从那里打包出来的。自家的包用 `--first-party-npm` 指明。
+
 ### requirements 文件
 
-适用于：`requirements*.txt`、`*requirements.txt` 和 `requirements/*.txt`，以及用简称的（`reqs.txt`、`dev-req.txt`、`requirement.txt`、`reqs/*.txt`）；简称的文件如果内容是文章而不是依赖清单，就不读。
+适用于：`requirements*.txt`、`*requirements.txt` 和 `requirements/*.txt`，以及用简称的（`reqs.txt`、`dev-req.txt`、`requirement.txt`、`reqs/*.txt`）；简称的文件如果内容是文章而不是依赖清单，就不读。`requirements/` 下各级文件夹里的 `.txt` 也算（`requirements/prod/base.txt`），列系统软件包的除外（`requirements/apt-packages.txt`）；单独作为输入给出的 `.txt`，不论叫什么名字，只要内容是依赖清单就读。
 
 读取写死版本（`==`）的依赖，范围不明。没写死版本的，在警告里计数，并列入 `unpinned_requirements`：装的是哪个版本无从得知，所以不当作组件；pip 不接受的写法（`django 3.2.0`，漏了 `==`）也在其中。写的是地址的（`name @ https://...`，或单独一个 URL、路径），按[其他来源的包](#其他来源的包)处理。
 
 用 `-r` 或 `-c` 引入、但不在输入里或文件名不符合以上写法的文件，在警告里点名。
+
+这类文件可能只写了项目自己直接用的包，`pip` 会把它们所需的其他包一并装上，而装的是哪个版本没有任何文件写明。binwitness 向 PyPI 查询文件中各个包在任何系统上都必需的包，把项目的文件和环境里都没有的列入 [`missing_dependencies`](#不读取的依赖文件)。要查到这些包，请扫描安装好的环境，或一份写全了的清单（`pip freeze`、`pip-compile`、`uv pip compile`）。缺少的包自己又会带来什么，不再提示。
+
+带哈希的文件，以及 `pip-compile` 或 `uv` 生成的文件，内容是全的，不查；用于开发、测试或文档的文件和约束文件也不查。版本只写在约束文件里的包，按那个版本查。
+
+PyPI 没有回答，或使用 `--offline` 而缓存里没有答案时，`INCOMPLETE` 一行写明有多少个包不知道会带来什么（`requirements_not_looked_up`）。使用 `--no-vulns`、PyPI 上没有这个包，或包太旧、PyPI 没有写明它需要什么时，不作提示。
 
 ### Python 锁文件
 
@@ -166,9 +178,11 @@ pnpm 9 起不再逐包写明范围，改为从各 importer 的依赖一路推出
 
 ### 已安装的 Python 包
 
-适用于：`*.dist-info/METADATA`、`site-packages` 或 `dist-packages` 里的 `*.egg-info`、egg（`.egg` 目录或 zip），以及 `.whl` 文件。
+适用于：`*.dist-info/METADATA`、`site-packages` 或 `dist-packages` 里的 `*.egg-info`、egg（`.egg` 目录或 zip）、`.whl` 文件，以及源码包。
 
 读取的是目录或镜像里已安装的 Python 包，范围由与其环境同目录或在环境内的锁文件说明（`app/.venv` 看 `app/poetry.lock`），没有则不明。
+
+源码包（`PyYAML-5.1.tar.gz` 或 zip）不论是否解开，都读它唯一那个文件夹里的 `PKG-INFO`；文件夹名要与 `PKG-INFO` 写明的名称和版本相符。
 
 Python 自带的 `ensurepip` 里有 pip 和 setuptools 的 wheel，也会列出：只有换新版 Python 才会变。
 
@@ -237,7 +251,7 @@ JDK/JRE 安装目录（`bin/java` 或 `lib/modules` 旁边有 `release` 文件�
 
 目录输入会跟随其中的符号链接；指回已遍历目录的链接不会重复进入。
 
-压缩包里的链接，目标也在包内的不提示，因为目标本身会读到。代表组件、目标却不在包内的链接（jar、锁文件、`node_modules` 里的包）计为未读文件，目录里和容器最终镜像里失效的这类链接也一样。其余找不到目标的合成一条警告，镜像里的不提示。以 `node_modules` 或 `site-packages` 为名链接到的目录，以及作为 `node_modules` 里的包链接到的目录，按安装好的包读取。压缩包和镜像里链接到项目自己文件夹的包（npm 工作区，或 `npm link` 建的链接）除外。
+压缩包里的链接，目标也在包内的不提示，因为目标本身会读到。代表组件、目标却不在包内的链接（jar、锁文件、`node_modules` 里的包）计为未读文件，目录里和容器最终镜像里失效的这类链接也一样。其余找不到目标的合成一条警告，镜像里的不提示。以 `node_modules` 或 `site-packages` 为名链接到的目录，以及作为 `node_modules` 里的包链接到的目录，按安装好的包读取。仓库自己的文件夹除外：`package.json`、`pnpm-workspace.yaml` 或 `lerna.json` 声明的工作区，`package.json` 写了 `"private": true` 的文件夹，以及自带锁文件或 `node_modules`、又没有 `package.json` 按位置要它的文件夹（`npm link` 建的就是这种）。
 
 大于 16 MB 的条目先写入临时文件再读取，不整个放进内存；解压后膨胀一百倍以上的条目视为解压炸弹跳过。
 
@@ -247,19 +261,23 @@ JDK/JRE 安装目录（`bin/java` 或 `lib/modules` 旁边有 `release` 文件�
 
 ### 不读取的依赖文件
 
-其他生态的依赖文件（`go.mod`、`Cargo.toml`、`Gemfile`、`composer.json`、`*.csproj`、`conanfile.txt` 等）会在警告和 `not_covered` 中点名，免得把不含这些依赖的结果当成没有问题。
+其他生态的依赖文件（`go.mod`、`Cargo.toml`、`Gemfile`、`composer.json`、`*.csproj`、`conanfile.txt`、`deno.json`、`MODULE.bazel` 等）会在警告和 `not_covered` 中点名，免得把不含这些依赖的结果当成没有问题。
 
 项目缺少 binwitness 用来读取版本的文件时，同样会点名：
 
-- `pom.xml`、`build.gradle`、`build.gradle.kts` 或 `build.sbt` 所要的库不在输入的 jar 之中。请先构建项目（`mvn package`、`gradle build`），再扫描带有依赖库的 war 或 jar；如果构建出的 jar 不含依赖库，就把它们复制到旁边（`mvn dependency:copy-dependencies`）。
-- `package.json` 自己和所属工作区都没有 `package-lock.json`、`yarn.lock` 或 `pnpm-lock.yaml`，也没有 `node_modules`。`npm install --package-lock-only` 可以生成锁文件，其中的版本以运行当天为准。上层文件夹的锁文件或 `node_modules` 在两种情况下算数：那里的 `pnpm-lock.yaml` 列出了这个项目，或项目所要的包在那里全都有、版本也符合它的要求。
-- `pyproject.toml`、`setup.py`、`setup.cfg`、`Pipfile`、`environment.yml`、`pixi.toml` 或 `requirements.in` 旁边没有由它生成的锁文件。如果它必需的包在旁边（或 `requirements/` 里）的 requirements 文件中都有，或者在本文件夹或上层文件夹的某一个环境、某一份锁文件中都有，就不点名；可选依赖和开发依赖不作要求。看不出它需要什么的（`setup.py` 运行时才算出依赖），旁边有锁文件或 requirements 文件就算有，只用于测试或文档的除外。
+- `pom.xml`、`build.gradle`、`build.gradle.kts`、`build.sbt` 或 `ivy.xml` 所要的库不在输入的 jar 之中。请先构建项目（`mvn package`、`gradle build`），再扫描带有依赖库的 war 或 jar；如果构建出的 jar 不含依赖库，就把它们复制到旁边（`mvn dependency:copy-dependencies`）。Gradle 脚本也可以与所在文件夹同名（`core/core.gradle`），用 `apply from:` 引入的脚本一并读取；算作库的是这些配置里的依赖：`api`、`implementation`、`compile`、`runtime`、`runtimeOnly`，以它们结尾的配置（`releaseImplementation`），以及 `shade`、`shadow`、`embed`、`include`、`bundle`；从名字看是给测试、基准测试、调试、示例或文档用的除外。自家的 jar 里带着 `pom.xml`、而其中所要的库大半既不在 jar 里、也不在它所在的文件夹里时，这个 jar 也会点名；groupId 属于自有包的，或 Maven Central 上没有的，就是自家的 jar。离线扫描靠[哈希索引](datasets.md)判断 Central 上有没有；没装索引时，只有快照版本能确定是自家的。
+- `package.json` 自己和所属工作区都没有 `package-lock.json`、`yarn.lock` 或 `pnpm-lock.yaml`，也没有 `node_modules`。`npm install --package-lock-only` 可以生成锁文件，其中的版本以运行当天为准。上层文件夹的锁文件或 `node_modules` 在两种情况下算数：那里的锁文件列出了这个项目（`pnpm-lock.yaml` 会列，`package-lock.json` 会列工作区和 `file:` 指向的文件夹），或项目所要的包在那里全都有、版本也符合它的要求。
+- `pyproject.toml`、`setup.py`、`setup.cfg`、`Pipfile`、`environment.yml`、`pixi.toml` 或 `requirements.in` 旁边没有由它生成的锁文件。如果它必需的包在旁边（或 `requirements/` 里）的 requirements 文件中都有，或者在本文件夹或上层文件夹的某一个环境、某一份锁文件中都有（上层文件夹的还要版本符合它的要求），就不点名；可选依赖和开发依赖不作要求，只在部分系统或 Python 版本上才安装的（`tomli; python_version < "3.11"`）也不作要求；项目只有这类依赖时，有其中一个就算有。看不出它需要什么的（`setup.py` 运行时才算出依赖），旁边有锁文件或 requirements 文件就算有，只用于测试或文档的除外；源码包里 `setup.py` 算出的依赖，看其中的 `requires.txt`。
 
-只靠其他文件夹的锁文件或环境才算覆盖到的项目，列在 `covered_from_elsewhere` 里；如果没有任何内容写明那个锁文件或环境是给它的，只是恰好有它所要的全部，还会列在 `taken_for_covered` 里。环境里装着这个项目本身，就是给它的；镜像里的环境，则是给镜像里所有项目的。某次交付里项目没带自己的锁文件或已安装的包时，[`compare`](comparing.md) 会以此为据。
+项目手头有的，也可能比它要用的少：改了 `package.json`、`pyproject.toml` 或 `Pipfile` 却没有重新生成锁文件，或只交付了 `node_modules` 的一部分，其余的打包进了脚本。项目必需的包，如果它自己和上层目录的锁文件、`node_modules` 里都没有它接受的版本，就按文件记在 `missing_dependencies` 里，附上要求的范围（来自某个地址的是 `null`），并列在摘要的 `MISSING` 一行；[requirements 文件](#requirements-文件)没写全的包也记在这里。Yarn 放在 `.yarn/cache` 和 `.yarn/unplugged` 里的，与 `node_modules` 同样算有。装在别的包自己的 `node_modules` 里的，是给那个包用的，不算有；项目自己有锁文件时，上层的锁文件也不算，除非这个项目是它的工作区成员，或它列出了这个项目。Python 项目自己的 requirements 文件和虚拟环境，与锁文件同样对待。锁文件里有这个包、却是别的版本，说明锁文件已经过时：结果里的版本是锁文件写的那个。某个包的版本如果是对所有包、或对这个项目统一指定的（npm、pnpm、uv 的 `overrides`，yarn 的 `resolutions`，`tool.pdm.resolution.overrides`），什么版本都算有；只替另一个包指定的（`express>qs`）不改变项目自己的要求。npm 归档包也这样核对，旁边的其他归档包就相当于它的 `node_modules`；wheel 则核对它在任何系统上都必需的包。从输入中的项目打出来的 npm 归档包，要的东西不比项目多时，不再另外点名。开发依赖和可选依赖不查。
 
-摘要的 `NOT COVERED` 一行点名这些项目，每个生态列三个并注明还有几个，离顶层最近的排在前面；`not_covered` 里是全部。它们不影响退出状态码，否则仓库里的示例会让每次构建都失败。不需要扫描的，用 `--exclude` 排除。
+npm 归档包算给它所在文件夹的那个项目及其工作区；放在一起的归档包互相算数。放 Python 的 wheel 或源码包的文件夹，算给它所在文件夹的那个项目；不在任何项目里时，算给与它并列的项目（`requirements.txt` 旁边的 `wheels/`）。它和名字不像环境的环境一样对待：要有该项目所要的全部才算覆盖到，也不能补上锁文件里缺的包。
 
-Java 项目与 jar 按 artifactId 对应，先看构建产物所在的文件夹和文件名；两者都看不出来时，项目所要的库要几乎全部在场才算。`test` 和 `provided` 范围的依赖、可选依赖、输入中的其他模块，以及 `spring-boot-starter-*`（空壳 jar，Spring Boot 的打包插件会丢掉它们），不要求出现在 jar 之中。只有前三类依赖的模块不点名，测试数据（`src/test`、`fixtures`、`testdata`）里的也不点名。
+只靠其他文件夹的锁文件、环境或 jar 才算覆盖到的项目，列在 `covered_from_elsewhere` 里；如果没有任何内容写明那些东西是给它的，只是恰好有它所要的全部（Java 项目是几乎全部），还会列在 `taken_for_covered` 里。环境里装着这个项目本身，就是给它的。系统自带的环境和名字像环境的（`.venv`、`my-env`、`python`），在镜像里是给所有项目的，在项目文件夹里是给那个项目的；别的名字的环境（`/srv/shop-1.1`）可能属于另一个应用。上层的 `node_modules` 是给那里 `package.json` 所写工作区的。Java 项目文件夹里的 jar，是它构建出来的、或版本与构建文件写明的一致，才算它的。Java 项目自己的 jar 或 war 放在别处、按坐标或名字认得出来的，两处都不列。某次交付里项目没带自己的锁文件或已安装的包时，[`compare`](comparing.md) 会以此为据。
+
+摘要的 `NOT COVERED` 一行点名这些项目，每个生态列三个并注明还有几个，离顶层最近的排在前面；`not_covered` 里是全部。它们不影响退出状态码，否则仓库里的示例会让每次构建都失败。不需要扫描的，用 `--exclude` 排除。`not_covered_asks` 记录其中 npm、Python 和 Java 项目各自要用的包和版本范围；文件没写范围的是 `null`，来自某个地址的 npm 包也是；Java 一律是 `null`，包名用 artifactId。文件没有写全要用什么、或读不出来的，另有一项 `*`。`taken_for_covered` 里的 Java 项目如果有个别库不在 jar 之中，也记在这里；npm 和 Python 项目的锁文件读不出来时，它要用、别处又没有的包同样记在这里。
+
+Java 项目与 jar 按 artifactId 对应，先看构建产物所在的文件夹和文件名；两者都看不出来时，项目所要的库要几乎全部在场才算，而且版本要与构建文件（或输入中的父 POM）写明的一致。版本可以写成数字或区间，也可以写在属性、Gradle 脚本自己或上层脚本的变量、`gradle.properties` 或 `constraints` 里；来自别处的版本[无从得知](limitations.md#构建文件只读不运行)，这时任何版本都算符合。jar 的坐标写明是另一个项目的，或者有坐标、名字相同而离它更近的项目时，不算这个项目的。`test` 和 `provided` 范围的依赖、可选依赖、输入中的其他模块，以及 `spring-boot-starter-*`（空壳 jar，Spring Boot 的打包插件会丢掉它们），不要求出现在 jar 之中。只有前三类依赖的模块不点名，测试数据（`src/test`、`fixtures`、`testdata`）里的也不点名。starter 带来的库，以及用版本目录里的别名引用的库（`libs.commons.text`），文件里没有写出名字：除去其他依赖用到的，剩下的 jar 够数才算有。
 
 ## 组件用哪个坐标命名
 

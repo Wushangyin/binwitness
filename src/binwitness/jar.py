@@ -12,7 +12,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from binwitness.archive import listed_once, open_zip
-from binwitness.dependencies import declared as declared_dependencies
+from binwitness.dependencies import declared as declared_dependencies, shipped
 from binwitness.licenses import detect, manifest_value, pom_licenses
 
 MANIFEST_KEYS = ("Implementation-Title", "Implementation-Version", "Implementation-Vendor",
@@ -31,6 +31,9 @@ class JarFacts:
     size: int
     coordinate: tuple[str, str, str] | None = None    # from the jar's own pom.properties
     embedded: list[tuple[str, str, str]] = field(default_factory=list)  # other pom.properties (shaded in)
+    # Those below a folder of the jar, where the application's class loader does not find them: what a Java agent
+    # brings (OpenTelemetry's inst/, with classes named .classdata) and ehcache's private classpath. Never the jar itself.
+    hidden: list[tuple[str, str, str]] = field(default_factory=list)
     merged: list[tuple[str, str, str]] = field(default_factory=list)    # modules of an all-in-one artifact
     manifest: dict[str, str] = field(default_factory=dict)
     licenses: list[str] = field(default_factory=list)
@@ -43,6 +46,7 @@ class JarFacts:
     # in no name; an entry may be named with a line break), for comparison with a published artifact.
     # Compressed, a thousand jars' listings take a few MB.
     listing: bytes | None = None
+    asks: list[tuple[str, str]] = field(default_factory=list)      # those of them that the project is shipped with
     # False when the coordinate is the only pom.properties in a jar whose name does not mention it: either the
     # jar was renamed, or the properties belong to a library shaded into it (guice carries only cglib's).
     named_by_file: bool = False
@@ -113,13 +117,15 @@ def _read_facts(facts: JarFacts, archive: zipfile.ZipFile, collect=None):
             failed[by_name[name]] = error
             return b""
 
-    gavs = []
+    gavs, hidden = [], set()
     for name in names:
-        if name.startswith("META-INF/maven/") and name.endswith("/pom.properties"):
-            properties = _properties(read(name))
-            g, a, v = (properties.get(k, "").strip() for k in ("groupId", "artifactId", "version"))
-            if g and a and v:
-                gavs.append((g, a, v, name.rsplit("/", 1)[0]))
+        if name.endswith("/pom.properties") and (name.startswith("META-INF/maven/") or "/META-INF/maven/" in name):
+            if not (stated := coordinates(read(name))):
+                continue
+            if name.startswith("META-INF/maven/"):
+                gavs.append((*stated, name.rsplit("/", 1)[0]))
+            else:
+                hidden.add(stated)
     pick = max(gavs, key=lambda entry: filename_match(facts.filename, entry[:3]), default=None)
     if pick:
         facts.named_by_file = bool(filename_match(facts.filename, pick[:3]))
@@ -134,9 +140,11 @@ def _read_facts(facts: JarFacts, archive: zipfile.ZipFile, collect=None):
                 facts.licenses, facts.license_source = found, "jar: pom.xml"
             # An entry that could not be read says nothing, not "no dependencies".
             facts.dependencies = declared_dependencies(pom) if "<project" in pom else None
+            facts.asks = shipped(pom)
     else:
         # No pom.properties matches the file: every embedded GAV is a candidate, none is the jar itself.
         facts.embedded = sorted({x[:3] for x in gavs})
+    facts.hidden = sorted(hidden.difference(x[:3] for x in gavs))
     if "META-INF/MANIFEST.MF" in names:
         raw = read("META-INF/MANIFEST.MF")
         facts.manifest = {k: v for k in MANIFEST_KEYS if (v := manifest_value(raw, k))}
@@ -165,6 +173,13 @@ def _read_facts(facts: JarFacts, archive: zipfile.ZipFile, collect=None):
             facts.merged = sorted(("io.netty", artifact, version) for artifact, version in modules.items()
                                   if artifact != own and version)
     _record_listing(facts, archive, listing, failed, collect)
+
+
+def coordinates(data: bytes) -> tuple[str, str, str] | None:
+    """What a pom.properties states."""
+    properties = _properties(data)
+    stated = tuple(properties.get(key, "").strip() for key in ("groupId", "artifactId", "version"))
+    return stated if all(stated) else None
 
 
 def own_stem(stem: str, coordinate: tuple[str, str, str]) -> str:

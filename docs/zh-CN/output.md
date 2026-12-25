@@ -62,7 +62,7 @@ CycloneDX 1.5 SBOM，含漏洞、识别证据、出现位置和[依赖关系图]
 
 漏洞的可达性写成 `binwitness:reachability` 属性，而不是 VEX 的 `analysis`：「未发现路径」不等于「不受影响」。
 
-扫描没查到的内容写成 `metadata` 的 `binwitness:incomplete` 属性：摘要中 `INCOMPLETE`、`NOT COVERED` 和 `NO VERSION` 的每一项各一条，未识别的 jar 一条，使用 `--no-vulns` 时另有一条。全部查完的扫描没有这个属性。
+扫描没查到的内容写成 `metadata` 的 `binwitness:incomplete` 属性：摘要中 `INCOMPLETE`、`NOT COVERED`、`MISSING` 和 `NO VERSION` 的每一项各一条，未识别的 jar 一条，使用 `--no-vulns` 时另有一条。全部查完的扫描没有这个属性。
 
 ### `sbom.spdx.json`
 
@@ -100,11 +100,13 @@ SPDX 2.3 SBOM，包与 CycloneDX 相同：每个输入、每个文件一个，�
 
 答非所问的回答不论状态码是什么，都算查询失败，例如该返回版本列表却返回了代理的登录页，或记录只有半截。这样的回答不进缓存。
 
-`files_not_read` 统计读不了的压缩包、镜像和已安装的包：损坏或加密的、缺了某一层的镜像、本机没有解压程序的 rar 或 7z、疑似解压炸弹。`lockfiles_not_read` 统计没读全或完全没读出来的锁文件：内容被截断、留有合并冲突标记、格式不认识。其中读得出来的部分仍在结果里，警告会点名文件并写明原因。这两类文件都列在 `not_read` 里。用 `--exclude` 排除的不计入。
+`files_not_read` 统计读不了的压缩包、镜像和已安装的包：损坏或加密的、缺了某一层的镜像、本机没有解压程序的 rar 或 7z、疑似解压炸弹。`lockfiles_not_read` 统计没读全或完全没读出来的锁文件：内容被截断、留有合并冲突标记、格式不认识。其中读得出来的部分仍在结果里，警告会点名文件并写明原因。这两类文件都列在 `not_read` 里。用 `--exclude` 排除的不计入。`requirements_not_looked_up` 统计 [requirements 文件](scanning.md#requirements-文件)中没能查到会带来什么的包，它不影响 `--fail-on` 的状态码。
 
 `NOT COVERED` 一行点名依赖完全不在结果里的项目：没有构建的后端、没有锁文件的前端、binwitness 不读取的生态。见[不读取的依赖文件](scanning.md#不读取的依赖文件)。
 
-`NO VERSION` 一行统计只知道名字、因此没有查询的内容：没写死版本的依赖（同一项目或其上级目录已有该包的组件时不算）、无法确定版本的包的脚本、来自代码仓库或归档而不是注册表的包。和 `NOT COVERED` 一样，它不影响退出状态码。未识别的 jar 在摘要的 `jars` 一行里，其他输出在说明哪些没查时也会列出。
+`MISSING` 一行点名这样的包：项目要用它，锁文件或 `node_modules` 里却没有，或只有项目不接受的版本，并给出数目。原因是项目改过之后没有重新生成锁文件，`node_modules` 只交付了一部分，或 [requirements 文件](scanning.md#requirements-文件)只写了项目自己直接用的包。结果里没有它们的那个版本；`missing_dependencies` 按文件列出它们和要求的范围。
+
+`NO VERSION` 一行统计只知道名字、因此没有查询的内容：没写死版本的依赖（同一项目或其上级目录已有该包的组件时不算）、无法确定版本的包的脚本、来自代码仓库或归档而不是注册表的包。和 `NOT COVERED`、`MISSING` 一样，它不影响退出状态码。未识别的 jar 在摘要的 `jars` 一行里，其他输出在说明哪些没查时也会列出。
 
 本地 OSV 副本里有记录没读出影响在用的版本、却把受影响版本写成读不了的形式（版本不是文本、范围缺少事件或缺少 `introduced` 事件、该包的条目既没列版本也没给版本范围）时也一样：读不出它不影响这个版本，该包算作没查。
 
@@ -148,7 +150,7 @@ OSV 重复返回翻页令牌时，扫描保留已读到的发现，并标记查�
   high     CVE-2022-24999       qs 6.7.0, upgrade to 6.16.1, brought in by express@4.17.1
 ```
 
-`binwitness.json` 里组件的 `introduced_by` 每个锁文件（`lockfile`）或环境（`environment`）一项：`direct`（项目自己是否直接要求它，文件里看不出来时为 `null`）、`required_by`（要求它的每个包及其声明的范围，`package: null` 表示项目自己）、`paths`（从每个能走到它的项目依赖出发的一条最短路径，运行时依赖在前，最多十条，总数见 `paths_total`）。范围是地址的，去掉其中的用户名、密码和查询串。升级建议据此说明目标版本能不能装上：
+`binwitness.json` 里组件的 `introduced_by` 每个锁文件（`lockfile`）或环境（`environment`）一项；用 `-r` 互相引入的 requirements 文件是一起安装的，其他文件列在 `installed_with` 里，这一项说的是它们合起来的内容。每项有：`direct`（项目自己是否直接要求它，文件里看不出来时为 `null`）、`required_by`（要求它的每个包及其声明的范围，`package: null` 表示项目自己）、`paths`（从每个能走到它的项目依赖出发的一条最短路径，运行时依赖在前，最多十条，总数见 `paths_total`）；还有别的包也会带来它、却不在这些路径上时，由 `through` 列出；只经某个 extra 才带来它的包，在看不出装了哪些 extras 时也列在这里。范围是地址的，去掉其中的用户名、密码和查询串。升级建议据此说明目标版本能不能装上：
 
 | 注意事项 | 含义 |
 |---|---|

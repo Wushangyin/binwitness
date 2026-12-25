@@ -6,8 +6,9 @@ import posixpath
 import re
 from collections.abc import Iterator
 from dataclasses import dataclass, field
+from itertools import chain
 
-from binwitness.origins import ARCHIVE, FOLDER, REGISTRY, REPOSITORY, Found, of_address, problem_of, text_of
+from binwitness.origins import ARCHIVE, FOLDER, REGISTRY, REPOSITORY, Found, not_all_listed, of_address, problem_of, text_of
 
 
 @dataclass
@@ -31,6 +32,31 @@ def parse(filename: str, data: bytes) -> Found:
         return Found(problem="cannot be read as JSON (nested too deep)")
     found.drop_unwritable()
     return found
+
+
+def names_in(filename: str, data: bytes) -> set[str]:
+    """The names a lock file has something under, whatever it is: a package, another one in its place, a folder."""
+    text = text_of(data)
+    if filename.lower() == "yarn.lock":
+        return {spec_name(spec) for entry in yarn_entries(text) for spec in entry.specs}
+    if filename.lower() == "pnpm-lock.yaml":
+        text = text.replace("\r\n", "\n")
+        # A list of what the projects ask for, then what each got (until 5), or both at each package.
+        stated = [name for block in re.findall(r"(?m)^ *specifiers:\n((?: +\S.*\n)+)", text) for name in re.findall(r"(?m)^ +(\S+): ", block)]
+        return {_pnpm_unquoted(name) for name in stated + re.findall(r"(?m)^ +(\S+):\n +specifier: ", text)}
+    try:
+        waiting = [json.loads(text)]
+    except (ValueError, RecursionError):
+        return set()
+    names = set()
+    while waiting:
+        lock = waiting.pop()
+        for kind in ("packages", "dependencies"):
+            held = lock.get(kind) if isinstance(lock, dict) else None
+            if isinstance(held, dict):
+                names |= {at.rpartition("node_modules/")[2] for at in held}
+                waiting += held.values() if kind == "dependencies" else ()
+    return names
 
 
 def _license(value) -> str | None:
@@ -148,8 +174,9 @@ def yarn_entries(text: str) -> list[YarnEntry]:
             group = None
         elif not entries:
             continue
-        # Two spaces exactly: deeper lines belong to the entry's dependency lists.
-        elif stated := re.match(r'^ {2}(\w+):?\s+"?([^"\s]+)"?\s*$', line):
+        # Two spaces exactly: deeper lines belong to the entry's dependency lists. npm 7 and 8, which keep the yarn.lock
+        # they find, put the names of the fields in quotation marks.
+        elif stated := re.match(r'^ {2}"?(\w+)"?:?\s+"?([^"\s]+)"?\s*$', line):
             entries[-1].fields.setdefault(*stated.groups())
         elif re.match(r"^ {2}\S", line):
             group = line.strip()
@@ -165,9 +192,15 @@ def _yarn(text: str) -> Found:
     # yarn starts a line at its beginning for nothing but what an entry is for, however long that is.
     odd = next((line for line in _yaml_lines(text) if re.match(r"[^\s#]", line) and not line.endswith(":")), None)
     found = Found(problem=problem_of(text) or (odd and "is not written as yarn writes it"))
-    for entry in yarn_entries(text):
+    entries = yarn_entries(text)
+    for entry in entries:
         if entry.specs != ["__metadata"]:
             found.take(entry.origin(), NpmPackage(*entry.stated(), "unknown", None, "yarn.lock"))
+    # By name alone: a "resolutions" in package.json gives an entry another range than those that need it ask for. The
+    # entries are in order: yarn 1 left out what comes before the last one, a package of the repository's own.
+    last = entries[-1].specs[0] if entries else ""
+    found.problem = found.problem or not_all_listed((name for entry in entries for name, _ in entry.needs if f"{name}@" > last),
+                                                    (spec_name(spec) for entry in entries for spec in entry.specs))
     return found
 
 
@@ -222,6 +255,12 @@ def pnpm_projects(data: bytes) -> set[str]:
     return {_pnpm_unquoted(key) for key in re.findall(r"(?m)^  (\S.*?):(?: \{\})?[ \t]*$", section[1])} if section else set()
 
 
+def pnpm_overrides(data: bytes) -> list[str]:
+    """What the project of a pnpm-lock.yaml sets the version of, as it is written there: "qs", "qs@^6", "express>qs"."""
+    section = re.search(r"(?ms)^overrides:[ \t]*$(.*?)(?=^\S|\Z)", text_of(data).replace("\r\n", "\n"))
+    return [_pnpm_unquoted(key) for key in re.findall(r"(?m)^  (\S.*?):[ \t]", section[1])] if section else []
+
+
 _PNPM_HELD = re.compile(r"""^ +('[^']+'|"[^"]+"|[^\s:]+):\s+(\S.*)$""")
 
 
@@ -243,6 +282,7 @@ def _pnpm_document(text: str) -> PnpmLock:
     major = int(stated.group(1)) if stated else 9
     specifiers: dict[str, str] = {}
     packages: dict[str, dict[str, str]] = {}
+    asked_for: set[tuple[str | None, str]] = set()
     section = group = name = entry = wanted = importer = None
     for line in _yaml_lines(text):
         # pnpm separates entries with blank lines; only a top-level key ends the section.
@@ -286,7 +326,9 @@ def _pnpm_document(text: str) -> PnpmLock:
                     lock.unread.add((importer, group, name))
                 if held and group == "specifiers":
                     specifiers[stated] = _pnpm_unquoted(held.group(2))
+                    asked_for.add((importer, stated))
                 elif held and group in _PNPM_GROUPS:
+                    asked_for.discard((importer, stated))
                     lock.roots += [(key, specifiers.get(stated), group in _PNPM_DEV_GROUPS)
                                    for key in _pnpm_reference(*held.groups(), major)]
             elif depth == 4 and group and name and stated == "specifier":
@@ -313,8 +355,14 @@ def _pnpm_document(text: str) -> PnpmLock:
         lock.problem = lock.problem or found.problem
         if fields.get("dev") in ("true", "false"):
             lock.flagged[key] = "dev" if fields["dev"] == "true" else "runtime"
-    if lock.roots and not packages:
+    if (lock.roots or asked_for) and not packages:
         lock.problem = "names dependencies and lists no packages"
+    elif major >= 9 and not packages.keys() <= {re.sub(r"\(.*$", "", key) for key in lock.snapshots}:
+        lock.problem = lock.problem or "ends before what its packages need: it may have been cut short"
+    else:
+        lock.problem = lock.problem or not_all_listed(
+            (key if key in packages else re.sub(r"\(.*$", "", key) for key in (
+                *(key for key, *_ in lock.roots), *chain(*lock.needs.values(), *lock.snapshots.values()))), packages)
     return lock
 
 
@@ -368,9 +416,9 @@ def _pnpm_reference(name: str, version: str, major: int) -> list[str]:
         return []
     if major < 9 and version.startswith("file:"):
         return [version]        # a local folder's key, without a name until version 9
-    # An "@" past the first ":" or "(" belongs to a URL or a peer, not to a package name. Until version 5, where a key is
-    # name/version, a whole one is told by its "/": a peer's name has none (2.0.0_@babel+core@7.0.0).
-    whole = "/" in version if major < 6 else \
+    # An "@" past the first ":" or "(" belongs to a URL or a peer, not to a package name. Until version 9 a whole key is
+    # told by its "/", which a peer has only in parentheses: 2.0.0_@babel+core@7.0.0, 2.0.0(@babel/core@7.0.0).
+    whole = "/" in version.partition("(")[0] if major < 9 else \
         version.startswith("@") or "@" in re.split(r"[:(]", version, maxsplit=1)[0]
     return [version.lstrip("/") if whole else f"{name}{'/' if major < 6 else '@'}{version}"]
 

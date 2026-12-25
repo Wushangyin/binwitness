@@ -71,8 +71,8 @@ binwitness scan INPUT... -o OUTDIR [options]
 | In the delivery | What is read |
 |---|---|
 | Java | jars at any depth (fat jars, wars, ears, plugins) and the libraries shaded into them |
-| JavaScript | `package-lock.json`, `yarn.lock`, `pnpm-lock.yaml`, `node_modules`, and copied `.js` files that match an npm release |
-| Python | `requirements*.txt`, `poetry.lock`, `uv.lock`, `pdm.lock`, `Pipfile.lock`, `pylock.toml`, installed packages and wheels |
+| JavaScript | `package-lock.json`, `yarn.lock`, `pnpm-lock.yaml`, `node_modules`, packages as npm packs them (`.tgz`), and copied `.js` files that match an npm release |
+| Python | `requirements*.txt`, `poetry.lock`, `uv.lock`, `pdm.lock`, `Pipfile.lock`, `pylock.toml`, installed packages, wheels and source packages |
 | Container images | `docker save` tarballs and OCI image layouts, looking only at files that exist in the final image |
 | Archives | zip, tar, rar and 7z |
 

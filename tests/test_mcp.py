@@ -181,6 +181,7 @@ def test_the_worklist_says_what_the_scan_covered(tmp_path, result_dir):
     assert "turned_off" not in served.get_component(served.open_result(str(result_dir))["scan_id"], "org.example:lib")["coverage"]
     result["options"]["vulnerabilities"], result["vulnerabilities"], result["candidates"] = False, {}, {}
     result["not_covered"] = {"npm": ["app/package.json"]}
+    result["missing_dependencies"] = {"npm": {"web/package.json": {"axios": "1", "x": "1"}, "api/package.json": {"axios": "2"}}}
     for component in result["components"]:
         component["vulnerabilities"], component["vulnerabilities_checked"] = [], False
     at.write_text(json.dumps(result))
@@ -188,6 +189,7 @@ def test_the_worklist_says_what_the_scan_covered(tmp_path, result_dir):
     queue = served.review_queue(whole["scan_id"])
     assert (next(iter(queue)), queue["total"]) == ("coverage", 0) and queue["coverage"] == whole["coverage"]
     assert "vulnerability lookup" in queue["coverage"]["turned_off"] and queue["coverage"]["not_covered"] == {"npm": 1}
+    assert queue["coverage"]["missing_dependencies"] == {"npm": 2}
     # An answer about one item names what was turned off as well.
     assert served.get_component(whole["scan_id"], "org.example:lib")["coverage"]["turned_off"] == whole["coverage"]["turned_off"]
 
@@ -208,6 +210,57 @@ def test_the_upgrade_plan_puts_the_worst_first_and_routes_bundled_components_to_
     assert plan["notes"] == [PLAN_NOTES["compatibility"], PLAN_NOTES["bom-managed"]]
     assert plan["not_checked"]["total"] == 0
     assert served.upgrade_plan(scan_id, min_severity="critical")["total"] == 1
+
+
+def test_a_component_is_found_by_its_name_as_well_as_by_its_purl(tmp_path, result_dir):
+    served = service(tmp_path)
+    at = result_dir / "binwitness.json"
+    result = json.loads(at.read_text())
+    scoped = {**next(c for c in result["components"] if not c["vulnerabilities"]), "purl": "pkg:npm/%40acme/ui@1.0.0",
+              "name": "@acme/ui", "version": "1.0.0", "ecosystem": "npm"}
+    result["components"].append(scoped)
+    at.write_text(json.dumps(result))
+    scan_id = served.open_result(str(result_dir))["scan_id"]
+
+    def listed(text):
+        return [c["purl"] for c in served.list_components(scan_id, text=text)["components"]]
+    lib = "pkg:maven/org.example/lib@1.0"
+    assert listed("org.example:lib") == listed("ORG.example/lib") == listed("org.example/lib@1.0") == [lib]
+    assert listed("@acme/ui") == listed("%40acme/ui") == listed("npm/@acme/ui@1") == [scoped["purl"]]
+    assert {g["component"] for g in served.review_queue(scan_id, text="org.example:lib")["queue"]} == {lib}
+
+
+def test_a_filter_that_the_scan_cannot_answer_is_refused(tmp_path, result_dir):
+    """No components of that license would read as an answer."""
+    served = service(tmp_path)
+    at = result_dir / "binwitness.json"
+    scan_id = served.open_result(str(result_dir))["scan_id"]
+    with pytest.raises(Refused, match="license_family is one of .*weak-copyleft.*unknown"):
+        served.list_components(scan_id, license_family="copyleft")
+    assert "total" in served.list_components(scan_id, license_family="permissive")
+    result = json.loads(at.read_text())
+    result["options"]["licenses"] = result["options"]["vulnerabilities"] = False
+    at.write_text(json.dumps(result))
+    scan_id = served.open_result(str(result_dir))["scan_id"]
+    with pytest.raises(Refused, match="without license lookup"):
+        served.list_components(scan_id, license_family="permissive")
+    with pytest.raises(Refused, match="without vulnerability lookup"):
+        served.list_components(scan_id, min_severity="low")
+    assert served.list_components(scan_id)["total"] == len(result["components"])
+
+
+def test_the_upgrade_plan_keeps_what_was_found_by_another_coordinate_only(tmp_path, result_dir):
+    served = service(tmp_path)
+    at = result_dir / "binwitness.json"
+    result = json.loads(at.read_text())
+    [lib] = [c for c in result["components"] if c["purl"] == "pkg:maven/org.example/lib@1.0"]
+    lib["upgrade"] = {"verdict": "unverified", "target": None, "clears": [], "remaining": [], "introduced": [], "caveats": [],
+                      "reason": "every finding comes from another coordinate of the same file",
+                      "via_alias": [{"id": "CVE-2023-0001", "via": "pkg:maven/org.other/lib@1.0", "fixed": ["1.1"]}]}
+    at.write_text(json.dumps(result))
+    scan_id = served.open_result(str(result_dir))["scan_id"]
+    for severity in (None, "low", "critical"):
+        assert [x["component"] for x in served.upgrade_plan(scan_id, min_severity=severity)["not_checked"]["first"]] == [lib["purl"]]
 
 
 def test_lookups_may_only_be_narrowed_and_class_search_needs_the_servers_consent(tmp_path, result_dir):

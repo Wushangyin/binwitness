@@ -55,8 +55,8 @@ binwitness scan INPUT... -o OUTDIR [options]
 | 交付物中的内容 | 读取什么 |
 |---|---|
 | Java | 任意层级的 jar（fat jar、war、ear、插件），以及 shade 在其中的库 |
-| JavaScript | `package-lock.json`、`yarn.lock`、`pnpm-lock.yaml`、`node_modules`，以及与 npm 发布版相同的拷入 `.js` 文件 |
-| Python | `requirements*.txt`、`poetry.lock`、`uv.lock`、`pdm.lock`、`Pipfile.lock`、`pylock.toml`、已安装的包和 wheel |
+| JavaScript | `package-lock.json`、`yarn.lock`、`pnpm-lock.yaml`、`node_modules`、npm 打包的归档（`.tgz`），以及与 npm 发布版相同的拷入 `.js` 文件 |
+| Python | `requirements*.txt`、`poetry.lock`、`uv.lock`、`pdm.lock`、`Pipfile.lock`、`pylock.toml`、已安装的包、wheel 和源码包 |
 | 容器镜像 | `docker save` 的 tar 包和 OCI 镜像布局，只看最终镜像中存在的文件 |
 | 压缩包 | zip、tar、rar 和 7z |
 

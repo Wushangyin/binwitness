@@ -4,7 +4,9 @@ import gzip
 import hashlib
 import json
 import lzma
+import os
 import posixpath
+import re
 import struct
 import zipfile
 import zlib
@@ -170,6 +172,12 @@ def test_a_package_of_the_system_or_an_installer_is_named_as_not_opened(tmp_path
     assert any(w.startswith(f"app/{name}: ") and "not opened" in w for w in result["warnings"])
 
 
+@pytest.mark.parametrize("name, content", [("Dockerfile.deb", b"FROM debian:12\nRUN apt-get update\n"), ("Dockerfile.rpm", "FROM fedora  # für\n".encode() * 300)])
+def test_a_text_file_that_only_ends_like_a_package_of_the_system_is_none(tmp_path, name, content):
+    status, result = gated(tmp_path, {name: content})
+    assert status == 0 and incomplete(result) == {} and result["not_read"] == []
+
+
 COOKIE = b"MEI\x0c\x0b\x0a\x0b\x0e" + bytes(12) + (312).to_bytes(4, "big")
 
 
@@ -263,6 +271,17 @@ def test_an_electron_application_is_read(tmp_path):
     beside = {"core": asar({"node_modules/lodash/package.json": INSTALLED}, unpacked=["node_modules/lodash/package.json"]),
               "core.unpacked/node_modules/lodash/package.json": INSTALLED}
     assert gated(tmp_path / "beside", beside)[0] == 3
+
+
+def test_what_an_electron_archive_keeps_beside_it_is_there_for_the_application(tmp_path):
+    names = [f"node_modules/{name}/package.json" for name in ("lodash", "sharp")]
+    files = {"package.json": b'{"name": "desk", "dependencies": {"lodash": "^4", "sharp": "^0.32"}}', names[0]: INSTALLED,
+             names[1]: b'{"name": "sharp", "version": "0.32.6"}'}
+    beside = {f"resources/app.asar.unpacked/{names[1]}": files[names[1]]}
+    _, result = gated(tmp_path, {"resources/app.asar": asar(files, unpacked=[names[1]]), **beside})
+    assert (result["missing_dependencies"], result["not_covered"]) == ({}, {})
+    _, result = gated(tmp_path / "without", {"resources/app.asar": asar(files, unpacked=[names[1]])})
+    assert result["missing_dependencies"] == {"npm": {"app/resources/app.asar!/package.json": {"sharp": "^0.32"}}}
 
 
 @pytest.mark.parametrize("data", [
@@ -392,6 +411,83 @@ def test_a_package_that_a_link_puts_among_the_installed_is_one(tmp_path, name, p
     assert [at.partition("!/")[2].rpartition(">/")[2] for item in result["components"] for at in item["locations"] if item["name"] == "lodash"] == (
         [f"{read}/package.json"] if read else [])
     assert "files_not_read" not in incomplete(result), result["warnings"]
+
+
+def folder_of_links(files: dict, links: dict, top) -> None:
+    for name, data in files.items():
+        (top / name).parent.mkdir(parents=True, exist_ok=True)
+        (top / name).write_bytes(data)
+    for name, target in links.items():
+        (top / name).parent.mkdir(parents=True, exist_ok=True)
+        try:
+            (top / name).symlink_to(target.replace("/", "\\") if os.name == "nt" else target, target_is_directory=True)
+        except OSError:
+            pytest.skip("symbolic links are not permitted here")
+
+
+def installed_in(tmp_path, name, pack, files, links, *extra):
+    """Where in a tar, a zip, an image or a folder of files and links each npm package is found, and the result."""
+    if pack is folder_of_links:
+        folder_of_links(files, links, tmp_path / "app" / name)
+    _, result = gated(tmp_path, {name: pack(files, links)} if pack is not folder_of_links else {}, *extra)
+    return {f"{item['name']}@{item['version']}": sorted(re.split(r"app/(?:folder/|a\.(?:tar|zip)!/|image\.tar!/<shop:1>/)", at)[1] for at in item["locations"])
+            for item in result["components"] if item["name"] != "picocolors"}, result
+
+
+LINKED = pytest.mark.parametrize("name, pack", [("a.tar", tar_of_links), ("a.zip", zip_of_links), ("image.tar", image_of_links), ("folder", folder_of_links)])
+
+
+@LINKED
+@pytest.mark.parametrize("at", ["lib", "vendor"])       # walked before the link, and after it
+@pytest.mark.parametrize("manifest, more, read", [
+    # What "lodash": "file:./lib/lodash" makes, npm's and pnpm's alike.
+    ({"dependencies": {"lodash": "file:./AT/lodash"}}, {}, True),
+    ({"dependencies": {"lodash": "file:./AT/lodash"}}, {"AT/lodash/node_modules/b/index.js": b"x"}, True),
+    ({"dependencies": {"lodash": "^4"}}, {}, True),
+    ({"dependencies": {"lodash": "^4"}, "workspaces": ["packages/*"]}, {}, True),
+    # npm link, of a project somewhere else.
+    ({"dependencies": {"lodash": "^4"}}, {"AT/lodash/node_modules/b/index.js": b"x"}, False),
+    ({"dependencies": {"lodash": "^4"}}, {"AT/lodash/yarn.lock": b""}, False),
+    # A workspace is a part of the repository, whatever it goes by.
+    ({"workspaces": ["AT/*"]}, {}, False), ({"workspaces": {"packages": ["./AT/lodash"]}}, {}, False),
+    ({}, {"pnpm-workspace.yaml": b"# all of them\npackages:\n  # here\n  - 'AT/*' # and there\n  - '!x'\ncatalog:\n  a: 1\n"}, False),
+    ({}, {"pnpm-workspace.yaml": b"packages:\r\n- \"AT/**\"\r\n"}, False), ({}, {"pnpm-workspace.yaml": b"packages: ['x', AT/lodash]\n"}, False),
+    ({}, {"pnpm-workspace.yaml": b"packages:\n  - x\ncatalog:\n  - AT/*\n"}, True),
+    ({}, {"lerna.json": b'{"packages": ["AT/*"]}'}, False),
+    ({}, {"AT/lodash/package.json": INSTALLED[:-1] + b', "private": true}'}, False)])
+def test_a_folder_that_is_linked_to_as_a_package_is_one_unless_it_is_the_repositorys_own(tmp_path, name, pack, at, manifest, more, read):
+    put = lambda text: text.replace("AT", at)
+    files = {f"{at}/lodash/package.json": INSTALLED, f"{at}/lodash/lodash.js": b"x", "package.json": put(json.dumps(manifest)).encode(),
+             **{put(path): put(data.decode()).encode() for path, data in more.items()}}
+    found, result = installed_in(tmp_path, name, pack, {f"site/{path}": data for path, data in files.items()}, {"site/node_modules/lodash": f"../{at}/lodash"})
+    assert found == ({"lodash@4.17.20": ["site/node_modules/lodash/package.json"]} if read else {})
+    assert "files_not_read" not in incomplete(result), result["warnings"]
+
+
+@LINKED
+def test_a_package_that_links_to_itself_is_none_that_it_has(tmp_path, name, pack):
+    links = {"site/node_modules/lodash": "..", "site/packages/a/node_modules/a": "../../a"}
+    files = {"site/package.json": INSTALLED, "site/packages/a/package.json": b'{"name": "a", "version": "1.0.0"}'}
+    assert installed_in(tmp_path, name, pack, files, links)[0] == {}
+
+
+@LINKED
+@pytest.mark.parametrize("store", [".store", "node_modules/.store"])
+def test_the_packages_in_the_store_of_yarn_are_read_by_the_links_to_them(tmp_path, name, pack, store):
+    """nodeLinker: pnpm, with the store where Yarn 4.5 has it and where pnpmStoreFolder puts it."""
+    lodash, ms = "lodash-npm-4.17.20-566d9324f7", "ms-npm-2.0.0-9e1101a471"
+    files = {"package.json": b'{"dependencies": {"lodash": "4.17.20", "@acme/ms": "2.0.0"}}', f"{store}/{lodash}/package/package.json": INSTALLED,
+             # What projects have as well, published with a package.
+             f"{store}/{lodash}/package/yarn.lock": b"", f"{store}/{lodash}/package/fp/package.json": b'{"dependencies": {"x": "1"}}',
+             f"{store}/{lodash}/package/lodash.js": b"x" * 2000, f"{store}/@acme-{ms}/package/package.json": b'{"name": "@acme/ms", "version": "2.0.0", "private": true}'}
+    links = {"node_modules/lodash": posixpath.relpath(f"{store}/{lodash}/package", "node_modules"),
+             "node_modules/@acme/ms": posixpath.relpath(f"{store}/@acme-{ms}/package", "node_modules/@acme"),
+             f"{store}/{lodash}/node_modules/lodash": "../package", f"{store}/{lodash}/node_modules/@acme/ms": f"../../../@acme-{ms}/package"}
+    found, result = installed_in(tmp_path, name, pack, {f"site/{path}": data for path, data in files.items()},
+                                 {f"site/{path}": target for path, target in links.items()})
+    assert sorted(found) == ["@acme/ms@2.0.0", "lodash@4.17.20"]
+    assert (result["not_covered"], result["unmatched_scripts"]) == ({}, []), result["warnings"]
+    assert "scripts_not_looked_up" not in incomplete(result) and "files_not_read" not in incomplete(result)
 
 
 @pytest.mark.parametrize("real", ["deps", "packages"])      # walked before the link, and after it
@@ -625,6 +721,320 @@ def test_the_lock_file_of_a_project_that_needs_nothing_was_read(tmp_path, name, 
     assert status == 0 and incomplete(result) == {} and not any(f"p/{name}" in w for w in result["warnings"])
 
 
+YARN_CLASSIC = """# THIS IS AN AUTOGENERATED FILE. DO NOT EDIT THIS FILE DIRECTLY.
+# yarn lockfile v1
+
+
+body-parser@1.19.0:
+  version "1.19.0"
+  resolved "https://registry.yarnpkg.com/body-parser/-/body-parser-1.19.0.tgz#96b2709e57c9c4e09a6fd66a8fd979844f69f08a"
+  dependencies:
+    qs "6.7.0"
+
+express@^4.17.0:
+  version "4.17.1"
+  resolved "https://registry.yarnpkg.com/express/-/express-4.17.1.tgz#4491fc38605cf51f8629d39c2b5d026f98a4c134"
+  dependencies:
+    body-parser "1.19.0"
+    qs "6.7.0"
+
+qs@6.7.0:
+  version "6.7.0"
+  resolved "https://registry.yarnpkg.com/qs/-/qs-6.7.0.tgz#41dc1a015e3d581f1621776be31afb2876a9b1bc"
+"""
+YARN_BERRY = """# This file is generated by running "yarn install" inside your project.
+
+__metadata:
+  version: 8
+  cacheKey: 10c0
+
+"body-parser@npm:1.19.0":
+  version: 1.19.0
+  resolution: "body-parser@npm:1.19.0"
+  dependencies:
+    qs: "npm:6.7.0"
+  languageName: node
+  linkType: hard
+
+"qs@npm:6.7.0":
+  version: 6.7.0
+  resolution: "qs@npm:6.7.0"
+  languageName: node
+  linkType: hard
+
+"shop@workspace:.":
+  version: 0.0.0-use.local
+  resolution: "shop@workspace:."
+  dependencies:
+    body-parser: "npm:1.19.0"
+  languageName: unknown
+  linkType: soft
+"""
+PNPM_9 = """lockfileVersion: '9.0'
+
+importers:
+
+  .:
+    dependencies:
+      body-parser:
+        specifier: ^1.19.0
+        version: 1.19.0(@types/node@20.1.0)
+
+packages:
+
+  '@types/node@20.1.0':
+    resolution: {integrity: sha512-aa}
+
+  body-parser@1.19.0:
+    resolution: {integrity: sha512-bb}
+
+  qs@6.7.0:
+    resolution: {integrity: sha512-cc}
+
+snapshots:
+
+  '@types/node@20.1.0': {}
+
+  body-parser@1.19.0(@types/node@20.1.0):
+    dependencies:
+      '@types/node': 20.1.0
+      qs: 6.7.0
+
+  qs@6.7.0: {}
+"""
+PNPM_6 = """lockfileVersion: '6.0'
+
+dependencies:
+  body-parser:
+    specifier: ^1.19.0
+    version: 1.19.0(@types/node@20.1.0)
+  qs:
+    specifier: ^6.7.0
+    version: 6.7.0
+
+packages:
+
+  /@types/node@20.1.0:
+    resolution: {integrity: sha512-aa}
+    dev: false
+
+  /body-parser@1.19.0(@types/node@20.1.0):
+    resolution: {integrity: sha512-bb}
+    dependencies:
+      '@types/node': 20.1.0
+      qs: 6.7.0
+    dev: false
+
+  /qs@6.7.0:
+    resolution: {integrity: sha512-cc}
+    dev: false
+"""
+PNPM_5 = """lockfileVersion: 5.4
+
+specifiers:
+  body-parser: ^1.19.0
+  qs: ^6.7.0
+
+dependencies:
+  body-parser: 1.19.0_@types+node@20.1.0
+  qs: 6.7.0
+
+packages:
+
+  /@types/node/20.1.0:
+    resolution: {integrity: sha512-aa}
+    dev: false
+
+  /body-parser/1.19.0_@types+node@20.1.0:
+    resolution: {integrity: sha512-bb}
+    dependencies:
+      '@types/node': 20.1.0
+      qs: 6.7.0
+    dev: false
+
+  /qs/6.7.0:
+    resolution: {integrity: sha512-cc}
+    dev: false
+"""
+POETRY = """[[package]]
+name = "django"
+version = "3.2.0"
+description = "A high-level Python web framework."
+optional = false
+python-versions = ">=3.6"
+
+[package.dependencies]
+sqlparse = ">=0.2.2"
+
+[[package]]
+name = "sqlparse"
+version = "0.4.1"
+description = "Non-validating SQL parser"
+optional = false
+python-versions = ">=3.5"
+
+[metadata]
+lock-version = "2.0"
+python-versions = "^3.10"
+content-hash = "5e5c"
+"""
+UV = """version = 1
+requires-python = ">=3.12"
+
+[[package]]
+name = "django"
+version = "3.2.0"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "sqlparse" },
+]
+
+[[package]]
+name = "shop"
+version = "0.1.0"
+source = { virtual = "." }
+dependencies = [
+    { name = "django" },
+]
+
+[[package]]
+name = "sqlparse"
+version = "0.4.1"
+source = { registry = "https://pypi.org/simple" }
+"""
+PDM = """# This file is @generated by PDM.
+
+[metadata]
+groups = ["default"]
+strategy = ["cross_platform"]
+lock_version = "4.5.0"
+
+[[package]]
+name = "django"
+version = "3.2.0"
+requires_python = ">=3.6"
+summary = "A high-level Python web framework."
+groups = ["default"]
+dependencies = [
+    "backports-zoneinfo; python_version < \\"3.9\\"",
+    "sqlparse>=0.2.2",
+]
+
+[[package]]
+name = "sqlparse"
+version = "0.4.1"
+requires_python = ">=3.5"
+summary = "Non-validating SQL parser"
+groups = ["default"]
+"""
+
+
+@pytest.mark.parametrize("name, text, first", [
+    ("yarn.lock", YARN_CLASSIC, "  dependencies:\n    qs"), ("yarn.lock", YARN_BERRY, "  dependencies:\n    qs"),
+    ("pnpm-lock.yaml", PNPM_9, "        version: 1.19.0"), ("pnpm-lock.yaml", PNPM_6, "    version: 1.19.0"),
+    ("pnpm-lock.yaml", PNPM_5, "specifiers:\n"), ("poetry.lock", POETRY, "[[package]]"),
+    ("uv.lock", UV, "dependencies = ["), ("pdm.lock", PDM, "dependencies = [")])
+def test_a_lock_file_that_was_cut_short_is_told_wherever_the_cut_is(name, text, first):
+    """A copy that was broken off reads like a shorter one: it names packages that it does not list."""
+    module = npm if name in LOCKFILES else pypi
+    whole = module.parse(name, text.encode())
+    assert len(named(whole)) >= 2 and not whole.problem
+    start = text.index(first) + len(first)
+    lines = [at + 1 for at in range(start, len(text)) if text[at] == "\n"]
+    for at in lines:
+        found = module.parse(name, text[:at].encode())
+        assert found.problem or named(found) == named(whole), text[:at]
+    assert len(lines) > 5
+
+
+COMMIT = "1234567890abcdef1234567890abcdef12345678"
+
+
+@pytest.mark.parametrize("name, text", [
+    *[("pnpm-lock.yaml", f"""lockfileVersion: '6.0'
+
+dependencies:
+  lib:
+    specifier: ^1.0.0
+    version: {key}
+  vue-lib:
+    specifier: ^2.0.0
+    version: 2.0.0(@scope/peer@3.0.0)
+
+packages:
+
+  /@scope/peer@3.0.0:
+    resolution: {{integrity: sha512-a}}
+    dev: false
+
+  /vue-lib@2.0.0(@scope/peer@3.0.0):
+    resolution: {{integrity: sha512-a}}
+    dependencies:
+      '@scope/peer': 3.0.0
+    dev: false
+
+  {key}:
+    resolution: {{integrity: sha512-a}}
+    name: lib
+    version: 1.0.0
+    dev: false
+""") for key in ("localhost:4873/lib@1.0.0", "registry.corp.example/@scope/lib@1.0.0", f"github.com/example/lib/{COMMIT}",
+                 f"git@git.corp.example+team/lib/{COMMIT}", f"git+https://git.corp.example/team/lib.git#{COMMIT}",
+                 "/other@1.0.0", "/@scope/other@1.0.0(@scope/peer@3.0.0)", "file:../lib")],
+    # A package of the registry that needs one of the repository's own: yarn 1 has no entry for that, nor has pdm for the
+    # project itself.
+    ("yarn.lock", """# yarn lockfile v1
+
+
+"@acme/ext@^1.0.0":
+  version "1.0.0"
+  resolved "https://registry.yarnpkg.com/@acme/ext/-/ext-1.0.0.tgz#1111111111111111111111111111111111111111"
+  dependencies:
+    "@acme/core" "^1.0.0"
+    acme "^1.0.0"
+
+acme-tools@^1.0.0:
+  version "1.0.0"
+  resolved "https://registry.yarnpkg.com/acme-tools/-/acme-tools-1.0.0.tgz#1111111111111111111111111111111111111111"
+
+zod@^3.0.0:
+  version "3.0.0"
+  resolved "https://registry.yarnpkg.com/zod/-/zod-3.0.0.tgz#1111111111111111111111111111111111111111"
+"""),
+    ("pdm.lock", """[metadata]
+groups = ["default"]
+lock_version = "4.5.0"
+
+[[package]]
+name = "acme-plugin"
+version = "1.0.0"
+dependencies = [
+    "Acme.App>=1.0.0",
+]
+""")])
+def test_a_lock_file_that_names_what_its_tool_does_not_list_was_not_cut_short(name, text):
+    found = (npm if name in LOCKFILES else pypi).parse(name, text.encode())
+    assert not found.problem and len(found.packages) + len(found.left_out) >= 1
+
+
+def test_a_pnpm_lock_that_ends_before_what_a_package_needs_is_told():
+    """Its packages are all there, and what needs which, so what is only for development, is not."""
+    start = PNPM_9.index("snapshots:")
+    entries = [at for at in range(start, len(PNPM_9)) if PNPM_9.startswith("\n\n", at)]
+    assert len(entries) >= 3
+    for at in entries:
+        found = npm.parse("pnpm-lock.yaml", PNPM_9[:at + 1].encode())
+        assert "before what its packages need" in found.problem and len(found.packages) == 3
+
+
+def test_a_gate_does_not_pass_over_a_lock_file_that_was_cut_short(tmp_path):
+    status, result = gated(tmp_path, {"p/yarn.lock": YARN_CLASSIC[:YARN_CLASSIC.index("qs@6.7.0:")]})
+    assert status == 4 and incomplete(result) == {"lockfiles_not_read": 1}
+    assert {c["name"] for c in result["components"]} >= {"body-parser", "express"}      # what is there is reported
+    said, = [w for w in result["warnings"] if "app/p/yarn.lock" in w]
+    assert "qs" in said and "does not list" in said
+
+
 def test_a_lock_file_of_npm_s_with_the_older_list_alone_is_read():
     text = b'{"lockfileVersion": 2, "dependencies": {"lodash": {"version": "4.17.20"}}}'
     assert named(npm.parse("package-lock.json", text)) == {("lodash", "4.17.20")} and not npm.parse("package-lock.json", text).problem
@@ -654,7 +1064,7 @@ def test_what_is_read_before_the_problem_is_still_reported(tmp_path):
 def test_only_the_requirements_file_that_takes_in_one_that_is_not_there_was_not_read_whole(tmp_path):
     status, result = gated(tmp_path, {"requirements.txt": "-r requirements/base.txt\n", "requirements/base.txt": "six==1.16.0\n",
                                       "requirements-dev.txt": "-r absent.txt\n"})
-    assert status == 4 and incomplete(result) == {"lockfiles_not_read": 1}
+    assert status == 4 and incomplete(result) == {"lockfiles_not_read": 1, "requirements_not_looked_up": 1}
     warning = next(w for w in result["warnings"] if "not read" in w and "absent.txt" in w)
     assert "requirements-dev.txt takes in" in warning and "base.txt" not in warning
 

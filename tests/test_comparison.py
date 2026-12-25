@@ -1,6 +1,7 @@
 """Two scans compared: what a new delivery fixed, what it left and what it brought."""
 import csv
 import json
+import posixpath
 
 import pytest
 
@@ -174,6 +175,9 @@ POM, LIBRARIES = "app/pom.xml", "app/lib/"
     ("Python", "app/setup.py", "app/uv.lock", "app/uv.lock", "app/uv.lock", "files-not-looked-up"),
     ("Python", "app/setup.py", "app/venv/lib/python3.12/site-packages/a.dist-info/METADATA", "app/venv/lib/python3.12/site-packages/b.dist-info/METADATA",
      "app/venv/lib/python3.12/site-packages/b.dist-info/METADATA", "component-removed"),
+    ("Python", "app/setup.py", "app/requirements/prod/base.txt", None, None, "files-not-looked-up"),
+    ("Python", "app/setup.py", "app/requirements/prod/base.txt", "app/requirements/dev/base.txt", "app/requirements/dev/base.txt", "files-not-looked-up"),
+    ("Python", "app/setup.py", "job/requirements/prod/base.txt", None, None, "component-removed"),
     ("Python", "app/setup.py", "job/requirements.txt", None, None, "component-removed"),
     ("Java", POM, LIBRARIES + "a-1.0.0.jar", None, None, "files-not-looked-up"),
     ("Java", POM, LIBRARIES + "a-1.0.0.jar", LIBRARIES + "b-1.0.0.jar", LIBRARIES + "b-1.1.0.jar", "component-removed"),
@@ -202,11 +206,14 @@ def test_a_component_gone_from_a_project_that_neither_scan_covered(kind, project
     ("web/dist/app.js", [("npm", "web/dist/b.js")], "only-in-packed-scripts"), ("static/app.js", [("npm", "admin/yarn.lock")], "only-in-packed-scripts"),
     ("web/dist/app.js", [("pypi", "web/requirements.txt")], "only-in-packed-scripts"),
     ("lib/ui-1.0.jar!/META-INF/ui.js", [("maven", "lib/ui-1.0.jar")], "component-removed"),
+    # An application is no library, though it has coordinates as well.
+    ("app.jar!/BOOT-INF/classes/static/app.js", [("maven", "app.jar")], "only-in-packed-scripts"),
+    ("app.jar!/static/app.js", [("maven", "app.jar"), ("maven", "app.jar!/lib/ui-1.0.jar")], "only-in-packed-scripts"),
     ("app.jar!/BOOT-INF/classes/static/app.js", [("maven", "app.jar!/BOOT-INF/lib/ui-1.0.jar")], "only-in-packed-scripts")])
 def test_a_package_whose_lock_file_gave_way_to_packed_scripts_is_not_called_removed(bundle, others, reason):
     """Nobody can tell what is in them, and the lock file that did is gone."""
     old = result(["npm:a@1.0.0"], [("CVE-2026-1", "HIGH", ["npm:a@1.0.0"])])
-    new = result(["npm:b@1.0.0"] * len(others))
+    new = result([f"npm:b{n}@1.0.0" for n in range(len(others))])
     for item, (ecosystem, at) in zip(new["components"], others):
         item["ecosystem"], item["locations"] = ecosystem, [f"release/{at}"]
     new["bundled_scripts"] = [f"release/{bundle}"]
@@ -232,12 +239,13 @@ def test_a_package_whose_lock_file_gave_way_to_packed_scripts_is_not_called_remo
     # Scripts of the project that has no lock file any more, wherever a lock file above it is.
     ("web/package-lock.json", ["web/dist/app.js"], [], "only-in-packed-scripts"),
     ("apps/web/package-lock.json", ["apps/web/dist/app.js"], [], "only-in-packed-scripts"),
-    ("web/package-lock.json", ["public/web/app.js"], [], "component-removed"),       # of the project above, by its lock file
     ("web/package-lock.json", ["frontend/dist/app.js"], [], "only-in-packed-scripts"),       # renamed, for all that is known
-    ("web/package-lock.json", ["public/app.js"], [], "component-removed"),
+    # A project of its own often builds into a folder of the one above it.
+    ("web/package-lock.json", ["public/app.js"], [], "only-in-packed-scripts"), ("web/package-lock.json", ["public/web/app.js"], [], "only-in-packed-scripts"),
+    ("web/package-lock.json", ["docs/dist/app.js"], ["docs/x.js"], "only-in-packed-scripts"),
+    ("web/package-lock.json", ["docs/dist/app.js"], ["docs/yarn.lock"], "component-removed"),       # of one beside it, with its own
     ("package-lock.json", ["web/dist/app.js"], [], "component-removed"),     # read again, without it
-    ("web/package-lock.json", ["web/dist/app.js", "docs/dist/app.js"], ["web/package-lock.json"], "component-removed"),
-    ("web/package-lock.json", ["docs/dist/app.js"], ["docs/x.js"], "component-removed")])
+    ("web/package-lock.json", ["web/dist/app.js", "docs/dist/app.js"], ["web/package-lock.json"], "component-removed")])
 def test_a_lock_file_above_speaks_for_the_packed_scripts_that_are_its_own(gone_from, scripts, beside, reason):
     old = result(["npm:a@1.0.0", "npm:prettier@3.0.0", "npm:b@1.0.0"], [("CVE-2026-1", "HIGH", ["npm:a@1.0.0"])])
     new = result(["npm:prettier@3.0.0", "npm:b@1.0.0"])
@@ -248,8 +256,19 @@ def test_a_lock_file_above_speaks_for_the_packed_scripts_that_are_its_own(gone_f
     assert told(old, new)["CVE-2026-1", "a"][1] == reason
 
 
+@pytest.mark.parametrize("published, reason", [
+    ("identical", "component-removed"), ("differs", "component-removed"), ("not-checked", "component-removed"), ("not-on-central", "only-in-packed-scripts")])
+def test_a_jar_that_nobody_published_is_not_taken_for_a_library_with_scripts_of_its_own(published, reason):
+    old = result(["npm:a@1.0.0"], [("CVE-2026-1", "HIGH", ["npm:a@1.0.0"])])
+    old["components"][0]["locations"] = ["release/web/yarn.lock"]
+    new = delivered(("ui", "1.0", "release/app/ui.jar", "a"), ("log", "1.0", "release/lib/log.jar", "b")) | {
+        "bundled_scripts": ["release/app/ui.jar!/META-INF/resources/main.js"]}
+    new["components"][0]["files"][0]["published"], new["components"][1]["files"][0]["published"] = published, "identical"
+    assert told(old, new)["CVE-2026-1", "a"][1] == reason
+
+
 @pytest.mark.parametrize("scripts, more, reason", [
-    ("web/dist/app.js", {}, "only-in-packed-scripts"), ("frontend/dist/app.js", {}, "only-in-packed-scripts"), ("public/app.js", {}, "version-changed"),
+    ("web/dist/app.js", {}, "only-in-packed-scripts"), ("frontend/dist/app.js", {}, "only-in-packed-scripts"), ("public/app.js", {}, "only-in-packed-scripts"),
     # The lock file above is said to be for that one.
     ("web/dist/app.js", {"covered_from_elsewhere": {"npm": ["release/web/package.json"]}}, "version-changed"),
     ("web/dist/app.js", {"covered_from_elsewhere": {"npm": ["release/web/package.json"]}, "taken_for_covered": {"npm": ["release/web/package.json"]}},
@@ -270,7 +289,7 @@ def test_another_version_in_a_lock_file_above_does_not_speak_for_packed_scripts_
     ({"exclude": ["release/lib/a-1*"]}, "version-changed"),      # there is no such folder in it
     # Or could not read it.
     ({"not_read": ["next/lib/a-1.0.0.jar"]}, "files-not-looked-up"), ({"not_read": ["next/lib/a.jar"]}, "files-not-looked-up"),
-    ({"not_read": ["next/lib/b.jar", "next/docs/a-1.0.0.jar"]}, "version-changed"),
+    ({"not_read": ["next/docs/readme.jpg", "next/web/yarn.lock"]}, "version-changed"),
     ({"not_read": ["next/lib/a-2.0.0.jar"]}, "version-changed")])       # a part of it, which is known to be the new one
 def test_an_upgrade_beside_the_file_that_was_passed_over_does_not_make_it_fixed(more, reason):
     old, new = result(["npm:a@1.0.0"], [("CVE-2026-1", "HIGH", ["npm:a@1.0.0"])]), result(["npm:a@2.0.0"], exclude=more.pop("exclude", [])) | more
@@ -284,12 +303,57 @@ def test_an_upgrade_beside_the_file_that_was_passed_over_does_not_make_it_fixed(
         assert told(old, new) == {("CVE-2026-1", "a"): ("fixed", "version-changed")}
 
 
+@pytest.mark.parametrize("exclude, reason", [
+    (["app-2.0/job/requirements.txt"], "scanned-differently"), (["app-2.0/job/req*"], "scanned-differently"),
+    (["docs-2.0/job/requirements.txt"], "version-changed"), (["app-2.0/job"], "scanned-differently"), (["app-2.0/web"], "version-changed")])
+def test_a_file_passed_over_in_one_of_two_inputs_is_told_by_where_it_would_be_now(exclude, reason):
+    old, new = result(["npm:a@1.0.0", "npm:b@1.0.0"], [("CVE-2026-1", "HIGH", ["npm:a@1.0.0"])]), result(["npm:a@2.0.0", "npm:b@1.0.0"], exclude=exclude)
+    for scan, version, at in ((old, "1.0", "job/requirements.txt"), (new, "2.0", "job/dev.txt")):
+        scan["inputs"] = [{"name": f"{name}-{version}", "type": "directory"} for name in ("app", "docs")]
+        for item, place in zip(scan["components"], (f"app-{version}/{at}", f"docs-{version}/job/requirements.txt"), strict=True):
+            item["locations"] = [place]
+    assert told(python(old), python(new))["CVE-2026-1", "a"][1] == reason
+
+
+@pytest.mark.parametrize("unread, had, known, reason", [
+    # Anything can be in an archive that could not be opened.
+    ("next/docs/a-1.0.0.jar", None, [], "files-not-looked-up"), ("next/lib/b.jar", None, [], "files-not-looked-up"),
+    ("next/app-2.0.zip", None, [], "files-not-looked-up"), ("next/web/site.tar.gz", None, [], "files-not-looked-up"),
+    ("next/agent.rpm", None, [], "files-not-looked-up"), ("next/setup.exe", None, [], "files-not-looked-up"),
+    ("next/image.tar!/<example/app:2.0>", None, [], "files-not-looked-up"),
+    # A folder that could not be entered, and an archive under a name of its own.
+    ("next/private", None, [], "files-not-looked-up"), ("next/payload.bin", None, [], "files-not-looked-up"),
+    # What the old scan found in it does not say what was put into it since.
+    ("next/lib/b-2.0.jar", "release/lib/b-1.0.jar", [], "files-not-looked-up"),
+    ("next/app-2.0.zip", "release/app-1.0.zip!/lib/b-1.0.jar", [], "files-not-looked-up"),
+    # One that the old scan could not open either is no news.
+    ("next/test/corrupt.zip", None, ["release/test/corrupt.zip"], "version-changed"),
+    # Nothing else is in any of these: a link leads to what is not there.
+    ("next/app-2.0.zip!/lib/c.js", None, [], "version-changed"), ("next/requirements.txt", None, [], "version-changed"),
+    ("next/web/node_modules", None, [], "version-changed"), ("next/web/node_modules/b", None, [], "version-changed"),
+    ("next/py/b-1.0.dist-info/METADATA", None, [], "version-changed"), ("next/requirements/dev.in", None, [], "version-changed"),
+    ("next/py/Pipfile", None, [], "version-changed"), ("next/py/b.egg-info/PKG-INFO", None, [], "version-changed")])
+def test_an_upgrade_says_nothing_of_a_new_archive_that_could_not_be_read(unread, had, known, reason):
+    b = ["npm:b@1.0.0"] if had else []
+    old, new = result(["npm:a@1.0.0", *b], [("CVE-2026-1", "HIGH", ["npm:a@1.0.0"])]), result(["npm:a@2.0.0"])
+    new["inputs"][0]["name"] = "next"
+    for item, at in zip([*old["components"], *new["components"]], ["release/lib/a-1.0.0.jar", *([had] if had else []), "next/lib/a-2.0.0.jar"], strict=True):
+        item.update(ecosystem="maven", locations=[at])
+    old["not_read"], new["not_read"] = known, [unread]
+    assert told(old, new) == {("CVE-2026-1", "a"): ("fixed" if reason == "version-changed" else "unconfirmed", reason)}
+
+
 def test_a_lock_file_that_could_not_be_read_is_not_made_up_for_by_a_new_one_beside_it():
     old, new = result(["npm:a@1.0.0"], [("CVE-2026-1", "HIGH", ["npm:a@1.0.0"])]), result(["npm:a@2.0.0", "npm:b@1.0.0"], incomplete={"lockfiles_not_read": 1})
     old["components"][0]["locations"], new["components"][0]["locations"] = ["release/web/yarn.lock"], ["release/web/package-lock.json"]
     new["components"][1]["locations"] = ["release/web/yarn.lock"]       # what is before the part that cannot be read
     assert told(old, new | {"not_read": ["release/web/yarn.lock"]}) == {("CVE-2026-1", "a"): ("unconfirmed", "files-not-looked-up")}
-    assert told(old, new | {"not_read": ["release/docs/yarn.lock"]}) == {("CVE-2026-1", "a"): ("fixed", "version-changed")}
+    # The one that cannot be read is another tool's, and what is installed beside it is not all that it lists.
+    new["components"][0]["locations"] = ["release/web/node_modules/a/package.json"]
+    assert told(old, new | {"not_read": ["release/web/pnpm-lock.yaml"]}) == {("CVE-2026-1", "a"): ("unconfirmed", "files-not-looked-up")}
+    old["components"][0]["locations"] = ["release/web/node_modules/a/package.json"]
+    assert told(old, new | {"not_read": ["release/web/pnpm-lock.yaml"]}) == {("CVE-2026-1", "a"): ("unconfirmed", "files-not-looked-up")}
+    assert told(old, new | {"not_read": ["release/web/poetry.lock", "release/web/readme.md"]}) == {("CVE-2026-1", "a"): ("fixed", "version-changed")}
 
 
 @pytest.mark.parametrize("lost, reason", [
@@ -507,6 +571,8 @@ ENVIRONMENT = "venv/lib/python3.12/site-packages/"
     # The folder of the jars, or the lock file, has others still: the build file above it asks for what is gone.
     (["app/lib/a-1.0.0.jar"], ["api/lib/a-2.0.0.jar"], ["app/pom.xml"], {"kind": "Java", "beside": (["app/lib/b.jar"], ["app/lib/b.jar"])}),
     (["uv.lock"], ["api/uv.lock"], ["packages/one/pyproject.toml"], {"kind": "Python", "beside": (["uv.lock"], ["uv.lock"])}),
+    # A folder of jars can be that of any project.
+    (["deploy/lib/a-1.0.0.jar"], ["api/lib/a-2.0.0.jar"], ["source/pom.xml"], {"kind": "Java", "beside": (["deploy/lib/b.jar"], ["deploy/lib/b.jar"])}),
     # The lock file above it has another version now, which is not one that the project asks for.
     (["yarn.lock"], ["yarn.lock"], ["packages/web/package.json"], {"elsewhere": ["packages/web/package.json"]}),
     (["shop-1.0/yarn.lock"], ["shop-1.1/yarn.lock"], ["shop-1.1/web/package.json"], {"elsewhere": ["shop-1.0/docs/package.json", "shop-1.0/web/package.json"]}),
@@ -542,13 +608,200 @@ def test_another_version_elsewhere_does_not_speak_for_a_project_that_is_not_cove
      {"kind": "Python", "beside": ([], ["usr/lib/python3/dist-packages/b/METADATA"])}),
     ([JAR], [JAR.replace("1.0.0", "2.0.0")], ["source/pom.xml"], {"kind": "Java"}),
     (["dist/web-1.0.jar"], ["api/api.jar"], ["source/pom.xml"], {"kind": "Java", "beside": (["dist/web-1.0.jar"], ["dist/web-1.1.jar"])}),
-    # A library that is a file by itself is gone from the folder of the others.
-    (["lib/a-1.0.0.jar"], ["api/lib/a-2.0.0.jar"], ["lib/source/pom.xml"], {"kind": "Java", "beside": (["lib/b.jar"], ["lib/b.jar"])}),
+    # An application that has all its libraries in it came without that one.
+    (["lib/x.war!/WEB-INF/lib/a-1.0.0.jar"], ["api/lib/a-2.0.0.jar"], ["source/pom.xml"],
+     {"kind": "Java", "beside": (["lib/x.war!/WEB-INF/lib/b.jar"], ["lib/x.war!/WEB-INF/lib/b.jar"])}),
     (["a.js"], ["web/a.js"], ["web/app/package.json"], {"beside": (["b.js"], ["b.js"])}),
     # The project was deleted; the one that came without its lock file was there beside it.
     ([WEB], [API], ["docs/package.json"], {"beside": (["docs/package-lock.json"], [])})])
 def test_an_upgrade_that_the_new_scan_shows_is_fixed_whatever_else_is_not_covered(old_at, new_at, lost, more):
     assert upgraded(old_at, new_at, lost, **more) == "version-changed"
+
+
+def brought_by(lock, *path):
+    """What a scan says of how a package comes into the project."""
+    return [{"lockfile": lock, "direct": False, "required_by": [{"package": path[-2], "range": "*"}], "paths": [{"scope": "runtime", "path": [*path]}], "paths_total": 1}]
+
+
+@pytest.mark.parametrize("kind, lock, project", [
+    ("npm", "yarn.lock", "worker/package.json"), ("Python", "uv.lock", "worker/pyproject.toml"), ("Java", "deploy/lib/a-1.0.0.jar", "worker/pom.xml")])
+def test_a_new_project_that_asks_for_what_was_replaced_may_have_it(kind, lock, project):
+    """It was split off, say, and nothing says which versions it gets."""
+    ecosystem = {"npm": "npm", "Java": "maven", "Python": "pypi"}[kind]
+    names = {"npm": "{}", "Java": "org.example:{}", "Python": "{}"}[kind]
+
+    def scan(version, **more):
+        made = result([f"npm:a@{version}", "npm:host@1.0.0", "npm:other@1.0.0"], **more)
+        for item in made["components"]:
+            item.update(ecosystem=ecosystem, name=names.format(item["name"]), locations=[f"release/{lock}".replace("a-1.0.0", item["name"] + "-" + version)])
+        if kind == "Java":
+            made["components"][1]["depends_on"] = [f"pkg:npm/a@{version}"]
+        else:
+            made["components"][0]["introduced_by"] = brought_by(f"release/{lock}", "host@1.0.0", f"a@{version}")
+        return made
+    old, new = scan("1.0.0", findings=[("CVE-2026-1", "HIGH", ["npm:a@1.0.0"])]) | {"covered_from_elsewhere": {}}, scan("2.0.0")
+    new["not_covered"] = {kind: [f"release/{project}"]}
+
+    def answer(asks):
+        new["not_covered_asks"] = {kind: {f"release/{project}": asks}}
+        (said, reason), = told(old, new).values()
+        return said, reason
+    for asks in ({"a": None}, {"b": None, "a": None}, {"host": None}, {"*": None}, {"b": None, "*": None}):
+        assert answer(asks) == OPEN, asks
+    for asks in ({"b": None}, {"other": None}, {}):
+        assert answer(asks) == FIXED, asks
+    if kind != "Java":
+        assert [answer({"a": wanted})[0] for wanted in ("^1.0.0", "latest", "^2.0.0", ">=2")] == ["unconfirmed", "unconfirmed", "fixed", "fixed"]
+        assert [answer({"host": wanted})[0] for wanted in ("==1.0.0" if kind == "Python" else "1.0.0", "^3.0.0")] == ["unconfirmed", "fixed"]
+    # What it does not name says nothing of an application with all its libraries in it.
+    if kind == "Java":
+        for held_in in ("release/deploy/app.war!/WEB-INF/lib/a.jar", "release/deploy/app.jar"):
+            for made in (old, new):
+                made["components"][0]["locations"] = [held_in]
+                made["components"][2]["locations"] = ["release/deploy/app.jar"]
+            assert (answer({"*": None}), answer({"*": None, "a": None})) == (FIXED, OPEN), held_in
+    # It was not covered before either, or had its own of it then.
+    new["not_covered_asks"] = {kind: {f"release/{project}": {"a": None}}}
+    assert set(told(old | {"not_covered": new["not_covered"]}, new).values()) == {FIXED}
+    if kind != "Java":
+        beside = {**old["components"][2], "purl": "pkg:npm/a@2.0.0", "name": "a", "version": "2.0.0", "locations": [f"release/worker/{lock}"]}
+        assert set(told(old | {"components": [*old["components"], beside]}, new).values()) == {FIXED}
+        # In a version that it does not ask for any more.
+        beside.update(purl="pkg:npm/a@0.9.0", version="0.9.0")
+        new["not_covered_asks"] = {kind: {f"release/{project}": {"a": ">=1"}}}
+        assert set(told(old | {"components": [*old["components"], beside]}, new).values()) == {OPEN}
+        # It had not asked for it, or its folder had something else in it.
+        beside.update(purl="pkg:npm/own@1.0.0", name="own")
+        assert set(told(old | {"components": [*old["components"], beside]}, new).values()) == {OPEN}
+        beside.update(ecosystem="maven", name="org.example:own")
+        assert set(told(old | {"components": [*old["components"], beside]}, new).values()) == {OPEN}
+
+
+def test_a_project_whose_lock_file_cannot_be_read_may_have_what_it_asks_for():
+    def scan(version, **more):
+        made = result([f"npm:a@{version}"], **more)
+        made["components"][0].update(locations=["release/api/yarn.lock"])
+        return made
+    old, new = scan("1.0.0", findings=[("CVE-2026-1", "HIGH", ["npm:a@1.0.0"])]), scan("2.0.0")
+    new["not_read"] = ["release/yarn.lock"]
+    member = "release/packages/m/package.json"
+    for asks, answer in (({member: {"a": "^1.0.0"}}, OPEN), ({member: {"a": "^2.0.0"}}, FIXED), ({member: {"b": "^1.0.0"}}, FIXED),
+                         # It has its own at the place that was read.
+                         ({"release/api/package.json": {"a": "^1.0.0"}}, FIXED)):
+        new["not_covered_asks"] = {"npm": asks}
+        assert set(told(old, new).values()) == {answer}, asks
+    # Nor could it be before.
+    new["not_covered_asks"] = {"npm": {member: {"a": "^1.0.0"}}}
+    assert set(told(old | {"not_covered_asks": new["not_covered_asks"]}, new).values()) == {FIXED}
+
+
+def test_a_new_project_may_have_what_any_of_the_packages_it_asks_for_brings():
+    def scan(version, **more):
+        made = result([f"npm:a@{version}"], **more)
+        made["components"][0].update(locations=["release/yarn.lock"])
+        return made
+    old, new = scan("1.0.0", findings=[("CVE-2026-1", "HIGH", ["npm:a@1.0.0"])]) | {"covered_from_elsewhere": {}}, scan("2.0.0")
+    new["not_covered"] = {"npm": ["release/worker/package.json"]}
+    old["components"][0]["introduced_by"] = [brought_by("release/yarn.lock", "@acme/top@3.1.0", "host@1.0.0", "a@1.0.0")[0] | {
+        "required_by": [{"package": "host@1.0.0", "range": "*"}, {"package": "beside@2.0.0", "range": "*", "bundled_in": "bundler@1.0.0"}, {"package": None, "range": "*"}],
+        "paths_total": 30, "through": ["@acme/top@3.1.0", "twelfth@1.2.0"]}]
+    for name, wanted, answer in (("@acme/top", "^3.0.0", OPEN), ("@acme/top", "^4.0.0", FIXED), ("host", "1", OPEN), ("beside", "2", OPEN), ("bundler", "1", OPEN),
+                                 ("twelfth", "^1.0.0", OPEN), ("thirteenth", "^1.0.0", FIXED)):
+        new["not_covered_asks"] = {"npm": {"release/worker/package.json": {name: wanted}}}
+        assert set(told(old, new).values()) == {answer}, name
+    # Where it is not known what the packages of a file require, any of them may have brought it.
+    other = {**new["components"][0], "purl": "pkg:npm/other@1.5.0", "name": "other", "version": "1.5.0", "locations": ["release/yarn.lock"]}
+    unknown = [{**old["components"][0]["introduced_by"][0], "requirements_unknown": 1}]
+    for name, wanted, brought, at, answer in (
+            ("other", "^1.0.0", unknown, "release/yarn.lock", OPEN), ("other", "^2.0.0", unknown, "release/yarn.lock", FIXED),
+            ("other", "^1.0.0", unknown, "release/job/yarn.lock", FIXED), ("other", "^1.0.0", old["components"][0]["introduced_by"], "release/yarn.lock", FIXED),
+            ("other", "^1.0.0", [{**{k: v for k, v in unknown[0].items() if k != "lockfile"}, "environment": "release/venv"}], "release/venv/lib/o/METADATA", OPEN),
+            ("other", "^1.0.0", [{**{k: v for k, v in unknown[0].items() if k != "lockfile"}, "environment": "release/venv"}], "release/venv2/lib/o/METADATA", FIXED)):
+        new["not_covered_asks"] = {"npm": {"release/worker/package.json": {name: wanted}}}
+        first = {**old["components"][0], "introduced_by": brought}
+        assert set(told(old | {"components": [first, *old["components"][1:], {**other, "locations": [at]}]}, new).values()) == {answer}, (brought, at)
+    # Nor is it where nothing but the installed copies tell of them, unless a lock file beside them does.
+    at = "release/web/node_modules/{}/package.json"
+    for name, wanted, brought, places, answer in (
+            ("other", "^1.0.0", [], [at.format("host/node_modules/other")], OPEN), ("other", "^2.0.0", [], [at.format("other")], FIXED),
+            ("other", "^1.0.0", [], ["release/node_modules/other/package.json"], FIXED), ("other", "^1.0.0", [], ["release/web/static/other.js"], FIXED),
+            ("other", "^1.0.0", brought_by("release/web/package-lock.json", "host@1.0.0", "a@1.0.0"), [at.format("other")], FIXED)):
+        new["not_covered_asks"] = {"npm": {"release/worker/package.json": {name: wanted}}}
+        first = {**old["components"][0], "introduced_by": brought, "locations": [at.format("a"), *(entry["lockfile"] for entry in brought)]}
+        assert set(told(old | {"components": [first, {**other, "locations": places}]}, new | {"components": [
+            {**new["components"][0], "locations": first["locations"]}]}).values()) == {answer}, (wanted, brought, places)
+    new["not_covered_asks"] = {"npm": {"release/worker/package.json": {"thirteenth": "^1.0.0"}}}
+    # A result of an earlier version does not say what the ways it left out go through.
+    del old["components"][0]["introduced_by"][0]["through"]
+    assert set(told(old, new).values()) == {OPEN}
+    old["components"][0]["introduced_by"][0]["paths_total"] = 1
+    assert set(told(old, new).values()) == {FIXED}
+
+
+@pytest.mark.parametrize("kind, lock, project", [("npm", "package-lock.json", "package.json"), ("Python", "uv.lock", "pyproject.toml")])
+@pytest.mark.parametrize("version_now", [None, "2.0.0"])
+def test_what_a_project_still_asks_for_and_has_nowhere_may_be_there(kind, lock, project, version_now):
+    """An application of which a part was packed, or a lock file that was not brought up to date."""
+    def scan(versions, **more):
+        made = result([f"npm:a@{version}" for version in versions] + ["npm:host@1.0.0", "npm:other@1.0.0"], **more)
+        for item in made["components"]:
+            item.update(ecosystem="npm" if kind == "npm" else "pypi", locations=[f"release/{lock}"])
+        for item in made["components"]:
+            if item["name"] == "a":
+                item["introduced_by"] = brought_by(f"release/{lock}", "host@1.0.0", f"a@{item['version']}")
+        return made
+    old, new = scan(["1.0.0"], findings=[("CVE-2026-1", "HIGH", ["npm:a@1.0.0"])]), scan([version_now] if version_now else [])
+    if version_now:
+        new["components"][0]["locations"] = [f"release/api/{lock}"]     # another project's
+
+    def answer(asks, at=project, before=None):
+        new["missing_dependencies"] = {kind: {f"release/{at}": asks}}
+        (said, _), = told(old | (before or {}), new).values()
+        return said
+    for asks in ({"a": None}, {"a": "1.0.0"}, {"b": "^1.0.0", "a": ">=1"}, {"host": "1.0.0"}):
+        assert answer(asks) == "unconfirmed", asks
+    for asks in ({"b": None}, {"a": ">=2"}, {"other": None}, {"host": ">=2"}):
+        assert answer(asks) == "fixed", asks
+    # It had it nowhere before either: what is gone was another's.
+    before = {kind: {f"release/worker/{project}": {"a": "1.0.0"}}}
+    assert answer({"a": "1.0.0"}, f"worker/{project}") == "unconfirmed"
+    assert answer({"a": "1.0.0"}, f"worker/{project}", {"missing_dependencies": before}) == "fixed"
+    assert answer({"a": "1.0.0", "host": "1.0.0"}, f"worker/{project}", {"missing_dependencies": before}) == "unconfirmed"
+    assert answer({"a": "1.0.0"}, f"worker/{project}", {"not_covered": {kind: [f"release/worker/{project}"]}}) == "fixed"
+
+
+@pytest.mark.parametrize("asked, was_at, answer", [
+    ("^1.0.0", "web/node_modules/host/node_modules/a", "unconfirmed"), ("^2.0.0", "web/node_modules/host/node_modules/a", "fixed"),
+    ("^1.0.0", "api/node_modules/a", "fixed")])
+def test_what_a_project_had_nowhere_for_itself_may_be_what_it_had_for_another_package(asked, was_at, answer):
+    """It was packed into its scripts in both, in a version that only the copy for that package told."""
+    old, new = result(["npm:a@1.0.0", "npm:b@1.0.0"], findings=[("CVE-2026-1", "HIGH", ["npm:a@1.0.0"])]), result(["npm:b@1.0.0"])
+    old["components"][0]["locations"] = [f"release/{was_at}/package.json"]
+    for made in (old, new):
+        made["components"][-1]["locations"] = [f"release/{at}/node_modules/b/package.json" for at in ("web", "api")]
+        made["missing_dependencies"] = {"npm": {"release/web/package.json": {"a": asked}}}
+    (said, _), = told(old, new).values()
+    assert said == answer
+
+
+def test_a_new_java_project_taken_for_covered_may_have_what_it_asks_for_and_was_not_found():
+    """Nearly all that it asks for is there, and this is not."""
+    def scan(version, at="lib/x.jar", **more):
+        made = result([f"npm:a@{version}"], **more)
+        made["components"][0].update(ecosystem="maven", name="org.example:a", locations=[f"release/{at}"])
+        return made
+    old = scan("1.0.0", findings=[("CVE-2026-1", "HIGH", ["npm:a@1.0.0"])]) | {"covered_from_elsewhere": {}, "taken_for_covered": {}}
+    places = {"Java": ["release/worker/pom.xml"]}
+    taken = {"covered_from_elsewhere": places, "taken_for_covered": places}
+    new = scan("2.0.0") | taken
+    assert set(told(old, new).values()) == {FIXED}
+    for asks, answer in ({"a": None}, OPEN), ({"b": None}, FIXED):
+        new["not_covered_asks"] = {"Java": {"release/worker/pom.xml": asks}}
+        assert set(told(old, new).values()) == {answer}
+    # It was so before the upgrade as well, or it had what it asks for from its own build.
+    new["not_covered_asks"] = {"Java": {"release/worker/pom.xml": {"a": None}}}
+    assert set(told(old | taken, new).values()) == {FIXED}
+    assert set(told(old | {"not_covered": places}, new).values()) == {FIXED}
 
 
 def delivered(*jars, unidentified=(), incomplete=None, **options):
@@ -728,6 +981,101 @@ def test_a_lock_file_above_does_not_make_up_for_a_projects_own(kind, project, lo
         assert told(old, new | said) == told(old, new) == {key: ("fixed", "version-changed")}
         # Its own is still there.
         assert told(old, at(result(["npm:lib@2.0"]), f"job/{had}") | taken) == {key: ("fixed", "version-changed")}
+
+
+TAKEN = ("covered_from_elsewhere", "taken_for_covered")
+
+
+def moved(kind, at, now, taken_before=(), taken=(), named=((), ())):
+    """What is said of lib 1.0, which was in the files ``at`` and is in none of ``now``, where lib 2.0 is: in the first of
+    them it was before. ``taken``: the projects taken for covered in either scan; ``named``: the files that name lib
+    without a version."""
+    old = with_finding(result(["npm:lib@1.0", "npm:lib@2.0"]), "pkg:npm/lib@1.0")
+    new = result(["npm:lib@2.0"])
+    for made, places, projects, files in ((old, [at, now[:1]], taken_before, named[0]), (new, [now], taken, named[1])):
+        for item, found_at in zip(made["components"], places, strict=True):
+            item["locations"] = [f"release/{place}" for place in found_at]
+        made |= {told_by: {kind: [f"release/{place}" for place in projects]} for told_by in TAKEN if projects}
+        made["unpinned_requirements"] = [{"file": f"release/{place}", "requirements": ["lib>=1"]} for place in files]
+    ecosystem = {"npm": "npm", "Python": "pypi", "Java": "maven"}[kind]
+    old, new = (json.loads(json.dumps(made).replace('"ecosystem": "npm"', f'"ecosystem": "{ecosystem}"')) for made in (old, new))
+    return told(old, new)["CVE-2026-1", "lib"]
+
+
+IN_VENV = "venv/lib/python3.12/site-packages/lib-1.0.dist-info/METADATA"
+FIXED, OPEN = ("fixed", "version-changed"), ("unconfirmed", "files-not-looked-up")
+
+
+@pytest.mark.parametrize("kind, at, taken_before, taken, answer", [
+    # Its folder has another name now, or it is one below that had its packages from there.
+    ("npm", "web/yarn.lock", [], ["front/package.json"], OPEN), ("npm", "web/yarn.lock", [], ["web/api/package.json"], OPEN),
+    ("Python", f"job/{IN_VENV}", [], ["jobs/pyproject.toml"], OPEN),
+    ("Python", f"job/{IN_VENV}", ["job/api/setup.py"], ["job/api/setup.py"], OPEN),
+    ("Java", "api/target/lib/lib-1.0.jar", [], ["api/pom.xml"], OPEN), ("Java", "dist/lib-1.0.jar", [], ["api/pom.xml"], OPEN),
+    # One that was taken for covered before, elsewhere, had nothing from there.
+    ("npm", "web/yarn.lock", ["docs/package.json"], ["docs/package.json"], FIXED),
+    ("Python", f"job/{IN_VENV}", ["docs/setup.py"], ["docs/setup.py"], FIXED),
+    ("Java", "api/target/lib/lib-1.0.jar", ["api/pom.xml"], ["api/pom.xml"], FIXED)])
+def test_a_project_taken_for_covered_may_be_the_one_that_lost_its_own(kind, at, taken_before, taken, answer):
+    top = {"npm": "yarn.lock", "Python": "poetry.lock", "Java": "lib/lib-2.0.jar"}[kind]
+    assert moved(kind, [at], [top], taken_before, taken) == answer
+    # What had it is still read, without it.
+    beside = {"npm": at, "Python": at.replace("1.0", "2.0"), "Java": at.replace("1.0", "2.0")}[kind]
+    assert moved(kind, [at], [top, beside], taken_before, taken) == FIXED
+
+
+@pytest.mark.parametrize("kind, was, now, project", [
+    ("npm", "web/package-lock.json", "web/yarn.lock", "web/ui/package.json"), ("Python", "web/requirements.txt", "web/uv.lock", "web/job/pyproject.toml")])
+def test_a_project_taken_for_covered_as_before_does_not_keep_what_the_lock_file_above_it_had(kind, was, now, project):
+    """That gave way to another tool's, which has all that the project asks for as well."""
+    def scan(*components, taken):
+        made = result([name for name, _ in components])
+        for item, (_, at) in zip(made["components"], components, strict=True):
+            item["locations"] = [f"release/{at}"]
+        made |= {told_by: {kind: [f"release/{project}"]} for told_by in TAKEN if taken}
+        return made if kind == "npm" else python(made)
+    beside = "web/" + ("dev/package-lock.json" if kind == "npm" else "dev-requirements.txt")
+
+    def answer(*places, taken_before=True, **before):
+        old = scan(("npm:lib@1.0", was), ("npm:b@1.0", beside), taken=taken_before)
+        old = with_finding(old, f"pkg:{'npm' if kind == 'npm' else 'pypi'}/lib@1.0") | before
+        return told(old, scan(*((f"npm:b@1.{n}", at) for n, at in enumerate(places)), taken=True))["CVE-2026-1", "lib"]
+    assert answer(beside, now) == ("fixed", "component-removed")
+    assert answer(beside, now, taken_before=False) == OPEN
+    # It had nothing of its own then either.
+    assert answer(beside, now, taken_before=False, not_covered={kind: [f"release/{project}"]}) == ("fixed", "component-removed")
+    # Nothing took its place: the other was there before.
+    assert answer(beside) == answer(beside, "api/" + now) == OPEN
+
+
+def test_a_project_that_still_names_a_package_without_a_version_may_still_have_it():
+    """Its environment, which had told the version, did not come this time."""
+    was, elsewhere = [f"job/{IN_VENV}"], ["api/requirements.txt"]
+    asks = ["job/requirements.txt"]
+    for listed in (asks, ["job/requirements/base.txt"]):
+        assert moved("Python", was, elsewhere, named=(listed, listed)) == ("unconfirmed", "version-not-stated")
+    assert moved("Python", was, elsewhere, named=(asks, [])) == FIXED
+    assert moved("Python", was, elsewhere, named=(["docs/requirements.txt"], ["docs/requirements.txt"])) == FIXED
+    assert moved("Python", was, [*elsewhere, was[0].replace("1.0", "2.0")], named=(asks, asks)) == FIXED
+
+
+def test_the_version_in_one_file_of_a_project_does_not_speak_for_another_that_states_none():
+    prod, dev, more = "job/requirements/prod.txt", "job/requirements/dev.txt", "job/requirements/more.txt"
+    # The environment that had what the one asks for did not come; the other was there before.
+    old = python(with_finding(result(["npm:lib@1.0", "npm:lib@2.0"]), "pkg:npm/lib@1.0"))
+    new = python(result(["npm:lib@2.0"]))
+    old["components"][0]["locations"], old["components"][1]["locations"] = [f"release/job/{IN_VENV}"], [f"release/{dev}"]
+    new["components"][0]["locations"] = [f"release/{dev}"]
+    unpinned = {"unpinned_requirements": [{"file": f"release/{prod}", "requirements": ["lib>=1"]}]}
+    assert told(old | unpinned, new | unpinned) == {("CVE-2026-1", "lib"): ("unconfirmed", "version-not-stated")}
+    # It stated a version, and does not now; one that did not either is gone.
+    old["components"][0]["locations"] = [f"release/{prod}"]
+    old["unpinned_requirements"] = [{"file": f"release/{more}", "requirements": ["lib>=1"]}]
+    assert told(old, new | unpinned) == {("CVE-2026-1", "lib"): ("unconfirmed", "version-not-stated")}
+    # What it asks for is compiled into another file now.
+    new["components"][0]["locations"] = [f"release/{dev}", "release/job/requirements.txt"]
+    old["components"][0]["locations"] = ["release/job/requirements/all.txt"]
+    assert told(old | unpinned, new | unpinned) == {("CVE-2026-1", "lib"): ("fixed", "version-changed")}
 
 
 def test_what_was_deleted_does_not_make_up_for_what_is_there_under_a_new_name():
@@ -919,3 +1267,218 @@ def test_a_file_that_is_no_result_is_refused(tmp_path, capsys, content, message)
     with pytest.raises(SystemExit) as stop:
         cli.main(["compare", str(path), str(path)])
     assert stop.value.code == 2 and message in capsys.readouterr().err
+
+
+def split_off(kind, lock, versions, **more):
+    """What ``lock`` lists of a delivery whose other project, of ``kind``, may ask for a or for what brings it."""
+    made = result([f"npm:a@{version}" for version in versions] + ["npm:host@1.0.0", "npm:other@1.0.0"], **more)
+    for item in made["components"]:
+        item.update(ecosystem=kind, locations=[f"release/{lock}"])
+    for item in made["components"][:len(versions)]:
+        item["introduced_by"] = brought_by(f"release/{lock}", "host@1.0.0", f"a@{item['version']}")
+    return made
+
+
+FLAW = [("CVE-2026-1", "HIGH", ["npm:a@1.0.0"])]
+
+
+@pytest.mark.parametrize("before_in", ["not_covered_asks", "missing_dependencies"])
+@pytest.mark.parametrize("now_in", ["not_covered_asks", "missing_dependencies"])
+@pytest.mark.parametrize("before, now, answer", [
+    ({"b": "^1.0.0"}, {"b": "^1.0.0", "a": "^1.0.0"}, OPEN), ({"b": "^1.0.0"}, {"b": "^1.0.0", "host": "^1.0.0"}, OPEN),
+    ({"a": "^2.0.0"}, {"a": "^1.0.0"}, OPEN), ({"a": "^2.0.0"}, {"a": None}, OPEN), ({"a": "^2.0.0"}, {"a": ">=1"}, OPEN),
+    ({"a": "^1.0.0"}, {"a": "^1.0.0"}, FIXED), ({"a": "^1.0.0"}, {"a": "1.0.0"}, FIXED), ({"a": None}, {"a": "^1.0.0"}, OPEN), ({"a": None}, {"a": None}, FIXED),
+    ({"a": "^1.0.0"}, {"a": "^2.0.0"}, FIXED), ({"b": "^1.0.0"}, {"b": "^2.0.0"}, FIXED), ({}, {"other": None}, FIXED)])
+def test_a_project_that_was_not_covered_before_may_ask_for_more_now(before, now, before_in, now_in, answer):
+    """What it asked for then is no news, and what it did not is: a tool in a repository that never had a lock file."""
+    old, new = split_off("npm", "api/package-lock.json", ["1.0.0"], findings=FLAW), split_off("npm", "api/package-lock.json", ["2.0.0"])
+    at = "release/web/package.json"
+    for made, asks, told_in in ((old, before, before_in), (new, now, now_in)):
+        made[told_in] = {"npm": {at: asks}}
+        made.setdefault("not_covered_asks", {})
+        if told_in == "not_covered_asks":
+            made["not_covered"] = {"npm": [at]}
+        else:
+            # It has a lock file now, or had one, which does not have these.
+            made["components"].append({**made["components"][-1], "purl": "pkg:npm/own@1.0.0", "name": "own", "locations": ["release/web/package-lock.json"]})
+    assert set(told(old, new).values()) == {answer}
+    if before_in == "not_covered_asks":
+        # A result of a version before 1.9.0 does not tell what it asked for.
+        del old["not_covered_asks"]
+        assert set(told(old, new).values()) == {FIXED}
+
+
+@pytest.mark.parametrize("before, now, answer", [
+    ([], ["host>=1.0,<2.0"], OPEN), ([], ["host"], OPEN), ([], ["host[fast]~=1.0 ; python_version > '3.8'"], OPEN), ([], ["host>=2.0"], FIXED),
+    ([], ["other>=1.0"], FIXED), (["host>=1.0"], ["host>=1.0"], FIXED), (["host>=1.1"], ["host>=1.0"], OPEN),
+    (["host>=1.0"], ["host>=1.0,<2.0"], FIXED)])
+def test_a_requirement_without_a_version_may_bring_what_the_package_brought(before, now, answer):
+    old, new = split_off("pypi", "api/uv.lock", ["1.0.0"], findings=FLAW), split_off("pypi", "api/uv.lock", ["2.0.0"])
+    for made, stated in ((old, before), (new, now)):
+        made["unpinned_requirements"] = [{"file": "release/job/requirements.txt", "requirements": ["six>=1", *stated]}]
+    assert set(told(old, new).values()) == {answer}
+    # The same file says which version of the other it gets with it.
+    new["components"].append({**new["components"][0], "locations": ["release/job/requirements.txt"]})
+    assert set(told(old, new).values()) == {FIXED}
+
+
+@pytest.mark.parametrize("before, now, reason", [
+    (["a>=2.0"], ["a>=1.0,<2.0"], "version-not-stated"), (["a>=2.0"], ["a"], "version-not-stated"), (["a>=2.0"], ["a>=2.1"], "version-changed"),
+    (["a>=1.0"], ["a>=1.0,<2.0"], "version-changed"), (["a>=1.0"], ["a"], "version-changed")])
+def test_a_requirement_that_takes_the_old_version_now_may_have_it(before, now, reason):
+    old, new = split_off("pypi", "api/uv.lock", ["1.0.0"], findings=FLAW), split_off("pypi", "api/uv.lock", ["2.0.0"])
+    for made, stated in ((old, before), (new, now)):
+        made["unpinned_requirements"] = [{"file": "release/job/requirements.txt", "requirements": stated}]
+    assert set(told(old, new).values()) == {("fixed" if reason == "version-changed" else "unconfirmed", reason)}
+
+
+@pytest.mark.parametrize("listed, answer", [
+    ({"host": "1.0.0"}, OPEN), ({"top": "1.0.0"}, OPEN), ({"far": "1.0.0"}, OPEN), ({"far": "2.0.0"}, FIXED), ({"host": "2.0.0"}, FIXED),
+    # What is nearer to it says which one it gets.
+    ({"top": "1.0.0", "host": "2.0.0"}, FIXED), ({"far": "1.0.0", "host": "2.0.0"}, FIXED), ({"far": "1.0.0", "a": "2.0.0"}, FIXED), ({"other": "1.0.0"}, FIXED)])
+@pytest.mark.parametrize("when", [{}, {"when": "sys_platform == 'linux'"}])
+def test_what_brought_the_package_brings_it_still_where_only_that_is_listed(listed, answer, when):
+    old, new = split_off("pypi", "api/uv.lock", ["1.0.0"], findings=FLAW), split_off("pypi", "api/uv.lock", ["2.0.0"])
+    came, = old["components"][0]["introduced_by"] = brought_by("release/api/uv.lock", "top@1.0.0", "host@1.0.0", "a@1.0.0")
+    came["required_by"][0] |= when
+    came |= {"paths_total": 14, "through": ["far@1.0.0"]}
+    new["components"] = new["components"][:1] + [
+        {**new["components"][0], "name": name, "version": version, "purl": f"pkg:pypi/{name}@{version}", "introduced_by": [],
+         "locations": ["release/job/requirements.txt"]} for name, version in listed.items()]
+    assert set(told(old, new).values()) == {(answer[0], "version-not-stated") if answer == OPEN else FIXED}
+
+
+def test_a_package_from_a_repository_may_bring_what_that_of_the_registry_brought():
+    old, new = split_off("pypi", "api/uv.lock", ["1.0.0"], findings=FLAW), split_off("pypi", "api/uv.lock", ["2.0.0"])
+    listed = {"ecosystem": "pypi", "package": "host", "version": None, "locations": ["release/job/requirements.txt"]}
+    new["outside_registry"] = [listed]
+    assert set(told(old, new).values()) == {OPEN}
+    assert set(told(old, new | {"outside_registry": [listed | {"package": "other"}]}).values()) == {FIXED}
+    assert set(told(old | {"outside_registry": [listed]}, new).values()) == {FIXED}
+    # A lock file has all that it brings.
+    assert set(told(old, new | {"outside_registry": [listed | {"locations": ["release/job/uv.lock"]}]}).values()) == {FIXED}
+
+
+def test_requirements_files_that_are_installed_together_may_bring_what_is_in_the_other():
+    """requirements/production.txt takes in base.txt with -r."""
+    def scan(version, base, production, **more):
+        made = result([f"npm:a@{version}", "npm:host@1.0.0"], **more)
+        for item in made["components"]:
+            here, there = (base, production) if item["name"] == "a" else (production, base)
+            item.update(ecosystem="pypi", locations=[f"release/{here}"], introduced_by=[
+                {"lockfile": f"release/{here}", "installed_with": [f"release/{there}"], "direct": None, "required_by": [], "paths": [], "paths_total": 0,
+                 "requirements_unknown": 2}])
+        return made
+    for places in (("api/requirements/base.txt", "api/requirements/production.txt"), ("common.txt", "api/requirements.txt")):
+        for where in (places, places[::-1]):
+            old, new = scan("1.0.0", *where, findings=FLAW) | {"covered_from_elsewhere": {}}, scan("2.0.0", *where)
+            new["not_covered"] = {"Python": ["release/job/pyproject.toml"]}
+            for wanted, answer in ((">=1.0,<2.0", OPEN), (">=2.0", FIXED)):
+                new["not_covered_asks"] = {"Python": {"release/job/pyproject.toml": {"host": wanted}}}
+                assert set(told(old, new).values()) == {answer}, (where, wanted)
+
+
+def test_the_lock_file_in_a_node_modules_tells_what_brings_the_packages_in_it():
+    at = "release/api/node_modules/{}"
+
+    def scan(version, **more):
+        made = split_off("npm", "x", [version], **more)
+        for item in made["components"]:
+            item["locations"] = [at.format(".package-lock.json"), at.format(f"{item['name']}/package.json")]
+        made["components"][0]["introduced_by"] = brought_by(at.format(".package-lock.json"), "host@1.0.0", f"a@{version}")
+        return made
+    old, new = scan("1.0.0", findings=FLAW), scan("2.0.0")
+    new["not_covered"] = {"npm": ["release/tools/package.json"]}
+    for name, answer in (("other", FIXED), ("host", OPEN)):
+        new["not_covered_asks"] = {"npm": {"release/tools/package.json": {name: "^1.0.0"}}}
+        assert set(told(old, new).values()) == {answer}, name
+
+
+@pytest.mark.parametrize("was, now, tells, answer", [
+    # A jar with others packed into it, which no longer says what these are.
+    ("tools/app-all.jar", "tools/app-all.jar", [], OPEN), ("tools-1.0/app-1.0.jar", "tools-1.1/app-1.1.jar", [], OPEN),
+    # It says what is in it, or it is another.
+    ("tools/app-all.jar", "tools/app-all.jar", ["org.example:b:1.0"], FIXED), ("tools/app-all.jar", "tools/other.jar", [], FIXED),
+    ("tools/app-all.jar", "docs/app-all.jar", [], FIXED)])
+def test_a_jar_that_had_the_package_and_is_no_longer_identified_may_have_any_version_of_it(was, now, tells, answer):
+    old, new = result(["npm:a@1.0.0", "npm:a@2.0.0"], FLAW), result(["npm:a@2.0.0"])
+    for made, places in ((old, ["lib/a-1.0.0.jar", was]), (new, ["lib/a-2.0.0.jar"])):
+        for item, at in zip(made["components"], places, strict=True):
+            item.update(ecosystem="maven", locations=[f"release/{at}"])
+    old["unidentified"] = [{"filename": posixpath.basename(was), "sha1": "1", "locations": [f"release/{was}"], "embedded_coordinates": ["a:2.0.0"]}]
+    new["unidentified"] = [{"filename": posixpath.basename(now), "sha1": "2", "locations": [f"release/{now}"], "embedded_coordinates": tells}]
+    assert set(told(old, new).values()) == {(answer[0], "file-unidentified") if answer == OPEN else FIXED}
+    # What is known to be in it now is told.
+    new["components"][0]["locations"].append(f"release/{now}")
+    assert set(told(old, new).values()) == {FIXED}
+
+
+@pytest.mark.parametrize("now, answer", [("web/js/main.min.js", OPEN), ("docs/js/main.js", FIXED)])
+def test_a_script_that_was_the_package_and_is_no_longer_identified_may_be_any_version_of_it(now, answer):
+    old = installed(("1.0.0", "lib/a.js"), ("2.0.0", "web/js/main.js"))
+    new = installed(("2.0.0", "lib/a.js")) | {"unmatched_scripts": [f"release/{now}"], "vulnerabilities": {}}
+    assert told(old, new)["CVE-2026-1", "a"] == ((answer[0], "file-unidentified") if answer == OPEN else FIXED)
+
+
+@pytest.mark.parametrize("ecosystem, unread, answer", [
+    ("npm", "docs-2.0/yarn.lock", OPEN), ("npm", "docs-2.0/package-lock.json", OPEN), ("npm", "docs-2.0/poetry.lock", FIXED),
+    ("pypi", "docs-2.0/poetry.lock", OPEN), ("pypi", "docs-2.0/requirements.txt", OPEN), ("pypi", "docs-2.0/yarn.lock", FIXED),
+    ("maven", "docs-2.0/yarn.lock", FIXED), ("maven", "docs-2.0/requirements.txt", FIXED)])
+def test_a_lock_file_that_only_the_new_scan_could_not_read_may_have_any_package(ecosystem, unread, answer):
+    old, new = result(["npm:a@1.0.0"], FLAW), result(["npm:a@2.0.0"])
+    for made in (old, new):
+        made["components"][0].update(ecosystem=ecosystem, locations=["release/web/" + {
+            "npm": "package-lock.json", "pypi": "poetry.lock", "maven": "a.jar"}[ecosystem]])
+    new["not_read"] = [f"release/{unread}"]
+    assert set(told(old, new).values()) == {answer}
+    # Neither scan could.
+    old["not_read"] = [f"release/{unread.replace('2.0', '1.0')}"]
+    assert set(told(old, new).values()) == {FIXED}
+    # The project says what it asks for.
+    old["not_read"] = []
+    for asks, then in (({"b": "^1.0.0"}, FIXED), ({"a": "<2"}, answer)):
+        manifest = {"npm": "package.json", "pypi": "pyproject.toml"}.get(ecosystem, "pom.xml")
+        new["not_covered_asks"] = {{"npm": "npm", "pypi": "Python", "maven": "Java"}[ecosystem]: {f"release/docs-2.0/{manifest}": asks}}
+        if ecosystem != "maven" and answer == OPEN:
+            assert set(told(old, new).values()) == {then}, asks
+    # What another part of it asks for is of another ecosystem.
+    if answer == OPEN:
+        for kind, manifest in (("npm", "package.json"), ("Python", "pyproject.toml"), ("Java", "pom.xml")):
+            if kind != {"npm": "npm", "pypi": "Python"}[ecosystem]:
+                new["not_covered_asks"] = {kind: {f"release/docs-2.0/api/{manifest}": {"b": "^1.0.0"}}}
+                assert set(told(old, new).values()) == {OPEN}, kind
+
+
+def test_a_new_archive_that_was_read_in_part_may_hold_the_old_version():
+    """Of a jar with libraries in it, what it is itself was read, and one of the libraries could not be."""
+    old, new = result(["npm:a@1.0.0"], FLAW), result(["npm:a@2.0.0", "npm:plugin@1.0.0"])
+    for made, places in ((old, ["a-1.0.0.jar"]), (new, ["a-2.0.0.jar", "plugin.jar"])):
+        for item, at in zip(made["components"], places, strict=True):
+            item.update(ecosystem="maven", locations=[f"release/lib/{at}"])
+    new["not_read"] = ["release/lib/plugin.jar"]
+    assert set(told(old, new).values()) == {OPEN}
+    new["not_read"] = ["release/lib/a-2.0.0.jar"]
+    assert set(told(old, new).values()) == {FIXED}
+    # Neither scan could read it.
+    new["not_read"], old["not_read"] = ["release/lib/plugin.jar"], ["release/lib/plugin.jar"]
+    assert set(told(old, new).values()) == {FIXED}
+
+
+@pytest.mark.parametrize("host, a, answer", [
+    ("1.0.0", [], "unconfirmed"), ("1.1.0", [], "fixed"), (None, [], "fixed"), ("1.0.0", ["2.0.0"], "fixed")])
+@pytest.mark.parametrize("was_in", ["requirements.txt", "poetry.lock"])
+def test_a_package_that_what_is_still_required_brings_is_not_gone_with_its_line(was_in, host, a, answer):
+    """The file of requirements names the one that brings it, in the version that brought it, and does not say in which one
+    it gets the other now."""
+    old, new = split_off("pypi", was_in, ["1.0.0"], findings=FLAW), split_off("pypi", "requirements.txt", a)
+    new["components"] = [item for item in new["components"] if item["name"] != "host" or host]
+    for item in new["components"]:
+        if item["name"] == "host":
+            item.update(version=host, purl=f"pkg:npm/host@{host}")
+    (said, reason), = told(old, new).values()
+    assert (said, reason) == (answer, "version-not-stated" if answer == "unconfirmed" else "version-changed" if a else "component-removed")
+    # An environment, or a lock file, has all that there is.
+    for whole in ("poetry.lock", "venv/lib/python3.12/site-packages/x/METADATA"):
+        for item in new["components"]:
+            item["locations"] = [f"release/{whole}"]
+        assert told(old, new)["CVE-2026-1", "a"][0] == "fixed"

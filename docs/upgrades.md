@@ -30,6 +30,10 @@ property in the SBOM; the summary's worst findings show it too.
   npm or Python `0.y` is a line of its own. The verdict is `upgrade-across-major` only when a later line
   improves on both the version in use and the best candidate on its line, if any. A candidate on the current
   line is also given when it improves on the version in use.
+- An advisory often says nothing of a major line that had ended when it was written: Tomcat's of 2025 name 9.0, 10.1 and
+  11.0, and by its ranges 10.0.27, of 2022, is not affected. A version whose major line is passed over in this way, with
+  releases before and after it named, counts as affected still; if it is the best there is all the same, a caveat
+  (`line-not-named`) says so.
 - A fixed version that an advisory names but that was never published (a branch that stopped receiving
   releases, or a fix filed under the package's old name after it moved) is listed in
   `fix_versions_not_published` and never proposed.
@@ -41,7 +45,8 @@ property in the SBOM; the summary's worst findings show it too.
   released together and upgraded together, so they form a release family with one target: a version every
   member is published at, chosen by the advisories of all of them. Families are listed in `upgrade_families`,
   each member names its family in `upgrade_family`, and `per_member` shows what each member would need on its
-  own. When some members stop being published, a caveat says so.
+  own. When some members stop being published, a caveat says so. A family for which the local hash index has no version
+  on the same line that is clear of every advisory is looked up in the registry, every member of it.
 
 ## Caveats
 

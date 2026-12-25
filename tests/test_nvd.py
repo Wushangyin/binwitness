@@ -1422,6 +1422,7 @@ def test_mcp_lists_candidates_and_gives_what_to_check(tmp_path, delivery, world)
     assert [c["id"] for c in service.list_candidates(scan_id, include_disputed=False)["candidates"]] == [
         "CVE-2025-0004", "CVE-2025-0007"]
     assert service.list_candidates(scan_id, text="nothing-like-it")["total"] == 0
+    assert [c["id"] for c in service.list_candidates(scan_id, text="cve-2025-0004")["candidates"]] == ["CVE-2025-0004"]
     detail = service.get_candidate(scan_id, "cve-2025-0004")
     affected = detail["affects"][0]
     assert affected["versions"] == "< 2.0" and affected["findings_of_the_component"] == 1

@@ -9,7 +9,8 @@ binwitness compare first/ second/ -o comparison
 ```
 
 For a retest: what a new delivery did about the findings of the one before. Both arguments are a
-`binwitness.json` or the directory holding it, written by any 1.x release. The summary goes to the terminal,
+`binwitness.json` or the directory holding it, written by any 1.x release. An older one lacks a part of what `compare`
+goes by; scan the old delivery again with the newer version where you still have it. The summary goes to the terminal,
 and with `-o` everything goes to `comparison.json` and `comparison.csv`. Nothing is looked up. A finding is
 matched by its CVE and package, whatever the version, and each gets one status with its reason:
 
@@ -38,26 +39,64 @@ jar. These can leave it `unconfirmed` all the same:
   longer or at versions that the project does not accept. A result of a version before 1.8.0 does not tell which projects
   did, and any one below that is newly not covered counts;
 - a package that is gone from a Python environment, when the project that the environment is of is not covered any more;
-- when a jar is gone, any Java project without its build, as the jar could be its own.
+- when a jar is gone from a folder of jars, or with the application that it was in, any Java project without its build, as
+  the jar could be its own;
+- a project at a new place that is not covered, or whose lock file could not be read, and that asks for the package, or
+  for one that brought it in the old scan, in a range that takes the affected version, as it may have been split off
+  from the other. For Java it is any project that only the new scan did not cover, and the version it asks for is not
+  looked at, as well as one that it takes for covered though the package is not among the jars, or not in the version
+  that the project states. What such projects ask for is in
+  [`not_covered_asks`](scanning.md#dependency-files-that-are-not-read). Where the old scan does not know what requires
+  what (`requirements_unknown`, or a `node_modules` without a lock file), any package of the same file, environment or
+  `node_modules` may have brought it. What a package brings that the old scan does not have is not known, so that a
+  project that asks only for such ones leaves nothing open; the comparison names it all the same;
+- an archive (a jar, war, zip or tar), an installer, an image or a folder that the new scan could not read, or not in
+  full (`not_read`). Anything can have been put into it, so nothing is `fixed` until it can be read, but for a package that
+  was read in it at another version. One that neither scan could read is left aside;
+- a lock file or requirements file that only the new scan could not read, when the project does not say what it asks for: no
+  package of its ecosystem is `fixed` until it can be read;
+- a jar of your own that has its libraries no longer in it, nor beside it, for what is gone with them;
+- a project that asks for the package, or for one that brought it, while its lock file or `node_modules` does not have it
+  ([`missing_dependencies`](scanning.md#dependency-files-that-are-not-read)), in a range that takes the affected version,
+  when it did not lack it before;
+- a requirements file that names, without its version, the package or one that brought it, in a range that takes the affected
+  version, when the project did not ask for it in such a range before;
+- a requirements file that still has what brought the package, in the same version, and no longer states the package itself;
+- a requirements file that no longer states the package, when the new scan could not ask PyPI what the packages of such files
+  bring in (`requirements_not_looked_up`);
+- a project that neither scan could cover, when it asks for the package, or for one that brought it, in a range that takes
+  the affected version, and did not before.
 
-A project that came without its own lock file or installed packages can count as covered all the same, because a lock file
-or a Python environment above it happens to have all that it asks for (`taken_for_covered`). That one need not be the
-project's, so what its own had is `unconfirmed`, unless something says that the one above is for it: a workspace, the
-lock file itself, or the project being installed in the environment.
+A project that came without its own lock file, installed packages or build can count as covered all the same, because a
+lock file, a `node_modules` or a Python environment above it, or for Java any place with jars, happens to have all that it asks for
+(`taken_for_covered`). That one need not be the project's, so what its own had is `unconfirmed`, unless something says that
+it is: a workspace, the lock file itself, the project being installed in the environment, or a jar or war of the project's
+name. So is what was in the folders above and is gone with its file, and, if the project has another name or place now,
+what is gone anywhere. For Java that holds for any jar, unless the project was taken for covered before as well. An npm or
+Python project that was so before as well does not leave open what a lock file above it had, when that gave way to another
+in the same folder, of another tool, say.
+
+A package whose version only a Python environment told, and that the requirements of the same project name without one, is
+`unconfirmed` when the environment did not come.
 
 A project that neither scan could cover may still have had a part of its versions stated, by a few jars beside its
 `pom.xml`, say. When that part is gone and nothing else is read in its place, what was in it is `unconfirmed` as well. For
 Python this holds even when the requirements or lock file that named a package is still read, but no longer names it.
 
+A `node_modules` counts for all that its project was delivered with. A package that is only for development, which the old
+lock file listed, is gone (`component-removed`) when the new delivery has an install without such packages in its place.
+
 Packed front-end code (`bundled_scripts`) does not tell what is in it. When the lock file or `node_modules` that had an npm
-package is gone, and the new delivery has such code with no lock file or `node_modules` to go by, the finding is
-`unconfirmed` (`only-in-packed-scripts`). One in a folder above counts only if the code is not in the folder that lost its
-own, or in a new one, or if something says that it is for the project there.
+package is gone, and the new delivery has such code that may be made of it, the finding is `unconfirmed`
+(`only-in-packed-scripts`). That is code with no lock file or `node_modules` beside or above it, and code whose nearest one
+is in a folder above the one that lost its own, or is new, unless something says that it is for the project there. Code in a
+library from Maven Central is that library's; in the jar or war of an application it is not.
 
 The same caution holds within one project. When a package that was in several places is still found in one of them, at a
 version that is not affected, the finding is `unconfirmed` as long as one of the other places may still hold the old
-one: a jar or script of its name is there that could not be identified, a requirement names it without a version, or the
-new scan left out or could not read files where the package was. A newer version beside a file that the new scan was
+one: a jar or script of its name is there that could not be identified, a jar or script that had the package, in any
+version, no longer tells what it has, a requirement names it without a version, or the new scan left out or could not read
+files where the package was. A newer version beside a file that the new scan was
 told to `--exclude`, or could not read, does not make up for it either. This is told folder by folder: that another project
 states a version now, or no longer has such a jar, does not make up for it. What could not be read counts only against
 the packages that it can hold, so that a jar that was not looked up leaves no npm package open.

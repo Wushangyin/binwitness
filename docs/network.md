@@ -6,12 +6,15 @@ binwitness sends the following to public services:
 
 - SHA-1 hashes of jars, and SHA-256 hashes of JavaScript files that may be copied libraries (the project's own
   plain sources and build configuration are not looked up)
-- component coordinates and versions
+- component coordinates and versions, those of the packages that lie in the delivery as archives (npm's `.tgz`, wheels and
+  Python source packages) included. npm packages of your own are left out with `--first-party-npm`
 - CVE identifiers
 - for upgrade advice, the names of vulnerable packages: to OSV for all of their advisories, and to Maven
   Central, the `--maven-repo` repositories, the npm registry or PyPI for their published versions
 - also for upgrade advice, when a Python package has findings: the names and versions of the other packages of the same
   lock file, list or environment, to PyPI, for what each requires, where the files do not say it
+- the names and versions of the packages in [requirements files](scanning.md#requirements-files) that may not have everything, to
+  PyPI, for what each requires. `--no-vulns` turns it off
 - for [reachability](reachability.md), the GitHub commits and pull requests that the findings' advisories
   cite, to read which classes each fix changed, unless the local `fixes` dataset holds them as this version
   reads them. These are public URLs taken from the advisories; nothing of the delivery's code is sent.
@@ -55,7 +58,7 @@ To scan a machine with no internet access, copy the dataset directory and, optio
 | repositories given with `--maven-repo` | checksums, jar directories, POM licenses and dependencies, and version lists of releases Central does not have |
 | [OSV.dev](https://osv.dev) | vulnerabilities (GitHub Security Advisories and others); all advisories of a vulnerable package, for upgrade advice |
 | [npm registry](https://www.npmjs.com) | published versions of vulnerable npm packages, for upgrade advice, and of packages a JavaScript file matched |
-| [PyPI](https://pypi.org) | published versions of vulnerable Python packages, for upgrade advice, and what the packages beside them require |
+| [PyPI](https://pypi.org) | published versions of vulnerable Python packages, for upgrade advice, and what the packages beside them, and those in requirements files, require |
 | files.pythonhosted.org | PyPI's file host: the metadata of a wheel, when PyPI's own answer leaves out what the version requires |
 | [jsDelivr](https://www.jsdelivr.com) | JavaScript file hashes; file lists of the releases next to a match |
 | [CISA KEV](https://www.cisa.gov/known-exploited-vulnerabilities-catalog) | known exploited flag |

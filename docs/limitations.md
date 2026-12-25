@@ -94,10 +94,26 @@ A program that was compiled together with its libraries (GraalVM's native images
 `pkg`, Nuitka) shows nothing of them, and is passed over without a warning like any other program. Scan what it was
 built from. Only [PyInstaller's](scanning.md#packages-of-a-system-installers-and-disk-images) are recognised and named.
 
+### Build files are read, not run
+
+Whether a project came [without what it asks for](scanning.md#dependency-files-that-are-not-read) is told from the text of
+its files. What a Gradle script gets from a convention plugin, or under a configuration of a name that binwitness does
+not know, is not seen: a project that states nothing else is not named when it came without its build.
+`gradle.lockfile` is not read.
+
+Nor is a version known that a BOM, a parent POM that is not among the inputs, a Gradle `platform()` or a version catalog
+sets, or a script works out as it runs. The library counts as there in whichever version it is, so that a project that came
+without its build can be taken for covered by the jars of another, which `taken_for_covered` tells.
+
+A Java project's own war or jar is taken for what it delivers. A library that its build file asks for and its own archive does
+not have, because the archive was built before the file was changed, is not named, and `compare` does not count it as there.
+
 ### Python support covers packages, not files
 
 A package is what a lock file, a requirements file or its installed metadata says it is (`declared`):
-installed files are not compared with the published ones, and code copied into a project is not recognised.
+installed files are not compared with the published ones, and code copied into a project is not recognised. That goes
+for an application that ships its dependencies as bare folders too, without the `.dist-info` or `.egg-info` that `pip`
+leaves beside each: nothing names them, and nothing in the result tells that they are there.
 NVD candidates are not looked for in Python packages, and their findings' reachability is not analysed. There
 is no option for your own packages: a private one listed like any other is looked up by name and version.
 

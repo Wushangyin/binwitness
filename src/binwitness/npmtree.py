@@ -11,7 +11,7 @@ from fnmatch import fnmatchcase
 from urllib.parse import unquote
 
 from binwitness import tree as tree_of
-from binwitness.npm import pnpm_documents, pnpm_key, spec_name, yarn_entries
+from binwitness.npm import pnpm_documents, pnpm_key, pnpm_overrides, spec_name, yarn_entries
 from binwitness.origins import text_of
 from binwitness.origins import without_credentials
 from binwitness.tree import Tree
@@ -69,6 +69,42 @@ def in_project(root, folder: str) -> bool:
     return inside
 
 
+def is_asked_for_by_place(manifest: dict, name: str) -> bool:
+    """Whether a package.json asks for a package by the folder that it is in."""
+    return any(asked == name and re.match(r"(?:file|link|portal):|\.{0,2}/|~/", stated or "")
+               for asked, stated, _ in _declared(manifest, *_REQUIRED, "devDependencies"))
+
+
+def folders_linked_in(data: bytes) -> set[str]:
+    """The folders that a package-lock.json links to and has the packages of, from its own: workspaces, and what is asked
+    for by its place (``file:packages/a``). npm does not install what one outside of the project asks for."""
+    if not re.search(rb'"link":\s*true|"version":\s*"file:', data):
+        return set()
+    try:
+        lock = _mapping(json.loads(text_of(data)))
+    except (ValueError, RecursionError):
+        return set()
+    if packages := _mapping(lock.get("packages")):
+        linked = [entry.get("resolved") for entry in map(_mapping, packages.values()) if entry.get("link") is True]
+        return {folder for folder in linked if isinstance(folder, str) and folder in packages and not folder.startswith("..")}
+    versions = [entry.get("version") for entry in map(_mapping, _mapping(lock.get("dependencies")).values())]
+    return {at.removeprefix("file:") for at in versions if isinstance(at, str) and re.match(r"file:(?!\.\.|/).+(?<!\.tgz)$", at)}
+
+
+def workspaces_of(name: str, data: bytes) -> dict:
+    """What a pnpm-workspace.yaml or a lerna.json says of a repository's projects, as a package.json would."""
+    text = text_of(data)
+    if name.lower().endswith(".json"):
+        try:
+            return {"workspaces": _mapping(json.loads(text)).get("packages")}
+        except (ValueError, RecursionError):
+            return {}
+    listed = re.search(r"(?m)^packages:[ \t]*(?:\[([^\]]*)\]|(?:#.*)?$((?:\n[ \t]*(?:#.*|-[ \t].*)?$)*))", text.replace("\r\n", "\n"))
+    items = [*(listed[1] or "").split(","), *re.findall(r"(?m)^[ \t]*-[ \t]+(.*)$", listed[2] or "")] if listed else ()
+    return {"workspaces": [at[1] or at[2] or at[3] for item in items
+                           if (at := re.match(r"""\s*(?:'([^']+)'|"([^"]+)"|([^\s'"#][^#]*?))\s*(?:#.*)?$""", item))]}
+
+
 def _workspace_patterns(root) -> list[str]:
     patterns = _mapping(root).get("workspaces")
     patterns = patterns.get("packages") if isinstance(patterns, dict) else patterns
@@ -112,6 +148,24 @@ def _yarn_resolutions(root: dict) -> dict[str, list[str]]:
         if isinstance(value, str) and (named := _RESOLUTION.search(key)):
             out[named.group(1)].append(value)
     return out
+
+
+def set_by(root: object, lock: bytes | None = None, project: object = None) -> set[str]:
+    """The packages that a project sets the version of, whatever is asked for, in what the ``project`` of this name asks
+    for itself: its own name if None. What is set for what another package requires, {"express": {"qs": …}}, is not
+    among them. ``lock``: its pnpm-lock.yaml, which has what pnpm takes from other files."""
+    root = _mapping(root)
+    of_npm = [(spec_name(key), rules) for key, rules in _mapping(root.get("overrides")).items()]
+    found = [(None, name) for name, rules in of_npm if isinstance(rules, str) or "." in _mapping(rules)] + [
+        (above, spec_name(key)) for above, rules in of_npm for key in _mapping(rules)]
+    for key, value in _mapping(root.get("resolutions")).items():
+        if isinstance(value, str) and (named := _RESOLUTION.search(key)):
+            above = re.sub(r"^(?:\*\*?/)+", "", key[:named.start(1)]).rstrip("/")
+            found.append((spec_name(above) if above else None, named[1]))
+    for key in (*_mapping(_mapping(root.get("pnpm")).get("overrides")), *(pnpm_overrides(lock) if lock else ())):
+        *above, name = re.split(r">(?=[^=\d\s])", key)
+        found.append((spec_name(above[-1]) if above else None, spec_name(name)))
+    return {name for above, name in found if above in (None, project or root.get("name"))}
 
 
 def _set_for_one(root: dict) -> dict[str, list[tuple[str | None, bool, str]]]:

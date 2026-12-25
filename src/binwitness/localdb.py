@@ -674,6 +674,15 @@ class LocalDb:
         path = self.directory / RECENT_FILE
         return path if path.exists() else None
 
+    def _held(self, name: str) -> dict:
+        """The state of a dataset, as far as its files are there: the hash index without the file of the additions, as
+        in a copy made of the main file only, is one that they have not been applied to."""
+        entry = self.state.get(name) or {}
+        if name != "maven-hashes" or not entry.get("recent_records") or self._recent():
+            return entry
+        return {**{k: v for k, v in entry.items() if k not in ("chain", "chunk", "checked")}, "recent_records": 0,
+                "data_as_of": entry.get("base_as_of"), "records": entry.get("base_records")}
+
     def coordinates_for_sha1(self, sha1: str) -> list[tuple[str, str, str]]:
         key = bytes.fromhex(sha1)
         rows = self._rows("maven-hashes", "SELECT a.group_id, a.artifact_id, i.version FROM indices i "
@@ -786,7 +795,7 @@ class LocalDb:
                                                      "LIMIT 1", (group, version), self._recent()))
 
     def data_as_of(self, name: str) -> str | None:
-        return (self.state.get(name) or {}).get("data_as_of")
+        return self._held(name).get("data_as_of")
 
     def kev(self) -> dict[str, str]:
         with self._lock:
@@ -926,24 +935,27 @@ class LocalDb:
         return fixes.corrected(self._fixes["commits"].get(key))
 
     def provenance(self) -> dict:
-        return {n: {"data_as_of": self.state[n].get("data_as_of"), "synced": self.state[n].get("synced")}
+        return {n: {"data_as_of": self.data_as_of(n), "synced": self.state[n].get("synced")}
                 for n in sorted(self.used)}
 
     def stale(self, now: float | None = None) -> list[str]:
         now = time.time() if now is None else now
-        old = {}
+        old, said = {}, []
+        if "maven-hashes" in self.used and self._held("maven-hashes") != self.state["maven-hashes"]:
+            said.append(f"the local maven-hashes dataset lacks its file {RECENT_FILE}: jars published after "
+                        f"{(self.data_as_of('maven-hashes') or '?')[:10]} are not in it; run `binwitness db sync maven-hashes`")
         for name in sorted(self.used):
             days = (now - datetime.fromisoformat(self.state[name]["synced"]).timestamp()) / 86400
             if days > STALE_DAYS:
                 old[name] = f"{days:.0f}"
         if not old:
-            return []
+            return said
         # One line whatever the number of datasets: a scan uses seven of them, synced together.
         if len(set(old.values())) == 1:
             which = ("datasets " if len(old) > 1 else "dataset ") + ", ".join(old)
-            return [f"local {which} {'were' if len(old) > 1 else 'was'} last synced {next(iter(old.values()))} "
+            return said + [f"local {which} {'were' if len(old) > 1 else 'was'} last synced {next(iter(old.values()))} "
                     f"days ago; run `binwitness db sync`"]
-        return ["local datasets were last synced " + ", ".join(f"{name} {days}" for name, days in old.items())
+        return said + ["local datasets were last synced " + ", ".join(f"{name} {days}" for name, days in old.items())
                 + " days ago; run `binwitness db sync`"]
 
     def close(self):
@@ -957,7 +969,7 @@ class LocalDb:
     def status(self) -> list[dict]:
         rows = []
         for name, dataset in DATASETS.items():
-            entry = self.state.get(name, {}) if self.has(name) else {}
+            entry = self._held(name) if self.has(name) else {}
             rows.append({"name": name, "description": dataset.description, "installed": bool(entry),
                          "data_as_of": entry.get("data_as_of"), "synced": entry.get("synced"),
                          "records": entry.get("records"),
@@ -1790,7 +1802,7 @@ class LocalDb:
     # ---- Maven Central hash index ---------------------------------------------------------------------
 
     def _sync_maven_hashes(self, full, every_days, fetcher, log):
-        installed = self.state.get("maven-hashes", {}) if self.has("maven-hashes") else {}
+        installed = self._held("maven-hashes") if self.has("maven-hashes") else {}
         base_as_of = installed.get("base_as_of") or installed.get("data_as_of")
         if full or not base_as_of or time.time() - _epoch(base_as_of) >= every_days * 86400:
             entry, outcome = self._hashes_base(full, fetcher, log)

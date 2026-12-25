@@ -1,6 +1,7 @@
 """What requires an npm package: the declared ranges, the dependency graph of each lock file, and what a scan says."""
 import csv
 import json
+import re
 
 import pytest
 
@@ -10,7 +11,7 @@ from binwitness.net import Net
 from binwitness.npm import yarn_entries
 from binwitness.output import render_summary, write_all
 from binwitness.scan import Options, scan
-from binwitness.versions import npm_accepts
+from binwitness.versions import maven_accepts, npm_accepts
 
 from helpers import ScriptedTransport
 
@@ -28,8 +29,12 @@ from helpers import ScriptedTransport
     ("=v1.2.3", ["1.2.3"], ["1.2.4"]),
     ("1.x", ["1.0.0", "1.9.9"], ["2.0.0"]),
     ("1.2.*", ["1.2.7"], ["1.3.0"]),
-    ("", ["0.1.0", "9.0.0"], ["1.0.0-rc.1"]),
-    ("*", ["9.0.0"], []),
+    # Whatever version is the latest, which can be a pre-release.
+    ("", ["0.1.0", "9.0.0", "1.0.0-rc.1"], []),
+    ("*", ["9.0.0", "1.0.0-rc.1"], []),
+    ("npm:other@*", ["1.0.0-rc.1"], []),
+    (">=0", ["9.0.0"], ["1.0.0-rc.1"]),
+    ("<*", [], ["1.0.0", "1.0.0-rc.1"]),
     (">1.2", ["1.3.0"], ["1.2.9"]),
     (">1", ["2.0.0"], ["1.9.9"]),
     ("<=1.2", ["1.2.9"], ["1.3.0"]),
@@ -49,6 +54,23 @@ from helpers import ScriptedTransport
 def test_an_npm_range_accepts_what_npm_installs_for_it(wanted, inside, outside):
     assert [v for v in inside if npm_accepts(wanted, v) is not True] == []
     assert [v for v in outside if npm_accepts(wanted, v) is not False] == []
+
+
+@pytest.mark.parametrize("wanted, inside, outside", [
+    ("[1.0,2.0)", ["1.0", "1.0.0", "1.9.9"], ["0.9", "2.0", "2.0.0"]), ("(1.0,2.0]", ["1.0.1", "2.0"], ["1.0", "2.0.1"]),
+    ("[1.0]", ["1.0", "1.0.0"], ["1.0.1"]), ("(,1.0]", ["0.1", "1.0"], ["1.1"]), ("[1.5,)", ["1.5", "9"], ["1.4", "1.5-beta-1"]),
+    ("(,1.0],[1.2,)", ["1.0", "1.2"], ["1.1"]), ("(,1.1),(1.1,)", ["1.0", "1.2"], ["1.1"]), (" [ 1.0 , 2.0 ] ", ["1.5"], ["2.5"]),
+    # As Ivy and Gradle write them too.
+    ("[1.0,2.0[", ["1.0"], ["2.0"]), ("]1.0,2.0]", ["2.0"], ["1.0"]), ("1.2.+", ["1.2.0", "1.2.9"], ["1.20", "1.3.0"]), ("+", ["1", "2.0"], []),
+])
+def test_a_maven_range_accepts_what_is_in_it(wanted, inside, outside):
+    assert [v for v in inside if maven_accepts(wanted, v) is not True] == []
+    assert [v for v in outside if maven_accepts(wanted, v) is not False] == []
+
+
+@pytest.mark.parametrize("wanted", ["1.0", "${revision}", "[${low},2.0)", "latest.release", "LATEST", "[1.0", "[1.0,2.0", "[1.0 2.0]", "", "[]", "[,]x"])
+def test_what_is_no_maven_range_is_not_judged(wanted):
+    assert maven_accepts(wanted, "1.0") is None
 
 
 @pytest.mark.parametrize("wanted", ["latest", "github:a/b", "file:../x", "workspace:*", "https://x/y.tgz", "^1.2.3 foo",
@@ -292,12 +314,14 @@ def introduced(filename, text, name="qs", version="6.7.0", manifests=None):
     ("package-lock.json", V3, None, True, True),
     ("package-lock.json", V1, {"": MANIFEST}, True, True),
     ("yarn.lock", YARN, {"": MANIFEST}, True, True),
+    # As npm 7 and 8 leave one they bring up to date: with quotation marks around every name.
+    ("yarn.lock", re.sub(r"(?m)^( +)([\w-]+) (?=\")", r'\1"\2" ', YARN), {"": MANIFEST}, True, True),
     ("yarn.lock", BERRY, {"": MANIFEST}, True, True),
     ("yarn.lock", BERRY, None, True, False),
     ("pnpm-lock.yaml", PNPM9, None, False, True),
     ("pnpm-lock.yaml", PNPM6, None, False, True),
     ("pnpm-lock.yaml", PNPM5, None, False, True),
-], ids=["v3", "v1", "yarn", "berry", "berry-alone", "pnpm9", "pnpm6", "pnpm5"])
+], ids=["v3", "v1", "yarn", "yarn-by-npm", "berry", "berry-alone", "pnpm9", "pnpm6", "pnpm5"])
 def test_every_lock_format_tells_what_brings_a_package_in(filename, text, manifests, ranges, scopes):
     found = introduced(filename, text, manifests=manifests)
     assert found["direct"] is False
@@ -339,6 +363,26 @@ def test_a_cycle_ends_and_many_paths_are_counted():
     found = introduced("package-lock.json", {"packages": packages})
     assert (len(found["paths"]), found["paths_total"]) == (tree.PATHS_KEPT, 30)
     assert found["paths"][0]["path"] == ["d00@1.0.0", "qs@6.7.0"] and len(found["required_by"]) == 30
+
+
+def test_what_the_ways_that_are_not_listed_go_through_is_told():
+    packages = {"": {"dependencies": {f"d{i:02}": "*" for i in range(12)}}, "node_modules/qs": {"version": "6.7.0"}, "node_modules/m": {
+        "version": "2.0.0", "dependencies": {"qs": "*"}}}
+    packages |= {f"node_modules/d{i:02}": {"version": "1.0.0", "dependencies": {"m": "*"}} for i in range(12)}
+    found = introduced("package-lock.json", {"packages": packages})
+    assert (len(found["paths"]), found["paths_total"], found["through"]) == (tree.PATHS_KEPT, 12, ["d10@1.0.0", "d11@1.0.0"])
+    # Nor is a longer way listed where there is a shorter one.
+    packages = {"": {"dependencies": {"d": "*"}}, "node_modules/qs": {"version": "6.7.0"}, "node_modules/d": {
+        "version": "1.0.0", "dependencies": {"qs": "*", "e": "*"}}}
+    packages |= {f"node_modules/{name}": {"version": "1.0.0", "dependencies": {needs: "*"}} for name, needs in (("e", "m"), ("m", "qs"))}
+    found = introduced("package-lock.json", {"packages": packages})
+    assert (found["paths_total"], found["through"]) == (1, ["e@1.0.0"])
+    # It is there whenever a way is left out, and only when there is something to say otherwise.
+    packages = {"": {"dependencies": {f"d{i:02}": "*" for i in range(12)}}, "node_modules/qs": {"version": "6.7.0"}}
+    packages |= {f"node_modules/d{i:02}": {"version": "1.0.0", "dependencies": {"qs": "*"}} for i in range(12)}
+    assert introduced("package-lock.json", {"packages": packages})["through"] == []
+    del packages["node_modules/d11"], packages["node_modules/d10"]
+    assert "through" not in introduced("package-lock.json", {"packages": packages})
 
 
 @pytest.mark.parametrize("filename, text", [

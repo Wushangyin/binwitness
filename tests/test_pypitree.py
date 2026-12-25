@@ -2,14 +2,17 @@
 states, and what a scan says."""
 import csv
 import json
+import time
 
 import pytest
 
-from binwitness import pypi, pypitree
+from binwitness import pypi, pypitree, uncovered
+from binwitness.comparison import compare_results
 from binwitness.conditions import Environment, applies, requirement
 from binwitness.mcp_server import Config, Service
 from binwitness.net import Net
-from binwitness.output import render_summary, write_all
+from binwitness.cli import _not_vouched_for
+from binwitness.output import gaps, render_summary, write_all
 from binwitness.scan import Options, scan
 from binwitness.versions import pypi_accepts
 
@@ -509,6 +512,25 @@ def test_what_an_extra_may_have_brought_in_is_not_called_the_projects_own():
     assert ["brotli@1.0", "idna@2.10"] in [way["path"] for way in pypitree.introduced(tree, "idna", "2.10")["paths"]]
 
 
+@pytest.mark.parametrize("stated, told", [
+    ("brotli<2; extra == 'fast'", True), ("brotli; extra == 'all' and python_version >= '3.8'", True), ("brotli>1; extra == 'fast'", False),
+    ("brotli; extra == 'fast' and python_version < '3.8'", False),
+    # What a package is developed with is not what somebody uses it with.
+    *((f"brotli; extra == '{extra}'", False) for extra in ("test", "tests", "dev", "docs", "lint"))])
+def test_what_may_have_brought_a_package_with_an_extra_is_told_apart(stated, told):
+    web, brotli, idna = ("web", "2.1", ["http-lib"], None, False), ("brotli", "1.0", ["idna"], None, False), ("idna", "2.10", [], None, False)
+    tree = installed(web, ("http-lib", "1.5", [stated], None, False), brotli, idna)
+    found = pypitree.introduced(tree, "brotli", "1.0")
+    assert (found["required_by"], found["paths"], found["paths_total"]) == ([], [], 0)
+    assert found.get("through") == (["http-lib@1.5", "web@2.1"] if told else None)
+    found = pypitree.introduced(tree, "idna", "2.10")
+    assert ([need["package"] for need in found["required_by"]], [way["path"] for way in found["paths"]]) == (["brotli@1.0"], [["brotli@1.0", "idna@2.10"]])
+    assert found.get("through") == (["http-lib@1.5", "web@2.1"] if told else None)
+    # Another one requires it in any case.
+    tree = installed(web, ("http-lib", "1.5", [stated], None, False), brotli, idna, ("tool", "1.0", ["brotli"], None, False))
+    assert "through" not in pypitree.introduced(tree, "brotli", "1.0")
+
+
 def test_the_project_installed_from_its_folder_states_what_it_requires():
     tree = installed(("app", "0.1", ["http-lib>=1", "brotli>1; extra == 'fast'", "gone; extra == 'x'"], None, True),
                      ("http-lib", "1.5", REQUIRES["http-lib", "1.5"], None, False), ("brotli", "1.1", [], None, False),
@@ -640,7 +662,7 @@ def test_a_scan_names_what_brings_a_vulnerable_python_package_in_and_whether_its
 
 
 def test_a_fix_outside_a_range_names_who_holds_it(tmp_path):
-    lock = entry("http-lib", "1.5", idna='{version = "<3", markers = "sys_platform == \\"linux\\""}') + entry("idna", "2.10")
+    lock = entry("http-lib", "1.5", idna='{version = "<3", markers = "sys_platform == \\"linux\\""}') + entry("idna", "2.10") + "[metadata]\n"
     result = scanned(tmp_path, {"poetry.lock": lock, "pyproject.toml": '[project]\ndependencies = ["http-lib"]'})
     said = ranges_said(component(result, "idna"))
     assert list(said) == ["held-by-range"]
@@ -663,10 +685,12 @@ def test_only_packages_the_answer_depends_on_are_asked_about(tmp_path):
 @pytest.mark.parametrize("options", [{"offline": True}, {"upgrades": False}])
 def test_no_package_is_asked_about_offline_or_without_the_upgrade_advice(tmp_path, options):
     transport = registry()
+    # One that has everything: what others leave out is another matter.
+    files = {"requirements.txt": PLAIN.replace("\n", " --hash=sha256:aa\n")}
     if "offline" in options:
-        scanned(tmp_path, {"requirements.txt": PLAIN}, transport, upgrades=False)
+        scanned(tmp_path, files, transport, upgrades=False)
         transport.calls.clear()
-    result = scanned(tmp_path, {"requirements.txt": PLAIN}, transport, **options)
+    result = scanned(tmp_path, files, transport, **options)
     assert not [url for _, url, _ in transport.calls if "/pypi/" in url]
     found, = component(result, "idna")["introduced_by"]
     assert (found["direct"], found["required_by"], found["requirements_unknown"]) == (None, [], 5)
@@ -731,6 +755,175 @@ def environment(folder, *packages):
             + "".join(f"Requires-Dist: {stated}\n" for stated in requires) + "\n"
         files |= {f"{base}/{note}": text for note, text in notes.items()}
     return files
+
+
+@pytest.mark.parametrize("folder, base, production", [
+    ("requirements/", "base.txt", "production.txt"), ("", "requirements-common.txt", "requirements.txt")])
+def test_files_of_requirements_that_take_in_each_other_are_installed_together(tmp_path, folder, base, production):
+    def entries(name, files):
+        result = scanned(tmp_path / name, {f"{folder}{at}": text for at, text in files.items()}, registry())
+        return [(entry["lockfile"].removeprefix(f"app/{folder}"), [at.removeprefix(f"app/{folder}") for at in entry.get("installed_with", ())],
+                 [need["package"] for need in entry["required_by"]], [way["path"][0] for way in entry["paths"]], entry.get("requirements_unknown"))
+                for entry in component(result, "idna")["introduced_by"]]
+    # What requires it is in the files that take in the one it is in, and not in one beside these.
+    assert entries("below", {base: "idna==2.10\n", production: f"-r {base}\nweb==2.1\nhttp-lib==1.5\n", "requirements-dev.txt": f"-r {base}\ntool==1.0.4\n",
+                             "requirements-docs.txt": "http-lib==1.5\n"}) == [
+        (base, sorted([production, "requirements-dev.txt"]), ["http-lib@1.5"], ["tool@1.0.4", "web@2.1"], None)]
+    assert entries("above", {base: "http-lib==1.5\n", production: f"-r {base}\nidna==2.10\n"}) == [
+        (production, [base], ["http-lib@1.5"], ["http-lib@1.5"], None)]
+    # Not directly, with one of which it is not known what it requires.
+    assert entries("unknown", {base: "idna==2.10\n", "requirements-more.txt": f"-r {base}\n", production: "-r requirements-more.txt\nweb==2.1\nmystery==1.0\n"}) == [
+        (base, sorted(["requirements-more.txt", production]), [], [], 1)]
+    # Each takes in the other one; and none does.
+    assert entries("both", {base: f"-r {production}\nidna==2.10\n", production: f"-r {base}\nhttp-lib==1.5\n"}) == [
+        (base, [production], ["http-lib@1.5"], ["http-lib@1.5"], None)]
+    assert entries("alone", {production: "idna==2.10\n"}) == [(production, [], [None], ["idna@2.10"], None)]
+
+
+def test_what_pip_compile_tells_of_a_file_stays_with_it_when_another_one_takes_it_in(tmp_path):
+    files = {"requirements.txt": COMPILED, "requirements-dev.txt": "-r requirements.txt\nother==1.0\n"}
+    more = {"/pypi/other/1.0/json": {"info": {"requires_dist": ["idna"]}}}
+    alone, together = ({key: value for key, value in component(scanned(tmp_path / name, each, registry(more=more)), "idna")["introduced_by"][0].items()}
+                       for name, each in (("alone", {"requirements.txt": COMPILED}), ("together", files)))
+    assert together.pop("installed_with") == ["app/requirements-dev.txt"]
+    assert together["required_by"] == [*alone["required_by"], {"package": "other@1.0", "range": "*"}]
+    assert together | {"required_by": alone["required_by"]} == alone
+
+
+NEEDS_HTTP, NEEDS_IDNA, NEEDS_SOCKS = {"http-lib": "<2,>=1.0"}, {"idna": "<4,>=2"}, {"pysocks": "!=1.5.7,>=1.5"}
+
+
+@pytest.mark.parametrize("files, expected", [
+    ({"requirements.txt": "web==2.1\n"}, {"requirements.txt": NEEDS_HTTP}),
+    # An extra that another package asks for, one that the list does, and one that nobody does.
+    ({"requirements.txt": "web==2.1\nhttp-lib==1.5\n"}, {"requirements.txt": NEEDS_IDNA | NEEDS_SOCKS}),
+    ({"requirements.txt": "http-lib[socks]==1.5\nidna==2.10\n"}, {"requirements.txt": NEEDS_SOCKS}),
+    ({"requirements.txt": "http-lib==1.5\nidna==2.10\n"}, {}), ({"requirements.txt": PLAIN}, {}),
+    # Named without its version, which is told of already; or not for every system.
+    ({"requirements.txt": "web==2.1\nhttp-lib>=1\n"}, {}), ({"requirements.txt": "web==2.1; python_version < '3.8'\n"}, {}),
+    # An extra that is not asked for on every system.
+    ({"requirements.txt": "http-lib==1.5\nhttp-lib[socks]==1.5; sys_platform != 'win32'\nidna==2.10\n"}, {}),
+    # Of the files that belong together, in either direction, and of those beside them.
+    ({"requirements/base.txt": "http-lib==1.5\n", "requirements/prod.txt": "-r base.txt\nidna==2.10\n"}, {}),
+    ({"requirements/base.txt": "http-lib==1.5\n", "requirements/prod.txt": "-r base.txt\ntool==1.0.4\n"},
+     {"requirements/base.txt": NEEDS_IDNA}),
+    ({"requirements.txt": "http-lib==1.5\n", "requirements-more.txt": "idna==2.10\n"}, {}),
+    ({"service/requirements.txt": "http-lib==1.5\n", "requirements.txt": "idna==2.10\n"}, {}),
+    ({"service/requirements.txt": "http-lib==1.5\n", "requirements.txt": "idna==4.0\n"}, {"service/requirements.txt": NEEDS_IDNA}),
+    ({"service/requirements.txt": "http-lib==1.5\n", "other/requirements.txt": "idna==2.10\n"}, {"service/requirements.txt": NEEDS_IDNA}),
+    # A file of constraints installs nothing, and states the versions of what is.
+    ({"requirements.txt": "-c requirements-limits.txt\nidna==2.10\n", "requirements-limits.txt": "web==2.1\n"}, {}),
+    ({"requirements.txt": "-c requirements-limits.txt\nhttp-lib==1.5\n", "requirements-limits.txt": "idna==2.10\n"}, {}),
+    # In the versions that it states of what the others ask for without one.
+    ({"requirements.txt": "-c requirements-limits.txt\nweb\n", "requirements-limits.txt": "web==2.1\ntool==1.0.4\n"},
+     {"requirements.txt": NEEDS_HTTP}),
+    ({"requirements.txt": "-c requirements-limits.txt\nweb>=2\n", "requirements-limits.txt": "web==2.1\nhttp-lib==1.5\n"}, {}),
+    ({"requirements/base.txt": "http-lib[socks]\nidna==2.10\n", "requirements/prod.txt": "-r base.txt\n-c limits.txt\n",
+      "requirements/limits.txt": "http-lib==1.5\n"}, {"requirements/base.txt": NEEDS_SOCKS}),
+    # One of which only the name tells that it is one.
+    ({"requirements/constraints.txt": "web==2.1\n"}, {}),
+    # What is not for those who use the project, and copies of packages.
+    *(({at: "web==2.1\n"}, {}) for at in ("requirements-dev.txt", "requirements/test.txt", "docs/requirements.txt", "tests/requirements.txt",
+                                          "vendor/x/requirements.txt"))])
+def test_what_the_packages_of_a_list_require_and_nothing_states_is_told(tmp_path, files, expected):
+    result = scanned(tmp_path, files)
+    assert result["missing_dependencies"].get("Python", {}) == {f"app/{at}": asks for at, asks in expected.items()}
+    assert [warning for warning in result["warnings"] if "asked for and not found" in warning] == ([] if not expected else [
+        uncovered.missing_warning("Python", result["missing_dependencies"]["Python"])])
+
+
+def test_an_environment_has_what_a_list_leaves_out(tmp_path):
+    result = scanned(tmp_path, {"requirements.txt": "web==2.1\n", **environment(SITE, ("http-lib", "1.5", [], {}))})
+    assert result["missing_dependencies"] == {}
+
+
+@pytest.mark.parametrize("listing, wheels, has_it", [
+    ("requirements.txt", "wheels", True), ("deploy/requirements.txt", "deploy/offline/wheels", True), ("src/requirements.txt", "packages", True),
+    ("requirements/base.txt", "wheels", True), ("api/requirements.txt", "web/wheels", False)])
+def test_a_folder_of_wheels_beside_it_has_what_a_list_leaves_out(tmp_path, listing, wheels, has_it):
+    result = scanned(tmp_path, {listing: "web==2.1\n", f"{wheels}/http_lib-1.5-py3-none-any.whl": make_zip({
+        "http_lib/__init__.py": "", "http_lib-1.5.dist-info/METADATA": "Metadata-Version: 2.1\nName: http-lib\nVersion: 1.5\n"})})
+    assert ("http-lib" in str(result["missing_dependencies"])) is not has_it
+
+
+@pytest.mark.parametrize("text", [COMPILED, "web==2.1 --hash=sha256:aa\n", "web==2.1 \\\n    --hash=sha256:aa\n"])
+def test_a_list_that_has_everything_is_not_asked_about(tmp_path, text):
+    """pip installs nothing that is not in a list with hashes, and pip-compile writes all that it found."""
+    transport = registry(requires={**REQUIRES, ("web", "2.1"): ["nowhere"], ("tool", "1.0.4"): ["nowhere"]})
+    assert scanned(tmp_path, {"requirements.txt": text}, transport)["missing_dependencies"] == {}
+    assert not any("/pypi/tool/" in url for _, url, _ in transport.calls)
+
+
+@pytest.mark.parametrize("comment", ["# pip install --require-hashes, with --hash=sha256:aa of each\nweb==2.1\n", "web==2.1  # no --hash=sha256:aa\n"])
+def test_a_list_that_only_speaks_of_hashes_has_none(tmp_path, comment):
+    assert scanned(tmp_path, {"requirements.txt": comment})["missing_dependencies"] == {"Python": {"app/requirements.txt": NEEDS_HTTP}}
+
+
+def test_what_a_list_leaves_out_is_asked_when_its_packages_are_and_whether_or_not_upgrades_are(tmp_path):
+    transport = registry()
+    result = scanned(tmp_path, {"requirements.txt": "web==2.1\n"}, transport, vulnerabilities=False)
+    assert result["missing_dependencies"] == {} and not transport.calls
+    result = scanned(tmp_path, {"requirements.txt": "web==2.1\n"}, transport, upgrades=False)
+    assert result["missing_dependencies"] == {"Python": {"app/requirements.txt": NEEDS_HTTP}}
+
+
+@pytest.mark.parametrize("text", ["a" + " " * 30000 + "x", "a" + "\n" * 30000 + "x", "a [" + " " * 30000, "a" + " " * 30000 + "["])
+def test_a_requirement_of_much_white_space_is_read_in_time(text):
+    started = time.process_time()
+    assert requirement(text) is None
+    assert time.process_time() - started < 0.5
+
+
+def test_that_pypi_did_not_tell_what_a_list_leaves_out_is_told(tmp_path):
+    broken = registry(more={"/pypi/tool/1.0.4/json": (503, b"")})
+    result = scanned(tmp_path, {"requirements.txt": "tool==1.0.4\n"}, broken)
+    assert result["missing_dependencies"] == {}
+    assert [warning.partition(":")[0] for warning in result["warnings"]] == [
+        "what 1 Python package requires could not be read from PyPI, so what brings in the vulnerable ones, and what the requirements files "
+        "leave out, may be incomplete"]
+    assert result["summary"]["incomplete"] == {"requirements_not_looked_up": 1}
+
+
+def test_that_it_is_not_known_offline_what_a_list_leaves_out_is_told(tmp_path):
+    transport = registry()
+    whole = {"requirements.txt": PLAIN.replace("\n", " --hash=sha256:aa\n")}
+    assert "requirements_not_looked_up" not in scanned(tmp_path, whole, transport, upgrades=False)["summary"]["incomplete"]
+    # The advisories are in the cache now, and what the packages require is not.
+    files = {"requirements.txt": "web==2.1\nmystery==1.0\n"}
+    result = scanned(tmp_path / "2", files, transport, upgrades=False)
+    # PyPI does not have the other one.
+    assert result["missing_dependencies"] and "requirements_not_looked_up" not in result["summary"]["incomplete"]
+    again = scanned(tmp_path / "2", files, transport, offline=True, upgrades=False)
+    assert again["missing_dependencies"] == result["missing_dependencies"]
+    assert "requirements_not_looked_up" not in again["summary"]["incomplete"]
+    offline = scanned(tmp_path / "3", files, offline=True, upgrades=False)
+    assert offline["missing_dependencies"] == {} and offline["summary"]["incomplete"]["requirements_not_looked_up"] == 2
+    said = "what 2 package(s) of the requirements files bring in not looked up"
+    assert said in render_summary(offline) and said in gaps(offline)
+    # The gate passes, as it does with what is known to be left out, and says so too.
+    assert "what 2 packages of the requirements files bring in" in _not_vouched_for(offline)
+    assert not [text for text in _not_vouched_for(again) if "bring" in text]
+    # Another machine's lists are not asked about with --no-vulns.
+    assert "requirements_not_looked_up" not in scanned(tmp_path / "4", files, offline=True, vulnerabilities=False)["summary"]["incomplete"]
+
+
+def test_a_finding_that_a_shorter_list_leaves_out_is_not_said_to_be_fixed(tmp_path):
+    before = scanned(tmp_path / "before", {"requirements.txt": PLAIN})
+    after = scanned(tmp_path / "after", {"requirements.txt": "web==2.1\ntool==1.0.4\n"})
+    told = {entry["package"]: entry["status"] for entry in compare_results(before, after)["findings"]}
+    assert told == {"idna": "unconfirmed", "web": "remaining"}
+
+
+@pytest.mark.parametrize("file, text, idna", [
+    ("requirements.txt", "web==2.2\n", "unconfirmed"),
+    # Of what has everything that is installed, one that is gone from it is gone.
+    ("requirements.txt", "web==2.2 --hash=sha256:aa\n", "fixed"), ("poetry.lock", entry("web", "2.2") + "[metadata]\n", "fixed")])
+def test_what_a_shorter_list_brings_in_may_be_what_it_had_where_pypi_did_not_tell(tmp_path, file, text, idna):
+    was = {"requirements.txt": PLAIN, "poetry.lock": entry("web", "2.1") + entry("idna", "2.10") + "[metadata]\n"}[file]
+    before = scanned(tmp_path / "before", {file: was})
+    after = scanned(tmp_path / "after", {file: text}, registry(more={"/pypi/web/2.2/json": (503, b"")}))
+    told = {entry["package"]: entry["status"] for entry in compare_results(before, after)["findings"]}
+    assert told == {"idna": idna, "web": "fixed"}
 
 
 PIP, ASKED = {"INSTALLER": "pip\n"}, {"INSTALLER": "pip\n", "REQUESTED": ""}

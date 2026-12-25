@@ -64,6 +64,8 @@ CAVEATS = {
     "flavor-dropped": "the target is not a {variant} build like the version in use",
     "compatibility-not-assessed": "the target is on a later major line: API changes, renamed packages (javax to "
                                   "jakarta) and a newer minimum runtime are not assessed",
+    "line-not-named": "nothing says that {target} has the fix for {ids}: releases before and after the {line} line are "
+                      "named as affected and none on it, as of a line that is no longer maintained; counted as remaining",
     "range-unreadable": "OSV reports {ids} for this version, but binwitness cannot evaluate their version ranges; "
                         "they are counted as remaining in every candidate",
     "local-version-list": "versions as of the local hash index ({as_of}); later releases are not in it",
@@ -115,6 +117,12 @@ def line_of(ecosystem: str, version: str):
     return (numbers[0],)
 
 
+def _major(ecosystem: str, version: str):
+    """The first number of the version, whatever :func:`line_of` makes of a 0.y."""
+    line = line_of(ecosystem, version)
+    return line[0] if isinstance(line, tuple) else line
+
+
 def is_published(ecosystem: str, fixed: str, versions: list[str]) -> bool:
     """Advisories name a release by its number alone: "9.4.56" is published as 9.4.56.v20240826, "33.7.2" as
     33.7.2-jre and 33.7.2-android, "4.1.44" as 4.1.44.Final."""
@@ -135,7 +143,7 @@ class _Advisories:
 
     def __init__(self, ecosystem: str, name: str, version: str, records: list[dict],
                  reported: dict[str, dict] | None = None, archive: bool = False):
-        self.ecosystem, self.name = ecosystem, name
+        self.ecosystem, self.name, self.version = ecosystem, name, version
         self.archive = version if archive else None
         reported = reported or {}
         self.by_key: dict[str, list[dict]] = {}
@@ -146,6 +154,7 @@ class _Advisories:
                             for k, rs in self.by_key.items()}
         self.severity_of.update({k: v["severity"] for k, v in reported.items() if k not in self.severity_of})
         self.matched = functools.cache(self._matched)
+        self.passed_over = functools.cache(self._passed_over)
         # OSV's own matching named these for the version in use, but their ranges do not read that way here.
         # Counting them in every candidate keeps the advice from claiming a fix it cannot show.
         self.unread = frozenset(k for k in reported if k not in self.matched(version))
@@ -155,8 +164,31 @@ class _Advisories:
                          if any(vulns.affects(r, self.ecosystem, self.name, candidate, candidate == self.archive)
                                 for r in rs))
 
+    def _passed_over(self, candidate: str) -> frozenset:
+        """What affects the version in use, and names releases before and after the candidate's major line but none on it.
+
+        Tomcat's advisories of 2025 name 9.0, 10.1 and 11.0. By its ranges 10.0.27 is not affected; it is the last of a
+        line that had ended years before, which nobody examined."""
+        line = _major(self.ecosystem, candidate)
+        if line == _major(self.ecosystem, self.version):
+            return frozenset()
+        found = set()
+        for key in self.matched(self.version) - self.matched(candidate):
+            bounds = [b for r in self.by_key[key] for b in vulns.bounds(r, self.ecosystem, self.name)]
+            order = [compare(self.ecosystem, bound, candidate) for bound in bounds]
+            if any(o > 0 for o in order) and not any(o <= 0 and _major(self.ecosystem, bound) == line
+                                                     for bound, o in zip(bounds, order)):
+                found.add(key)
+        return frozenset(found)
+
     def hits(self, candidate: str) -> frozenset:
-        return self.matched(candidate) | self.unread
+        return self.matched(candidate) | self.unread | self.passed_over(candidate)
+
+    def fixed(self, keys, version: str) -> dict[str, list[str]]:
+        """The versions after ``version`` that the advisories ``keys`` name as fixed; one that names none is left out."""
+        named = {k: [f for r in self.by_key.get(k, []) for f in vulns.fixed_versions(r, self.ecosystem, self.name)
+                     if compare(self.ecosystem, f, version) > 0] for k in keys}
+        return {k: list(dict.fromkeys(v)) for k, v in named.items() if v}
 
 
 def _best(choices, hits, severity_of) -> tuple[str, tuple] | None:
@@ -186,8 +218,24 @@ def _choose(ecosystem: str, version: str, pool: list[str], hits, severity_of) ->
     return "no-published-fix", None, same_line
 
 
+def _not_in_index(missing: list[str], as_of: str) -> str:
+    """Why a local list without ``missing`` does not make them unpublished: the index stops at its build date and holds
+    jars only, and from it alone "never published" and "published since" look the same."""
+    many = len(missing) > 1
+    return (f"the fixed version{'s' if many else ''} named by the advisories ({', '.join(missing)}) "
+            f"{'are' if many else 'is'} not in the local hash index (as of {as_of}); an online lookup can tell whether "
+            f"{'they are' if many else 'it is'} published")
+
+
 def _same_flavor(ecosystem: str, own_variant: str | None, candidate: str) -> bool:
     return own_variant is None or variant(ecosystem, candidate) in (None, own_variant)
+
+
+def _note_line(block: dict, passed_over: frozenset) -> None:
+    left = [key for key in block["remaining"] if key in passed_over]
+    if left:
+        block["caveats"].append(caveat("line-not-named", ids=", ".join(left),
+                                       line=".".join(re.findall(r"\d+", block["target"])[:2]), target=block["target"]))
 
 
 def _note_flavor(block: dict, ecosystem: str, own_variant: str | None, pool: list[str], hits) -> None:
@@ -213,9 +261,7 @@ def advise(ecosystem: str, name: str, version: str, records: list[dict], listing
     by_key, severity_of, hits, unread = package.by_key, package.severity_of, package.hits, package.unread
     current = hits(version)
     ordered = functools.partial(sorted, key=lambda k: (vulns.SEVERITIES.index(severity_of.get(k, "UNKNOWN")), k))
-    fixed = {k: [f for r in by_key.get(k, []) for f in vulns.fixed_versions(r, ecosystem, name)
-                 if compare(ecosystem, f, version) > 0] for k in ordered(current)}
-    fixed = {k: list(dict.fromkeys(v)) for k, v in fixed.items() if v}
+    fixed = package.fixed(ordered(current), version)
     block = {"verdict": None, "target": None, "clears": [], "remaining": ordered(current), "introduced": [],
              "caveats": [caveat("range-unreadable", ids=", ".join(ordered(unread)))] if unread else []}
 
@@ -248,6 +294,7 @@ def advise(ecosystem: str, name: str, version: str, records: list[dict], listing
     block.update(verdict=verdict, target=target)
     if target:
         block.update(outcome(target))
+        _note_line(block, package.passed_over(target))
     if verdict == "upgrade-across-major":
         block["caveats"].append(caveat("compatibility-not-assessed"))
         if same_line and same_line[1] < now:
@@ -266,13 +313,7 @@ def advise(ecosystem: str, name: str, version: str, records: list[dict], listing
     if as_of:
         missing = list(dict.fromkeys(x["fixed"] for x in block["fix_versions_not_published"]))
         if verdict == "no-published-fix" and missing:
-            # The index stops at its build date and holds jars only; from it alone "never published" and
-            # "published since" look the same.
-            return block | {"verdict": "unverified", "target": None,
-                            "reason": f"the fixed version{'s' if len(missing) > 1 else ''} named by the advisories "
-                                      f"({', '.join(missing)}) {'are' if len(missing) > 1 else 'is'} not in the local "
-                                      f"hash index (as of {as_of}); an online lookup can tell whether "
-                                      f"{'they are' if len(missing) > 1 else 'it is'} published"}
+            return block | {"verdict": "unverified", "target": None, "reason": _not_in_index(missing, as_of)}
         block["caveats"].append(caveat("local-version-list", as_of=as_of))
     return block
 
@@ -355,13 +396,14 @@ def family_advice(ecosystem: str, group: str, version: str, members: list[tuple[
     own_variant = variant(ecosystem, version)
     on_prerelease = prerelease(ecosystem, version)
     pool = sorted((v for v in common if compare(ecosystem, v, version) > 0
-                   and variant(ecosystem, v) in (None, own_variant)
+                   and _same_flavor(ecosystem, own_variant, v)
                    and (on_prerelease or not prerelease(ecosystem, v))), key=order)
     verdict, target, same_line = _choose(ecosystem, version, pool, hits, severity_of)
     block.update(verdict=verdict, target=target)
     if target:
         at = hits(target)
         block.update(clears=ordered(current - at), remaining=ordered(current & at), introduced=ordered(at - current))
+        _note_line(block, frozenset().union(*(package.passed_over(target) - package.matched(target) for _, package, _ in members)))
     block["per_member"] = [
         {"component": purl, "own_target": own_targets.get(purl),
          "remaining": ordered(package.hits(version) & package.hits(target)) if target else ordered(package.hits(version)),
@@ -375,14 +417,22 @@ def family_advice(ecosystem: str, group: str, version: str, members: list[tuple[
                                   "remaining": ordered(current & at), "introduced": ordered(at - current)}
     _note_flavor(block, ecosystem, own_variant, pool, hits)
     if verdict != "upgrade":
+        # Beside the registry's own answers, a list of the index says only what was published when it was made.
+        known = [m for m in members if not m[2].source.get("as_of")] or members
         last = {purl: max([v for v in listing.versions if not prerelease(ecosystem, v)] or listing.versions, key=order)
-                for purl, _, listing in members}
+                for purl, _, listing in known}
         latest = max(last.values(), key=order)
         ended = [purl for purl, v in last.items() if compare(ecosystem, v, latest) < 0]
         if ended:
             block["caveats"].append(caveat("family-ends", members=", ".join(ended), latest=latest))
     as_of = next((listing.source.get("as_of") for _, _, listing in members if listing.source.get("as_of")), None)
     if as_of:
+        missing = list(dict.fromkeys(
+            f for _, package, listing in members if listing.source.get("as_of")
+            for named in package.fixed(ordered(package.hits(version)), version).values() for f in named
+            if not is_published(ecosystem, f, listing.versions)))
+        if verdict == "no-published-fix" and missing:
+            return block | {"verdict": "unverified", "reason": _not_in_index(missing, as_of)}
         block["caveats"].append(caveat("local-version-list", as_of=as_of))
     return block
 
@@ -816,16 +866,25 @@ def attach(net: Net, db, items: list[dict], table: dict, repositories: tuple[str
         if block:
             item["upgrade"] = block
 
+    @functools.cache
+    def latest(name):
+        return published_versions(net, db, "maven", name, repositories, suffice=lambda versions: False)
+
     for (group, version), members in sorted(grouped.items()):
         if any((m.get("upgrade") or {}).get("verdict") == "remove-malicious" for m in members):
             continue
-        entries = []
+        own_targets = {m["purl"]: (m.get("upgrade") or {}).get("target") for m in members}
+        entries, names = [], {m["purl"]: m["name"] for m in members}
         for member in sorted(members, key=lambda m: m["purl"]):
             records, listing = gathered[(member["ecosystem"], member["name"])]
             package = _Advisories(member["ecosystem"], member["name"], version, records or [], _own(member, table))
             entries.append((member["purl"], package, listing))
-        block = family_advice("maven", group, version, entries,
-                              {m["purl"]: (m.get("upgrade") or {}).get("target") for m in members})
+        block = family_advice("maven", group, version, entries, own_targets)
+        # The index was enough for each by itself. A version they share may be a later one than it has.
+        if block["verdict"] != "upgrade" and any(listing.source.get("as_of") for _, _, listing in entries):
+            entries = list(zip(*list(zip(*entries))[:2], map_parallel(
+                lambda entry: latest(names[entry[0]]) if entry[2].source.get("as_of") else entry[2], entries, max(workers, 4))))
+            block = family_advice("maven", group, version, entries, own_targets)
         families.append(block)
         for member in members:
             member["upgrade_family"] = block["family"]

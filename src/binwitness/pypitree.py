@@ -12,7 +12,7 @@ import re
 import urllib.parse
 import warnings
 from collections import Counter, defaultdict
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Collection, Iterable, Iterator
 from dataclasses import dataclass, field, replace
 from typing import NamedTuple
 
@@ -68,6 +68,12 @@ class Lock:
         return {(p.name, p.version) for p in self.packages
                 if p.version and not p.within
                 and (p.needs is None or any(n.name in names and n.range is None for n in p.needs))}
+
+    def add(self, other: Lock):
+        """Of another file that is installed with it."""
+        self.packages += other.packages
+        self.others += other.others
+        self.pythons |= other.pythons
 
 
 @dataclass
@@ -238,7 +244,7 @@ def _as_declared(need: Need, version: str | None, environment: Environment, decl
 def _find_starts(lock: Lock, needs: list[list[Need]], tree: PythonTree):
     """Where the ways to a package begin when nothing says what the project itself requires: at what no other package
     requires. With the requirements of every package known, somebody asked for that by name, unless it came with an
-    extra of another one: which extras were asked for is not kept."""
+    extra of another one: which extras were asked for is not kept, only what may have brought it that way."""
     of_extras = {need.name for package, own in zip(lock.packages, needs) for need in own
                  if need.name != package.name and _extras_of(need.condition)}
     required = {key for key, _, _ in tree.needs}
@@ -255,24 +261,28 @@ def _find_starts(lock: Lock, needs: list[list[Need]], tree: PythonTree):
         elif package.asked is False:
             tree.not_asked.add(key)
             if key not in required:
-                _add_by_extra(lock, needs, tree, number)
+                # Nobody asked for it and nothing requires it: it is an extra that somebody installed another one with.
+                for by, need in _by_extra(lock, needs, number):
+                    tree.needs.append((key, str(by), need.range))
+                    tree.conditions[key, str(by), need.range] = need.condition or ""
         elif key not in required and not tree.rooted:
             if tree.silent or package.name in of_extras:
                 tree.starts.add(key)
+                tree.perhaps += [(key, str(by)) for by, need in _by_extra(lock, needs, number)
+                                 if not all(map(pypi.FOR_ANOTHER_USE.search, _extras_of(need.condition)))]
             else:
                 tree.project.append((key, None, package.scope))
 
 
-def _add_by_extra(lock: Lock, needs: list[list[Need]], tree: PythonTree, number: int):
-    """Of a package that nobody asked for and nothing requires: an extra that somebody installed another one with."""
+def _by_extra(lock: Lock, needs: list[list[Need]], number: int) -> Iterator[tuple[int, Need]]:
+    """The packages that require one with an extra of theirs, and how."""
     package = lock.packages[number]
     for by, own in enumerate(needs):
         for need in own if by != number else ():
             named = _extras_of(need.condition)
             if need.name == package.name and named and pypi_accepts(need.range, package.version or "") is not False \
                     and applies(need.condition, replace(lock.environment, extras=named)) is not False:
-                tree.needs.append((str(number), str(by), need.range))
-                tree.conditions[str(number), str(by), need.range] = need.condition or ""
+                yield by, need
 
 
 def introduced(tree: PythonTree, name: str, version: str) -> dict:
@@ -454,6 +464,27 @@ def _of_pyproject(document: dict) -> tuple[list[tuple[Need, str]], dict[str, lis
     return [(need, "runtime") for need in shipped] + [(need, "dev") for need in development], overrides
 
 
+def _all_of_pyproject(document: dict) -> list[tuple[Need, str]]:
+    """With what hatch makes environments of; no lock file has it."""
+    hatch = _table(_table(document.get("tool")).get("hatch"))
+    needs = _of_pyproject(document)[0] + [
+        (need, "dev") for environment in _table(hatch.get("envs")).values() for kind in ("dependencies", "extra-dependencies")
+        if isinstance(listed := _table(environment).get(kind), list) for need in _needs(listed)]
+    return [(set_to, scope) for need, scope in needs for set_to in _as_set(document, [need])]
+
+
+def _as_set(document: dict, needs: list[Need]) -> list[Need]:
+    """The needs of a project with the ranges and conditions that it sets instead, for uv or pdm, of its own ones as well
+    as of those of its packages."""
+    tool = _table(document.get("tool"))
+    listed = _table(tool.get("uv")).get("override-dependencies")
+    stated = _needs(listed if isinstance(listed, list) else ()) + _needs(
+        f"{name} {value if re.match('[<>=!~@]', value) else '==' + value}"
+        for name, value in _table(_table(_table(tool.get("pdm")).get("resolution")).get("overrides")).items() if isinstance(value, str))
+    return [set_to for need in needs for set_to in [
+        need._replace(range=other.range, condition=other.condition) for other in stated if other.name == need.name] or [need]]
+
+
 def _of_pipfile(document: dict) -> tuple[list[tuple[Need, str]], dict[str, list[str]]]:
     scopes = {"packages": "runtime", "dev-packages": "dev"}
     return [(need, scopes.get(section, "unknown")) for section, listed in document.items()
@@ -461,10 +492,15 @@ def _of_pipfile(document: dict) -> tuple[list[tuple[Need, str]], dict[str, list[
             for name, stated in _table(listed).items() for need in _of_poetry(name, stated)], {}
 
 
-def asked(filename: str, data: bytes) -> tuple[str | None, set[str] | None]:
-    """The name of the project whose file it is, and the packages that it cannot do without, by name; None for what the
-    file does not tell. Those that only some systems get are left out, and those for development unless there are no
-    others."""
+class Asked(NamedTuple):
+    name: str | None = None         # of the project
+    packages: dict[str, str | None] | None = None       # that it cannot do without, and in which range
+    of_some: bool = False           # there are only packages that only some systems get, so that some are enough
+
+
+def asked(filename: str, data: bytes) -> Asked:
+    """What a project's file tells of it, None for what it does not. The packages that only some systems get are left out
+    if there are others, and those for development as well."""
     base, text = posixpath.basename(filename).lower(), pypi.text_of(data)
     try:
         if base == "setup.py":
@@ -473,21 +509,24 @@ def asked(filename: str, data: bytes) -> tuple[str | None, set[str] | None]:
             stated = configparser.ConfigParser(strict=False, interpolation=None)
             stated.read_string(text)
             listed = stated.get("options", "install_requires", fallback="")
-            return stated.get("metadata", "name", fallback=None), None if listed.strip().startswith("file:") else _names(listed)
+            name = stated.get("metadata", "name", fallback=None)
+            return Asked(name) if listed.strip().startswith("file:") else _in_lines(name, listed)
         if base in ("environment.yml", "environment.yaml"):
-            return None, _asked_of_conda(text)
+            names = _asked_of_conda(text)
+            return Asked(None, None if names is None else dict.fromkeys(names))
         if base.endswith(".in"):
-            return None, _names(text)
+            return _in_lines(None, text, guessed=False)
         document = pypi.toml(text)
     except (ValueError, SyntaxError, RecursionError, MemoryError, configparser.Error):
-        return None, None
+        return Asked()
     if document is None:
-        return None, None
+        return Asked()
     if base == "pipfile":
         by_scope = _of_pipfile(document)[0]
-        return None, _needed([need for need, scope in by_scope if scope == "runtime"]) or _needed([need for need, _ in by_scope])
+        return _asked_of(None, [need for need, scope in by_scope if scope == "runtime"] or [need for need, _ in by_scope])
     if base == "pixi.toml":
-        return None, _asked_of_pixi(document) or set().union(*map(_asked_of_pixi, _table(document.get("feature")).values()))
+        return Asked(None, dict.fromkeys(_asked_of_pixi(document) or set().union(
+            *map(_asked_of_pixi, _table(document.get("feature")).values()))))
     project, tool = _table(document.get("project")), _table(document.get("tool"))
     poetry = _table(tool.get("poetry"))
     name = _text(project.get("name")) or _text(poetry.get("name"))
@@ -496,29 +535,129 @@ def asked(filename: str, data: bytes) -> tuple[str | None, set[str] | None]:
     extras = {need.name for listed in _table(project.get("optional-dependencies")).values() if isinstance(listed, list)
               for need in _needs(listed)}
     stated = project.get("dependencies")
-    always = {need.name for need in _needs(stated if isinstance(stated, list) else ())}
-    needs, _ = _of_pyproject(document)
-    # What hatch makes environments of; no lock file has it.
-    needs += [(need, "dev") for environment in _table(_table(tool.get("hatch")).get("envs")).values()
-              for kind in ("dependencies", "extra-dependencies") if isinstance(listed := _table(environment).get(kind), list)
-              for need in _needs(listed)]
-    shipped = [need for need, scope in needs if scope == "runtime" and (need.name in always or need.name not in optional | extras)]
+    always = _as_set(document, _needs(stated if isinstance(stated, list) else ()))
+    needs = _all_of_pyproject(document)
+    # An extra may name one of these again, without a word of the version.
+    others = optional | extras | {need.name for need in always}
+    shipped = always + [need for need, scope in needs if scope == "runtime" and need.name not in others]
     if not shipped and ("dependencies" in (project.get("dynamic") or ()) or "pixi" in tool or "metadata" in _table(tool.get("flit"))):
-        return name, None
-    return name, _needed(shipped) or _needed([need for need, scope in needs if scope == "dev"])
+        return Asked(name)
+    return _asked_of(name, shipped or [need for need, scope in needs if scope == "dev"])
 
 
-def _needed(needs: list[Need]) -> set[str]:
-    return {need.name for need in needs if not need.condition} or {need.name for need in needs}
+def may_ask_for(filename: str, data: bytes) -> dict[str, str | None]:
+    """All the packages that a project's file names, what is optional or for development with it, and in which range (None
+    where that is not told). "*": there may be any others."""
+    base, text = posixpath.basename(filename).lower(), pypi.text_of(data)
+    names, needs = asked(filename, data).packages, []
+    if names is None or base not in ("environment.yml", "environment.yaml", "pixi.toml"):
+        try:
+            if base == "setup.py":
+                needs = _in_setup(text, names or {})
+            elif base == "setup.cfg":
+                stated = configparser.ConfigParser(strict=False, interpolation=None)
+                stated.read_string(text)
+                extras = stated["options.extras_require"].values() if stated.has_section("options.extras_require") else ()
+                needs = _needs("\n".join([stated.get("options", "install_requires", fallback=""), *extras]).splitlines())
+            elif base.endswith(".in"):
+                names = _names(text)
+                needs = _in_text(text)
+            elif document := pypi.toml(text):
+                needs = [need for need, _ in (_of_pipfile(document)[0] if base == "pipfile" else _all_of_pyproject(document))]
+        except (ValueError, SyntaxError, RecursionError, MemoryError, configparser.Error):
+            pass
+    return (dict.fromkeys(names or ()) if names is not None else {"*": None}) | _ranges(needs)
 
 
-def _names(requirements: str) -> set[str]:
+def _ranges(needs: list[Need]) -> dict[str, str | None]:
+    """Of each package any that is stated: one may be for another system or Python than the next."""
+    ranges = defaultdict(list)
+    for need in needs:
+        ranges[need.name].append(need.range)
+    return {name: None if None in found else " || ".join(dict.fromkeys(found)) for name, found in ranges.items()}
+
+
+def _in_text(requirements: str) -> list[Need]:
+    return _needs(map(_without_comment, requirements.splitlines()))
+
+
+def _without_comment(line: str) -> str:
+    return re.split(r"(?:^|\s)#", line)[0]
+
+
+def _in_setup(text: str, names: Collection[str]) -> list[Need]:
+    """What the lists of a setup.py say of the packages, and what it names as extras."""
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        module = ast.parse(text)
+
+    def texts(node: ast.AST) -> list[str]:
+        return [each.value for each in ast.walk(node) if isinstance(each, ast.Constant) and isinstance(each.value, str)]
+
+    set_to = {target.id: node.value for node in module.body if isinstance(node, ast.Assign) for target in node.targets
+              if isinstance(target, ast.Name)}
+    extras = [set_to.get(getattr(argument.value, "id", ""), argument.value) for call in ast.walk(module) if isinstance(call, ast.Call)
+              for argument in call.keywords if argument.arg in ("extras_require", "tests_require", "setup_requires")]
+    optional = [listed for stated in extras for listed in (stated.values if isinstance(stated, ast.Dict) else [stated])]
+    return [need for need in _needs(texts(module)) if need.name in names] + [
+        need for listed in optional for need in _needs(texts(listed)) if need.name not in names]
+
+
+def is_complete(requirements: str) -> bool:
+    """Whether a requirements file has all that is installed with it: pip refuses what is not in one with hashes, and
+    pip-compile and uv write all that they found."""
+    return any(re.search(r"(?:^|\s)--hash[=\s]", _without_comment(line)) for line in requirements.splitlines()) or _compiled(requirements) is not None
+
+
+def brought_by(requirements: str, packages: Iterable[tuple[str, str]], declared: Callable[[str, str], list[str] | None]) -> dict[str, str | None]:
+    """What those of the packages (name, version) that a requirements file installs on every system cannot do without there,
+    with the extras that are asked for. ``declared``: see :func:`with_requirements`."""
+    asked = _in_text(requirements)
+    only_some = {need.name for need in asked if need.condition} - {need.name for need in asked if not need.condition}
+    packages = [package for package in dict.fromkeys(packages) if package[0] not in only_some]
+    needs = [_needs(declared(*package) or ()) for package in packages]
+    extras = _extras_asked_for(Lock([Package(*package) for package in packages], [(need, "") for need in asked if not need.condition]), needs)
+    return {need.name: need.range for (name, _), own in zip(packages, needs) for need in own
+            if applies(need.condition, Environment(extras=frozenset(extras[name])))}
+
+
+def needed(requires: list[str]) -> dict[str, str | None]:
+    """What an installed package cannot do without on any system, and in which range."""
+    return {need.name: need.range for need in _needs(requires) if not need.condition}
+
+
+def asked_in_metadata(requires_txt: str) -> tuple[dict[str, str | None], dict[str, str | None]]:
+    """What a source package cannot do without on any system, by the list that setuptools makes, and all that this names:
+    each extra has a section, and so has each condition."""
+    lines = requires_txt.splitlines()
+    sections = [n for n, line in enumerate(lines) if line.lstrip().startswith("[")]
+    return needed(lines[:sections[0]] if sections else lines), {need.name: need.range for need in _needs(
+        line for line in lines if not line.lstrip().startswith("["))}
+
+
+def _asked_of(name: str | None, needs: list[Need], names: Collection[str] = ()) -> Asked:
+    """``names``: those of packages in whatever version, with those of the ``needs`` or without."""
+    always = {need.name for need in needs if not need.condition} | set(names) - {need.name for need in needs}
+    if always:
+        needs = [need for need in needs if need.name in always]
+    return Asked(name, dict.fromkeys(sorted(always)) | _ranges(needs), bool(needs) and not always)
+
+
+def _in_lines(name: str | None, requirements: str, guessed: bool = True) -> Asked:
+    names = _names(requirements, guessed)
+    return Asked(name) if names is None else _asked_of(name, [need for need in _in_text(requirements) if need.name in names], names)
+
+
+def _names(requirements: str, guessed: bool = True) -> set[str] | None:
+    """``guessed``: with those that are only known by the repository they come from, which may be called otherwise; None
+    where there are only such ones, without them."""
     found = pypi.parse("requirements.txt", requirements.encode("utf-8", "replace"))
-    return {package.name for package in found.packages} | {name for name, _ in found.left_out} | {
+    names = {package.name for package in found.packages} | {name for name, _ in found.left_out} | {
         name for name in map(pypi.requirement_name, found.unpinned) if name}
+    return names if guessed or not found.guessed else names - found.guessed or None
 
 
-def _asked_by_setup(text: str) -> tuple[str | None, set[str] | None]:
+def _asked_by_setup(text: str) -> Asked:
     """What a setup.py tells without being run: a list written out in it."""
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")         # of the project's code
@@ -542,16 +681,17 @@ def _asked_by_setup(text: str) -> tuple[str | None, set[str] | None]:
             name = getattr(stated.get("name"), "value", None)
             listed = stated.get("install_requires")
             if listed is None:
-                return _text(name), None if None in stated else set()       # None: from a table, **about
+                # None: from a table, **about. What distutils makes asks for nothing.
+                return Asked(_text(name), None if None in stated and re.search(r"setuptools|skbuild|install_requires", text) else {})
             # Named where it is set, here, and where it may be added to.
             grows = isinstance(listed, ast.Name) and mentioned[listed.id] > 2
             first, *more = lists.get(listed.id) or [None] if isinstance(listed, ast.Name) else [listed]
             wanted = _written_out(first)
             added = [one for each in more for one in _written_out(each) if isinstance(one, str)]
-            names = _names("\n".join([*wanted, *added])) if all(isinstance(one, str) for one in wanted) else None
-            return _text(name), None if grows and not names else names
+            found = _in_lines(_text(name), "\n".join([*wanted, *added])) if all(isinstance(one, str) for one in wanted) else Asked(_text(name))
+            return Asked(_text(name)) if grows and not found.packages else found
     # Without a word of what builds packages it is a module of that name.
-    return None, None if re.search(r"setuptools|distutils|skbuild|install_requires", text) else set()
+    return Asked(None, None if re.search(r"setuptools|distutils|skbuild|install_requires", text) else {})
 
 
 def _written_out(listed: ast.expr | None) -> list:

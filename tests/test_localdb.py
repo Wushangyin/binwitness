@@ -981,6 +981,33 @@ def test_central_additions_extend_the_base(tmp_path):
     assert next(s for s in reopened.status() if s["name"] == "maven-hashes")["bytes"] > (tmp_path / "db" / "maven-hashes.db").stat().st_size
 
 
+def test_a_copy_without_the_file_of_the_additions_says_so_and_gets_them_again(tmp_path):
+    layer = java_db_layer(tmp_path, [("g", "base", "1", "1" * 40)])
+    chunks = {5: HeadOnly(index_chunk(BASE - timedelta(days=20))),
+              6: index_chunk(BASE + timedelta(days=2), published("g", "new", "1", "2" * 40))}
+    LocalDb(tmp_path / "db").sync(["maven-hashes"], fetcher=fetcher(ScriptedTransport(ghcr_routes(layer, chunks=chunks))),
+                                  log=lambda m: None)
+    whole = LocalDb.open(tmp_path / "db")
+    assert whole.coordinates_for_sha1("2" * 40) and whole.stale() == []
+    assert whole.provenance()["maven-hashes"]["data_as_of"] == whole.data_as_of("maven-hashes") == iso(BASE + timedelta(days=2))
+    whole.close()
+    # Copied to another machine by the names of its datasets.
+    (tmp_path / "db/maven-hashes-recent.sqlite").unlink()
+    db = LocalDb.open(tmp_path / "db")
+    assert db.stale() == [] and db.coordinates_for_sha1("2" * 40) == []
+    assert db.provenance()["maven-hashes"]["data_as_of"] == db.data_as_of("maven-hashes") == iso(BASE)
+    [said] = db.stale()
+    assert "maven-hashes-recent.sqlite" in said and iso(BASE)[:10] in said and "db sync maven-hashes" in said
+    row = next(s for s in db.status() if s["name"] == "maven-hashes")
+    assert (row["data_as_of"], row["records"], row["chunk"]) == (iso(BASE), 1, None)
+    # Even though Central was looked at today.
+    outcome = db.sync(["maven-hashes"], fetcher=fetcher(ScriptedTransport({**central_routes(chunks), "ghcr.io": never})),
+                      log=lambda m: None)
+    assert outcome["maven-hashes"].endswith("applied Central's additions #6-#6")
+    assert db.coordinates_for_sha1("2" * 40) == [("g", "new", "1")] and db.stale() == []
+    assert db.state["maven-hashes"]["data_as_of"] == iso(BASE + timedelta(days=2))
+
+
 def test_copy_installed_before_additions_existed_catches_up(tmp_path):
     layer = java_db_layer(tmp_path, [("g", "base", "1", "1" * 40)])
     db = LocalDb(tmp_path / "db")

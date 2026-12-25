@@ -17,7 +17,7 @@ from binwitness.maven import CENTRAL
 from binwitness.net import Net, default_cache_dir
 from binwitness.output import render_summary, write_all
 from binwitness.scan import Options, scan
-from binwitness.uncovered import first_few, without_version
+from binwitness.uncovered import first_few, missing_dependencies, without_version
 from binwitness.vulns import SEVERITIES
 
 DESCRIPTION = ("Evidence-backed software composition analysis for delivered binaries: jars, wars, container images "
@@ -31,9 +31,11 @@ def _not_vouched_for(result: dict) -> list[str]:
     up. It does not fail the gate, which would then fail on every scan of such a project."""
     unrated = [v["id"] for v in result["vulnerabilities"].values() if v["severity"] == "UNKNOWN"]
     jars = len(result["unidentified"])
+    lists = result["summary"]["incomplete"].get("requirements_not_looked_up")
     return ([f"{len(unrated)} finding{'' if len(unrated) == 1 else 's'} whose advisories state no severity "
              f"({first_few(unrated)})"] if unrated else []) + [
-        f"what the {ecosystem} project files ask for" for ecosystem in result["not_covered"]] + [
+        f"what the {ecosystem} project files ask for" for ecosystem in result["not_covered"]] + missing_dependencies(result) + (
+        [f"what {lists} package{' of the requirements files brings' if lists == 1 else 's of the requirements files bring'} in"] if lists else []) + [
         text.partition(", not looked up")[0] for text in without_version(result)] + (
         [f"{jars} jar{'' if jars == 1 else 's'} that could not be identified"] if jars else [])
 

@@ -15,6 +15,7 @@ from dataclasses import dataclass, field
 # Test dependencies are not shipped; whatever else is declared and delivered is used when it is there
 # (a provided or optional dependency the delivery carries anyway).
 _NOT_SHIPPED = {"test"}
+SHIPPED = ("compile", "runtime")
 # Sections whose <dependency> elements are not the project's own: managed versions, plugins' classpaths,
 # profiles that may not be active.
 _OTHER_SECTIONS = ("dependencyManagement", "build", "profiles", "reporting")
@@ -30,6 +31,10 @@ class Pom:
     # ((groupId, artifactId), scope) without the optional ones and BOMs; None for a scope it does not state.
     dependencies: list[tuple[tuple[str, str], str | None]] = field(default_factory=list)
     managed: dict[tuple[str, str], str] = field(default_factory=dict)       # the scopes dependencyManagement gives
+    # As they are written, with the properties that may be in them.
+    versions: dict[tuple[str, str], str] = field(default_factory=dict)
+    managed_versions: dict[tuple[str, str], str] = field(default_factory=dict)
+    properties: dict[str, str] = field(default_factory=dict)
 
 
 def declared(pom: str) -> list[str]:
@@ -50,11 +55,20 @@ def read_pom(pom: str) -> Pom:
         return Pom()
     above = next(iter(_blocks(text, "parent")), None)
     above = (_field(above, "groupId"), _field(above, "artifactId")) if above else None
-    managed = "".join(_blocks(_without(_uncommented(pom), "profiles", "build"), "dependencyManagement"))
+    stated = list(_stated(text, properties))
+    managed = list(_stated("".join(_blocks(_without(_uncommented(pom), "profiles", "build"), "dependencyManagement")), properties))
+    versions, managed_versions = ({name: version for name, body in listed if (version := _field(body, "version"))}
+                                  for listed in (stated, managed))
     return Pom(properties.get("project.groupId"), _field(head, "artifactId"), _field(head, "packaging") or "jar", above,
-               [(name, _field(body, "scope")) for name, body in _stated(text, properties)
+               [(name, _field(body, "scope")) for name, body in stated
                 if _field(body, "optional") != "true" and _field(body, "type") != "pom"],
-               {name: scope for name, body in _stated(managed, properties) if (scope := _field(body, "scope"))})
+               {name: scope for name, body in managed if (scope := _field(body, "scope"))}, versions, managed_versions, properties)
+
+
+def shipped(pom: str) -> list[tuple[str, str]]:
+    """(groupId, artifactId) of what a POM by itself has its project shipped with."""
+    stated = read_pom(pom)
+    return [name for name, scope in stated.dependencies if (scope or stated.managed.get(name) or "compile") in SHIPPED]
 
 
 def _uncommented(pom: str) -> str:
@@ -103,8 +117,8 @@ def _stated(text: str, properties: dict[str, str]) -> Iterator[tuple[tuple[str, 
     for body in _blocks(text, "dependency"):
         body = _without(body, "exclusions")
         group, artifact = _field(body, "groupId"), _field(body, "artifactId")
-        if group and artifact and "${" not in (artifact := _expand(artifact, properties)):
-            yield (_expand(group, properties), artifact), body
+        if group and artifact and "${" not in (artifact := expand(artifact, properties)):
+            yield (expand(group, properties), artifact), body
 
 
 def _field(body: str, name: str) -> str | None:
@@ -112,7 +126,7 @@ def _field(body: str, name: str) -> str | None:
     return match.group(1) if match else None
 
 
-def _expand(value: str, properties: dict[str, str]) -> str:
+def expand(value: str, properties: dict[str, str]) -> str:
     for _ in range(3):  # a property defined by another
         expanded = re.sub(r"\$\{([^}]+)\}", lambda m: properties.get(m.group(1), m.group(0)), value)
         if expanded == value:

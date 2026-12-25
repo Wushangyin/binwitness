@@ -87,6 +87,24 @@ def test_an_advisory_whose_record_is_an_error_body_leaves_its_package_unchecked(
     assert vulns.query(net, [package])[0][package] == [RECORD]
 
 
+def test_an_advisory_that_the_cache_has_older_than_it_is_listed_leaves_its_package_unchecked_offline(tmp_path):
+    package = ("npm", "lib", "1.0.0")
+    listed = {"id": "GHSA-1", "modified": RECORD["modified"]}
+    routes = {"/querybatch": {"results": [{"vulns": [listed]}]}, "/vulns/GHSA-1": RECORD}
+
+    def query(**options):
+        return vulns.query(Net(cache_dir=tmp_path, transport=ScriptedTransport(routes), sleep=lambda seconds: None, **options), [package])
+    assert query()[0][package] == [RECORD]
+    assert query(offline=True) == ({package: [RECORD]}, [], set())
+    # Listed again as changed since, and the scan that would have fetched it could not.
+    listed["modified"] = "2026-06-01T00:00:00Z"
+    routes["/vulns/GHSA-1"] = (503, b"")
+    assert query(max_age_hours=0)[2] == {package}
+    results, (failure,), incomplete = query(offline=True)
+    assert (results[package], incomplete) == ([RECORD], {package})
+    assert "OSV record GHSA-1" in failure and "2026-06-01" in failure
+
+
 def test_an_error_in_the_place_of_a_package_s_findings_leaves_it_unchecked(tmp_path):
     routes = {"/querybatch": {"results": [{}, {"code": 14, "message": "deadline exceeded"}]}}
     net = Net(cache_dir=tmp_path, transport=ScriptedTransport(routes), sleep=lambda seconds: None)

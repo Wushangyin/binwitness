@@ -135,18 +135,21 @@ _NPM_HYPHEN = re.compile(rf"\s*{_NPM_PART}\s+-\s+{_NPM_PART}\s*")
 _NPM_COMPARATOR = re.compile(rf"\s*(~>|[<>]=?|[~^=]?)\s*{_NPM_PART}(?=\s|$)")
 
 
+def npm_range(wanted: str) -> str:
+    """The range alone. "npm:other@^1.0": another package under this name; yarn also writes a plain range as "npm:^1.0"."""
+    if not wanted.startswith("npm:"):
+        return wanted
+    name, _, version = wanted[5:].partition("@")
+    return version or ("latest" if re.match(r"@|[a-z]", wanted[4:], re.I) else wanted[4:])
+
+
 def npm_accepts(wanted: str | None, version: str) -> bool | None:
     """Whether npm takes ``version`` for a dependency declared as ``wanted``; None when that is not a range of
     versions (a tag, a URL, a folder) or not one read here."""
     key = npm_key(version)
     if not isinstance(wanted, str) or key is None:
         return None
-    if wanted.startswith("npm:"):
-        # "npm:other@^1.0": another package under this name; yarn also writes a plain range as "npm:^1.0".
-        wanted = wanted[4:]
-        if "@" in wanted[1:]:
-            wanted = wanted[1:].partition("@")[2]
-    alternatives = [_npm_bounds(part) for part in wanted.split("||")]
+    alternatives = [_npm_bounds(part) for part in npm_range(wanted).split("||")]
     if None in alternatives:
         return None
     return any(_npm_within(key, bounds) for bounds in alternatives)
@@ -156,8 +159,8 @@ def _npm_within(key: tuple, bounds: list[tuple[str, tuple]]) -> bool:
     tests = {">=": key.__ge__, ">": key.__gt__, "<": key.__lt__, "<=": key.__le__, "=": key.__eq__}
     if not all(tests[operator](bound) for operator, bound in bounds):
         return False
-    # A pre-release is taken only where the range itself names one of the same version.
-    return key[3][0] == 1 or any(bound[3][0] == 0 and bound[:3] == key[:3] for _, bound in bounds)
+    # A pre-release is taken only where the range itself names one of the same version, or for "*", which is the latest.
+    return not bounds or key[3][0] == 1 or any(bound[3][0] == 0 and bound[:3] == key[:3] for _, bound in bounds)
 
 
 @functools.lru_cache(maxsize=1 << 14)
@@ -211,6 +214,26 @@ _PEP440 = re.compile(r"""^\s*v?(?:(\d+)!)?(\d+(?:\.\d+)*)
     (?:[-_.]?(alpha|a|beta|b|preview|pre|c|rc)[-_.]?(\d+)?)?
     (?:-(\d+)|[-_.]?(post|rev|r)[-_.]?(\d+)?)?
     (?:[-_.]?(dev)[-_.]?(\d+)?)?(?:\+[a-z0-9]+(?:[-_.][a-z0-9]+)*)?\s*$""", re.I | re.X)
+
+
+_MAVEN_INTERVAL = r"([\[(\]])\s*([^\s,()\[\]${}]*)\s*(?:(,)\s*([^\s,()\[\]${}]*)\s*)?([\])\[])"
+_MAVEN_RANGE = re.compile(rf"\s*{_MAVEN_INTERVAL}(?:\s*,\s*{_MAVEN_INTERVAL})*\s*")
+
+
+def maven_accepts(wanted: str, version: str) -> bool | None:
+    """Whether ``version`` is in a range as Maven, Ivy and Gradle write it ("[1.0,2.0)", "1.2.+"); None when it is none."""
+    if re.fullmatch(r"(?:[\w.-]*[.-])?\+", wanted):
+        return version.startswith(wanted[:-1])
+    if not _MAVEN_RANGE.fullmatch(wanted):
+        return None
+    inside = False
+    for opening, low, comma, high, closing in re.findall(_MAVEN_INTERVAL, wanted):
+        if not comma and not low:
+            return None
+        above = compare("maven", version, low) if low else 1
+        below = compare("maven", version, high if comma else low) if high or not comma else -1
+        inside |= (above > 0 or above == 0 and opening == "[") and (below < 0 or below == 0 and closing == "]")
+    return inside
 
 
 @functools.lru_cache(maxsize=1 << 16)

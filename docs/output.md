@@ -79,7 +79,7 @@ A vulnerability's reachability is a `binwitness:reachability` property, not a VE
 is not "not affected".
 
 What the scan did not check is a `binwitness:incomplete` property of `metadata`, one for each entry of the summary's
-`INCOMPLETE`, `NOT COVERED` and `NO VERSION` lines, one for the jars that could not be identified and one for
+`INCOMPLETE`, `NOT COVERED`, `MISSING` and `NO VERSION` lines, one for the jars that could not be identified and one for
 `--no-vulns`. A complete scan has none.
 
 ### `sbom.spdx.json`
@@ -139,16 +139,23 @@ a version list, a record cut short. It is not kept in the cache.
 without one of its layers, a rar or 7z when no program that extracts it is installed, a likely decompression bomb.
 `lockfiles_not_read` counts lock files read in part or not at all: cut short, with the marks of a merge conflict, in a
 format that is not known. What could be read of them is in the result, and a warning names the file and the reason.
-`not_read` lists the files of both kinds. What `--exclude` leaves out is not counted.
+`not_read` lists the files of both kinds. What `--exclude` leaves out is not counted. `requirements_not_looked_up` counts the
+packages of [requirements files](scanning.md#requirements-files) of which it could not be asked what they bring in; it does
+not change the status of `--fail-on`.
 
 A `NOT COVERED` line names the projects whose dependencies are not in the result at all: a back end that was not
 built, a front end without a lock file, an ecosystem binwitness does not read. See [dependency files that are not
 read](scanning.md#dependency-files-that-are-not-read).
 
+A `MISSING` line names packages that projects ask for and that their lock file or `node_modules` does not have, or only in
+versions that the project does not accept, and how many they are: a lock file that was not made again after the project
+changed, a `node_modules` that came in part, or a [requirements file](scanning.md#requirements-files) that names only what the
+project itself uses. They are not in the result in that version. `missing_dependencies` has them by file, each with the range that is asked for.
+
 A `NO VERSION` line counts what is known by name only and was therefore not looked up: requirements without an exact
 version, unless the package is in the result from the same project or one above it; scripts of a package whose version
 could not be told; packages that come from a repository or an archive instead of the registry. It does not change the
-exit status, as `NOT COVERED` does not. Jars that could not be identified are on the summary's `jars` line, and the
+exit status, nor do `NOT COVERED` and `MISSING`. Jars that could not be identified are on the summary's `jars` line, and the
 other outputs name them where they say what was not checked.
 
 The same goes for a record of the local OSV copy that is not read as affecting the version in use but lists
@@ -221,10 +228,11 @@ lead to it:
 ```
 
 `introduced_by` on the component in `binwitness.json` has one entry per lock file (`lockfile`) or environment
-(`environment`): `direct` (whether the project requires the package itself; `null` when the files do not tell),
+(`environment`). Requirements files that take in one another with `-r` are installed together: the entry names the others in
+`installed_with`, and is about what is in all of them. Each has `direct` (whether the project requires the package itself; `null` when the files do not tell),
 `required_by` (each package that requires it and the range it declares, `package: null` for the project), and `paths`, a shortest way from each
 of the project's dependencies that leads to it, those of runtime dependencies first: ten at most, with their
-number in `paths_total`. A range that is an address is shown without its user, password and query. The upgrade
+number in `paths_total`. Where other packages bring it too, by a way that is not among these, `through` names them, and those that bring it only with an extra, when it is not known which extras were asked for. A range that is an address is shown without its user, password and query. The upgrade
 advice says what follows for its target:
 
 | Caveat | Meaning |

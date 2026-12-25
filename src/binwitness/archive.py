@@ -54,11 +54,17 @@ FOREIGN_MANIFESTS = {"pyproject.toml": "Python", "setup.py": "Python", "setup.cf
                      "gemfile.lock": "Ruby", "composer.json": "PHP", "composer.lock": "PHP",
                      "packages.config": ".NET", "vcpkg.json": "C/C++", "conanfile.txt": "C/C++", "conanfile.py": "C/C++",
                      "pubspec.yaml": "Dart", "package.swift": "Swift",
-                     "podfile": "CocoaPods", "mix.exs": "Elixir"}
+                     "podfile": "CocoaPods", "mix.exs": "Elixir", "deno.json": "Deno", "deno.jsonc": "Deno",
+                     "project.clj": "Clojure", "deps.edn": "Clojure", "module.bazel": "Bazel", "maven_install.json": "Bazel"}
 FOREIGN_SUFFIXES = {".csproj": ".NET", ".fsproj": ".NET", ".vbproj": ".NET", ".deps.json": ".NET"}
 # What a Java project asks for; what it got is in the jars its build makes (see uncovered). Not those of other
 # projects among a project's sources: test data, templates, the build's own code.
-BUILD_FILES = {"pom.xml", "build.gradle", "build.gradle.kts", "build.sbt"}
+BUILD_FILES = {"pom.xml", "build.gradle", "build.gradle.kts", "build.sbt", "ivy.xml"}
+GRADLE_PROPERTIES = "gradle.properties"
+# One of any name can be what a module is built with, or applied by one that is.
+GRADLE_SCRIPTS = (".gradle", ".gradle.kts")
+# Where Maven writes the coordinates of what it packs, from the top of that.
+APPLICATIONS_OWN = re.compile(r"(?:!/|/|^)META-INF/maven/[^/]+/[^/]+/pom\.properties$")
 _NOT_A_PROJECT = re.compile(r"(^|/)(src/(test|it|main|integration-?test|testFixtures|functional-?test)/|META-INF/maven/"
                             r"|archetype-resources/|buildSrc/|fixtures/|__fixtures__/|testdata/)", re.I)
 # Files with these extensions never hold anything this tool reads, so their content is not sniffed. Office
@@ -134,12 +140,18 @@ _INSTALLED_KINDS = {"npm-package", "python-package", "python-note"}
 _OF_A_PROJECT = ("node_modules", "package-lock.json", "yarn.lock", "pnpm-lock.yaml")
 # Where npm puts a package, or the folder of those of one owner.
 _INSTALLED_PACKAGE = re.compile(r"(?:^|/)node_modules/(?!node_modules$)(?:@[^/]+/)?[^/.][^/]*$")
+# Where Yarn keeps a package that it installs as pnpm does (nodeLinker: pnpm), in node_modules or beside it: by the name of
+# its place alone, so that it is the links to it that say what it is.
+_STORED = re.compile(r"(?:^|/)\.store/[^/]+-[0-9a-f]{10}/package(?:/|$)")
+# What says which folders of a repository are projects of its own.
+_WORKSPACES = {"pnpm-workspace.yaml", "lerna.json"}
 JAVA_HOME_MARKERS = ("bin/java", "bin/java.exe", "lib/modules", "lib/rt.jar", "jre/lib/rt.jar")
 
 
 @dataclass
 class Item:
-    # "jar" | "runtime-jar" (in a JDK or JRE, though not known to be its own) | "lockfile" | "npm-package" | "npm-project" | "python-lock" | "python-package" | "python-note" | "js" | "class" |
+    # "jar" | "runtime-jar" (in a JDK or JRE, though not known to be its own) | "lockfile" | "npm-package" | "npm-project" |
+    # "npm-workspaces" | "python-lock" | "python-package" | "python-note" | "js" | "class" |
     # "resource" (see Walker.code)
     kind: str
     location: str
@@ -194,6 +206,9 @@ class Walker:
     skipped_runtime_jars: int = 0
     skipped_caches: list[str] = field(default_factory=list)
     not_covered: dict[str, list[str]] = field(default_factory=dict)
+    # The package.json files that a link puts among the installed packages: the folder it is in by its own name, and whether
+    # that looks like a project. It may be one of the repository's own, which the package.json files above it tell.
+    linked: dict[str, tuple[str, bool]] = field(default_factory=dict)
     # (location, why) of the class files outside any jar that were not read (see code), and of the files beside them
     # that may name classes
     skipped_classes: list[tuple[str, str]] = field(default_factory=list)
@@ -203,11 +218,22 @@ class Walker:
         path = Path(path)
         label = label or path.name or str(path)
         if path.is_dir():
-            yield from self._directory(path, label + "/", 0, follow_links=True)
+            whole = Path(os.path.abspath(path))
+            # What such a folder holds is told by the folder's name, which is not in the names of what is in it.
+            if (whole.name in _PACKAGE_FOLDERS or whole.name.lower() in pypi.REQUIREMENTS_FOLDERS) and label.endswith(whole.name):
+                yield from self._directory(whole.parent, label.removesuffix(whole.name), 0, follow_links=True, only=whole.name)
+            else:
+                yield from self._directory(path, label + "/", 0, follow_links=True)
         elif path.is_file():
-            yield from self._file(label, path.name, _disk_entry(path), 0)
+            # A list of packages goes by any name where somebody gives it by itself; whether it is one, its content tells.
+            listed = path.name.lower().endswith((".txt", ".in"))
+            yield from self._file(label, f"requirements/given/{path.name}" if listed else path.name, _disk_entry(path), 0)
         else:
             self._unread(label, "not found or not a regular file, skipped")
+
+    def told(self) -> int:
+        """How much there is so far that is told of though it is no item."""
+        return len(self.warnings) + len(self.skipped_caches) + self.skipped_runtime_jars + sum(map(len, self.not_covered.values()))
 
     def _unread(self, location: str, why: str):
         self.warnings.append(f"{location}: {why}")
@@ -215,9 +241,9 @@ class Walker:
 
     # ---- containers -----------------------------------------------------------------------------------
 
-    def _directory(self, root: Path, prefix: str, depth: int, follow_links: bool) -> Iterator[Item]:
+    def _directory(self, root: Path, prefix: str, depth: int, follow_links: bool, only: str = "") -> Iterator[Item]:
         """``follow_links``: true for what the user named, false for what an archive unpacked, whose links
-        could point anywhere on the scanning machine."""
+        could point anywhere on the scanning machine. ``only``: the folder in it that is walked, and nothing beside it."""
         visited: dict[object, str] = {}
         homes: list[str] = []
         links: dict[str, str] = {}      # those of an archive, which are looked at when all of it was walked
@@ -228,10 +254,30 @@ class Walker:
             self._unread(f"{prefix}{'' if inner == '.' else inner}",
                          f"directory cannot be read ({error.strerror or error.__class__.__name__}), not scanned")
 
+        top = os.path.realpath(root / only)
+
+        def leads_to(package: Path, relative: str) -> str | None:
+            """The folder in here that is walked by its own name, and that a package is a link to."""
+            real = os.path.realpath(package)
+            if real == os.path.join(os.path.realpath(package.parent), package.name):
+                return None
+            try:
+                folder = os.path.relpath(real, top).replace(os.sep, "/")
+            except ValueError:
+                return None         # on another drive
+            is_outside = folder.split("/")[0] in (".", "..")
+            folder = posixpath.join(only, folder)
+            parts = folder.split("/")
+            is_elsewhere = is_outside or "node_modules" in parts and not _STORED.search(folder)
+            return None if is_elsewhere or relative.startswith(folder + "/") or SKIP_DIRS & set(parts) or _is_cache(parts) else folder
+
         for current, dirs, files in os.walk(root, followlinks=follow_links, onerror=unread):
             here = Path(current)
             relative = here.relative_to(root).as_posix()
             relative = "" if relative == "." else relative + "/"
+            if only and not relative:
+                dirs[:] = [only]
+                continue
             if follow_links:
                 # A link back up the tree, or two links to one directory: walk it once.
                 status = here.stat()
@@ -239,7 +285,7 @@ class Walker:
                 if identity in visited:
                     dirs[:] = []
                     if here.name in _PACKAGE_FOLDERS:
-                        again.append((relative, visited[identity]))
+                        again.append((relative.rstrip("/"), visited[identity].rstrip("/")))
                     continue
                 visited[identity] = relative
             if refused := _refuses_entry(here, dirs + files):
@@ -254,6 +300,9 @@ class Walker:
                     continue
                 if _is_cache(f"{relative}{name}".split("/")) or _tagged_cache(here / name):
                     self.skipped_caches.append(f"{prefix}{relative}{name}")
+                    continue
+                if follow_links and _INSTALLED_PACKAGE.search(relative + name) and (folder := leads_to(here / name, relative)):
+                    again.append((relative + name, folder))
                     continue
                 kept.append(name)
             dirs[:] = kept
@@ -290,17 +339,26 @@ class Walker:
             for at, _, names in os.walk(root / folder):
                 yield from (Path(at, name).relative_to(root).as_posix() for name in names if not Path(at, name).is_symlink())
 
-        for name, target in [*self._linked(links, lambda path: os.path.lexists(root / path), under, prefix),
-                             *(renamed for link, folder in again for renamed in self._made_packages(link, folder, under(folder)))]:
+        def is_there(path: str) -> bool:
+            return os.path.lexists(root / path)
+
+        for name, target in [*self._linked(links, is_there, under, prefix),
+                             *(made for link, folder in again for made in self._made_packages(link, folder, under, is_there, prefix))]:
             if (root / target).is_file():
                 yield from self._file(prefix + name, name, _disk_entry(root / target), depth, tuple(homes))
 
-    def _made_packages(self, link: str, folder: str, names: Iterable[str]) -> Iterator[tuple[str, str]]:
+    def _made_packages(self, link: str, folder: str, under: Callable[[str], Iterable[str]], is_there: Callable[[str], bool],
+                       prefix: str) -> Iterator[tuple[str, str]]:
         """What a folder holds that is an installed package by the name of a link to the folder, and not by its own."""
-        for name in names:
-            renamed = link.rstrip("/") + "/" + name[len(folder.rstrip("/")) + 1 if folder else 0:]
+        of_packages = posixpath.basename(link) in _PACKAGE_FOLDERS
+        manifest = posixpath.join(folder, "package.json")
+        for name in under(folder) if of_packages or posixpath.basename(link).startswith("@") else [manifest] if is_there(manifest) else ():
+            renamed = link + "/" + name[len(folder) + 1 if folder else 0:]
             kind = self._kind(renamed, posixpath.basename(renamed).lower())
             if kind in _INSTALLED_KINDS and kind != self._kind(name, posixpath.basename(name).lower()):
+                package = posixpath.dirname(name)
+                if not of_packages and not _STORED.search(package):
+                    self.linked[prefix + renamed] = (prefix + package, any(is_there(posixpath.join(package, own)) for own in _OF_A_PROJECT))
                 yield renamed, name
 
     def _linked(self, links: dict[str, str], holds: Callable[[str], bool], under: Callable[[str], Iterable[str]], prefix: str,
@@ -330,12 +388,9 @@ class Walker:
                     astray.append(name)
             elif posixpath.basename(name) in _PACKAGE_FOLDERS or _INSTALLED_PACKAGE.search(name):
                 for place, folder in _installed_by(name, held, links):
-                    # A project itself (npm link), or one that it has in a folder of its own (npm's workspaces), is not from
-                    # a registry.
-                    if posixpath.basename(place) in _PACKAGE_FOLDERS or not (
-                            "node_modules" in folder.split("/") or any(is_there(posixpath.join(folder, name)) for name in _OF_A_PROJECT)
-                            or any(holds(posixpath.join(up, "package.json")) for up in _above(folder))):
-                        yield from self._made_packages(place, folder, under(folder))
+                    if posixpath.basename(place) in _PACKAGE_FOLDERS or folder and not place.startswith(folder + "/") and (
+                            "node_modules" not in folder.split("/") or _STORED.search(folder)):
+                        yield from self._made_packages(place, folder, under, is_there, prefix)
             elif kind not in (None, "sniff") and (kind in _READ_AS_TEXT or kind != self._kind(held, posixpath.basename(held).lower())):
                 yield name, held
         if astray:
@@ -348,7 +403,7 @@ class Walker:
             return False    # Debian's JDK links to its sources, which are in a package of their own
         for path in (link, target.replace("\\", "/").rstrip("/")):
             parts = path.split("/")
-            if (self._kind(path, parts[-1].lower()) not in (None, "sniff", "sniff-resource", "resource", "class", "js", "program")
+            if (self._kind(path, parts[-1].lower()) not in (None, "sniff", "sniff-resource", "resource", "class", "js", "program", "npm-workspaces")
                     or parts[-1] in _PACKAGE_FOLDERS or parts[-2:] in (["WEB-INF", "lib"], ["BOOT-INF", "lib"])):
                 return True
         # A package. One that a project links to where it would be installed is the lock file's to tell of.
@@ -370,6 +425,8 @@ class Walker:
         if kind == "runtime-jar" and posixpath.basename(inner_name).lower() in RUNTIME_JARS:
             self.skipped_runtime_jars += 1
             return
+        if kind == "foreign:Python" and inner_name.lower().endswith(".in") and self._is_no_requirements(entry, location):
+            return
         if kind.startswith("foreign:"):
             self.not_covered.setdefault(kind.split(":", 1)[1], []).append(location)
             if kind != "foreign:Python":
@@ -384,7 +441,9 @@ class Walker:
                 if kind is None:
                     return
             if kind == "package":
-                self._unread(location, _PACKAGE)
+                # Not a text that is named for one: Dockerfile.deb.
+                if not (head := entry.head()) or b"\0" in head:
+                    self._unread(location, _PACKAGE)
                 return
             if kind == "class":
                 if entry.size is not None and entry.size > CLASS_MAX_SIZE:
@@ -419,7 +478,8 @@ class Walker:
                         return
                     yield Item(kind, location, data)
                 return
-            if kind in ("lockfile", "npm-package", "npm-project", "java-build", "js") or kind.startswith("python-"):
+            if (kind in ("lockfile", "npm-package", "npm-project", "npm-workspaces", "java-build", "java-coordinates", "js")
+                    or kind.startswith("python-")):
                 limit = JS_MAX_SIZE if kind == "js" else MANIFEST_MAX_SIZE
                 if entry.size is not None and entry.size > limit:
                     if kind != "js":
@@ -473,8 +533,10 @@ class Walker:
                           or any(part.endswith(".egg") for part in parts[:-1]))
         if foreign and not installed_here:
             return f"foreign:{foreign}"
-        if lower in BUILD_FILES and not installed_here and not _NOT_A_PROJECT.search(inner_name):
+        if (lower in BUILD_FILES or lower == GRADLE_PROPERTIES or lower.endswith(GRADLE_SCRIPTS)) and not installed_here and not _NOT_A_PROJECT.search(inner_name):
             return "java-build"
+        if lower == "pom.properties" and APPLICATIONS_OWN.search(inner_name) and "classes" not in parts:
+            return "java-coordinates"
         if pypi.is_lock(lower) or pypi.is_requirements(parts):
             return None if installed_here else "python-lock"
         if pypi.is_installed(parts):
@@ -483,9 +545,11 @@ class Walker:
             return "python-note"
         if lower in LOCKFILES:
             return "lockfile" if _is_project_lockfile(parts) else None
+        installed_by_npm = "node_modules" in parts[:-1] or bool(_STORED.search(inner_name))
         if lower == "package.json":
-            return "npm-package" if _is_node_module_manifest(parts) else \
-                "npm-project" if "node_modules" not in parts[:-1] else None
+            return "npm-package" if _is_node_module_manifest(parts) else None if installed_by_npm else "npm-project"
+        if lower in _WORKSPACES:
+            return None if installed_by_npm else "npm-workspaces"
         if lower.endswith(JAR_SUFFIXES):
             return "runtime-jar" if _is_java_runtime(inner_name) or inner_name.startswith(homes) else "jar"
         if lower.endswith(".rar"):
@@ -500,7 +564,7 @@ class Walker:
         if lower.endswith(".asar"):
             return "asar"
         if lower.endswith(".js"):
-            return ("js" if self.scan_js and "node_modules" not in parts
+            return ("js" if self.scan_js and not installed_by_npm
                     and not lower.endswith((".map.js", ".d.js")) else None)
         extension = posixpath.splitext(lower)[1][1:]
         if extension in ("exe", "sh", "bash"):
@@ -572,6 +636,14 @@ class Walker:
         if found:
             self._unread(location, "a program made with PyInstaller, not opened: the Python packages in it are not in this result")
         return found
+
+    def _is_no_requirements(self, entry: _Entry, location: str) -> bool:
+        """Whether a file is only called what a list of required Python packages is; what cannot be read is one."""
+        try:
+            return (entry.size or 0) <= CODE_MAX_SIZE and pypi.is_prose(location, entry.head(CODE_MAX_SIZE))
+        except (zipfile.BadZipFile, tarfile.TarError, OSError, EOFError, ValueError, RuntimeError, NotImplementedError,
+                zlib.error, lzma.LZMAError):
+            return False
 
     def _bomb(self, entry: _Entry, location: str, warn: bool = True) -> bool:
         """``warn``: False for a file read only for reachability, which without it would not be read at all."""
@@ -1071,12 +1143,6 @@ def _target(link: Path) -> str:
     return os.readlink(link).replace(os.sep, "/")
 
 
-def _above(folder: str) -> Iterator[str]:
-    while folder:
-        folder = posixpath.dirname(folder)
-        yield folder
-
-
 def _as_installed(link: str, target: str) -> Iterator[str]:
     """Where what a link leads to by its full path may be in an archive that is not of a whole system: the root of one is
     in a folder of it (rootfs/), or its top folder is in one of the system it is for (/opt)."""
@@ -1253,6 +1319,9 @@ def _docker_images(manifest: bytes | None, has: Callable[[str], bool]) -> tuple[
     images = []
     for entry in entries:
         layers = entry.get("Layers") if isinstance(entry, dict) else None
+        if layers in ([], None) and isinstance(entry, dict) and isinstance(entry.get("Config"), str) \
+                and has(_clean(entry["Config"])):
+            continue        # an image FROM scratch that nothing was copied into
         if not layers or not isinstance(layers, list) or not all(isinstance(layer, str) for layer in layers):
             return [], None
         # A layer path leading out of the image would read a file of the scanning machine as part of it.

@@ -21,6 +21,8 @@ class Tree:
     overrides: dict[str, list[str]] = field(default_factory=dict)   # name -> what the project sets it to, whoever asks
     # Where a way begins all the same when not even the lock file tells whether the project requires a package.
     starts: set[str] = field(default_factory=set)
+    # (key, key of one that brings it if it was installed in a way that nothing keeps a record of)
+    perhaps: list[tuple[str, str]] = field(default_factory=list)
 
 
 def introduced(tree: Tree, copies: set[str], name: str, version: str,
@@ -55,6 +57,16 @@ def introduced(tree: Tree, copies: set[str], name: str, version: str,
     # A package can ship one that nothing in the lock file asks for.
     required_by |= {(host, None, host) for key, host in hosts.items() if host and not requirers[key]}
     by_project = {(None, stated, None) for key, stated, _ in tree.project if key in copies}
+    kept = sorted(paths)[:PATHS_KEPT]
+    told = {tree.labels[key] for key in copies}.union(*(way for _, _, way in kept), *((by, host) for by, _, host in required_by))
+    for key, by in tree.perhaps:
+        requirers[key].append((by, None))
+    waiting = list(brought_by := set(toward))
+    for key in waiting:
+        more = {by for by, _ in requirers[key]} - brought_by
+        brought_by |= more
+        waiting += more
+    through = sorted({tree.labels[key] for key in brought_by} - told)
     # An override for another place in the tree leaves this version as it is.
     set_to = sorted({value for value in tree.overrides.get(name, ()) if accepts(value, version) is not False})
     return {"direct": True if by_project else False if tree.rooted else None,
@@ -62,5 +74,7 @@ def introduced(tree: Tree, copies: set[str], name: str, version: str,
                             for by, stated, host in
                             sorted(by_project | required_by, key=lambda need: tuple(part or "" for part in need))],
             **({"overrides": set_to} if set_to else {}),
-            "paths": [{"scope": SCOPE_ORDER[scope], "path": list(way)} for scope, _, way in sorted(paths)[:PATHS_KEPT]],
-            "paths_total": len(paths)}
+            "paths": [{"scope": SCOPE_ORDER[scope], "path": list(way)} for scope, _, way in kept],
+            "paths_total": len(paths),
+            # What else brings it, by a longer way or by one that is not listed: `compare` asks for it.
+            **({"through": through} if through or len(paths) > len(kept) else {})}

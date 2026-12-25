@@ -8,6 +8,8 @@ binwitness scan INPUT... -o OUTDIR [options]
 
 Input names and locations use the shortest distinguishing path suffix, such as `a/app.war` and `b/app.war`.
 The name of the current directory stands for `.`. ZIP entry paths use `/` on every platform.
+A `node_modules`, `site-packages` or `requirements` folder can itself be an input. An input that holds nothing that
+binwitness identifies is named in a warning.
 
 ## Options
 
@@ -45,7 +47,8 @@ A finding whose advisories state no severity (`UNKNOWN`) counts only with `--fai
 Status 0 speaks of what was identified. What else is in the inputs is named on the error output and does not change
 the status, as it would fail every build of such a project: findings without a severity, project files that are [not
 read](#dependency-files-that-are-not-read), requirements without an exact version, jars that could not be identified,
-scripts whose version could not be told and [packages from elsewhere](#packages-from-elsewhere).
+scripts whose version could not be told, [packages from elsewhere](#packages-from-elsewhere), and packages of [requirements
+files](#requirements-files) of which it is not known what they bring in.
 
 A file that will never be read, such as a rar in a test directory on a machine without an extractor, keeps the status
 at 4. Leave it out with `--exclude`.
@@ -141,10 +144,11 @@ never trusted.
 
 ### Shaded jars
 
-Extra `pom.properties` inside the jar become components contained in the jar (`contained_in`). So does a jar's
-only `pom.properties` when the jar's name does not mention it and either most of that artifact's published
-entries are missing (guice carries only cglib's) or the jar holds more entries of its own than the artifact
-has (a driver that bundles a compression library whole).
+Extra `pom.properties` inside the jar become components contained in the jar (`contained_in`), and so do those below
+a folder of it: Java agents keep what they bring there (`inst/META-INF/maven/…` of the OpenTelemetry agent), and ehcache
+its private class path. So does a jar's only `pom.properties` when the jar's name does not mention it and either most of
+that artifact's published entries are missing (guice carries only cglib's) or the jar holds more entries of its own than
+the artifact has (a driver that bundles a compression library whole).
 
 ### All-in-one artifacts
 
@@ -185,10 +189,21 @@ These are the installed packages. The lockfile of the project one is installed f
 that `node_modules`, or above it when the root `package.json` names the folder as a workspace. Without one
 that lists it, the scope is unknown.
 
+### npm packages in their archives
+
+Applies to the `package/package.json` of a `.tgz`, `.tar.gz` or `.tar`, whatever the archive is named: what `npm pack` makes,
+and what a registry, a mirror or yarn's offline cache holds.
+
+Such a package is a component. Not listed are a `private` one, one without a version, and one that the inputs have the
+project of, which is packed from that. Your own packages go by `--first-party-npm`.
+
 ### Requirements files
 
 Applies to `requirements*.txt`, `*requirements.txt` and `requirements/*.txt`, and to those that go by a shorter name
-(`reqs.txt`, `dev-req.txt`, `requirement.txt`, `reqs/*.txt`) unless they turn out to be prose.
+(`reqs.txt`, `dev-req.txt`, `requirement.txt`, `reqs/*.txt`) unless they turn out to be prose. The `.txt` files in the
+folders of a `requirements/` count as well (`requirements/prod/base.txt`), except those that name the packages of a system
+(`requirements/apt-packages.txt`), and so does a `.txt` file of any name that you give as an input by itself, if its lines
+are requirements.
 
 The requirements with an exact version (`==`) are read, scope unknown. Those without one are counted in a
 warning and listed in `unpinned_requirements`: which version is installed is not known, so no component is
@@ -197,6 +212,19 @@ made of them. One that pip would refuse (`django 3.2.0`, without `==`) is among 
 
 A file taken in with `-r` or `-c` that is not among the inputs, or whose name is none of these, is named in a
 warning.
+
+Such a file may name only what the project itself uses. `pip` then installs what these packages need as well, in versions
+that are written nowhere. binwitness asks PyPI what the packages of the file need on every system, and lists what the project's
+files and environment do not have in [`missing_dependencies`](#dependency-files-that-are-not-read). To have these looked up,
+scan the environment, or a list of all that is installed (`pip freeze`, `pip-compile`, `uv pip compile`). What the missing
+packages bring in turn is not told.
+
+Not asked about are files with hashes or by `pip-compile` or `uv`, which have everything, files for development, tests or
+documentation, and constraints. A package whose version only a constraints file states is asked about in that version.
+
+When PyPI does not answer, or with `--offline` when the answer is not in the cache, the `INCOMPLETE` line says of how many
+packages it is not known what they bring in (`requirements_not_looked_up`). Nothing is said with `--no-vulns`, for a package
+that PyPI does not have, and for an old one of which it does not say what it needs.
 
 ### Python lock files
 
@@ -218,10 +246,13 @@ warning says the file was not read.
 ### Installed Python packages
 
 Applies to `*.dist-info/METADATA`, `*.egg-info` in `site-packages` or `dist-packages`, eggs (`.egg`, a directory or a
-zip), and `.whl` files.
+zip), `.whl` files and source packages.
 
 These are the installed Python packages, in a directory or an image, with the scope told by a lockfile beside
 or in their environment (`app/poetry.lock` for `app/.venv`), else unknown.
+
+A source package (`PyYAML-5.1.tar.gz`, or a zip) is read by the `PKG-INFO` in its one folder, unpacked or not, when the
+folder is named for the name and version that the `PKG-INFO` states.
 
 Python's own `ensurepip` holds wheels of pip and setuptools, which are listed too: only a newer Python
 replaces them.
@@ -324,9 +355,12 @@ followed again.
 In an archive, a link to something that the archive holds needs no mention, as that is read where it is. A link that
 stands for a component and leads out of the archive (a jar, a lock file, a package in `node_modules`) is counted as a
 file not read; so is a broken one in a directory or in the final image of a container. All others that lead nowhere
-share one warning, those of an image none. A directory that is linked to as a `node_modules` or `site-packages`, or as a
-package in a `node_modules`, is read as one. In an archive or an image, a folder of the project itself that is linked to
-as a package (an npm workspace, or what `npm link` makes) is not.
+share one warning, those of an image none.
+
+A directory that is linked to as a `node_modules` or `site-packages`, or as a package in a `node_modules`, is read as one:
+what `"lodash": "file:./lib/lodash"` puts there, or Yarn with `nodeLinker: pnpm`. The repository's own are not listed: the
+workspaces that its `package.json`, `pnpm-workspace.yaml` or `lerna.json` names, a package with `"private": true`, and a
+folder with a lock file or a `node_modules` of its own that no `package.json` asks for by its place (what `npm link` makes).
 
 Entries larger than 16 MB are read from a temporary file rather than kept in memory, and one that expands more
 than a hundredfold is skipped as a decompression bomb.
@@ -340,39 +374,86 @@ environment is read even when it carries that tag, which uv puts in each one it 
 
 ### Dependency files that are not read
 
-Dependency files of other ecosystems (`go.mod`, `Cargo.toml`, `Gemfile`, `composer.json`, `*.csproj`, `conanfile.txt`
-and others) are named in a warning and in `not_covered`, so that a result without their dependencies is not taken for a
+Dependency files of other ecosystems (`go.mod`, `Cargo.toml`, `Gemfile`, `composer.json`, `*.csproj`, `conanfile.txt`,
+`deno.json`, `MODULE.bazel` and others) are named in a warning and in `not_covered`, so that a result without their dependencies is not taken for a
 clean one.
 
 So is a project that came without what binwitness reads its versions from:
 
-- a `pom.xml`, `build.gradle`, `build.gradle.kts` or `build.sbt` whose libraries are not among the jars of the inputs. Build the
-  project first (`mvn package`, `gradle build`) and scan the war or the jar with its libraries in it. For a build that
-  makes a jar without them, copy them beside it (`mvn dependency:copy-dependencies`).
+- a `pom.xml`, `build.gradle`, `build.gradle.kts`, `build.sbt` or `ivy.xml` whose libraries are not among the jars of the
+  inputs. Build the project first (`mvn package`, `gradle build`) and scan the war or the jar with its libraries in it. For
+  a build that makes a jar without them, copy them beside it (`mvn dependency:copy-dependencies`). A Gradle script may also
+  be named as its folder (`core/core.gradle`), and what it takes in with `apply from:` is read with it. Its libraries are
+  those of `api`, `implementation`, `compile`, `runtime` and `runtimeOnly`, of the configurations that end in one of these
+  (`releaseImplementation`), and of `shade`, `shadow`, `embed`, `include` and `bundle`, unless the name is one for tests,
+  benchmarks, debugging, samples or documentation. A jar of your own that has its `pom.xml` in it is named as well when it
+  came without most of the libraries that this asks for, in it or in its folder: it is yours when its groupId is one of
+  your own packages, or when Maven Central does not have it. An offline scan tells the latter from the
+  [hash index](datasets.md), and without that only knows a snapshot for yours.
 - a `package.json` with no `package-lock.json`, `yarn.lock` or `pnpm-lock.yaml`, its own or its workspace's, and no
   `node_modules`. `npm install --package-lock-only` writes a lock file, with the versions of the day it runs. A lock file
-  or `node_modules` of a folder above counts when a `pnpm-lock.yaml` there names the project, or when all that the
-  project asks for is there at versions it accepts.
+  or `node_modules` of a folder above counts when the lock file there names the project (as a `pnpm-lock.yaml` does, and a
+  `package-lock.json` for a workspace or a `file:` folder), or when all that the project asks for is there at versions it
+  accepts.
 - a `pyproject.toml`, `setup.py`, `setup.cfg`, `Pipfile`, `environment.yml`, `pixi.toml` or `requirements.in` with no lock file
   made from it beside it, unless all the packages that it cannot do without are in the requirements files beside it (or in `requirements/`),
-  or in one environment or one lock file of its folder or one above. Optional and development dependencies are not asked for.
+  or in one environment or one lock file of its folder or one above, where those of a folder above have to be at versions
+  that the project accepts. Optional and development dependencies are not asked for.
+  Nor are those that only some systems or Python versions get (`tomli; python_version < "3.11"`): of a project that has no
+  others, one that is there is enough.
   Where a file does not tell what it needs (a `setup.py` that works it out as it runs), a lock file or a requirements
-  file beside it is taken for it, one for tests or documentation excepted.
+  file beside it is taken for it, one for tests or documentation excepted. In a source package, `requires.txt` tells what
+  its `setup.py` came to.
 
-A project that counts as covered only by a lock file or an environment of another folder is in `covered_from_elsewhere`,
-and in `taken_for_covered` as well when nothing says that the lock file or the environment is for it: it has all that the
-project asks for. An environment is for the project that is installed in it, and in an image for whatever is there.
+What such a project has can also be less than what it asks for: a `package.json`, `pyproject.toml` or `Pipfile` was
+edited and its lock file was not made again, or only a part of `node_modules` was delivered, the rest being packed into
+scripts. The packages that a project cannot do without, and that its lock file, its `node_modules` and those of the
+folders above do not have in a version that it accepts, are in `missing_dependencies`, by file, each with its range
+(`null` for one that comes from an address), and on the summary's `MISSING` line. So are those that a
+[requirements file](#requirements-files) leaves out. What Yarn keeps in `.yarn/cache` and `.yarn/unplugged` counts like `node_modules`.
+What lies in the `node_modules` of another package is for that one and does not
+count, nor does a lock file above a project that has its own, unless the project is one of its workspaces or named in it.
+The requirements files and the environment of a Python project are looked at as a lock file is. A lock file that has such a package in another version is out of date: the version
+in the result is the one that it states. Where the version of a package is set for everyone or for the project
+(`overrides` of npm, pnpm and uv, `resolutions` of yarn, `tool.pdm.resolution.overrides`), any version counts; one that is
+set for what another package asks for (`express>qs`) does not change what the project asks for. A package in the archive
+that npm publishes is looked at in the same way, with the archives beside it for a `node_modules`, and a wheel for what
+it requires on every system. An archive that was packed from a project of the inputs, and asks for no more than that, is
+not named besides it. Development and optional dependencies are not looked for.
+
+The archives of npm packages count for the project whose folder they are in, and for its workspaces. Those beside each
+other count for one another. A folder of wheels or of source packages of Python counts like an environment of another name
+for the project whose folder it is in, or else for the one beside it (`wheels/` next to `requirements.txt`): it has to have
+all that the project asks for, and does not make up for what a lock file lacks.
+
+A project that counts as covered only by a lock file, an environment or jars of another folder is in `covered_from_elsewhere`,
+and in `taken_for_covered` as well when nothing says that these are for it: they have all that the project asks for, or
+nearly all of a Java project's. An environment is for the project that is installed in it. The system's own, and one that
+is named like an environment (`.venv`, `my-env`, `python`), is for whatever is in the image, or for the project whose folder
+it is in; one of another name (`/srv/shop-1.1`) can be another application's. A
+`node_modules` above is for the workspaces of its `package.json`. Jars in the folder of a Java project are for it if they
+came from its build, or are in the versions that its build file states. A Java project whose jar or war is found elsewhere,
+by its coordinates or its name, is in neither.
 [`compare`](comparing.md) goes by them when a delivery has the project without its own.
 
 The summary names them on its `NOT COVERED` line, three of each ecosystem and how many more, those nearest the top
 first; `not_covered` has them all. They do not change the exit status: a repository's samples would fail every
-build. Leave out with `--exclude` what is not to be scanned.
+build. Leave out with `--exclude` what is not to be scanned. `not_covered_asks` has what those of npm, Python and Java ask
+for: each package with its range (`null` where the file does not state one, and for Java, whose packages are named by their
+artifactId; an npm package that comes from an address has `null` as well), and `*` where a file asks for more than it names, or cannot be read. For a Java project in
+`taken_for_covered` it has the few that are not among the jars, and for an npm or Python project whose lock file could not be
+read, what it asks for and is nowhere else.
 
 A Java project is matched with jars by artifactId, going by the folder and name of what its build made; where neither
-tells, nearly all that it asks for has to be there. Not expected among the jars are dependencies of the scopes `test`
+tells, nearly all that it asks for has to be there, in the versions that its build file or a parent among the inputs states:
+as a number or a range, in properties, in the variables of a Gradle script or of those above it, in `gradle.properties`, or
+under `constraints`. A version that comes from elsewhere [is not known](limitations.md#build-files-are-read-not-run), and any will do then.
+A jar is not taken for one project's when its coordinates name another's,
+or when another of the same coordinates or name is nearer to it. Not expected among the jars are dependencies of the scopes `test`
 and `provided`, optional ones, other modules of the inputs, and the `spring-boot-starter-*` jars, which are empty and
 which Spring Boot's plugins leave out. A module that asks only for the first three is not named, nor is anything in
-test data (`src/test`, `fixtures`, `testdata`).
+test data (`src/test`, `fixtures`, `testdata`). What such a starter brings, and a library that is asked for by its alias in a
+version catalog (`libs.commons.text`), is not told by name: it is there when enough jars are there that nothing else asks for.
 
 ## Which coordinates name a file
 

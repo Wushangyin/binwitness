@@ -80,13 +80,18 @@ def query(net: Net, packages: list[tuple[str, str, str]], workers: int = 16) -> 
         url = f"{OSV}/vulns/{vuln_id}"
         record = net.get_json(url, stable=True, kind=RECORD)
         if isinstance(record, dict) and modified and _instant(record.get("modified")) < _instant(modified):
-            record = net.get_json(url, stable=True, refresh=True, kind=RECORD)
+            if net.offline:
+                outdated.add(hit)
+            else:
+                record = net.get_json(url, stable=True, refresh=True, kind=RECORD)
         if record is not None and not isinstance(record.get("id"), str):
             # Fetched by its id: a record that leaves it out or garbles it is still that one.
             record = {**record, "id": vuln_id}
         return record
 
     unique = sorted({hit for hits in wanted.values() for hit in hits})
+    # Those the cache holds older than OSV has listed them since: what they say is given, and may no longer be so.
+    outdated: set[tuple[str, str]] = set()
     records, missing = {}, set()
     for hit, record in zip(unique, map_parallel(_guard(fetch), unique, workers)):
         if isinstance(record, Exception):
@@ -98,6 +103,10 @@ def query(net: Net, packages: list[tuple[str, str, str]], workers: int = 16) -> 
             missing.add(hit[0])
         else:
             records[hit[0]] = record
+            if hit in outdated:
+                failures.append(f"OSV record {hit[0]}: changed on {hit[1][:10]}, and the cache has it as of "
+                                f"{str(record.get('modified'))[:10]}, before that (offline)")
+                missing.add(hit[0])
     incomplete.update(package for package, hits in wanted.items() if any(i in missing for i, _ in hits))
     results = {package: [records[i] for i, _ in hits if i in records and not records[i].get("withdrawn")]
                for package, hits in wanted.items()}
@@ -248,6 +257,12 @@ def _ended(ecosystem: str, entry: dict, entries: list[dict], version: str, archi
 
 def _bounds(entry: dict, *kinds: str) -> list[str]:
     return [event[kind] for r in _version_ranges(entry) for event in r["events"] for kind in kinds if kind in event]
+
+
+def bounds(record: dict, ecosystem: str, name: str) -> list[str]:
+    """Every version at which a range that the record gives the package begins or ends."""
+    return [bound for entry in _covering(record, ecosystem, name, "0")[0]
+            for bound in _bounds(entry, "introduced", "fixed", "last_affected") if bound != "0"]
 
 
 def _event_order(ecosystem: str, left: str, right: str) -> int:

@@ -849,6 +849,89 @@ def test_empty_family_listing_is_unverified():
     assert block["verdict"] == "unverified" and "lib" in block["reason"]
 
 
+def test_a_family_s_versions_from_the_local_index_cannot_prove_a_fix_unpublished():
+    records = [rated("GHSA-1", "CVE-2026-0001", "HIGH", "one", "0", "1.3")]
+
+    def told(versions, **source):
+        members = [(name, upgrades._Advisories("maven", f"org.example:{name}", "1.0", records), Listing(versions, source=source))
+                   for name in ("one", "two")]
+        return upgrades.family_advice("maven", "org.example", "1.0", members, {})
+    block = told(["1.0", "1.1"], as_of="2026-10-01")
+    assert (block["verdict"], block["target"], block["remaining"]) == ("unverified", None, ["CVE-2026-0001"])
+    assert "(1.3) is not in the local hash index (as of 2026-10-01)" in block["reason"]
+    # The repository's own list can, and so can an index that has the fix, when the other member ends before it.
+    assert told(["1.0", "1.1"])["verdict"] == "no-published-fix"
+    assert told(["1.0", "1.1", "1.3"], as_of="2026-10-01")["target"] == "1.3"
+    members = [(name, upgrades._Advisories("maven", f"org.example:{name}", "1.0", records), Listing(versions, source={"as_of": "2026-10-01"}))
+               for name, versions in (("one", ["1.0", "1.3"]), ("two", ["1.0"]))]
+    ended = upgrades.family_advice("maven", "org.example", "1.0", members, {})
+    assert ended["verdict"] == "no-published-fix" and {"family-ends", "local-version-list"} <= set(codes(ended))
+
+
+def behind(tmp_path, answers, records=None, **net):
+    """The family core and web at 1.0, of which the local index has versions up to 1.2; ``answers``: the registry's."""
+    records = records or [record("CVE-2026-0001", "org.example:core", [{"introduced": "0"}, {"fixed": "1.3"}])]
+    items, families = [item("org.example:core", "1.0", ["CVE-2026-0001"]), item("org.example:web", "1.0")], []
+    transport = ScriptedTransport({f"{name}/maven-metadata.xml": body for name, body in answers.items()})
+    upgrades.attach(Net(cache_dir=tmp_path / str(len(list(tmp_path.iterdir()))), transport=transport, sleep=lambda s: None, **net),
+                    Store(records, dict.fromkeys(("org.example:core", "org.example:web"), ["1.0", "1.1", "1.2"])),
+                    items, table_for(items), families=families)
+    return families[0], [url for _, url, _ in transport.calls if "web/maven-metadata" in url]
+
+
+def test_a_family_is_not_held_back_by_a_member_that_the_index_alone_ends(tmp_path):
+    """Spring 6.0.8: the members with recent advisories were asked of the registry, the others of an index two months
+    old; together they were said to go no further than 6.0.23, and spring-core to be published no more."""
+    listed = metadata("1.0", "1.1", "1.2", "1.3")
+    block, asked = behind(tmp_path, {"core": listed, "web": listed})
+    assert (block["verdict"], block["target"], block["remaining"], codes(block)) == ("upgrade", "1.3", [], []) and asked
+    # Of a member that the registry has no later version of either, it is true.
+    block, _ = behind(tmp_path, {"core": listed, "web": metadata("1.0", "1.1", "1.2")})
+    assert block["target"] is None and codes(block) == ["family-ends"]
+    # Not known, it is not said; how old the list is, is.
+    block, _ = behind(tmp_path, {"core": listed, "web": (503, b"")})
+    assert block["target"] is None and codes(block) == ["local-version-list"]
+
+
+def test_a_family_that_the_index_has_a_version_for_asks_nothing_more(tmp_path):
+    records = [record("CVE-2026-0001", "org.example:core", [{"introduced": "0"}, {"fixed": "1.2"}])]
+    block, asked = behind(tmp_path, {}, records)
+    assert (block["verdict"], block["target"]) == ("upgrade", "1.2") and not asked
+
+
+def on_lines(osv_id, *ranges, name="org.example:one"):
+    """An advisory that treats each line of releases apart."""
+    return {"id": osv_id, "database_specific": {"severity": "HIGH"}, "affected": [
+        {"package": {"ecosystem": "Maven", "name": name},
+         "ranges": [{"type": "ECOSYSTEM", "events": [{"introduced": start}, {"fixed": end}]}]} for start, end in ranges]}
+
+
+TOMCAT = on_lines("CVE-2025-24813", ("9.0.0.M1", "9.0.99"), ("10.1.0-M1", "10.1.35"), ("11.0.0-M1", "11.0.3"))
+
+
+@pytest.mark.parametrize("records, versions, verdict, target, remaining", [
+    # 10.0 had ended when the advisory was written: it is named nowhere, and it has no fix.
+    ([TOMCAT], ["9.0.73", "10.0.27", "10.1.34", "10.1.35", "11.0.3"], "upgrade-across-major", "10.1.35", []),
+    ([TOMCAT], ["9.0.73", "9.0.99", "10.0.27"], "upgrade", "9.0.99", []),
+    ([TOMCAT], ["9.0.73", "10.0.27"], "no-published-fix", None, ["CVE-2025-24813"]),
+    # What it is better for is said, and what it may still have.
+    ([TOMCAT, on_lines("CVE-2026-0002", ("0", "10.0.0"))], ["9.0.73", "10.0.27"], "upgrade-across-major", "10.0.27", ["CVE-2025-24813"]),
+    # A line that the fix came before, or that has one of its own.
+    ([on_lines("CVE-2026-0003", ("0", "9.0.80"), ("11.0.0-M1", "11.0.0-M9")), on_lines("CVE-2026-0004", ("0", "9.1.0"))],
+     ["9.0.73", "9.0.80", "9.1.0", "11.0.0"], "upgrade", "9.1.0", []),
+    ([on_lines("CVE-2026-0005", ("0", "10.0.5"), ("11.0.0-M1", "11.0.3"))], ["9.0.73", "10.0.5", "11.0.3"], "upgrade-across-major", "10.0.5", []),
+    # Nothing later is affected: whatever is later has it.
+    ([on_lines("CVE-2026-0006", ("0", "9.0.99"))], ["9.0.73", "10.0.27"], "upgrade-across-major", "10.0.27", [])])
+def test_a_line_that_an_advisory_passes_over_is_not_taken_for_fixed(records, versions, verdict, target, remaining):
+    block = advise("maven", "org.example:one", "9.0.73", records, Listing(versions))
+    assert (block["verdict"], block["target"], block["remaining"]) == (verdict, target, remaining)
+    assert ("line-not-named" in codes(block)) == bool(target and remaining)
+    members = [(name, upgrades._Advisories("maven", f"org.example:{name}", "9.0.73", records), Listing(versions)) for name in ("one", "two")]
+    family = upgrades.family_advice("maven", "org.example", "9.0.73", members, {})
+    assert (family["verdict"], family["target"], family["remaining"]) == (verdict, target, remaining)
+    assert ("line-not-named" in codes(family)) == bool(target and remaining)
+
+
 def rated(osv_id, cve, severity, name, introduced, fixed=None):
     return {"id": osv_id, "aliases": [cve], "database_specific": {"severity": severity}, "affected": [{
         "package": {"ecosystem": "Maven", "name": f"org.example:{name}"},
@@ -884,6 +967,16 @@ def test_a_family_s_target_that_is_not_the_build_in_use_is_said_to_be_none():
         return block["target"], "flavor-dropped" in codes(block)
     assert told("1.0.jre8", "2.0") == ("2.0", True)
     assert told("1.0.jre8", "2.0.jre8") == ("2.0.jre8", False)
+
+
+def test_a_family_of_one_build_goes_to_a_version_that_comes_in_several():
+    records = [rated("GHSA-1", "CVE-2026-0001", "HIGH", "one", "0", "2.0")]
+    versions = Listing(["1.0", "2.0-android", "2.0-jre"])
+    members = [(name, upgrades._Advisories("maven", f"org.example:{name}", "1.0", records), versions) for name in ("one", "two")]
+    block = upgrades.family_advice("maven", "org.example", "1.0", members, {})
+    alone = upgrades.advise("maven", "org.example:one", "1.0", records, versions)
+    assert (block["verdict"], block["target"]) == (alone["verdict"], alone["target"]) and block["target"] in versions.versions
+    assert "flavor-choice" in codes(block)
 
 
 def test_a_family_is_not_said_to_have_no_fix_for_an_advisory_that_cannot_be_read():

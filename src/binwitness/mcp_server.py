@@ -21,8 +21,9 @@ from collections import Counter
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
+from urllib.parse import unquote
 
-from binwitness import (__version__, codestore, disassembly, evidence as checks, facts, masking, reachability, reviews,
+from binwitness import (__version__, codestore, disassembly, evidence as checks, facts, licenses, masking, reachability, reviews,
                         upgrades, vulns)
 from binwitness.crosscheck import CLASSES, crosscheck, load_other
 from binwitness.localdb import LocalDb
@@ -66,7 +67,8 @@ SCAN_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,80}$")
 STATEMENT = ("Findings are the advisories OSV attributes to the components that were identified, as of the dates "
              "in data_sources. A component without findings has no such advisory as of then, which is not evidence "
              "that it has no flaws. Jars and scripts counted under not_identified are not covered, nor are the "
-             "projects counted under not_covered (named in overview's warnings), and first-party "
+             "projects counted under not_covered and the packages under missing_dependencies (both named in "
+             "overview's warnings), and first-party "
              "jars are not looked up. A finding means the version is affected. Its reachability annotation says "
              "only whether the application's classes can call the classes the finding is about (see "
              "reachability in coverage); it never removes, downgrades or filters a finding.")
@@ -281,6 +283,13 @@ def _threshold(min_severity: str | None) -> int:
     return SEVERITIES.index(min_severity.upper())
 
 
+def _is_called(component: dict, text: str) -> bool:
+    """Whether ``text``, in lower case, is part of its purl, as written or with the %40 of an npm scope read, or of its
+    name: the purl puts a slash between the group and the artifact, everything else a colon."""
+    purl = component["purl"].lower()
+    return any(text in called for called in (purl, unquote(purl), component["name"].lower()))
+
+
 class Service:
     """What the MCP tools do, without the protocol. Each public method answers one tool call."""
 
@@ -465,9 +474,17 @@ class Service:
         table, threshold = result["vulnerabilities"], _threshold(min_severity)
         if verdict is not None and verdict not in upgrades.VERDICTS:
             raise Refused(f"verdict is one of {', '.join(upgrades.VERDICTS)}")
+        if license_family is not None and license_family not in (*licenses.FAMILIES, licenses.UNKNOWN):
+            raise Refused(f"license_family is one of {', '.join((*licenses.FAMILIES, licenses.UNKNOWN))}")
+        for given, name, option, looked_up in (
+                (min_severity, "min_severity", "vulnerabilities", "vulnerability"),
+                (license_family, "license_family", "licenses", "license")):
+            if given and not result["options"].get(option, True):
+                raise Refused(f"this scan was made without {looked_up} lookup, so {name} has nothing to go by; scan "
+                              f"again with it, or ask without {name}")
         chosen = []
         for c in sorted(result["components"], key=lambda c: c["purl"]):
-            if text and text.lower() not in c["purl"].lower():
+            if text and not _is_called(c, text.lower()):
                 continue
             if ecosystem and c["ecosystem"] != ecosystem.lower():
                 continue
@@ -548,7 +565,7 @@ class Service:
             out["locations_not_shown"] = max(0, len(locations) - LOCATIONS_SHOWN)
         if component.get("introduced_by"):
             out["introduced_by"] = [
-                {**{k: v for k, v in entry.items() if k not in ("lockfile", "environment") or include_locations},
+                {**{k: v for k, v in entry.items() if k not in ("through", "installed_with") and (k not in ("lockfile", "environment") or include_locations)},
                  "required_by": entry["required_by"][:PAGE], "required_by_total": len(entry["required_by"])}
                 for entry in component["introduced_by"][:LOCATIONS_SHOWN]]
             out["introduced_by_not_shown"] = max(0, len(component["introduced_by"]) - LOCATIONS_SHOWN)
@@ -635,12 +652,14 @@ class Service:
             payload = {"coverage": self._coverage(result, path), "candidates": state, "note": CANDIDATE_NOTE}
             return masker.scrub_value(payload) if masker else payload
         threshold, wanted = _threshold(min_severity), (text or "").lower()
+        called = {c["purl"]: c for c in result["components"]}
         chosen = []
         for c in result["candidates"].values():
             if (c["disputed"] and not include_disputed) or (min_severity and _rank(c["severity"]) > threshold):
                 continue
             refs = [ref for ref, a in c["affects"].items()
-                    if wanted in ref.lower() or wanted in a["cpe"].lower()
+                    if wanted in ref.lower() or wanted in a["cpe"].lower() or wanted in c["id"].lower()
+                    or (ref in called and _is_called(called[ref], wanted))
                     or wanted in (a.get("cna_product") or "").lower()]
             if refs:
                 chosen.append((c, refs))
@@ -753,13 +772,15 @@ class Service:
             block = c.get("upgrade")
             if not block or c.get("upgrade_family") in families:
                 continue
-            ids = [*block["clears"], *block["remaining"]]
+            # What only another coordinate of the file has advisories for is in neither, and is a finding like the rest.
+            ids = [*block["clears"], *block["remaining"], *(x["id"] for x in block.get("via_alias") or [])]
             worst = min((table[k]["severity"] for k in ids if k in table), key=_rank, default=None)
             if min_severity and _rank(worst) > threshold:
                 continue
             if block["verdict"] == "unverified":
                 not_checked.append({"component": c["purl"], "reason": block.get("reason"),
-                                    "osv_fixed": block.get("osv_fixed")})
+                                    "osv_fixed": block.get("osv_fixed"),
+                                    **({"via_alias": block["via_alias"]} if block.get("via_alias") else {})})
                 continue
             step = {"component": c["purl"], "ecosystem": c["ecosystem"], "version": c["version"],
                     "verdict": block["verdict"], "meaning": upgrades.VERDICT_TEXT[block["verdict"]],
@@ -767,7 +788,7 @@ class Service:
                     "introduced": block["introduced"], "worst_severity": worst,
                     "known_exploited": any(table[k]["kev_date_added"] for k in ids if k in table),
                     "caveats": [x["text"] for x in block["caveats"]]}
-            for extra in ("same_line", "alternatives", "target_package", "same_coordinates", "osv_fixed",
+            for extra in ("same_line", "alternatives", "target_package", "same_coordinates", "osv_fixed", "via_alias",
                           "fix_versions_not_published"):
                 if block.get(extra):
                     step[extra] = block[extra]
@@ -1379,8 +1400,8 @@ class Service:
                     if (key, ref, "candidate" if candidate else "finding") in judged:
                         counts[of]["reviewed"] += 1
                     elif ((of == kind if kind else of != "no_path_found") and ref in named
-                          and any(text in name.lower() for name in
-                                  (ref, key, *(entry.get("aliases") or []), *(entry.get("osv_ids") or [])))
+                          and (_is_called(named[ref], text) or any(text in name.lower() for name in
+                               (key, *(entry.get("aliases") or []), *(entry.get("osv_ids") or []))))
                           and (min_severity is None or _rank(entry["severity"]) <= threshold)):
                         groups.setdefault((ref, of), []).append((entry, pair))
 
@@ -1762,6 +1783,9 @@ class Service:
             # Projects whose dependencies are absent, by ecosystem: one binwitness does not read, or a project that
             # came without its build or lock file.
             "not_covered": {k: len(v) for k, v in (result.get("not_covered") or {}).items()},
+            # Packages that a project asks for and that neither its lock file nor what is installed has.
+            "missing_dependencies": {k: len({name for asks in files.values() for name in asks})
+                                     for k, files in (result.get("missing_dependencies") or {}).items()},
             "turned_off": self._turned_off(options),
             "candidates": self._candidate_brief(result),
             "reachability": self._reach_coverage(result),
@@ -2259,11 +2283,11 @@ def build_server(service: Service):
                              "verdict, license family, location count), paged. Sends nothing.")
     async def list_components(
             scan_id: ScanId,
-            text: Annotated[str | None, Field(description="part of the purl, any case")] = None,
+            text: Annotated[str | None, Field(description="part of the name or the purl, any case")] = None,
             min_severity: Severity = None,
             ecosystem: Annotated[Literal["maven", "npm", "pypi"] | None, Field(description="only this ecosystem")] = None,
-            license_family: Annotated[str | None, Field(description="e.g. permissive, weak-copyleft, "
-                                                                    "strong-copyleft, unknown")] = None,
+            license_family: Annotated[Literal[(*licenses.FAMILIES, licenses.UNKNOWN)] | None,  # type: ignore[valid-type]
+                                      Field(description="only components with a license of this family")] = None,
             verdict: Annotated[Literal[upgrades.VERDICTS] | None,  # type: ignore[valid-type]
                                Field(description="only components with this upgrade verdict")] = None,
             offset: Offset = 0, limit: Limit = PAGE) -> dict[str, Any]:
@@ -2308,7 +2332,7 @@ def build_server(service: Service):
                              "advisories that name a module: leads for manual review, not findings. Worst first. "
                              "Sends nothing.")
     async def list_candidates(scan_id: ScanId,
-                              text: Annotated[str | None, Field(description="part of a component's purl, of the "
+                              text: Annotated[str | None, Field(description="part of a component's name or purl, of the id, of the "
                                                                             "CPE (vendor:product) or of the product "
                                                                             "the CNA's record names")] = None,
                               min_severity: Annotated[Literal["critical", "high", "medium", "low"] | None,
@@ -2498,7 +2522,7 @@ def build_server(service: Service):
             scan_id: ScanId,
             kind: Annotated[Literal["potential_path", "not_analysed", "no_path_found", "candidate"] | None,
                             Field(description="only this kind; no_path_found is listed only when asked for")] = None,
-            text: Annotated[str | None, Field(description="only components whose purl, or findings whose id, contains this")] = None,
+            text: Annotated[str | None, Field(description="only components whose name or purl, or findings whose id, contains this")] = None,
             min_severity: Severity = None,
             offset: Offset = 0,
             limit: Limit = PAGE,

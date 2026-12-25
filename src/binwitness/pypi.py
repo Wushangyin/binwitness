@@ -5,15 +5,24 @@ import json
 import posixpath
 import re
 import urllib.parse
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 
 from binwitness import origins
 from binwitness.licenses import detect
-from binwitness.origins import ARCHIVE, FOLDER, REGISTRY, REPOSITORY, of_address, problem_of, text_of
+from binwitness.origins import ARCHIVE, FOLDER, REGISTRY, REPOSITORY, not_all_listed, of_address, problem_of, text_of
 from binwitness.versions import pypi_key
 
 # Folders whose files are requirements, whatever they are called.
 REQUIREMENTS_FOLDERS = {"requirements", "requirement", "reqs"}
+# Files of requirements, and extras of a package, that say in their name that they are not for the one who uses it.
+FOR_ANOTHER_USE = re.compile(r"(?<![a-z])(dev|develop|development|tests?|testing|docs?|lint|linting|ci|build|typing|types)(?![a-z])", re.I)
+_PINNED = re.compile(r"[\w.-]+\s*(\[[^\]]*\]\s*)?==\s*\d[\w.+!-]*\s*($|;|--hash)")
+_RANGED = re.compile(r"[\w.-]+\s*(\[[^\]]*\]\s*)?(==|~=|!=|[<>])")
+# In the name of a list of packages, or of its folder: they are of the system or of another language. Those named for a
+# system can also be the Python packages for it, which a range tells; `apk` and `dnf` take ranges themselves.
+_OF_AN_INSTALLER = re.compile(r"(?<![a-z])(apt|deb|apk|yum|dnf|rpm|brew|homebrew|npm)(?![a-z])", re.I)
+_OF_THE_SYSTEM = re.compile(r"(?<![a-z])(debian|ubuntu|alpine|centos|rhel|fedora|system|node)(?![a-z])", re.I)
 LOCKS = {"poetry.lock", "uv.lock", "pdm.lock", "pipfile.lock", "pylock.toml"}
 # What installs from the registry on somebody's behalf; anything else under /usr/lib is the distribution's package.
 INSTALLERS = {"pip", "uv", "poetry", "pdm", "conda"}
@@ -34,7 +43,8 @@ class PythonPackage:
 @dataclass
 class Found(origins.Found):
     unpinned: list[str] = field(default_factory=list)   # requirements without an exact version
-    includes: list[str] = field(default_factory=list)   # files a requirements file takes in (-r)
+    includes: list[str] = field(default_factory=list)   # files a requirements file takes in (-r, -c)
+    limits: list[str] = field(default_factory=list)     # those of them that only say in which versions (-c)
 
 
 EGG_INFO = "egg-info"       # the folder of an egg's metadata, where another package's is <name>.egg-info
@@ -45,10 +55,24 @@ def normalized(name: str) -> str:
 
 
 def is_requirements(parts: list[str], suffix: str = ".txt") -> bool:
-    name = parts[-1].lower()
-    return name.endswith(suffix) and (name.startswith("requirements") or name.removesuffix(suffix).endswith("requirements")
-                                      or [p.lower() for p in parts[-2:-1]] == ["requirements"]
-                                      or _is_short_for_requirements(parts))
+    return parts[-1].lower().endswith(suffix) and (_is_named_requirements(parts, suffix) or _is_short_for_requirements(parts)
+                                                   or folder_of_requirements(parts) is not None)
+
+
+def folder_of_requirements(parts: list[str]) -> int | None:
+    """Where in the path of a file the folder is that has the requirements of a project, by its name: right above the
+    file, or further up where there is a folder for each of what they are for (requirements/prod/base.txt)."""
+    for at in range(len(parts) - 2, -1, -1):
+        if parts[at].lower() in REQUIREMENTS_FOLDERS:
+            return at
+        if parts[at].endswith("!"):
+            break       # what the archive is in is not about what is in the archive
+    return None
+
+
+def _is_named_requirements(parts: list[str], suffix: str) -> bool:
+    name = parts[-1].lower().removesuffix(suffix)
+    return name.startswith("requirements") or name.endswith("requirements") or [p.lower() for p in parts[-2:-1]] == ["requirements"]
 
 
 def _is_short_for_requirements(parts: list[str]) -> bool:
@@ -56,14 +80,26 @@ def _is_short_for_requirements(parts: list[str]) -> bool:
     return bool(re.match(r"requirement(?!s)|(?:.*[-_.])?reqs?[-_.]", name)) or folder in ("requirement", "reqs")
 
 
+_SENTENCE = re.compile(r"""(?:[\w'"(),:.-]+[ \t]+){4}""")
+
+
 def is_prose(location: str, data: bytes) -> bool:
-    """Whether a text file is only called what some call their requirements: a text about what is asked of a project is
-    under such a name as well."""
+    """Whether a text file is only called what some call their requirements, or only lies below them: a text about what is
+    asked of a project, or a list of what the system is to have, is under such a name as well."""
     parts = location.split("/")
-    if not _is_short_for_requirements(parts) or parts[-1].lower().startswith("requirements"):
+    if is_lock(parts[-1].lower()):
         return False
     lines = [re.sub(r"(^|\s)#.*$", "", line).strip() for line in re.sub(r"\\[ \t]*\r?\n", " ", text_of(data)).splitlines()]
-    return not all(re.match(r"-|$|[a-z+]+://|[\w.-]+\s*(\[[^\]]*\])?\s*($|[=<>!~;@(])", line, re.I) for line in lines)
+    if any(_PINNED.match(line) for line in lines):
+        return False
+    folder = folder_of_requirements(parts)
+    below = "/".join(parts[folder + 1:]) if folder is not None else ""
+    if _OF_AN_INSTALLER.search(below) or _OF_THE_SYSTEM.search(below) and not any(_RANGED.match(line) for line in lines):
+        return True
+    if _is_named_requirements(parts, posixpath.splitext(parts[-1])[1].lower()):
+        # What is no requirement in it is to be told, unless most of it is sentences.
+        return 2 * sum(bool(_SENTENCE.match(line)) for line in lines) > sum(map(bool, lines))
+    return not all(re.match(r"-|$|[a-z+]+://|[\w.-]+\s*(\[[^\]]*\]\s*)?($|[=<>!~;@(])", line, re.I) for line in lines)
 
 
 def is_lock(name: str) -> bool:
@@ -77,21 +113,44 @@ def folders_in_lock(data: bytes) -> list[str]:
             + re.findall(r'(?m)^type = "directory"\r?\nurl = "([^"\n]+)"', text) + re.findall(r'(?m)^path = "([^"\n]+)"', text)]
 
 
+def names_in(data: bytes) -> set[str]:
+    """The names a lock file has something under, whatever it is: a package, a repository, a folder."""
+    text = text_of(data)
+    return {normalized(name) for name in re.findall(r"""(?m)^name = ["']([^"'\n]+)["']""", text) or re.findall(r'"([^"\n]+)"\s*:\s*\{', text)}
+
+
+# The one folder that a source package has everything in, by the package's name and version.
+_OF_SOURCES = re.compile(r"[^/]-v?\d[^/]*(?<!\.egg-info)(?<!\.dist-info)$")
+
+
+def is_of_sources(location: str) -> bool:
+    """Whether what says a package's name and version is that of a source package, packed or not."""
+    folder, name = posixpath.split(location.lower())
+    return name == "pkg-info" and _OF_SOURCES.search(posixpath.basename(folder)) is not None
+
+
 def is_installed(parts: list[str]) -> bool:
     """A package's own metadata where installers put it. A ``.egg-info`` elsewhere is a source tree's."""
     name, folder = parts[-1].lower(), parts[-2].lower() if len(parts) > 1 else ""
     if name == "metadata":
         return folder.endswith(".dist-info")
-    if name == "pkg-info" and folder == EGG_INFO:
+    if name == "pkg-info" and (folder == EGG_INFO or _OF_SOURCES.search(folder)):
         return True
     in_site = {"site-packages", "dist-packages"} & set(parts[:-1])
     return bool(in_site) and (name.endswith(".egg-info") or (name == "pkg-info" and folder.endswith(".egg-info")))
+
+
+# Among a package's sources setuptools writes this for what it asks for, if that is anything, and always the other.
+ASKED_FOR = "requires.txt"
+_ALWAYS = "top_level.txt"
 
 
 def is_note(parts: list[str]) -> bool:
     """A file beside a package's metadata that says who installed it, or that somebody asked for it by name. pip's older
     way, for a source package without a wheel, leaves only the list of its files; a distribution's package has none."""
     folder = parts[-2].lower() if len(parts) > 1 else ""
+    if parts[-1] in (ASKED_FOR, _ALWAYS) and folder.endswith(".egg-info"):
+        return any(_OF_SOURCES.search(part.lower()) for part in parts[:-2])
     return (folder.endswith(".dist-info") and parts[-1] in ("INSTALLER", "REQUESTED", "direct_url.json")) or (
         folder.endswith(".egg-info") and parts[-1] == "installed-files.txt")
 
@@ -126,6 +185,8 @@ def _requirements(text: str, base: str) -> Found:
         # A constraints file (-c) states versions of what others require: read or not, it is part of what is installed.
         if included := _INCLUDED.match(line):
             found.includes.append(included.group(1).strip("'\""))
+            if line.startswith(("-c", "--constraint")):
+                found.limits.append(found.includes[-1])
         line = re.sub(r"^(-e|--editable)[\s=]+", "", line)
         if not line or line.startswith("-"):
             continue
@@ -143,8 +204,10 @@ def _requirements(text: str, base: str) -> Found:
             # "name @ URL", or a URL or a path alone.
             by_name = wanted.startswith("@")
             address = wanted[1:].strip() if by_name else asked
-            found.take(of_address(address), PythonPackage(*_of_address(normalized(name) if by_name else None, address),
-                                                          "unknown", f"pinned in {base}"))
+            package = PythonPackage(*_of_address(normalized(name) if by_name else None, address), "unknown", f"pinned in {base}")
+            found.take(of_address(address), package)
+            if not by_name and of_address(address) == REPOSITORY and not re.search(r"[#&]egg=", stated):
+                found.guessed.add(package.name)
             continue
         exact = [v for op, v in re.findall(r"(===?)\s*([^\s,]+)", re.sub(r"[<>!~]=", "", wanted)) if not v.endswith("*")]
         if exact:
@@ -218,7 +281,23 @@ def _toml_lock(base: str, text: str) -> Found:
     for entry in entries:
         version = entry["version"] if isinstance(entry.get("version"), str) else _archive_version(entry)
         found.take(_origin(entry), PythonPackage(normalized(entry["name"]), version, scope(entry), f"listed in {base}"))
+    if base == "poetry.lock" and entries and "metadata" not in document:
+        found.problem = found.problem or "ends before its metadata: it may have been cut short"
+    # The entries are in order: what comes before the last one was left out, as pdm does with the project itself.
+    listed = [normalized(entry["name"]) for entry in entries]
+    found.problem = found.problem or not_all_listed((name for name in _named_for_sure(base, entries) if name > listed[-1]), listed)
     return found
+
+
+def _named_for_sure(base: str, entries: list[dict]) -> Iterator[str]:
+    """What the entries of a lock file need and it has to list. Poetry names what is optional as well, and pdm what is for
+    another platform or another Python than the project's."""
+    for entry in entries if base in ("uv.lock", "pdm.lock") else ():
+        for needed in entry["dependencies"] if isinstance(entry.get("dependencies"), list) else ():
+            if isinstance(needed, dict) and isinstance(needed.get("name"), str):
+                yield normalized(needed["name"])
+            elif isinstance(needed, str) and ";" not in needed and (name := requirement_name(needed)):
+                yield name
 
 
 def _origin(entry: dict) -> str:
