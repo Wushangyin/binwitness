@@ -42,6 +42,15 @@ def nearest_first(locations: Iterable[str]) -> list[str]:
     return sorted(locations, key=lambda at: (at.count("/"), at))
 
 
+def php(found_at: Iterable[str]) -> list[str]:
+    """Of the files of PHP projects, those that Composer writes beside what it installed only where nothing above them
+    tells of the project already: many are delivered without their composer.json."""
+    found_at = list(found_at)
+    written = {at: posixpath.dirname(posixpath.dirname(at)) for at in found_at if at.lower().endswith("/composer/installed.json")}
+    told = {posixpath.dirname(at) for at in found_at if at not in written} | set(written.values())
+    return [at for at in found_at if at not in written or told.isdisjoint(folders_above(posixpath.dirname(written[at])))]
+
+
 # ---- Java ----
 
 # A property of a file that is not there, or whatever is the newest.

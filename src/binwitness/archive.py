@@ -534,6 +534,9 @@ class Walker:
             (language for suffix, language in FOREIGN_SUFFIXES.items() if lower.endswith(suffix)), None)
         if pypi.is_requirements(parts, (".in",)):
             foreign = "Python"
+        # Lies in what Composer installed, and tells of the project that it was installed for.
+        if lower == "installed.json" and parts[-2:-1] == ["composer"] and "node_modules" not in parts:
+            return "foreign:PHP"
         installed_here = ({"node_modules", "site-packages", "dist-packages"} & set(parts[:-1])
                           or any(part.endswith(".egg") or part == "vendor" and told and "/".join(parts[:at + 1]) in told
                                  for at, part in enumerate(parts[:-1])))

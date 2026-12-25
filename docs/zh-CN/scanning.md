@@ -273,7 +273,7 @@ JDK/JRE 安装目录（`bin/java` 或 `lib/modules` 旁边有 `release` 文件�
 
 ### 不读取的依赖文件
 
-其他生态的依赖文件（`go.mod`、`Cargo.toml`、`Gemfile`、`composer.json`、`*.csproj`、`conanfile.txt`、`deno.json`、`MODULE.bazel` 等）会在警告和 `not_covered` 中点名，免得把不含这些依赖的结果当成没有问题。
+其他生态的依赖文件（`go.mod`、`Cargo.toml`、`Gemfile`、`composer.json`、`*.csproj`、`conanfile.txt`、`deno.json`、`MODULE.bazel` 等）会在警告和 `not_covered` 中点名，免得把不含这些依赖的结果当成没有问题。PHP 项目交付时没带 `composer.json` 的，以 Composer 写下的 `installed.json` 代为点名。
 
 项目缺少 binwitness 用来读取版本的文件时，同样会点名：
 

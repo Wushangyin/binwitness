@@ -400,7 +400,7 @@ environment is read even when it carries that tag, which uv puts in each one it 
 
 Dependency files of other ecosystems (`go.mod`, `Cargo.toml`, `Gemfile`, `composer.json`, `*.csproj`, `conanfile.txt`,
 `deno.json`, `MODULE.bazel` and others) are named in a warning and in `not_covered`, so that a result without their dependencies is not taken for a
-clean one.
+clean one. Where a PHP project was delivered without its `composer.json`, the `installed.json` that Composer wrote stands for it.
 
 So is a project that came without what binwitness reads its versions from:
 

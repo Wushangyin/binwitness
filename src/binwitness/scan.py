@@ -933,7 +933,8 @@ def scan(inputs: list[Path], net: Net, options: Options, log=None, db=None, cand
     # compare needs to know: one of them may have what is replaced elsewhere.
     not_covered_asks = {"Java": {at: dict.fromkeys(names) for at, names in {**java_taken, **java_not_covered}.items() if names}, "Python": python.asked,
                         "npm": npm_projects.asked(npm_not_covered) | npm_unread_for}
-    not_covered = {**walker.not_covered, "npm": npm_not_covered, "Java": list(java_not_covered)}
+    not_covered = {**walker.not_covered, "PHP": uncovered.php(walker.not_covered.get("PHP", ())), "npm": npm_not_covered,
+                   "Java": list(java_not_covered)}
     not_covered = {ecosystem: uncovered.nearest_first(found_at) for ecosystem, found_at in sorted(not_covered.items())
                    if found_at}
     log(f"walked {len(inputs)} input(s): {len(jars)} distinct jars, {len(npm_sightings)} npm package entries, "

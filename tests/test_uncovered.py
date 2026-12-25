@@ -2130,3 +2130,20 @@ def test_an_environment_in_an_image_that_need_not_be_a_projects_is_said_to_be_ta
 def test_a_setup_py_by_distutils_asks_for_nothing(tmp_path, tool, named):
     text = f"from {tool} import core\nkw = {{'name': 'job', 'version': '1'}}\ncore.setup(**kw)\n"
     assert left_out(scanned(tmp_path, {"setup.py": text})) == ({"Python": ["setup.py"]} if named else {})
+
+
+def test_what_composer_installed_is_named_where_no_composer_json_tells_of_it(tmp_path):
+    """Joomla, and many an application's release, leave their composer.json out."""
+    def named(*files):
+        here = tmp_path / str(len(list(tmp_path.iterdir())))
+        here.mkdir()
+        return scanned(here, dict.fromkeys(files, "{}"))["not_covered"]
+    installed = "cms/libraries/vendor/composer/installed.json"
+    assert named(installed, "cms/libraries/vendor/autoload.php") == {"PHP": ["app/" + installed]}
+    assert named("cms/vendor/composer/installed.json", "cms/vendor/a/b/vendor/composer/installed.json",
+                 "cms/plugins/x/vendor/composer/installed.json") == {
+        "PHP": ["app/cms/vendor/composer/installed.json", "app/cms/plugins/x/vendor/composer/installed.json"]}
+    for beside in ("cms/composer.json", "cms/composer.lock", "composer.json"):
+        assert named(installed, beside) == {"PHP": ["app/" + beside]}
+    assert named("cms/composer/installed.json") == {"PHP": ["app/cms/composer/installed.json"]}
+    assert named("cms/node_modules/x/vendor/composer/installed.json", "cms/data/installed.json") == {}
