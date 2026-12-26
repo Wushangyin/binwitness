@@ -9,8 +9,12 @@ masked server, serialises every output, and asserts ZERO canaries appear in any 
 import hashlib
 import json
 import re
+import zipfile
 
-from binwitness.mcp_server import Config, Service
+import pytest
+
+from binwitness import codesearch, mcp_server
+from binwitness.mcp_server import Config, Refused, Service
 from binwitness.net import Net
 from binwitness.output import write_all
 from binwitness.scan import Options, scan
@@ -126,7 +130,11 @@ def _build_rich_class(
     )
 
 
-def test_masked_server_leaks_zero_canaries_across_all_tools(tmp_path):
+@pytest.mark.parametrize("unpacked", [False, True])
+def test_masked_server_leaks_zero_canaries_across_all_tools(tmp_path, monkeypatch, unpacked):
+    # Small pages, so that every tool that reads on is made to.
+    monkeypatch.setattr(mcp_server, "METHOD_INSTRUCTIONS_SHOWN", 9)
+    monkeypatch.setattr(mcp_server, "RESOURCE_CHARS_SHOWN", 300)
     # Published vulnerable library
     target_cls = make_class("org/vulnlib/Parser", declares=("parse",))
     lib_jar = make_jar("org.vulnlib", "vulnlib", "1.0.0", extra={"org/vulnlib/Parser.class": target_cls})
@@ -238,8 +246,26 @@ def test_masked_server_leaks_zero_canaries_across_all_tools(tmp_path):
         "WEB-INF/lib/canarylair-core-2.0.0-CANARYBUILD.jar": fp_jar,
         "WEB-INF/lib/canarylair-unid-9.9.jar": unid_jar,
     })
-    war_path = tmp_path / "canarylair-portal.war"
-    war_path.write_bytes(war_bytes)
+    # Beside the program: a jar with a library merged into it, configuration, and two files of one name.
+    merged_jar = make_jar("com.canarylair.internal", "canarylair-merged", "1.0", extra={
+        "META-INF/maven/org.mergedlib/mergedlib/pom.properties": "groupId=org.mergedlib\nartifactId=mergedlib\nversion=3.0\n",
+        "org/mergedlib/HiddenFoxTool.class": make_class("org/mergedlib/HiddenFoxTool", calls=(("org/vulnlib/Parser", "parse"),)),
+        "com/canarylair/domain/QuartzSecretEngine.class": make_class(
+            "com/canarylair/domain/QuartzSecretEngine", declares=("decryptQuartzVault",), strings=("CanarySentinelToken",))})
+    war_path = tmp_path / "canarylair-suite.zip"
+    war_path.write_bytes(make_zip({
+        "canarylair-suite/canarylair-portal.war": war_bytes,
+        "canarylair-suite/lib/canarylair-merged-1.0.jar": merged_jar,
+        "canarylair-suite/conf/canarylair-routes.yml": "canarylair:\n  token: CanaryYamlSecret  # CanaryYamlComment\n",
+        "canarylair-suite/conf/application.properties":
+            "server.port=8080\n" + "".join(f"canarylair.api.key{n}=CanaryPropSecret{n}\n" for n in range(40)),
+    }))
+
+    if unpacked:
+        folder = tmp_path / "canarylair-delivery"
+        with zipfile.ZipFile(war_path) as archive:
+            archive.extractall(folder)
+        war_path = folder
 
     def osv_batch(method, url, body):
         payload = json.loads(body.decode("utf-8"))
@@ -312,9 +338,14 @@ def test_masked_server_leaks_zero_canaries_across_all_tools(tmp_path):
         for m in c_out["methods"]:
             m_out = srv.get_method(sid, cname, m["name"], m["descriptor"])
             outputs.append((f"get_method:{cname}.{m['name']}", m_out))
+            read_on = m_out
+            while (at := read_on["methods"][0].get("next_from_at")) is not None:
+                read_on = srv.get_method(sid, cname, m["name"], m["descriptor"], from_at=at)
+                outputs.append((f"get_method:{cname}.{m['name']} from {at}", read_on))
             if step["application"] and reviewed_cls is None:
                 reviewed_cls = cname
                 reviewed_method = m["name"]
+                reviewed_unit = c_out["unit"]
 
     # Inspect every resource in the store
     res_list = srv.list_resources(sid)
@@ -323,12 +354,43 @@ def test_masked_server_leaks_zero_canaries_across_all_tools(tmp_path):
     for r in res_list["resources"]:
         r_out = srv.read_resource(sid, r["resource"])
         outputs.append((f"read_resource:{r['resource']}", r_out))
+        while (line := r_out.get("next_line")) is not None:
+            r_out = srv.read_resource(sid, r["resource"], line=line, character=r_out.get("next_character", 0))
+            outputs.append((f"read_resource:{r['resource']} from {line}", r_out))
         if reviewed_res is None:
-            reviewed_res = r["resource"]
+            reviewed_res, reviewed_line = r["resource"], int(r_out["content"].split(":", 1)[0])
 
     # Inspect all facts
     facts_out = srv.get_facts(sid)
     outputs.append(("get_facts", facts_out))
+
+    # Search for everything there is a public name for, for every token the server gave out, and in every unit it named
+    said = json.dumps([o for _, o in outputs], ensure_ascii=False)
+    tokens = sorted(set(re.findall(r"\b[CPJRK]\d+(?:\.[a-z]+)?\b", said)))
+    units = [None, "libraries", *sorted(set(re.findall(r'"unit": "([^"]+)"', said)))]
+    assert {token[0] for token in tokens} >= set("CPJR") and len(units) > 4, (tokens, units)
+    answers = refusals = 0
+    for kind in codesearch.KINDS:
+        for query in ("org.vulnlib.Parser", "org.vulnlib.Parser.parse", "org.vulnlib.Parser.close", "java.lang.String", "server.port",
+                      "application.properties", "e", "java.lang.Object.<init>", "org.mergedlib.Missing", *tokens, *(f"{t}.m1" for t in tokens[:3])):
+            for unit in units:
+                try:
+                    outputs.append((f"search_code:{kind} {query} in {unit}", srv.search_code(sid, kind, query, unit)))
+                    answers += 1
+                except Refused as refusal:
+                    outputs.append((f"search_code:{kind} {query} in {unit}", str(refusal)))
+                    refusals += 1
+    assert answers > 40 and refusals > 40
+    for token in tokens:
+        for call in (lambda: srv.get_class(sid, token), lambda: srv.get_method(sid, token, "run"), lambda: srv.get_method(sid, token, "m99"),
+                     lambda: srv.get_class(sid, "org.vulnlib.Parser", unit=token), lambda: srv.read_resource(sid, token),
+                     lambda: srv.get_component(sid, token), lambda: srv.list_components(sid, text=token),
+                     lambda: srv.record_review(sid, "CVE-2099-9999", "pkg:maven/org.vulnlib/vulnlib@1.0.0", "call", "yes", token,
+                                               [{"search": {"kind": "type", "query": token}, "found": True}])):
+            try:
+                outputs.append((f"with {token}", call()))
+            except Refused as refusal:
+                outputs.append((f"with {token}", str(refusal)))
 
     # Record a review citing masked class/method, masked resource, and fact F1, then read it back
     assert reviewed_cls and reviewed_method and reviewed_res and facts_out["facts"]
@@ -340,9 +402,10 @@ def test_masked_server_leaks_zero_canaries_across_all_tools(tmp_path):
         "yes",
         f"{reviewed_cls}.{reviewed_method} calls org.vulnlib.Parser.parse; see {reviewed_res} and F1",
         [
-            {"class": reviewed_cls, "method": reviewed_method},
-            {"resource": reviewed_res, "line": 1},
+            {"class": reviewed_cls, "method": reviewed_method, "unit": reviewed_unit},
+            {"resource": reviewed_res, "line": reviewed_line},
             {"fact": facts_out["facts"][0]["id"]},
+            {"search": {"kind": "call", "query": "org.vulnlib.Parser.parse"}, "found": True},
         ],
     )
     outputs.append(("record_review", rev))

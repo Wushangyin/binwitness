@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from binwitness import codestore, disassembly, masking, mcp_server
+from binwitness import codesearch, codestore, disassembly, masking, mcp_server
 from binwitness.mcp_server import Config, Refused, Service, build_server
 from binwitness.net import Net
 from binwitness.output import write_all
@@ -295,6 +295,13 @@ def test_every_tool_string_arg_scrubs_every_token_kind_in_answers_and_refusals(t
         invoke("read_resource", f"resource={kind}", lambda t=tok: srv.read_resource(sid, t))
         invoke("read_resource", f"access={kind}", lambda t=tok: srv.read_resource(sid, toks["resource"], access=t))
         invoke("get_facts", f"access={kind}", lambda t=tok: srv.get_facts(sid, access=t))
+        for searched in codesearch.KINDS:
+            invoke("search_code", f"{searched}={kind}", lambda t=tok, k=searched: srv.search_code(sid, k, t))
+            invoke("search_code", f"{searched} in {kind}", lambda t=tok, k=searched: srv.search_code(sid, k, "java.lang.String", unit=t))
+        invoke("search_code", f"kind={kind}", lambda t=tok: srv.search_code(sid, t, "java.lang.String"))
+        invoke("search_code", f"access={kind}", lambda t=tok: srv.search_code(sid, "type", "java.lang.String", access=t))
+        invoke("get_class", f"unit={kind}", lambda t=tok: srv.get_class(sid, toks["class"], unit=t))
+        invoke("get_method", f"unit={kind}", lambda t=tok: srv.get_method(sid, toks["class"], toks["bare_method"], unit=t))
         invoke("record_review", f"vuln_id={kind}",
                lambda t=tok: srv.record_review(sid, t, "pkg:maven/org.vulnlib/vulnlib@1.0.0", "call", "unsure", "note", []))
         invoke("record_review", f"component={kind}",
@@ -316,7 +323,9 @@ def test_every_tool_string_arg_scrubs_every_token_kind_in_answers_and_refusals(t
         for name in ("kind", "text", "min_severity"):
             invoke("review_queue", f"{name}={kind}", lambda t=tok, n=name: srv.review_queue(sid, **{n: t}))
         for item in ({"file": tok, "line": 1, "text": tok}, {"absent": tok, "in": tok}, {"record": tok, "text": tok},
-                     {"flag": tok}, {tok: tok}):
+                     {"flag": tok}, {tok: tok}, {"search": {"kind": "type", "query": tok}, "found": False},
+                     {"search": {"kind": tok, "query": tok, "unit": tok}, "found": True},
+                     {"class": toks["class"], "method": toks["bare_method"], "unit": tok}):
             invoke("record_review", f"evidence={kind}", lambda i=item: srv.record_review(
                 sid, ["CVE-2099-7777"], "pkg:maven/org.vulnlib/vulnlib@1.0.0", "call", "no", "note", [i]))
 
@@ -604,6 +613,9 @@ def test_dotless_config_key_with_L_scrubs_every_substring_across_all_tools(tmp_p
     invoke("read_resource", "resource", lambda: srv.read_resource(sid, k_tok))
     invoke("read_resource", "access", lambda: srv.read_resource(sid, toks["resource"], access=k_tok))
     invoke("get_facts", "access", lambda: srv.get_facts(sid, access=k_tok))
+    for kind in codesearch.KINDS:
+        invoke("search_code", kind, lambda k=kind: srv.search_code(sid, k, k_tok))
+        invoke("search_code", f"{kind}, unit", lambda k=kind: srv.search_code(sid, k, "java.lang.String", unit=k_tok))
     invoke("record_review", "vuln_id",
            lambda: srv.record_review(sid, k_tok, "pkg:maven/org.vulnlib/vulnlib@1.0.0", "call", "unsure", "note", []))
     invoke("record_review", "component",

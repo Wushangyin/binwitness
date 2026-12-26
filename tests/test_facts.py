@@ -398,7 +398,14 @@ def test_facts_access_levels_and_resource_tools(tmp_path):
     assert ff["facts"][0]["location"]["class"] == "com.acme.web.ApiConfig"
     assert ff["facts"][0]["location"]["method"] == "customMapper"
     rr_raw_big = srv_full.read_resource(sid_f, "config/internal-huge.properties")
-    assert rr_raw_big["not_shown"] > 0
     assert "secret_val_0" in rr_raw_big["content"]
+    # Read on from where each part says, and the parts are the file.
+    parts, numbers = [rr_raw_big], []
+    while "next_line" in parts[-1]:
+        on = {"line": parts[-1]["next_line"], "character": parts[-1].get("next_character", 0)}
+        parts.append(srv_full.read_resource(sid_f, "config/internal-huge.properties", **on))
+    for part in parts:
+        numbers += [int(line.split(":", 1)[0]) for line in part["content"].splitlines()]
+    assert len(parts) > 1 and sorted(set(numbers)) == list(range(1, rr_raw_big["total_lines"] + 1))
     rr_lowered = srv_full.read_resource(sid_f, custom_tok, access="masked")
     assert "secret_val_" not in rr_lowered["content"]

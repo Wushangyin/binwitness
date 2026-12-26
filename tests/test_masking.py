@@ -58,6 +58,7 @@ def _build_basic_masker() -> Masker:
     return build_masker(
         application_classes={"com/acme/app/OrderService", "com/acme/app/Helper", "org/vendor/app/CustomAdapter"},
         library_packages={"org/vendor/lib", "org/apache/shiro/web/mgt", "org/apache/logging/log4j"},
+        holds_library_class={"org/vendor/lib/Parser", "org/vendor/lib/Parser$Inner"}.__contains__,
         application_jars={"acme-core-1.0.jar"},
         disassembled_classes=[cls, sibling_ref, shared_pkg_app],
         resource_entries=[
@@ -346,6 +347,8 @@ def test_5_3_resources_properties_ini_yaml_xml_json_services_and_paths():
     m = build_masker(
         application_classes={"com/acme/app/OrderService"},
         library_packages={"org/vendor/lib", "org/apache/shiro/web/mgt"},
+        holds_library_class={"org/vendor/lib/Parser", "org/vendor/lib/AutoConfig",
+                             "org/apache/shiro/web/mgt/CookieRememberMeManager"}.__contains__,
         application_jars=set(),
         disassembled_classes=[_sample_class()],
         resource_entries=[
@@ -447,6 +450,7 @@ def test_5_3_xml_id_name_ref_bean_tokens_and_kept_bean_property_exception():
     m = build_masker(
         application_classes={"com/acme/app/OrderService"},
         library_packages={"org/apache/shiro/web/mgt"},
+        holds_library_class={"org/apache/shiro/web/mgt/CookieRememberMeManager"}.__contains__,
         application_jars=set(),
         disassembled_classes=[],
         resource_entries=[

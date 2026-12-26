@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import math
 import struct
+from collections.abc import Container, Iterator
 from dataclasses import dataclass
 from typing import Any
 
@@ -98,6 +99,7 @@ _LOCAL_U1 = frozenset([*range(0x15, 0x1A), *range(0x36, 0x3B), 0xA9])
 _CLASS_OP = frozenset((0xBB, 0xBD, 0xC0, 0xC1))
 _FIELD_OP = frozenset((0xB2, 0xB3, 0xB4, 0xB5))
 _INVOKE_OP = frozenset((0xB6, 0xB7, 0xB8, 0xB9))
+_WITH_CONSTANT = _CLASS_OP | _FIELD_OP | _INVOKE_OP | {0x12, 0x13, 0x14, 0xBA, 0xC5}
 
 # Primitive-array store opcodes: a constant pushed immediately before one is masked at the masked level.
 ARRAY_STORE_OPCODES = frozenset(("iastore", "lastore", "fastore", "dastore", "bastore", "castore", "sastore"))
@@ -230,18 +232,26 @@ class DisassembledClass:
     annotations: tuple[Annotation, ...] = ()
     source_file: str | None = None
     signature: str | None = None
+    named: tuple[MemberRef | ConstValue, ...] = ()      # with ``read(instructions=False)``: what its constant pool refers to
+    # (member, its descriptor, annotation) of the annotations that are searched and not shown, and how many are unreadable
+    unshown: tuple[tuple[str | None, str | None, Annotation], ...] = ()
+    unread_annotations: int = 0
 
     @property
     def supertypes(self) -> tuple[str, ...]:
         return tuple(s for s in (self.super_name, *self.interfaces) if s)
 
 
-def read(data: bytes) -> DisassembledClass:
-    """Disassemble one class file; raises :class:`binwitness.classfile.Malformed` on invalid input."""
+def read(data: bytes, instructions: bool = True, texts: Container[int] | None = None,
+         unshown: bool = True) -> DisassembledClass:
+    """Disassemble one class file; raises :class:`binwitness.classfile.Malformed` on invalid input. Without
+    ``instructions`` its methods have none, and ``named`` has every name that they can use, in a fraction of the time.
+    With ``texts``, indexes in its constant pool, the instructions that cannot refer to one of these are left out;
+    without ``unshown`` the annotations that are not shown."""
     if data[:4] != MAGIC or len(data) < 10:
         raise Malformed("not a class file")
     try:
-        return _read(data)
+        return _read(data, instructions, texts, instructions and unshown)
     except Malformed:
         raise
     except (struct.error, IndexError, ValueError, RecursionError) as error:
@@ -250,13 +260,17 @@ def read(data: bytes) -> DisassembledClass:
         raise Malformed(f"unknown constant pool tag {error}") from None
 
 
-def _decode_mutf8(raw: bytes) -> str:
-    if b"\xc0\x80" in raw:
-        raw = raw.replace(b"\xc0\x80", b"\x00")
-    return raw.decode("utf-8", "replace")
+_UNSHOWN = frozenset((
+    "AnnotationDefault", "RuntimeInvisibleAnnotations", "RuntimeInvisibleParameterAnnotations",
+    "RuntimeVisibleTypeAnnotations", "RuntimeInvisibleTypeAnnotations", "Code", "Record",
+))
+# How many bytes tell what a type annotation is on, by its target_type (JVMS 4.7.20.1); 0x40 and 0x41 have a table.
+_TARGET_BYTES = {0x00: 1, 0x01: 1, 0x10: 2, 0x11: 2, 0x12: 2, 0x13: 0, 0x14: 0, 0x15: 0, 0x16: 1, 0x17: 2,
+                 **dict.fromkeys(range(0x42, 0x47), 2), **dict.fromkeys(range(0x47, 0x4C), 3)}
+_NAMING = frozenset((_CLASS, _STRING, _FIELD, _METHOD, _INTERFACE_METHOD, _METHOD_TYPE, _DYNAMIC, _INVOKE_DYNAMIC))
 
 
-def _read(data: bytes) -> DisassembledClass:
+def _read(data: bytes, instructions: bool, texts: Container[int] | None, with_unshown: bool) -> DisassembledClass:
     unpack_u2 = struct.Struct(">H").unpack_from
     unpack_u2x2 = struct.Struct(">HH").unpack_from
     unpack_u4 = struct.Struct(">I").unpack_from
@@ -300,7 +314,7 @@ def _read(data: bytes) -> DisassembledClass:
             length = unpack_u2(data, start)[0]
             if start + 2 + length > len(data):
                 raise Malformed("utf8 constant runs past end of class file")
-            text = utf8_cache[i] = _decode_mutf8(data[start + 2:start + 2 + length])
+            text = utf8_cache[i] = classfile.decoded(data[start + 2:start + 2 + length])
         return text
 
     def class_name(i: int) -> str:
@@ -470,6 +484,70 @@ def _read(data: bytes) -> DisassembledClass:
             raise Malformed("parameter annotations that do not fill their attribute")
         return tuple(params)
 
+    def read_type_annotations(start: int, end: int) -> Iterator[Annotation]:
+        at = start + 2
+        for _ in range(unpack_u2(data, start)[0]):
+            target = data[at]
+            at += 1
+            if target in (0x40, 0x41):
+                at += 2 + 6 * unpack_u2(data, at)[0]
+            elif target in _TARGET_BYTES:
+                at += _TARGET_BYTES[target]
+            else:
+                raise Malformed(f"type annotation on a target of type {target:#x}")
+            found, at = read_annotation(at + 1 + 2 * data[at], end, 0)
+            yield found
+        if at != end:
+            raise Malformed("type annotations that do not fill their attribute")
+
+    def attributes(at: int, end: int) -> Iterator[tuple[str, int, int]]:
+        for _ in range(unpack_u2(data, at)[0]):
+            attribute, length = utf8(unpack_u2(data, at + 2)[0]), unpack_u4(data, at + 4)[0]
+            if at + 8 + length > end:
+                raise Malformed("an attribute longer than what holds it")
+            yield attribute, at + 8, at + 8 + length
+            at += 6 + length
+
+    def read_unshown(attribute: str, start: int, end: int) -> Iterator[Annotation]:
+        if attribute == "AnnotationDefault":
+            yield Annotation("", (("", read_element_value(start, end, 0)[0]),))
+        elif attribute == "RuntimeInvisibleAnnotations":
+            yield from read_annotations(start, end)
+        elif attribute == "RuntimeInvisibleParameterAnnotations":
+            for group in read_parameter_annotations(start, end):
+                yield from group
+        elif attribute.endswith("TypeAnnotations"):
+            yield from read_type_annotations(start, end)
+        elif attribute == "Code":
+            handlers = start + 8 + unpack_u4(data, start + 4)[0]
+            for inner in attributes(handlers + 2 + 8 * unpack_u2(data, handlers)[0], end):
+                if inner[0].endswith("TypeAnnotations"):
+                    yield from read_type_annotations(*inner[1:])
+        elif attribute == "Record":
+            at = start + 2
+            for _ in range(unpack_u2(data, start)[0]):
+                at += 4
+                after = at + 2
+                for inner in attributes(at, end):
+                    after = inner[2]
+                    if inner[0] == "RuntimeVisibleAnnotations":
+                        yield from read_annotations(*inner[1:])
+                    elif inner[0] in _UNSHOWN:
+                        yield from read_unshown(*inner)
+                at = after
+
+    unshown: list[tuple[str | None, str | None, Annotation]] = []
+    unread_annotations = 0
+
+    def note_unshown(attribute: str, start: int, end: int, member: str | None = None, descriptor: str | None = None):
+        nonlocal unread_annotations
+        if not with_unshown or attribute not in _UNSHOWN:
+            return
+        try:
+            unshown.extend((member, descriptor, one) for one in read_unshown(attribute, start, end))
+        except (Malformed, struct.error, IndexError, ValueError, KeyError, RecursionError):
+            unread_annotations += 1     # Java does not refuse the class for it
+
     # First pass reads class header, fields, methods (deferring Code decoding until BootstrapMethods is read).
     flags, this_index, super_index, interface_count = struct.unpack_from(">HHHH", data, position)
     name = own_type(this_index)
@@ -494,6 +572,7 @@ def _read(data: bytes) -> DisassembledClass:
             end = start + attr_len
             if end > len(data):
                 raise Malformed("class file cut short in a field attribute")
+            note_unshown(attr_name, start, end, utf8(f_name_idx), utf8(f_desc_idx))
             if attr_name == "ConstantValue":
                 if attr_len != 2:
                     raise Malformed("ConstantValue attribute must be 2 bytes")
@@ -526,6 +605,7 @@ def _read(data: bytes) -> DisassembledClass:
             end = start + attr_len
             if end > len(data):
                 raise Malformed("class file cut short in a method attribute")
+            note_unshown(attr_name, start, end, utf8(m_name_idx), utf8(m_desc_idx))
             if attr_name == "Code":
                 if attr_len < 12:
                     raise Malformed("Code attribute too short")
@@ -557,6 +637,7 @@ def _read(data: bytes) -> DisassembledClass:
         end = start + attr_len
         if end > len(data):
             raise Malformed("class file cut short in a class attribute")
+        note_unshown(attr_name, start, end)
         if attr_name == "BootstrapMethods":
             bootstraps[:] = classfile._bootstrap_methods(data, start, end)
         elif attr_name == "RuntimeVisibleAnnotations":
@@ -573,6 +654,34 @@ def _read(data: bytes) -> DisassembledClass:
     if position != len(data):
         raise Malformed("bytes after the end of the class file")
 
+    def named() -> Iterator[MemberRef | ConstValue]:
+        for i, tag in enumerate(tags):
+            if tag == _UTF8 or tag not in _NAMING:
+                continue
+            try:
+                if tag == _CLASS:
+                    yield ConstValue("class", class_name(i))
+                elif tag == _METHOD_TYPE:
+                    yield ConstValue("method_type", utf8(unpack_u2(data, offsets[i])[0]))
+                elif tag == _STRING:
+                    yield ConstValue("string", utf8(unpack_u2(data, offsets[i])[0]))
+                else:
+                    first, pair = unpack_u2x2(data, offsets[i])
+                    if tags[pair] != _NAME_AND_TYPE:
+                        continue
+                    name_index, descriptor_index = unpack_u2x2(data, offsets[pair])
+                    member, descriptor = utf8(name_index), utf8(descriptor_index)
+                    if tag not in (_DYNAMIC, _INVOKE_DYNAMIC):
+                        yield MemberRef(class_name(first), member, descriptor, tag == _FIELD)
+                        continue
+                    yield ConstValue("method_type", descriptor)
+                    made = descriptor.rpartition(")")[2]
+                    # A lambda is called by the name that its interface has for the method.
+                    if tag == _INVOKE_DYNAMIC and made.startswith("L"):
+                        yield MemberRef(made[1:-1], member, "()V", False)
+            except (Malformed, IndexError):
+                continue        # an entry that nothing has to use, as obfuscators leave them
+
     def decode_code(start: int, length: int) -> tuple[Instruction, ...]:
         code = data[start:start + length]
         if len(code) < length:
@@ -582,6 +691,10 @@ def _read(data: bytes) -> DisassembledClass:
         while pc < length:
             op = code[pc]
             step = _LENGTHS[op]
+            if wanted is not None and step and (op not in _WITH_CONSTANT or (
+                    code[pc + 1] if op == 0x12 else unpack_u2(code, pc + 1)[0]) not in wanted):
+                pc += step
+                continue
             if not step:
                 if op == 0xC4:  # wide
                     if pc + 1 >= length or code[pc + 1] not in _WIDENED:
@@ -695,10 +808,41 @@ def _read(data: bytes) -> DisassembledClass:
             pc += step
         return tuple(out)
 
+    def leading_to(texts: Container[int]) -> frozenset[int]:
+        """The constants that code can name and that have one of these texts in them, with all the dynamic ones."""
+        found, members, handles = set(), [], []
+        for i, tag in enumerate(tags):
+            if tag in (_CLASS, _STRING, _METHOD_TYPE):
+                if unpack_u2(data, offsets[i])[0] in texts:
+                    found.add(i)
+            elif tag == _NAME_AND_TYPE:
+                named_by, described_by = unpack_u2x2(data, offsets[i])
+                if named_by in texts or described_by in texts:
+                    found.add(i)
+            elif tag in (_FIELD, _METHOD, _INTERFACE_METHOD):
+                members.append(i)
+            elif tag == _METHOD_HANDLE:
+                handles.append(i)
+            elif tag in (_DYNAMIC, _INVOKE_DYNAMIC):
+                found.add(i)
+        found.update([i for i in members if not found.isdisjoint(unpack_u2x2(data, offsets[i]))])
+        found.update([i for i in handles if unpack_u2(data, offsets[i] + 1)[0] in found])
+        return frozenset(i for i in found if tags[i] != _NAME_AND_TYPE)
+
+    wanted = leading_to(texts) if instructions and texts is not None else None
+    # As code names them: by two bytes, or by one after ldc.
+    operands = [*(struct.pack(">H", i) for i in wanted or ()), *(bytes((0x12, i)) for i in wanted or () if i < 256)]
+
+    def has_wanted(start: int, length: int) -> bool:
+        if wanted is None:
+            return instructions
+        code = data[start:start + length]
+        return any(operand in code for operand in operands)
+
     methods = tuple(
         MethodInfo(
             name=m_name, descriptor=m_desc, flags=m_flags,
-            instructions=decode_code(*code_span) if code_span is not None else (),
+            instructions=decode_code(*code_span) if code_span is not None and has_wanted(*code_span) else (),
             has_code=code_span is not None,
             annotations=m_anns, parameter_annotations=m_param_anns, signature=m_sig,
         )
@@ -708,7 +852,8 @@ def _read(data: bytes) -> DisassembledClass:
         name=name, super_name=super_name, interfaces=interfaces, flags=flags,
         major_version=major_version, minor_version=minor_version,
         fields=tuple(fields), methods=methods, annotations=tuple(class_anns),
-        source_file=source_file, signature=class_sig,
+        source_file=source_file, signature=class_sig, named=() if instructions else tuple(named()),
+        unshown=tuple(unshown), unread_annotations=unread_annotations,
     )
 
 

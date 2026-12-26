@@ -1,6 +1,7 @@
 """Tests for structured JVM bytecode disassembly (binwitness.disassembly)."""
 from __future__ import annotations
 
+import dataclasses
 import struct
 
 import pytest
@@ -96,6 +97,42 @@ def test_disassembles_helper_class_with_switches_wide_lambdas_handles_and_annota
     assert "lookupswitch" in rendered
     assert "invokedynamic" in rendered
     assert "org.lib.Target.work" in rendered
+
+
+def test_only_the_instructions_that_can_refer_to_a_text_are_taken_apart_when_asked():
+    def words(operand):
+        if isinstance(operand, tuple):
+            for one in operand:
+                yield from words(one)
+        elif dataclasses.is_dataclass(operand):
+            for one in dataclasses.fields(operand):
+                if one.name != "kind":
+                    yield from words(getattr(operand, one.name))
+        else:
+            yield operand
+
+    data = make_class(
+        "com/example/Demo", calls=(("org/lib/Util", "go"),), virtual=(("org/lib/Service", "exec"),),
+        interface_calls=(("org/lib/Api", "run"),), fields=(("org/lib/Config", "FLAG"),), new=("org/lib/Worker",),
+        literals=("org/lib/Marker",), strings=("hello",), lambdas=(("org/lib/Target", "work"),),
+        handles=(("org/lib/HandleTarget", "call"),), nesting=2, main=True, declares=("static helper(I)V",),
+    )
+    whole, found = disassembly.read(data), {}
+    for at, text in classfile.texts(data).items():
+        part = disassembly.read(data, texts={at})
+        assert [dataclasses.replace(method, instructions=()) for method in part.methods] == [
+            dataclasses.replace(method, instructions=()) for method in whole.methods]
+        for some, every in zip(part.methods, whole.methods):
+            assert [one for one in every.instructions if one in some.instructions] == list(some.instructions)
+            referring = [one for one in every.instructions if text in words(one.operand)]
+            assert all(one in some.instructions for one in referring), text
+            found.setdefault(text, []).extend(one.opcode for one in referring)
+    for text, opcode in {"go": "invokestatic", "org/lib/Service": "invokevirtual", "run": "invokeinterface", "FLAG": "getstatic",
+                         "org/lib/Worker": "new", "work": "invokedynamic"}.items():
+        assert opcode in found[text]
+    assert any(opcode.startswith("ldc") for opcode in found["hello"]) and any(opcode.startswith("ldc") for opcode in found["org/lib/Marker"])
+    nothing = disassembly.read(data, texts=())
+    assert not [one for method in nothing.methods for one in method.instructions if one.opcode in ("invokestatic", "new", "getstatic")]
 
 
 def test_disassembles_constants_class_fields():

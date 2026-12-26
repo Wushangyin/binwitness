@@ -387,6 +387,36 @@ def test_stored_reviews_can_be_filtered(project):
         service.list_reviews(scan_id, aspect="other")
 
 
+def test_a_no_to_a_finding_that_rests_on_the_advisorys_words_alone_says_so(project):
+    served = service, scan_id = serve(project)
+    said = service.get_vulnerability(scan_id, "GHSA-glob-0001")
+    assert "does not by itself limit the issue" in said["matched_by"]
+    quote = {"record": "GHSA-glob-0001", "text": said["vulnerability"]["summary"]}
+    for aspect in ("applies", "configuration"):
+        assert record(served, [quote], aspect=aspect, verdict="no")["review"]["caution"].startswith("only advisory quotes or flags")
+    assert "only advisory quotes" in record(served, [{"flag": "dev_only"}], "GHSA-tool-0001", TOOL, verdict="no")["review"]["caution"]
+    # With other evidence, for a yes, or for a candidate, whose record is what there is to judge.
+    assert "caution" not in record(served, [quote], aspect="applies", verdict="yes")["review"]
+    assert "only advisory" not in record(served, [quote, {"absent": "unused"}], verdict="no")["review"].get("caution", "")
+    assert "caution" not in record(served, [{"flag": "other_language_only"}], "CVE-2099-5000", aspect="applies", verdict="no")["review"]
+    assert "matched_by" not in service.get_candidate(scan_id, "CVE-2099-5000")
+
+
+def test_an_answer_given_again_names_the_one_that_counts(project):
+    served = service, scan_id = serve(project)
+    record(served, [{"absent": "unused"}], ["GHSA-glob-0001", "GHSA-glob-0002"], verdict="no")
+    record(served, [], "GHSA-glob-0001", aspect="input", verdict="unsure")
+    record(served, [], "GHSA-glob-0001", verdict="unsure")
+    everything = service.list_reviews(scan_id)["reviews"]
+    assert [(r["id"], r.get("superseded_by")) for r in everything] == [("R1", "R4"), ("R2", None), ("R3", None), ("R4", None)]
+    # Also where the later answer is not in the list that is asked for.
+    assert [(r["id"], r.get("superseded_by")) for r in service.list_reviews(scan_id, verdict="no")["reviews"]] == [
+        ("R1", "R4"), ("R2", None)]
+    shown = service.get_vulnerability(scan_id, "GHSA-glob-0001")["reviews"]
+    assert [(r["id"], r.get("superseded_by")) for r in shown] == [("R1", "R4"), ("R3", None), ("R4", None)]
+    assert all("superseded_by" not in r for r in stored(project))
+
+
 # ---- the export ------------------------------------------------------------------------------------------
 
 def test_reviews_are_exported_beside_what_binwitness_said(project, capsys):

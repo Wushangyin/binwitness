@@ -60,10 +60,11 @@ Claude Desktop, Cursor and other clients configured with an `mcpServers` JSON fi
 | `get_candidate` | one candidate: the NVD record as of the last sync, or the CNA's where NVD has given no CPE (status, description, CVSS, CWE, references, the CNA and its dates), the components it reaches with the version range and whose it is, each one's flags, how each CPE was learned, and what to check before taking it as a finding | nothing |
 | `crosscheck` | classifies another scanner's export against a scan and saves the full report | what `crosscheck` sends; not offered with `--lookup local` |
 | `get_chain` | the reachability chain for one finding and component, with class metadata and edge reasons (scrubbed at `masked`) | nothing |
-| `get_class` | disassembled class outline (fields, annotations and method signatures, no method bodies); obeys `--code-access` | nothing |
-| `get_method` | disassembled bytecode of one method (bounded, paginated by instruction offset); obeys `--code-access` | nothing |
+| `get_class` | disassembled class outline (fields, annotations and method signatures, no method bodies). When several jars have the class, `other_copies` names them and `unit` picks one; obeys `--code-access` | nothing |
+| `get_method` | disassembled bytecode of one method, a page at a time (`from_at` reads on at an instruction offset); obeys `--code-access` | nothing |
+| `search_code` | [searches](#searching-the-code) the code and the configuration: calls of a method, references to a class, strings, class names, settings, file names; obeys `--code-access` | nothing |
 | `list_resources` | application configuration files captured in the code store (`masked` and `full` only; non-well-known paths are masked at `masked`) | nothing |
-| `read_resource` | read one configuration file from the code store (structure and allowlisted values at `masked`, raw at `full`) | nothing |
+| `read_resource` | read one configuration file from the code store, each line with its number in the file, long files a page at a time (structure and allowlisted values at `masked`, raw at `full`) | nothing |
 | `get_facts` | run fixed local predicates over the code store and return boolean verdicts with stable ids (`F1`, `F2`, …) — never raw keys or accepted prefixes | nothing |
 | `review_queue` | what the rules leave open and no review has judged yet, one entry per component: findings with a potential path, findings whose reachability is not analysed, candidates; filtered by kind, text or severity | nothing |
 | `record_review` | append a model-authored [review](#reviews) of a finding or a candidate, or of several of one component at once (`call`, `input`, `configuration` or `applies`; `yes`, `no` or `unsure`), with verified evidence, to `<scan dir>/reviews.json` | the advisory id to OSV, when evidence quotes a record that the local datasets lack and lookups are allowed |
@@ -107,15 +108,26 @@ whether a finding's flawed method is actually called or configured:
 | Level | What the client can read |
 |---|---|
 | `none` | default — metadata, findings, candidates and reachability summaries only; no code, resources or local facts |
-| `library` | disassembled classes of identified third-party libraries on Maven Central (public code only) plus library-level facts (`get_facts` omits application method names) |
-| `masked` | `library` plus application classes **on a reachability chain**, application configuration files and `get_facts`, with application names, first-party coordinates, unidentified jar names, strings, large numbers and byte-array initialisers replaced by deterministic tokens |
+| `library` | every class of the third-party libraries verified as published on Maven Central (public code only) plus library-level facts (`get_facts` omits application method names) |
+| `masked` | `library` plus application classes **on a reachability chain**, application configuration files and `get_facts`, with application names, first-party coordinates, unidentified jar names, folder names of the delivery, strings, large numbers and byte-array initialisers replaced by deterministic tokens |
 | `full` | raw disassembly of every class and every configuration resource in the code store, plus raw fact locations |
 
-The tokens of `masked` are `C<n>`, `m<n>`, `f<n>`, `P<n>`, `J<n>.ext`, `R<n>.ext`, `K<n>`, `<string:KIND>`,
+The tokens of `masked` are `C<n>`, `m<n>`, `f<n>`, `P<n>`, `J<n>.ext`, `R<n>.ext`, `K<n>`, `<folder<n>>`, `<string:KIND>`,
 `<number>` and `<bytes:N>`. Every existing tool's output is scrubbed with the same map.
 
+What stays readable at `masked` is what others have published. A class name does if the Java platform or a published
+library of the delivery has that class; a setting, tag, section or file name does if it is on binwitness's list of the
+names that common frameworks and formats define. All else is taken for the application's own and masked. That can hit
+the name of a less common library's setting too; `full` shows it. binwitness's own sentences and the texts of advisories
+and CVE records are not masked. If a top-level package of yours has the name of a value that binwitness gives, such as
+`file` or `bytecode`, that value is masked as well, and what its token stands for can be guessed from where it is.
+
 Code inspection reads `<scan dir>/code/` created by `binwitness scan --keep-code` (enabled automatically by
-`start_scan` when the server runs with `--code-access` other than `none`).
+`start_scan` when the server runs with `--code-access` other than `none`). It holds the application's classes and
+configuration files, those in the folders `conf`, `config` and `etc` beside the program included, and the published
+libraries whole, as far as they are 512 MiB of jars or less; what was left out is recorded, and a search says so. A
+code store of an older version can still be opened. It has only the library classes that findings are about, so no
+search in it is complete.
 
 Code access treats a jar as public library code only when its bytes match a published artifact (`identical`,
 `repackaged`, or `same-artifact`); a scan that could not check (`--offline`, `--lookup=local` without synced
@@ -124,8 +136,49 @@ them. This includes the libraries merged into an application's own jar: they are
 names alone, so their names are masked too, unless a published jar in the delivery has the same class. A code
 store that 1.10.0 or older wrote for such a jar counts as missing: scan again with `--keep-code`.
 
+If your application's own modules are published on Maven Central as well, they are third-party libraries to a scan: there is
+no code of your own then, no chain starts in it, and `masked` masks nothing of it. Name them when scanning, with
+`--first-party-group` (`first_party_groups` of `start_scan`).
+
 At `--code-access masked`, opening an older scan without a code store withholds chain and entry-class names
 rather than risking an unmasked leak.
+
+A client at `masked` that guesses a name learns nothing from the answer: a right guess is answered as a wrong one is.
+
+## Searching the code
+
+`search_code` answers what a chain cannot: whether something is there at all. It takes a `kind` and a `query`:
+
+| Kind | Finds | Query |
+|---|---|---|
+| `call` | calls of a method, also those made through a class that extends the named one or that it extends or implements; `through` says which | `org.example.Foo.bar`, or one overload: `org.example.Foo.bar(I)V` |
+| `type` | every reference to a class: created, extended, called, annotated with, named in a string or in a configuration file | `org.example.Foo` |
+| `string` | string constants in code | a part of the text |
+| `class` | classes by name, those of the libraries too | a part of the name |
+| `config` | lines of the application's configuration files; `max-http-size` and `maxHttpSize` are one name | a part of the line |
+| `file` | files by name | a part of the name |
+
+Without a `unit` the application's own code and files are searched. `unit: "libraries"` searches all libraries, a jar's
+file name, purl or `group:artifact` that one.
+
+Every answer says how far it goes:
+
+- `searched`: how many classes and files were read
+- `not_searched`: what was not and why (too large, damaged, not in the code store, out of time after 60 seconds)
+- `complete`: whether all of the scope was read. For `call`, what the classes extend must be known too: a method of
+  the same name called on a class whose parents are not in the delivery is under `may_be_related`
+- `cannot_see`: what no reading of the code shows, such as calls by reflection
+
+`found: false` therefore means something only together with `complete: true`, and then only for that scope.
+
+The classes that a multi-release jar has for newer versions of Java are searched as well. Their `unit` ends in the
+folder they are in, such as `example-1.0.jar!/META-INF/versions/17`, and `get_class` and `get_method` take it. If a jar has two
+files of one path that differ, the one that Java reads is searched, and the answer is not complete.
+
+Below `full`, `call` and `type` take classes of the published libraries and of the Java platform, `config` searches the
+text that `read_resource` shows, `file` takes the names that frameworks define (`web.xml`, `logback.xml`), `class` finds
+published libraries' classes, and `string` is for libraries only. A hit in application code outside a finding's chain counts
+as found, and `hits_not_shown` gives the jar it is in, without the place. At `library` only libraries are searched.
 
 ## Local facts
 
@@ -141,7 +194,7 @@ rather than risking an unmasked leak.
 
 ## Reviews
 
-binwitness reports a finding whenever the version is affected, and does not drop one because its rules cannot
+binwitness reports a finding whenever package and version match an advisory, and does not drop one because its rules cannot
 tell whether the flaw matters in this delivery. That judgement can be left to an assistant, which records it as
 a review. `review_queue` lists what is open: what ships before development dependencies, known exploited and
 severe first, candidates last. Each entry says by its `confidence` how the component is known, and of one severity those
@@ -155,13 +208,14 @@ A review answers one question (`aspect`) with `yes`, `no` or `unsure`:
 | `call` | is the flawed code called, in the way the advisory describes (with the arguments it names)? |
 | `input` | does an attacker's input reach it? |
 | `configuration` | does the configuration allow it? |
-| `applies` | is the record about this component at this version at all? The question of a candidate |
+| `applies` | does the record cover this component at this version at all? The question of a candidate |
 
 Every `yes` or `no` must cite evidence, and binwitness checks each item before it stores the review:
 
 | Evidence | What is checked |
 |---|---|
-| `{class, method[, descriptor, at]}`, `{fact}`, `{resource, line}` | it is in the scan's code store and permitted at the call's access level |
+| `{class, method[, descriptor, at, unit]}`, `{fact}`, `{resource, line}` | it is in the scan's code store and permitted at the call's access level; a line that this level does not show cannot be cited. When jars hold differing copies of the class, `unit` has to name one |
+| `{search: {kind, query[, unit]}, found}` | `search_code` is run again and has to give the same answer. `found: false` is accepted only where the search is complete. The review keeps the scope and how much was read |
 | `{file, line, text}` | `text` is the whole of that line of a file of the scanned directory, spacing aside. `file` starts at that directory's name (`app/src/find.js`) or is a full path. Files under `node_modules` or `site-packages` can be cited too |
 | `{absent[, in]}` | no file has the name as a whole word; one in a comment or a built file counts. Not searched: dependency folders, lock files, the dependency tables of `package.json`, files such as `pyproject.toml`, `setup.cfg` and `pom.xml` as a whole, binary files and files over 20 MB. The review keeps how many there were. `in` narrows the search to a directory |
 | `{record, text}` | the advisory or CVE record says so, word for word |
@@ -173,6 +227,16 @@ whether the text or the name is there: the assistant reads the files with its ow
 cited is so, not that it answers the question: a misspelled name is absent too. The reason and the evidence are
 kept for a person to go through.
 
+A search that finds nothing shows that a thing is not there, not that the flaw needs it. A `no` that rests on such
+searches alone is refused: it takes the advisory's words (`{record, text}`) or another item with it. It is stored with a
+`caution` that names what a search of that kind does not see. When several vulnerabilities are reviewed at once, this
+holds for each of them, and nothing is stored if one lacks its evidence.
+
+A finding is there because its package and version match what the advisory lists as affected. The advisory's text may name a
+narrower product or platform, such as the one the flaw was reported for. That can be a condition of the flaw or only an
+example, and binwitness does not decide which: `get_vulnerability` says so beside the text, and a `no` to a finding that cites
+nothing but the advisory's words or a flag is stored with a `caution`.
+
 A result opened by its path does not say where the project lay. When a directory of that name lies deeper below
 a `--root`, or there are several copies, give the full path of the one that was scanned.
 
@@ -182,18 +246,21 @@ not used either. A Python package is looked for by the name it is imported by to
 not know all that may bring the package in, knows others that do beside the project itself, or
 where only a part of the project was searched. Read these first when going through what an assistant judged.
 
-Reviews are appended atomically to `<scan dir>/reviews.json` (`format: 1`), locally and with real names (they
-are scrubbed when a `masked` server shows them). They never modify binwitness's reachability labels or finding
+Reviews are appended atomically to `<scan dir>/reviews.json` (`format: 1`), locally and with real names. A server
+with a lower access than the review was written at shows its verdict, but not the reason, nor the evidence that this
+access does not read. Reviews never modify binwitness's reachability labels or finding
 counts; `get_vulnerability` and `get_candidate` show them alongside. The text of a cited line is kept in that
 file and not returned to the client.
 
 `binwitness reviews out` sums them up, and with `-o DIR` writes `reviews.csv`: one row per review, beside what
 the scan itself says of the finding, or `not in this result` when a later scan was written over the one that was
-judged. A question answered again keeps its earlier answers; `latest` marks the one that counts.
+judged. Reviews are not deleted. To correct one, answer the same question again, with `unsure` if there is no evidence for
+either: the later answer counts. The earlier ones stay, with `superseded_by` in the server's answers and without the
+mark `latest` in the table.
 
 ## Disclosure log
 
 `<scan dir>/disclosures.jsonl` records one local JSONL line every time `get_chain`, `get_class`, `get_method`,
-`list_resources`, `read_resource` or `get_facts` returns code, resources or facts: UTC `time`, `tool`,
+`search_code`, `list_resources`, `read_resource` or `get_facts` returns code, resources or facts: UTC `time`, `tool`,
 effective `access` and `server_access`, the disclosed `items` in their real names (class, method, resource
-path or fact ids), and `characters` returned. It is never sent anywhere.
+path, search query or fact ids), and `characters` returned. It is never sent anywhere.

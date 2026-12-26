@@ -3,33 +3,50 @@
 Code tools read only from this store and never re-read the scanned inputs. The store holds:
 
 - ``classes.zip``: kept class files as ``<unit_id>/<internal_name>.class`` (exact bytes analysed).
-- ``resources.zip``: application text resources as ``<unit_id>/<logical_path>``.
-- ``index.json``: format version, unit inventory, application class decisions, chain steps, targets,
-  and library packages needed by masking.
+- ``resources.zip``: application text resources as ``<unit_id>/<logical_path>``, and the configuration files beside
+  the program.
+- ``jars/<sha1>.jar``: jars whole, as they were delivered: those verified as published, and those of the application
+  that classes of libraries are merged into.
+- ``files.json``: the names of the other files in the application's jars and wars.
+- ``index.json``: format version, unit inventory, application class decisions, chain steps, targets, library packages
+  needed by masking, and what was left out with the reason.
 - ``names.json``: deterministic real-name -> token map (ordered by SHA-256) for the ``masked`` level.
 """
 from __future__ import annotations
 
+import codecs
+import contextlib
 import hashlib
 import json
 import os
 import posixpath
 import re
 import shutil
+import struct
 import tempfile
 import zipfile
-from collections.abc import Iterator
+import zlib
+from collections import Counter
+from collections.abc import Iterable, Iterator
 from contextlib import closing
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO
 
 from binwitness import classfile, disassembly, masking, reachability
-from binwitness.archive import Walker, open_zip
+from binwitness.archive import CONFIG_FOLDERS, SYSTEM_ACCOUNTS, Walker, open_zip
 from binwitness.jar import file_digests
 
-STORE_FORMAT = 2     # 1: what is merged into an application's own jar counted as public
+# 1: what is merged into an application's own jar counted as public. 2: held no whole jars, no configuration files and no
+# account of what was left out; it can still be read.
+STORE_FORMAT = 3
+JARS_MAX = 512 << 20            # bytes of whole jars in one store
+JARS_UNPACKED_MAX = 4 << 30     # and of what is in them, which is what a search reads
+CONFIG_MAX = 16 << 20           # bytes of configuration files in one store
+FILE_NAMES_MAX = 200_000
 _LAUNCHER = "org/springframework/boot/loader/"
+BESIDE_THE_PROGRAM = "beside the program"
 CODE_DIR_NAME = "code"
+JARS_DIR_NAME = "jars"
 CLASS_MAX = reachability.CLASS_MAX
 RESOURCE_MAX = reachability.RESOURCE_MAX
 RESOURCE_EXTENSIONS = (
@@ -39,6 +56,10 @@ _ARCHIVE_EXTS = (".jar", ".war", ".ear", ".zip", ".hpi", ".jpi", ".aar", ".nar",
 _INF_DIR = re.compile(r"(?:^|/)(WEB-INF|BOOT-INF)/")
 _CLASSES_DIR = re.compile(r"(?:^|/)(?:WEB-INF|BOOT-INF)/classes/")
 _MR_SERVICES = re.compile(r"^META-INF/versions/[0-9]+/(?=META-INF/services/)")
+_FOR_JAVA = re.compile(r"META-INF/versions/([0-9]+)/")
+_XML_ENCODING = re.compile(rb"""<\?xml[^>]{0,100}?\sencoding\s*=\s*["']([A-Za-z0-9._\-]{1,40})["']""")
+_BYTE_ORDER_MARKS = ((codecs.BOM_UTF8, "utf-8"), (codecs.BOM_UTF32_LE, "utf-32-le"), (codecs.BOM_UTF32_BE, "utf-32-be"),
+                     (codecs.BOM_UTF16_LE, "utf-16-le"), (codecs.BOM_UTF16_BE, "utf-16-be"))
 
 
 class StoreError(RuntimeError):
@@ -79,10 +100,74 @@ def logical_resource_path(location: str) -> str:
     return "/".join(parts)
 
 
+def decoded(data: bytes, path: str) -> tuple[str, str]:
+    """The text of a configuration file, and what of it cannot be relied on: "" for nothing, "letters" for those outside
+    ASCII, "all" where not even its encoding is known."""
+    for mark, encoding in _BYTE_ORDER_MARKS:
+        if data.startswith(mark):
+            return _decoded(data[len(mark):], encoding, "all")
+    head = data[:400]
+    if b"\0" in head:
+        # Two bytes for a letter, and no mark that says so.
+        for encoding, high in (("utf-16-le", head[1::2]), ("utf-16-be", head[::2])):
+            if high.count(0) * 10 >= len(high) * 7:
+                return _decoded(data, encoding, "all")
+        return data.decode("utf-8", "replace"), "all"
+    if path.lower().endswith(".xml"):
+        if declared := _XML_ENCODING.match(data.lstrip()[:200]):
+            try:
+                return data.decode(declared.group(1).decode("ascii")), ""
+            except (LookupError, UnicodeError):
+                pass
+        text, doubt = _decoded(data, "utf-8", "letters")
+        return text, doubt if "<" in text or not text.strip() else "all"
+    return _decoded(data, "utf-8", "letters")
+
+
+def _decoded(data: bytes, encoding: str, doubt: str) -> tuple[str, str]:
+    try:
+        return data.decode(encoding), ""
+    except UnicodeDecodeError:
+        return data.decode(encoding, "replace"), doubt
+
+
+def _config_unit_id(folder: str) -> str:
+    return f"config-{hashlib.sha256(folder.encode('utf-8')).hexdigest()[:12]}"
+
+
 def _loose_unit_id(scope: str | None) -> str:
     seed = "" if scope is None else scope
     digest = hashlib.sha256(seed.encode("utf-8")).hexdigest()[:12]
     return f"loose-{digest}"
+
+
+def _program_folders(locations: Iterable[str]) -> tuple[set[str], set[str]]:
+    """The folders that programs lie in, by where their jars are, and with them the two above each: a jar in lib/ belongs
+    to the program whose configuration is in ../conf."""
+    folders = set()
+    for location in locations:
+        parts = location.split("!/")
+        while len(parts) > 1 and parts[-2].lower().endswith((".jar", ".war", ".ear")):
+            parts.pop()
+        folders.add(posixpath.dirname("!/".join(parts)))
+    around = set(folders)
+    for folder in folders:
+        for _ in range(2):
+            if not folder or folder.endswith("!"):
+                break
+            folder = posixpath.dirname(folder)
+            around.add(folder)
+    return folders, around
+
+
+def _config_folder(location: str, folders: set[str], around: set[str]) -> tuple[str, str] | None:
+    """(folder, what the file is called from there on) of a configuration file of one of the programs, else None."""
+    parts = location.split("/")
+    for at, part in enumerate(parts[:-1]):
+        if part in CONFIG_FOLDERS and (above := "/".join(parts[:at])) in around:
+            return posixpath.join(above, part), "/".join(parts[at:])
+    above = posixpath.dirname(location)
+    return (above, parts[-1]) if above in folders and parts[-1] != "passwd" else None
 
 
 def _package_of(internal_name: str) -> str:
@@ -200,6 +285,7 @@ def write_store(
                         "filenames": sorted(jar.filenames) if jar else [unit.label],
                         "component": sha1_to_purl.get(uid),
                         "packed": unit.packed,
+                        "published": uid in verified_public_sha1s,
                     }
             delivery_key_to_id[dkey] = uid
             prog_set.add(uid)
@@ -223,6 +309,13 @@ def write_store(
     application_classes: set[str] = set()
     library_packages: set[str] = set()
     kept_classes: set[tuple[str, str]] = set()  # (unit_id, internal_name)
+
+    def main_path(unit: reachability.Unit, internal: str) -> str | None:
+        """The entry or location of a class; of a multi-release jar's versions the one for every Java, if there is one."""
+        path = unit.paths.get(internal)
+        if path and _FOR_JAVA.match(path):
+            return next((name for name, _ in unit.versions.get(internal, ()) if not _FOR_JAVA.match(name)), path)
+        return path
 
     def is_app_in_unit(uid: str, internal_name: str) -> bool:
         spec = unit_app_spec.get(uid, False)
@@ -322,10 +415,10 @@ def write_store(
                     kept_classes.add((uid, internal))
 
     # Keep nested classes (Name$...) in the same unit for every kept class.
-    for uid, cls_internal in list(kept_classes):
-        prefix = cls_internal + "$"
+    asked_for = set(kept_classes)
+    for uid in {uid for uid, _ in asked_for}:
         for other in unit_obj[uid].classes:
-            if other.startswith(prefix):
+            if any((uid, other[:at]) in asked_for for at, character in enumerate(other) if character == "$"):
                 kept_classes.add((uid, other))
 
     # Build jar entry -> internal_name lookup for the second walk.
@@ -335,7 +428,7 @@ def write_store(
         if meta["kind"] != "jar":
             continue
         unit = unit_obj[uid]
-        entry_path = unit.paths.get(internal)
+        entry_path = main_path(unit, internal)
         if entry_path:
             needed_jar_paths.setdefault(uid, {})[entry_path] = internal
 
@@ -344,6 +437,66 @@ def write_store(
         if unit_meta[uid]["kind"] == "jar" and (spec is True or (isinstance(spec, set) and bool(spec)))
     }
 
+    # Copied as they are: the bytes that were delivered, and no work of taking them apart.
+    whole_jars = {
+        uid for uid, unit in unit_obj.items() if unit_meta[uid]["kind"] == "jar" and unit_app_spec.get(uid) is not True
+        and any(not is_app_in_unit(uid, name) for name in unit.classes)
+        and (uid in verified_public_sha1s or any(is_unproven_in_unit(uid, name) for name in unit.classes))
+    }
+    left_out: list[dict[str, str]] = []
+
+    def leave_out(uid: str, kind: str, name: str, why: str):
+        left_out.append({"unit": uid, "kind": kind, "name": name, "why": why})
+
+    for uid, unit in sorted(unit_obj.items()):
+        # What a jar kept whole holds is seen when it is searched.
+        if not unit_app_spec.get(uid) and (uid in verified_public_sha1s or uid not in whole_jars):
+            continue
+        for name, why in sorted(unit.unreadable.items()):
+            leave_out(uid, "class", name, why)
+        for name, why in sorted(unit.unreadable_resources.items()):
+            leave_out(uid, "resource", name, why)
+        for internal, versions in sorted(unit.versions.items()):
+            for name, _ in versions:
+                if name != main_path(unit, internal) and (uid not in whole_jars or is_app_in_unit(uid, internal)):
+                    leave_out(uid, "class", name, "another version of a class that was kept, for other Java versions or shadowed")
+
+    beside = [place for meta in unit_meta.values() for place in (meta["locations"] if meta["kind"] == "jar" else [meta["scope"] or ""])]
+    program_folders, around = _program_folders(place for place in beside if place)
+    config_files: dict[str, tuple[str, str, bytes]] = {}
+    system_folders: set[str] = set()
+    config_size = jars_size = jars_unpacked = 0
+    config_left: list[tuple[str, str, str]] = []            # folder, name, why
+    file_names: dict[str, list[str]] = {}
+    named: Counter[str] = Counter()
+    names_kept = 0
+
+    def name_file(uid: str, name: str):
+        nonlocal names_kept
+        lower = name.lower()
+        if lower.endswith((".class", ".jar")):
+            return
+        named[uid] += 1
+        if names_kept < FILE_NAMES_MAX:
+            names_kept += 1
+            file_names.setdefault(uid, []).append(name)
+
+    def config_unit(folder: str, name: str) -> str:
+        uid = _config_unit_id(folder)
+        if uid not in unit_meta:
+            unit_meta[uid] = {
+                # Of a fixed few, so that it can be shown at every level; where the folder is, ``scope`` says.
+                "label": posixpath.basename(folder) if "/" in name else BESIDE_THE_PROGRAM,
+                "kind": "config", "sha1": None, "scope": folder, "locations": [folder], "component": None, "packed": None,
+            }
+            unit_app_spec[uid] = True
+        return uid
+
+    def told_of(location: str):
+        scope = reachability.scope_of(location)[0]
+        if scope is not None and scope in loose_scope_to_id:
+            name_file(loose_scope_to_id[scope], location.removeprefix(scope).lstrip("!/"))
+
     code_dir.parent.mkdir(parents=True, exist_ok=True)
     tmp_dir = Path(tempfile.mkdtemp(prefix=f".{code_dir.name}.tmp-", dir=code_dir.parent))
     try:
@@ -351,7 +504,20 @@ def write_store(
         resources_zip_path = tmp_dir / "resources.zip"
         written_classes: dict[str, dict[str, Any]] = {}
         written_resources: dict[str, dict[str, Any]] = {}
+        written_sums: dict[str, int] = {}
         done_jars: set[str] = set()
+        kept_whole: set[str] = set()
+        for_java: dict[str, list[int]] = {}
+
+        def is_second(key: str, kind: str, uid: str, name: str, data: bytes) -> bool:
+            """Whether an entry of this key is in the store already; if it says something else, that is on record."""
+            total = zlib.crc32(data)
+            if key not in written_sums:
+                written_sums[key] = total
+                return False
+            if written_sums[key] != total:
+                leave_out(uid, kind, name, "a second file of the same path, which says something else")
+            return True
 
         walker = Walker(
             scan_js=False,
@@ -359,21 +525,43 @@ def write_store(
             unpacker=options.unpacker,
             code=True,
             json_resources=True,
+            config_files=True,
+            told_of=told_of,
         )
+        (tmp_dir / JARS_DIR_NAME).mkdir()
 
         with (
-            zipfile.ZipFile(classes_zip_path, "w", compression=zipfile.ZIP_DEFLATED) as classes_zf,
-            zipfile.ZipFile(resources_zip_path, "w", compression=zipfile.ZIP_DEFLATED) as resources_zf,
+            zipfile.ZipFile(classes_zip_path, "w", zipfile.ZIP_DEFLATED, compresslevel=1) as classes_zf,
+            zipfile.ZipFile(resources_zip_path, "w", zipfile.ZIP_DEFLATED, compresslevel=1) as resources_zf,
         ):
             for path, label in zip(inputs, labels):
                 with closing(walker.walk(path, label)) as walked:
                     for item in walked:
                         if item.kind == "jar":
-                            sha1 = file_digests(item.source)[0]
+                            sha1, _, size = file_digests(item.source)
                             if sha1 in done_jars:
                                 continue
                             wanted_paths = needed_jar_paths.get(sha1)
                             want_resources = sha1 in app_jar_units
+                            if sha1 in whole_jars:
+                                done_jars.add(sha1)
+                                with open_zip(item.source) as archive:
+                                    unpacked = sum(info.file_size for info in archive.infolist())
+                                    for_java[sha1] = sorted({int(version.group(1)) for name in archive.namelist()
+                                                             if name.endswith(".class") and (version := _FOR_JAVA.match(name))})
+                                if jars_size + size > JARS_MAX or jars_unpacked + unpacked > JARS_UNPACKED_MAX:
+                                    leave_out(sha1, "jar", unit_meta[sha1]["label"],
+                                              f"the jars kept whole reached {JARS_MAX >> 20} MiB, or "
+                                              f"{JARS_UNPACKED_MAX >> 30} GiB unpacked")
+                                else:
+                                    jars_size += size
+                                    jars_unpacked += unpacked
+                                    kept = tmp_dir / JARS_DIR_NAME / f"{sha1}.jar"
+                                    if isinstance(item.source, bytes):
+                                        kept.write_bytes(item.source)
+                                    else:
+                                        shutil.copyfile(item.source, kept)
+                                    kept_whole.add(sha1)
                             if not wanted_paths and not want_resources:
                                 continue
                             done_jars.add(sha1)
@@ -389,7 +577,23 @@ def write_store(
                                 resources_zf,
                                 written_classes,
                                 written_resources,
+                                name_file,
+                                leave_out,
+                                is_second,
                             )
+                        elif item.kind == "config":
+                            if (found := _config_folder(item.location, program_folders, around)) is None:
+                                continue
+                            folder, name = found
+                            if name == SYSTEM_ACCOUNTS:
+                                system_folders.add(folder)
+                                continue
+                            data = item.read()
+                            if config_size + len(data) > CONFIG_MAX:
+                                config_left.append((folder, name, f"the configuration files reached {CONFIG_MAX >> 20} MiB"))
+                                continue
+                            config_size += len(data)
+                            config_files[item.location] = (folder, name, data)
                         elif item.kind == "class":
                             scope = reachability.scope_of(item.location)[0]
                             uid = loose_scope_to_id.get(scope)
@@ -402,10 +606,11 @@ def write_store(
                             if (uid, internal) not in kept_classes:
                                 continue
                             entry_key = f"{uid}/{internal}.class"
-                            if entry_key in written_classes:
-                                continue
                             data = item.read()
                             if len(data) > CLASS_MAX:
+                                leave_out(uid, "class", internal, f"larger than {CLASS_MAX >> 20} MiB")
+                                continue
+                            if is_second(entry_key, "class", uid, internal, data):
                                 continue
                             classes_zf.writestr(entry_key, data)
                             written_classes[entry_key] = {
@@ -422,10 +627,11 @@ def write_store(
                             if not logical:
                                 continue
                             res_key = f"{uid}/{logical}"
-                            if res_key in written_resources:
-                                continue
                             data = item.read()
                             if len(data) > RESOURCE_MAX:
+                                leave_out(uid, "resource", logical, f"larger than {RESOURCE_MAX >> 20} MiB")
+                                continue
+                            if is_second(res_key, "resource", uid, logical, data):
                                 continue
                             resources_zf.writestr(res_key, data)
                             written_resources[res_key] = {
@@ -433,6 +639,31 @@ def write_store(
                                 "path": logical,
                                 "size": len(data),
                             }
+
+            for location, (folder, name, data) in sorted(config_files.items()):
+                if folder in system_folders:
+                    continue
+                uid = config_unit(folder, name)
+                res_key = f"{uid}/{name}"
+                if not is_second(res_key, "resource", uid, name, data):
+                    resources_zf.writestr(res_key, data)
+                    written_resources[res_key] = {"unit": uid, "path": name, "size": len(data)}
+
+        for where, why in walker.skipped_resources:
+            if found := _config_folder(where, program_folders, around):
+                config_left.append((*found, why))
+        for folder, name, why in config_left:
+            if folder not in system_folders:
+                leave_out(config_unit(folder, name), "resource", name, why)
+        # What an analysed class was read from and the second walk did not find again: the input changed meanwhile.
+        for uid, internal in sorted(kept_classes):
+            if f"{uid}/{internal}.class" not in written_classes and is_app_in_unit(uid, internal):
+                leave_out(uid, "class", internal, "not found when the code store was written")
+        for uid in sorted(whole_jars - done_jars):
+            leave_out(uid, "jar", unit_meta[uid]["label"], "not found when the code store was written")
+        for uid, number in sorted(named.items()):
+            if more := number - len(file_names.get(uid, ())):
+                leave_out(uid, "file", "", f"{more} of its file names, over the {FILE_NAMES_MAX} kept in all")
 
         # Collect application archive names so names.json scrubs war/jar/first-party/unidentified filenames too.
         application_jars: set[str] = set()
@@ -475,7 +706,7 @@ def write_store(
                 for entry_key in sorted(written_classes):
                     data = zf.read(entry_key)
                     try:
-                        yield disassembly.read(data)
+                        yield disassembly.read(data, instructions=False)
                     except classfile.Malformed:
                         continue
 
@@ -483,7 +714,8 @@ def write_store(
             with zipfile.ZipFile(resources_zip_path, "r") as zf:
                 for res_key in sorted(written_resources):
                     raw = zf.read(res_key)
-                    yield written_resources[res_key]["path"], raw.decode("utf-8", "replace")
+                    path = written_resources[res_key]["path"]
+                    yield path, decoded(raw, path)[0]
 
         masker = masking.build_masker(
             application_classes=application_classes,
@@ -493,6 +725,7 @@ def write_store(
             resource_entries=iter_resource_texts(),
             extra_classes=extra_classes,
             application_purls=application_purls,
+            holds_library_class=public.__contains__,
         )
 
         # Serialise index.json and names.json.
@@ -501,6 +734,8 @@ def write_store(
             meta = dict(unit_meta[uid])
             spec = unit_app_spec.get(uid, False)
             meta["application"] = sorted(spec) if isinstance(spec, set) else bool(spec)
+            if uid in unit_obj:
+                meta["class_files"] = len(unit_obj[uid].classes) + len(unit_obj[uid].unreadable)
             units_out[uid] = meta
 
         index = {
@@ -508,16 +743,25 @@ def write_store(
             "units": units_out,
             "classes": {k: written_classes[k] for k in sorted(written_classes)},
             "resources": {k: written_resources[k] for k in sorted(written_resources)},
+            # The entry of a class in its jar, where that is not simply its name; and for which Javas the jar has others.
+            "jars": {uid: {name: path for name in sorted(unit_obj[uid].paths)
+                           if (path := main_path(unit_obj[uid], name)) != f"{name}.class" and not _FOR_JAVA.match(path)}
+                     for uid in sorted(kept_whole)},
+            "for_java": {uid: for_java[uid] for uid in sorted(kept_whole) if for_java[uid]},
+            "left_out": left_out,
             "chain_steps": [list(pair) for pair in sorted(chain_steps)],
             "targets": [list(pair) for pair in sorted(targets)],
             "library_packages": sorted(library_packages),
             "application_classes": sorted(application_classes),
         }
-        (tmp_dir / "index.json").write_text(json.dumps(index, ensure_ascii=False, indent=1), "utf-8")
-        (tmp_dir / "names.json").write_text(json.dumps(masker.to_json(), ensure_ascii=False, indent=1), "utf-8")
+        (tmp_dir / "index.json").write_text(json.dumps(index, ensure_ascii=False), "utf-8")
+        (tmp_dir / "files.json").write_text(json.dumps({uid: sorted(set(names)) for uid, names in sorted(file_names.items())},
+                                                       ensure_ascii=False), "utf-8")
+        (tmp_dir / "names.json").write_text(json.dumps(masker.to_json(), ensure_ascii=False), "utf-8")
 
         _atomic_swap_dir(tmp_dir, code_dir)
-        log(f"code store: {len(written_classes)} class(es), {len(written_resources)} resource(s) written to {code_dir}")
+        log(f"code store: {len(written_classes)} class(es), {len(written_resources)} resource(s), "
+            f"{len(kept_whole)} whole jar(s) written to {code_dir}")
         return code_dir
     except Exception:
         shutil.rmtree(tmp_dir, ignore_errors=True)
@@ -536,26 +780,35 @@ def _extract_from_jar(
     resources_zf: zipfile.ZipFile,
     written_classes: dict[str, dict[str, Any]],
     written_resources: dict[str, dict[str, Any]],
+    name_file,
+    leave_out,
+    is_second,
 ):
     try:
         with open_zip(source) as zf:
-            for info in zf.infolist():
+            # Of two entries of one name Java reads the last; and of two of one path that on the application's classpath.
+            for info in sorted(reversed(zf.infolist()), key=lambda info: not _CLASSES_DIR.search(info.filename)):
                 if info.is_dir():
                     continue
                 name = info.filename
+                if want_resources:
+                    name_file(sha1, name)
                 if name in wanted_paths:
-                    if info.file_size > CLASS_MAX:
-                        continue
                     internal = wanted_paths[name]
                     entry_key = f"{sha1}/{internal}.class"
-                    if entry_key in written_classes:
+                    if info.file_size > CLASS_MAX:
+                        leave_out(sha1, "class", internal, f"larger than {CLASS_MAX} bytes, not kept")
                         continue
                     try:
                         with zf.open(info, "r") as handle:
                             data = handle.read(CLASS_MAX + 1)
-                    except (zipfile.BadZipFile, RuntimeError, OSError):
+                    except (zipfile.BadZipFile, RuntimeError, OSError, EOFError, zlib.error) as error:
+                        leave_out(sha1, "class", internal, f"cannot be read ({error.__class__.__name__})")
                         continue
                     if len(data) > CLASS_MAX:
+                        leave_out(sha1, "class", internal, f"larger than {CLASS_MAX} bytes, not kept")
+                        continue
+                    if is_second(entry_key, "class", sha1, internal, data):
                         continue
                     classes_zf.writestr(entry_key, data)
                     written_classes[entry_key] = {
@@ -570,19 +823,22 @@ def _extract_from_jar(
                     if packed and (name.startswith("WEB-INF/lib/") or name.startswith("BOOT-INF/lib/")):
                         continue
                     if info.file_size > RESOURCE_MAX:
+                        leave_out(sha1, "resource", name, f"larger than {RESOURCE_MAX} bytes, not kept")
                         continue
                     logical = logical_resource_path(name)
                     if not logical:
                         continue
                     res_key = f"{sha1}/{logical}"
-                    if res_key in written_resources:
-                        continue
                     try:
                         with zf.open(info, "r") as handle:
                             data = handle.read(RESOURCE_MAX + 1)
-                    except (zipfile.BadZipFile, RuntimeError, OSError):
+                    except (zipfile.BadZipFile, RuntimeError, OSError, EOFError, zlib.error) as error:
+                        leave_out(sha1, "resource", name, f"cannot be read ({error.__class__.__name__})")
                         continue
                     if len(data) > RESOURCE_MAX:
+                        leave_out(sha1, "resource", name, f"larger than {RESOURCE_MAX} bytes, not kept")
+                        continue
+                    if is_second(res_key, "resource", sha1, logical, data):
                         continue
                     resources_zf.writestr(res_key, data)
                     written_resources[res_key] = {
@@ -611,6 +867,126 @@ def _atomic_swap_dir(src: Path, dst: Path):
     shutil.rmtree(backup, ignore_errors=True)
 
 
+_TABLES = {"units": dict, "classes": dict, "resources": dict, "jars": dict, "for_java": dict, "left_out": list,
+           "chain_steps": list, "targets": list, "library_packages": list, "application_classes": list}
+
+
+def _check_whole(code_dir: Path, index: dict[str, Any]):
+    """Refuse a store of which a part is gone: a search of it would find nothing and call that complete."""
+    for table, kind in _TABLES.items():
+        if not isinstance(index.get(table), kind):
+            raise StoreError(f"the code store at {code_dir} is damaged: index.json has no {table}")
+    for archive_name, table in (("classes.zip", "classes"), ("resources.zip", "resources")):
+        try:
+            with open_zip(code_dir / archive_name) as archive:
+                names = set(archive.namelist())
+        except (zipfile.BadZipFile, OSError) as error:
+            raise StoreError(f"cannot read {archive_name} of the code store: {error}") from error
+        if names != index[table].keys():
+            raise StoreError(f"the code store at {code_dir} is damaged: {archive_name} does not hold what index.json says")
+    units = index["units"]
+    if (not (code_dir / "files.json").is_file() or any(not (code_dir / JARS_DIR_NAME / f"{sha1}.jar").is_file() for sha1 in index["jars"])
+            or not {*index["jars"], *index["for_java"], *(entry.get("unit") for table in ("classes", "resources")
+                                                          for entry in index[table].values())} <= units.keys()):
+        raise StoreError(f"the code store at {code_dir} is damaged: a file or a unit of it is missing")
+
+
+def signature(code_dir: Path) -> tuple[tuple[str, int, int], ...]:
+    """By which a store that was replaced or changed is told from the one that was read."""
+    found = []
+    for folder in (code_dir, code_dir / JARS_DIR_NAME):
+        if folder.is_dir():
+            for entry in os.scandir(folder):
+                state = entry.stat()
+                found.append((entry.name, state.st_mtime_ns, state.st_size))
+    return tuple(sorted(found))
+
+
+class ClassReader:
+    """Reads many classes of a store with its archives kept open meanwhile, and no longer: where a file that is open
+    cannot be replaced (Windows), a scan could not write a new store."""
+
+    def __init__(self, store: CodeStore):
+        self.store = store
+        self._archives: dict[Path, zipfile.ZipFile] = {}
+        self._files: dict[Path, BinaryIO] = {}
+
+    def __enter__(self) -> ClassReader:
+        return self
+
+    def __exit__(self, *_):
+        for opened in (*self._archives.values(), *self._files.values()):
+            opened.close()
+        self._archives.clear()
+        self._files.clear()
+
+    def archive(self, path: Path) -> zipfile.ZipFile:
+        if path not in self._archives:
+            try:
+                self._archives[path] = open_zip(path)
+            except (zipfile.BadZipFile, OSError) as error:
+                raise StoreError(f"cannot read {path.name}: {error}") from error
+        return self._archives[path]
+
+    def entry_bytes(self, path: Path, entry: str | zipfile.ZipInfo) -> bytes:
+        archive = self.archive(path)
+        try:
+            info = archive.getinfo(entry) if isinstance(entry, str) else entry
+            if info.file_size > CLASS_MAX:
+                raise StoreError(f"class entry {info.filename} exceeds {CLASS_MAX} bytes")
+            if (data := self._sound_entry(path, info)) is not None:
+                return data
+            with archive.open(info) as handle:
+                data = handle.read(CLASS_MAX + 1)
+        except KeyError as error:
+            raise StoreError(f"class not in code store: {entry}") from error
+        except (zipfile.BadZipFile, OSError, RuntimeError, NotImplementedError, EOFError, zlib.error) as error:
+            raise StoreError(f"cannot read {path.name}: {error}") from error
+        if len(data) > CLASS_MAX:
+            raise StoreError(f"class entry {info.filename} exceeds {CLASS_MAX} bytes")
+        return data
+
+    def _sound_entry(self, path: Path, info: zipfile.ZipInfo) -> bytes | None:
+        """What zipfile reads, without what it sets up for each entry: a search reads a hundred thousand. None for an entry
+        that is unusual or damaged, which is left to zipfile."""
+        if info.flag_bits & 0x61 or info.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED) \
+                or info.compress_size > CLASS_MAX:
+            return None
+        if path not in self._files:
+            self._files[path] = open(path, "rb", buffering=1 << 18)
+        file = self._files[path]
+        file.seek(info.header_offset)
+        header = file.read(30)
+        if len(header) < 30 or header[:4] != b"PK\x03\x04":
+            return None
+        name_size, extra_size = struct.unpack_from("<HH", header, 26)
+        name = file.read(name_size + extra_size)[:name_size]
+        data = file.read(info.compress_size)
+        try:
+            if name != info.orig_filename.encode("utf-8" if info.flag_bits & 0x800 else "cp437"):
+                return None
+            if info.compress_type == zipfile.ZIP_DEFLATED:
+                data = zlib.decompressobj(-zlib.MAX_WBITS).decompress(data, info.file_size + 1)
+        except (UnicodeError, zlib.error):
+            return None
+        return data if len(data) == info.file_size and zlib.crc32(data) == info.CRC else None
+
+    def class_bytes(self, unit_id: str, internal_name: str) -> bytes:
+        entry_key = f"{unit_id}/{internal_name}.class"
+        if entry_key not in self.store.classes and unit_id in self.store.whole_jars:
+            entry = self.store.entries_in_jars()[unit_id].get(internal_name)
+            if entry is None:
+                raise StoreError(f"class not in code store: {internal_name}")
+            return self.entry_bytes(self.store.jar_path(unit_id), entry)
+        return self.entry_bytes(self.store.code_dir / "classes.zip", entry_key)
+
+    def outline(self, unit_id: str, internal_name: str) -> classfile.Outline:
+        try:
+            return classfile.outline(self.class_bytes(unit_id, internal_name))
+        except classfile.Malformed as error:
+            raise StoreError(f"malformed class file for {internal_name}: {error}") from error
+
+
 class CodeStore:
     """Read-only accessor for a scan's ``<code>`` directory."""
 
@@ -618,7 +994,8 @@ class CodeStore:
         self.code_dir = code_dir
         self.index = index
         self.masker = masker
-        self.units: dict[str, dict[str, Any]] = index.get("units") or {}
+        masker.holds_library_class = self.holds_library_class
+        self.units: dict[str, dict[str, Any]] = dict(index.get("units") or {})
         self.classes: dict[str, dict[str, Any]] = index.get("classes") or {}
         self.resources: dict[str, dict[str, Any]] = index.get("resources") or {}
         self.chain_steps: set[tuple[str, str]] = {
@@ -641,8 +1018,24 @@ class CodeStore:
         for res_key, meta in self.resources.items():
             self.resources_by_path.setdefault(meta["path"], []).append(res_key)
 
+        # Of a store written by an older version it is not known what it lacks.
+        self.accounts_for_gaps: bool = index.get("format") == STORE_FORMAT
+        self.left_out: list[dict[str, str]] = index.get("left_out") or []
+        self.whole_jars: dict[str, dict[str, str]] = dict(index.get("jars") or {})
+        # A jar's classes for later Javas are units of their own beside it: what they do is not what its others do.
+        self.for_java: dict[str, tuple[str, ...]] = {}
+        for unit_id, versions in (index.get("for_java") or {}).items():
+            self.for_java[unit_id] = tuple(f"{unit_id}!/META-INF/versions/{version}" for version in versions)
+            for version_id in self.for_java[unit_id]:
+                self.units[version_id] = {**self.units[unit_id], "filenames": [],
+                                          "label": self.units[unit_id]["label"] + version_id.removeprefix(unit_id)}
+                self.whole_jars[version_id] = {}
+        self.undecoded: dict[str, str] = {}         # resource -> what of its text cannot be relied on
+        self._entries_in_jars: dict[str, dict[str, str]] | None = None
+        self._units_in_jars: dict[str, list[str]] | None = None
         self._disassembly_cache: dict[tuple[str, str], disassembly.DisassembledClass] = {}
         self._resource_cache: dict[str, str] = {}
+        self.searches: dict[tuple, Any] = {}        # of codesearch: a page after the first is of the same answer
 
     @classmethod
     def open(cls, scan_dir: Path) -> CodeStore:
@@ -667,11 +1060,13 @@ class CodeStore:
                 raise StoreMissing("this scan has no code store that can be used: binwitness 1.10.0 or older wrote it, "
                                    "which could take the application's own modules merged into its jar for public "
                                    "libraries; scan again with --keep-code")
-        elif not isinstance(index, dict) or index.get("format") != STORE_FORMAT:
+        elif not isinstance(index, dict) or index.get("format") not in (2, STORE_FORMAT):
             raise StoreError(
                 f"unsupported code store format {index.get('format') if isinstance(index, dict) else type(index).__name__!r}; "
                 f"expected {STORE_FORMAT}"
             )
+        if index.get("format") == STORE_FORMAT:
+            _check_whole(code_dir, index)
         try:
             names_data = json.loads(names_path.read_text("utf-8"))
             masked_purls = names_data.get("purls") or {}
@@ -716,8 +1111,11 @@ class CodeStore:
     def required_access(self, unit_id: str, internal_name: str) -> str:
         """Minimum access level needed to read ``(unit_id, internal_name)``."""
         if not self.is_application_class(unit_id, internal_name):
-            entry = self.classes.get(f"{unit_id}/{internal_name}.class") or {}
-            return "masked" if entry.get("unproven") else "library"
+            entry = self.classes.get(f"{unit_id}/{internal_name}.class")
+            if entry is not None:
+                return "masked" if entry.get("unproven") else "library"
+            # Merged into the application's jar and on no chain: whether it is a library's, only names say.
+            return "library" if self.units.get(unit_id, {}).get("published") else "full"
         if self.is_chain_step_or_nested(internal_name, unit_id):
             return "masked"
         return "full"
@@ -748,30 +1146,97 @@ class CodeStore:
                 return scoped[0]
         return units[0]
 
-    def read_class_bytes(self, unit_id: str, internal_name: str) -> bytes:
-        entry_key = f"{unit_id}/{internal_name}.class"
-        zip_path = self.code_dir / "classes.zip"
-        try:
-            with zipfile.ZipFile(zip_path, "r") as zf:
-                info = zf.getinfo(entry_key)
-                if info.file_size > CLASS_MAX:
-                    raise StoreError(f"class entry {entry_key} exceeds {CLASS_MAX} bytes")
-                with zf.open(info, "r") as handle:
-                    data = handle.read(CLASS_MAX + 1)
-                if len(data) > CLASS_MAX:
-                    raise StoreError(f"class entry {entry_key} exceeds {CLASS_MAX} bytes")
-                return data
-        except KeyError as error:
-            raise StoreError(f"class not in code store: {internal_name}") from error
-        except (zipfile.BadZipFile, OSError) as error:
-            raise StoreError(f"cannot read classes.zip: {error}") from error
+    def entries_in_jars(self) -> dict[str, dict[str, str]]:
+        """Of each jar kept whole, the entry of each class of it by the class's name."""
+        if self._entries_in_jars is None:
+            found: dict[str, dict[str, str]] = {unit_id: {} for unit_id in self.whole_jars}
+            for unit_id, elsewhere in self.whole_jars.items():
+                if "!" in unit_id:
+                    continue
+                try:
+                    with open_zip(self.jar_path(unit_id)) as archive:
+                        names = archive.namelist()
+                except (zipfile.BadZipFile, OSError) as error:
+                    raise StoreError(f"cannot read the jar {unit_id} of the code store: {error}") from error
+                taken = set(elsewhere.values())
+                for name in names:
+                    if not name.endswith(".class") or name.endswith("module-info.class") or name in taken:
+                        continue
+                    if version := _FOR_JAVA.match(name):
+                        if (version_id := f"{unit_id}!/META-INF/versions/{int(version.group(1))}") in found:
+                            found[version_id][name[version.end():].removesuffix(".class")] = name
+                    elif not name.startswith(("META-INF/", "WEB-INF/", "BOOT-INF/")):
+                        found[unit_id][name.removesuffix(".class")] = name
+                found[unit_id].update(elsewhere)
+            self._entries_in_jars = found
+        return self._entries_in_jars
 
-    def disassemble(self, unit_id: str, internal_name: str) -> disassembly.DisassembledClass:
+    def holds_library_class(self, internal_name: str) -> bool:
+        return any(not entry.get("application") and not entry.get("unproven")
+                   for unit_id in self.classes_by_name.get(internal_name, ())
+                   for entry in (self.classes[f"{unit_id}/{internal_name}.class"],)) or \
+            any(internal_name in entries for unit_id, entries in self.entries_in_jars().items()
+                if self.units.get(unit_id, {}).get("published"))
+
+    def number_names(self):
+        """Give the names in the files of a store of 1.11.0 their tokens now, in the order of the files: it has none for some of
+        them, and one made when it is first met would be another in the next session."""
+        if self.accounts_for_gaps:
+            return
+        for key in sorted(self.resources):
+            with contextlib.suppress(StoreError):
+                self.masker.mask_resource_lines(self.resources[key]["path"], self.read_resource_text(key))
+
+    def jar_path(self, unit_id: str) -> Path:
+        return self.code_dir / JARS_DIR_NAME / f"{unit_id.partition('!')[0]}.jar"
+
+    def units_holding(self, internal_name: str) -> list[str]:
+        """The units with a copy of the class: those that keep it for itself first, then the jars kept whole."""
+        if self._units_in_jars is None:
+            holding: dict[str, list[str]] = {}
+            for unit_id, entries in self.entries_in_jars().items():
+                for name in entries:
+                    holding.setdefault(name, []).append(unit_id)
+            self._units_in_jars = holding
+        first = self.classes_by_name.get(internal_name) or []
+        return [*first, *(unit for unit in self._units_in_jars.get(internal_name, ()) if unit not in first)]
+
+    def unit_name(self, unit_id: str) -> str:
+        """What a client calls a unit: its label, numbered where several have it."""
+        label = self.units.get(unit_id, {}).get("label", unit_id)
+        same = sorted(unit for unit, meta in self.units.items() if meta.get("label") == label)
+        return f"{label} ({same.index(unit_id) + 1})" if len(same) > 1 and unit_id in same else label
+
+    def units_named(self, name: str) -> list[str]:
+        """The units that a client can mean: one by ``unit_name`` or its SHA-1, else all that have the label or file name."""
+        clean = name.strip()
+        if clean in self.units:
+            return [clean]
+        numbered = [unit for unit in self.units if self.unit_name(unit) == clean]
+        return numbered or sorted(unit for unit, meta in self.units.items()
+                                  if clean == meta.get("label") or clean in (meta.get("filenames") or ()))
+
+    def file_names(self) -> dict[str, list[str]]:
+        """unit -> the files in it that are neither classes nor jars; empty for a store of an older version."""
+        path = self.code_dir / "files.json"
+        try:
+            return json.loads(path.read_text("utf-8")) if path.is_file() else {}
+        except (OSError, ValueError) as error:
+            raise StoreError(f"cannot read code store files.json: {error}") from error
+
+    def read_class_bytes(self, unit_id: str, internal_name: str) -> bytes:
+        with self.reader() as reader:
+            return reader.class_bytes(unit_id, internal_name)
+
+    def reader(self) -> ClassReader:
+        return ClassReader(self)
+
+    def disassemble(self, unit_id: str, internal_name: str, reader: ClassReader | None = None) -> disassembly.DisassembledClass:
         key = (unit_id, internal_name)
         cached = self._disassembly_cache.get(key)
         if cached is not None:
             return cached
-        data = self.read_class_bytes(unit_id, internal_name)
+        data = (reader.class_bytes if reader else self.read_class_bytes)(unit_id, internal_name)
         try:
             parsed = disassembly.read(data)
         except classfile.Malformed as error:
@@ -800,19 +1265,35 @@ class CodeStore:
         cached = self._resource_cache.get(resource_key)
         if cached is not None:
             return cached
-        text = self.read_resource_bytes(resource_key).decode("utf-8", "replace")
+        data = self.read_resource_bytes(resource_key)
+        # The names of an older store were made from what it read: with another text they would not cover it.
+        text, doubt = decoded(data, self.resources[resource_key]["path"]) if self.accounts_for_gaps else \
+            (data.decode("utf-8", "replace"), "")
+        if doubt:
+            self.undecoded[resource_key] = doubt
         self._resource_cache[resource_key] = text
         return text
 
-    def resolve_resource_key(self, logical_path: str) -> str | None:
-        """Resolve a resource path (optionally ``<unit_id>/<path>`` or logical path) to its ``resources.zip`` key."""
-        if logical_path in self.resources:
-            return logical_path
-        clean = logical_path.lstrip("/")
+    def resource_name(self, resource_key: str) -> str:
+        """What a client calls a resource: its path, and before it the jar where more than one holds a file of that path."""
+        path = self.resources[resource_key]["path"]
+        keys = self.resources_by_path[path]
+        if len(keys) == 1:
+            return path
+        return f"{self.unit_name(self.resources[resource_key]['unit'])}!/{path}"
+
+    def resource_keys(self, name: str) -> list[str]:
+        """The resources that ``name`` can mean: one if it is a name of ``resource_name`` or a path that only one has."""
+        clean = name.strip().lstrip("/")
         keys = self.resources_by_path.get(clean)
         if keys:
-            return keys[0]
-        return None
+            return sorted(keys)
+        for path, keys in self.resources_by_path.items():
+            if clean.endswith(f"!/{path}"):
+                holders = self.units_named(clean.removesuffix(f"!/{path}"))
+                if exact := [key for key in keys if self.resources[key]["unit"] in holders]:
+                    return sorted(exact)
+        return []
 
     def iter_application_classes(self) -> Iterator[tuple[str, str]]:
         """Yield ``(unit_id, internal_name)`` for every application class in the store."""

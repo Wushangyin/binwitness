@@ -203,6 +203,7 @@ def test_review_storage_scrubbing_labels_untouched_and_concurrency(tmp_path):
         "method": "handlePortal",
         "descriptor": "()V",
         "at": 0,
+        "unit": "portal.war",
     }
     assert saved["evidence"][1] == {"resource": "config/custom.properties", "line": 1}
     assert saved["evidence"][2] == {"fact": "F1"}
@@ -216,12 +217,14 @@ def test_review_storage_scrubbing_labels_untouched_and_concurrency(tmp_path):
     assert "PortalController" not in json.dumps(after)
     assert json.dumps(after["affects"][0]["reachability"]) == reach_before
 
-    # list_reviews works even on a code_access=none server (showing raw stored reviews)
+    # list_reviews works even on a server without code access, which says that there is evidence and not of which class
     srv_none = _service(tmp_path / "n", code_access="none")
     sid_n = srv_none.open_result(str(out_dir))["scan_id"]
     listed = srv_none.list_reviews(sid_n, vuln_id="CVE-2099-1234")
     assert listed["total"] == 1
-    assert listed["reviews"][0]["evidence"][0]["class"] == "com.acme.web.PortalController"
+    assert listed["reviews"][0]["evidence"] == [
+        {"withheld": "code that this access does not read"}, {"withheld": "needs 'masked' access or higher"}, {"fact": "F1"}]
+    assert "PortalController" not in json.dumps(listed) and "written at a higher access" in listed["reviews"][0]["reason"]
 
     # Concurrent append test: 16 threads writing simultaneously must not lose any record
     srv_full = _service(tmp_path / "f", code_access="full")

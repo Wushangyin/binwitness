@@ -21,7 +21,7 @@ binwitness scan INPUT... -o OUTDIR [options]
 | `--no-js` / `--no-licenses` / `--no-vulns` | 不查询随项目拷入的 JavaScript 文件 / 许可证 / 漏洞 |
 | `--no-upgrades` | 不计算[升级建议](upgrades.md)（省掉每个有漏洞的包的公告查询和版本列表查询） |
 | `--no-reachability` | 不搜索发现的[可达性](reachability.md)：每一对 Java 的都标 `not_analysed`（`turned_off`），不解析类文件，不取修复提交 |
-| `--keep-code` | 在扫描结果旁写出本地代码库（`<out>/code/`），保存类文件、应用配置资源、索引和确定性脱敏映射（`names.json`），供 MCP 后续查代码（不能与 `--no-reachability` 同用） |
+| `--keep-code` | 在扫描结果旁写出本地代码库（`<out>/code/`），保存应用的类和配置文件、已发布库的 jar（合计不超过 512 MiB）、索引和确定性脱敏映射（`names.json`），供 MCP 后续查代码，所以可能和交付物一样大（不能与 `--no-reachability` 同用）。见[代码访问](mcp.md#代码访问) |
 | `--fail-on high` | 发现该等级及以上的问题时以状态码 3 退出；没有发现、但扫描未能查全或什么都没找到时以状态码 4 退出（用于 CI）；见[下文](#--fail-on-的退出状态码) |
 | `--fail-on-ignore-dev` | 配合 `--fail-on`：只影响开发依赖的发现不计入。它们仍留在所有输出里，并标明。恶意包不论在哪都计入，因为它在安装时就会运行。范围不明的依赖照常计入 |
 | `--unpacker PROGRAM` | 指定 rar/7z 解压程序（`unrar`、`7z` 或 `bsdtar`），默认用 `PATH` 中找到的第一个 |

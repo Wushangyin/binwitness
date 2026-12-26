@@ -7,6 +7,7 @@ Answers are sized for a model's context: lists are paged, file locations are cou
 unless asked for, and every answer about a result starts with what the result does not cover.
 """
 # No ``from __future__ import annotations`` here: the SDK reads the tool signatures in build_server at runtime.
+import contextlib
 import functools
 import inspect
 import json
@@ -22,8 +23,9 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import unquote
+from typing import Any
 
-from binwitness import (__version__, codestore, disassembly, evidence as checks, facts, licenses, masking, reachability, reviews,
+from binwitness import (__version__, codesearch, codestore, disassembly, evidence as checks, facts, licenses, masking, reachability, reviews,
                         uncovered, upgrades, vulns)
 from binwitness.crosscheck import CLASSES, crosscheck, load_other
 from binwitness.localdb import LocalDb
@@ -41,10 +43,10 @@ LOOKUPS = ("local", "auto", "online")
 CODE_ACCESS = ("none", "library", "masked", "full")
 CODE_ACCESS_LEVELS = {
     "none": "code tools are off; start binwitness mcp with --code-access library|masked|full to enable them",
-    "library": "kept published-library classes (chain steps, reached, targets and nested classes) and local facts",
+    "library": "the classes of the libraries verified as published, and local facts",
     "masked": "library + finding chain application classes (and nested classes) and application resources, masked; "
               "all tool outputs are scrubbed of application names and literals",
-    "full": "all application classes and resources in the code store, raw, plus kept library classes and local facts",
+    "full": "everything in the code store, raw: classes of the application and the libraries, resources, local facts",
 }
 PAGE = 20
 MAX_PAGE = 100
@@ -69,9 +71,13 @@ STATEMENT = ("Findings are the advisories OSV attributes to the components that 
              "that it has no flaws. Jars and scripts counted under not_identified are not covered, nor are the "
              "projects, and Python packages without metadata, counted under not_covered and the packages under missing_dependencies (named in "
              "overview's warnings), and first-party "
-             "jars are not looked up. A finding means the version is affected. Its reachability annotation says "
+             "jars are not looked up. A finding means that package and version match an advisory. Its reachability annotation says "
              "only whether the application's classes can call the classes the finding is about (see "
              "reachability in coverage); it never removes, downgrades or filters a finding.")
+# Beside the advisory's text, which often names one product more narrowly than the packages it is recorded for.
+MATCHED_BY = ("The scan matched a package and version against OSV's affected data. Naming a product or platform does not by "
+              "itself limit the issue to it. Check the code or any available fix for scope, and verify any required conditions "
+              "against the delivery. If the evidence is inconclusive, answer unsure.")
 CANDIDATE_NOTE = ("Candidates are CVE records that no advisory in the local OSV data attributes to a package. Each "
                   "reaches a component through a CPE (an NVD product name) learned from the CVEs OSV does attribute "
                   "to it, and NVD's version range for that CPE; or, for a record NVD has given no CPE yet, through "
@@ -215,7 +221,12 @@ SENDS_SCAN = ("Network use follows the lookup level: local sends nothing; auto a
 
 
 class Refused(Exception):
-    """A request the server does not carry out; the message says why and what to do instead."""
+    """A request the server does not carry out; the message says why and what to do instead. ``settled``: parts of it that
+    are as the access level may see them and are not to be scrubbed again."""
+
+    def __init__(self, message: str, *settled: str):
+        super().__init__(message)
+        self.settled = settled
 
 
 def default_results_dir() -> Path:
@@ -271,6 +282,33 @@ def _page(items: list, offset: int, limit: int) -> tuple[list, dict]:
                    "remaining": max(0, len(items) - offset - len(shown))}
 
 
+def _published(record: Any) -> frozenset[str]:
+    """The prose and the addresses in advisories and CVE records, which are public as they are. A value that is one word
+    is not among them: it could stand elsewhere in the answer as a name of the application's."""
+    if isinstance(record, str):
+        return frozenset({record} if " " in record.strip() or "://" in record else ())
+    within = record.values() if isinstance(record, dict) else record if isinstance(record, list) else ()
+    return frozenset().union(*map(_published, within))
+
+
+def _numbered(lines: list[tuple[int, str]], line: int, character: int) -> tuple[str, dict]:
+    """A page of a text from a line on, each line with its number in the file, and where the next page starts. A line
+    longer than a page is read on by ``character``."""
+    shown, room = [], RESOURCE_CHARS_SHOWN
+    for number, text in lines:
+        if number < line:
+            continue
+        rest = text[character:] if number == line else text
+        if len(rest) + 1 > room and shown:
+            return "\n".join(shown), {"next_line": number}
+        cut = rest[:room]
+        shown.append(f"{number}: {cut}")
+        if len(cut) < len(rest):
+            return "\n".join(shown), {"next_line": number, "next_character": len(text) - len(rest) + len(cut)}
+        room -= len(cut) + 1
+    return "\n".join(shown), {}
+
+
 def _rank(severity: str | None) -> int:
     return SEVERITIES.index(severity) if severity in SEVERITIES else len(SEVERITIES)
 
@@ -283,9 +321,19 @@ def _threshold(min_severity: str | None) -> int:
     return SEVERITIES.index(min_severity.upper())
 
 
-def _is_called(component: dict, text: str) -> bool:
+def _named_as_shown(component: dict, masker: masking.Masker | None) -> dict:
+    """The component by what a client may know of it: a match with a name that is masked would tell the name."""
+    shown = masker.purls.get(component["purl"]) if masker else None
+    if shown is None:
+        return component
+    name, _, version = shown.partition("/")[2].partition("@")
+    return {**component, "purl": shown, "name": ":".join(name.rsplit("/", 1)), "version": version}
+
+
+def _is_called(component: dict, text: str, masker: masking.Masker | None = None) -> bool:
     """Whether ``text``, in lower case, is part of its purl, as written or with the %40 of an npm scope read, or of its
     name: the purl puts a slash between the group and the artifact, everything else a colon."""
+    component = _named_as_shown(component, masker)
     purl = component["purl"].lower()
     return any(text in called for called in (purl, unquote(purl), component["name"].lower()))
 
@@ -310,7 +358,7 @@ class Service:
         self._jobs: dict[str, _Job] = {}
         self._opened: dict[str, Path] = {}
         self._loaded: dict[Path, tuple[tuple, dict]] = {}
-        self._stores: dict[Path, tuple[int, codestore.CodeStore]] = {}
+        self._stores: dict[Path, tuple[tuple, codestore.CodeStore]] = {}
         self._lock = threading.Lock()
 
     # ---- scans --------------------------------------------------------------------------------------
@@ -460,14 +508,14 @@ class Service:
             "next": "list_components (min_severity, text), get_component, get_vulnerability, upgrade_plan; "
                     "list_candidates and get_candidate for the candidates (leads, not findings)",
         }
-        return masker.scrub_value(out) if masker else out
+        return masker.scrub_value(out, _published([finding.get("summary") for finding in worst])) if masker else out
 
     def list_components(self, scan_id: str, text: str | None = None, min_severity: str | None = None,
                         ecosystem: str | None = None, license_family: str | None = None,
                         verdict: str | None = None, offset: int = 0, limit: int = PAGE) -> dict:
         path, result = self._result(scan_id)
         masker, _ = self._masked_context(scan_id)
-        text = self._unscrub_text(text, masker)
+        self._unscrub_text(text, masker)        # refuses a token there is not
         min_severity = self._unscrub_text(min_severity, masker)
         ecosystem = self._unscrub_text(ecosystem, masker)
         license_family = self._unscrub_text(license_family, masker)
@@ -485,7 +533,7 @@ class Service:
                               f"again with it, or ask without {name}")
         chosen = []
         for c in sorted(result["components"], key=lambda c: c["purl"]):
-            if text and not _is_called(c, text.lower()):
+            if text and not _is_called(c, text.lower(), masker):
                 continue
             if ecosystem and c["ecosystem"] != ecosystem.lower():
                 continue
@@ -539,9 +587,8 @@ class Service:
     def get_component(self, scan_id: str, purl: str, include_locations: bool = False) -> dict:
         path, result = self._result(scan_id)
         masker, withhold = self._masked_context(scan_id)
-        purl = self._unscrub_text(purl, masker) or ""
         table = result["vulnerabilities"]
-        component = self._find(result, purl)
+        component = self._find(result, purl or "", masker)
         family = families_of(result).get(component.get("upgrade_family"))
         out = {k: v for k, v in component.items()
                if k not in ("locations", "files", "vulnerabilities", "upgrade", "upgrade_family")}
@@ -611,7 +658,7 @@ class Service:
                                     if ref not in (result.get("candidate_links") or {}) else
                                     "NVD has no unattributed record for its CPE at this version"))
         payload = {"coverage": self._coverage_in_brief(result, findings), "component": out}
-        return masker.scrub_value(payload) if masker else payload
+        return masker.scrub_value(payload, _published([finding["summary"] for finding in findings])) if masker else payload
 
     def get_vulnerability(self, scan_id: str, vuln_id: str) -> dict:
         path, result = self._result(scan_id)
@@ -637,17 +684,18 @@ class Service:
                     "reachability": _prepare_reachability(x.get("reachability"), masker=masker, withhold=withhold)}
                    for ref, x in entry["affects"].items()]
         packages = {(named[ref]["ecosystem"], named[ref]["name"]) for ref in entry["affects"] if ref in named}
-        payload = {"coverage": self._coverage_in_brief(result, affects),
-                   "vulnerability": {k: v for k, v in entry.items() if k != "affects"}, "affects": affects,
+        record = {k: v for k, v in entry.items() if k != "affects"}
+        payload = {"coverage": self._coverage_in_brief(result, affects), "vulnerability": record, "matched_by": MATCHED_BY,
+                   "affects": affects,
                    "advisories": [self._advisory(osv_id, packages) for osv_id in entry.get("osv_ids") or [key]]}
-        self._add_reviews(payload, path, key, masker)
-        return masker.scrub_value(payload) if masker else payload
+        shown = masker.scrub_value(payload, _published([record, payload["advisories"]])) if masker else payload
+        return self._with_reviews(shown, scan_id, path, key)
 
     def list_candidates(self, scan_id: str, text: str | None = None, min_severity: str | None = None,
                         include_disputed: bool = True, offset: int = 0, limit: int = PAGE) -> dict:
         path, result = self._result(scan_id)
         masker, _ = self._masked_context(scan_id)
-        text = self._unscrub_text(text, masker)
+        self._unscrub_text(text, masker)        # refuses a token there is not
         min_severity = self._unscrub_text(min_severity, masker)
         state = self._candidate_state(result)
         if not state.get("checked"):
@@ -660,8 +708,8 @@ class Service:
             if (c["disputed"] and not include_disputed) or (min_severity and _rank(c["severity"]) > threshold):
                 continue
             refs = [ref for ref, a in c["affects"].items()
-                    if wanted in ref.lower() or wanted in a["cpe"].lower() or wanted in c["id"].lower()
-                    or (ref in called and _is_called(called[ref], wanted))
+                    if wanted in a["cpe"].lower() or wanted in c["id"].lower()
+                    or _is_called(called.get(ref) or {"purl": ref, "name": ref}, wanted, masker)
                     or wanted in (a.get("cna_product") or "").lower()]
             if refs:
                 chosen.append((c, refs))
@@ -687,7 +735,7 @@ class Service:
                 else description[:DESCRIPTION_BRIEF].rsplit(" ", 1)[0] + " ..."})
         payload = {"coverage": self._coverage(result, path), "note": CANDIDATE_NOTE, **paging, "candidates": listed,
                    "next": "get_candidate gives the record, the CPE range and how the CPE was learned"}
-        return masker.scrub_value(payload) if masker else payload
+        return masker.scrub_value(payload, _published([row["description"] for row in listed])) if masker else payload
 
     def get_candidate(self, scan_id: str, cve_id: str) -> dict:
         path, result = self._result(scan_id)
@@ -721,22 +769,30 @@ class Service:
                             "other_language_only": bool(a.get("other_language_only")),
                             "link": key if link else None, "flags": flags_of(a)})
         affects.sort(key=lambda a: (bool(a["flags"]), a["component"]))
-        payload = {"coverage": self._coverage_in_brief(result), "note": CANDIDATE_LEAD,
-                   "candidate": {k: v for k, v in entry.items() if k != "affects"}, "affects": affects,
+        record = {k: v for k, v in entry.items() if k != "affects"}
+        payload = {"coverage": self._coverage_in_brief(result), "note": CANDIDATE_LEAD, "candidate": record, "affects": affects,
                    "links": list(learned.values()), "data_as_of": state.get("data_as_of")}
         payload["judging"] = candidate_judging(payload)
-        self._add_reviews(payload, path, wanted, masker, "candidate")
-        return masker.scrub_value(payload) if masker else payload
+        shown = masker.scrub_value(payload, _published(record)) if masker else payload
+        return self._with_reviews(shown, scan_id, path, wanted, "candidate")
 
-    def _add_reviews(self, payload: dict, path: Path, key: str, masker: masking.Masker | None, kind: str = "finding"):
+    def _with_reviews(self, payload: dict, scan_id: str, path: Path, key: str, kind: str = "finding") -> dict:
         try:
             stored = [r for r in reviews.load_reviews(path.parent)
                       if r.get("vuln_id") == key and r.get("kind", "finding") == kind]
         except reviews.ReviewError:
-            return
-        if stored:
-            payload["reviews"] = [reviews.format_review_for_output(r, masker=masker, scrub=self.config.code_access == "masked")
-                                  for r in stored]
+            return payload
+        return {**payload, "reviews": self._reviews_shown(scan_id, stored, reviews.latest_answers(stored))} if stored else payload
+
+    def _reviews_shown(self, scan_id: str, stored: list[dict], latest: dict[tuple, str]) -> list[dict]:
+        level = self.config.code_access
+        try:
+            store = self._try_store(scan_id) if level != "full" else None
+        except Refused:
+            store = None        # reviews can be read beside a code store that cannot
+        return [{**reviews.format_review_for_output(record, store=store, level=level),
+                 **({"superseded_by": by} if (by := latest[reviews.question(record)]) != record["id"] else {})}
+                for record in stored]
 
     def upgrade_plan(self, scan_id: str, min_severity: str | None = None, offset: int = 0,
                      limit: int = PAGE) -> dict:
@@ -871,7 +927,6 @@ class Service:
         store = self._store(scan_id)
         masker = store.masker if scrub else None
         vuln_id = self._unscrub_text(vuln_id, masker) or ""
-        component = self._unscrub_text(component, masker)
 
         table = result["vulnerabilities"]
         wanted = vuln_id.strip().upper()
@@ -882,13 +937,9 @@ class Service:
         entry = table[key]
         affects = entry.get("affects") or {}
         if component is not None:
-            if component in affects:
-                comp_purl = component
-            else:
-                found = self._find(result, component)
-                comp_purl = found["purl"]
-                if comp_purl not in affects:
-                    raise Refused(f"{key} does not affect {comp_purl}")
+            comp_purl = component if component in affects else self._find(result, component, masker)["purl"]
+            if comp_purl not in affects:
+                raise Refused(f"{key} does not affect {comp_purl}")
         elif len(affects) == 1:
             comp_purl = next(iter(affects))
         else:
@@ -969,29 +1020,29 @@ class Service:
         self._log_disclosure(path.parent, tool="get_chain", access=effective, items=disclosed, response=payload)
         return payload
 
-    def get_class(self, scan_id: str, class_name: str, access: str | None = None) -> dict:
+    def get_class(self, scan_id: str, class_name: str, access: str | None = None, unit: str | None = None) -> dict:
         effective = self._access(access, minimum="library")
         scrub = self._scrub_needed(effective)
         path, _ = self._result(scan_id)
         store = self._store(scan_id)
         masker = store.masker if scrub else None
         real_internal = self._unscrub_class(class_name, masker)
-        uid = self._resolve_class_for_access(store, real_internal, effective)
+        uid, copies = self._resolve_class_for_access(store, class_name, real_internal, effective, unit)
         is_app = store.is_application_class(uid, real_internal)
         parsed = store.disassemble(uid, real_internal)
         view = masker.mask_class_ast(parsed) if masker else parsed
 
         fields_shown = view.fields[:CLASS_FIELDS_SHOWN]
         methods_shown = view.methods[:CLASS_METHODS_SHOWN]
-        raw_unit_label = store.units.get(uid, {}).get("label", uid)
-        unit_label = masker.scrub_text(raw_unit_label) if masker else raw_unit_label
+        raw_unit_label = store.unit_name(uid)
 
         out: dict = {
             "scan_id": scan_id,
             "access": effective,
             "server_access": self.config.code_access,
             "class": view.name.replace("/", "."),
-            "unit": unit_label,
+            "unit": self._unit_shown(store, uid, masker),
+            **self._copies_shown(store, copies, masker),
             "application": is_app,
             "access_flags": disassembly.format_flags(view.flags, "class"),
             "super": view.super_name.replace("/", ".") if view.super_name else None,
@@ -1035,27 +1086,34 @@ class Service:
         return out
 
     def get_method(self, scan_id: str, class_name: str, method: str, descriptor: str | None = None,
-                   access: str | None = None) -> dict:
+                   access: str | None = None, unit: str | None = None, from_at: int = 0) -> dict:
         effective = self._access(access, minimum="library")
         scrub = self._scrub_needed(effective)
         path, _ = self._result(scan_id)
         store = self._store(scan_id)
         masker = store.masker if scrub else None
         real_internal = self._unscrub_class(class_name, masker)
-        uid = self._resolve_class_for_access(store, real_internal, effective)
+        uid, copies = self._resolve_class_for_access(store, class_name, real_internal, effective, unit)
         is_app = store.is_application_class(uid, real_internal)
-        real_method = self._unscrub_method(real_internal, method, masker)
+        method = method.strip()
+        self._unscrub_method(real_internal, method, masker)     # refuses a token there is not
         real_descriptor = self._unscrub_descriptor(descriptor, masker) if descriptor is not None else None
 
         parsed = store.disassemble(uid, real_internal)
-        matched = [m for m in parsed.methods
-                   if m.name == real_method and (real_descriptor is None or m.descriptor == real_descriptor)]
+        # By the name that is shown: at masked access the real one is not told, nor that a guess of it is right.
+        same_name = [m for m in parsed.methods
+                     if (masker.mask_method_name(real_internal, m.name, m.flags) if masker else m.name) == method]
+        matched = [m for m in same_name if real_descriptor is None or m.descriptor == real_descriptor]
         if not matched:
-            same_name = [m for m in parsed.methods if m.name == real_method]
             if same_name:
                 sigs = [masker.mask_descriptor(m.descriptor) if masker else m.descriptor for m in same_name[:10]]
-                raise Refused(f"no overload of {method} with descriptor {descriptor!r}; available: {', '.join(sigs)}")
-            raise Refused(f"no method {method!r} in class")
+                raise Refused(f"no overload of {method} with descriptor {descriptor!r}; available: {', '.join(sigs)}",
+                              ", ".join(sigs))
+            there = {masker.mask_method_name(real_internal, m.name, m.flags) if masker else m.name for m in parsed.methods}
+            declared = codesearch.some(sorted(there))
+            raise Refused(f"no method {method!r} in class; it declares: {declared}", declared)
+        if from_at and len(matched) > 1:
+            raise Refused(f"from_at reads on in one method and there are {len(matched)} named {method!r}: give its descriptor")
 
         methods_out = []
         disclosed_methods = []
@@ -1067,10 +1125,11 @@ class Service:
                 break
             disclosed_methods.append({
                 "class": real_internal.replace("/", "."),
+                "unit": store.unit_name(uid),
                 "method": m.name,
                 "descriptor": m.descriptor,
             })
-            view_name = masker.mask_method_name(real_internal, m.name) if masker else m.name
+            view_name = masker.mask_method_name(real_internal, m.name, m.flags) if masker else m.name
             view_desc = masker.mask_descriptor(m.descriptor) if masker else m.descriptor
             view_anns = tuple(masker.mask_annotation(a) for a in m.annotations) if masker else m.annotations
             view_panns = (
@@ -1078,7 +1137,8 @@ class Service:
                 if masker else m.parameter_annotations
             )
             ins_all = masker.mask_instructions(m.instructions) if masker else m.instructions
-            take = ins_all[:budget]
+            ahead = sum(1 for ins in ins_all if ins.offset < from_at)
+            take = ins_all[ahead:ahead + budget]
             budget -= len(take)
             entry_out: dict = {
                 "name": view_name,
@@ -1086,8 +1146,10 @@ class Service:
                 "access": disassembly.format_flags(m.flags, "method"),
                 "instruction_count": len(ins_all),
                 "instructions": [disassembly.render_instruction(ins) for ins in take],
-                "instructions_not_shown": max(0, len(ins_all) - len(take)),
+                "instructions_not_shown": len(ins_all) - len(take),
             }
+            if ahead + len(take) < len(ins_all):
+                entry_out["next_from_at"] = ins_all[ahead + len(take)].offset
             if view_anns:
                 entry_out["annotations"] = [disassembly.render_annotation(a) for a in view_anns]
             if any(view_panns):
@@ -1096,15 +1158,13 @@ class Service:
                 ]
             methods_out.append(entry_out)
 
-        unit_label = store.units.get(uid, {}).get("label", uid)
-        if masker:
-            unit_label = masker.scrub_text(unit_label)
         payload = {
             "scan_id": scan_id,
             "access": effective,
             "server_access": self.config.code_access,
             "class": masker.mask_class(real_internal, dotted=True) if masker else real_internal.replace("/", "."),
-            "unit": unit_label,
+            "unit": self._unit_shown(store, uid, masker),
+            **self._copies_shown(store, copies, masker),
             "application": is_app,
             "methods": methods_out,
             "overloads_not_shown": overloads_not_shown,
@@ -1121,10 +1181,10 @@ class Service:
 
         entries = []
         for res_key, meta in store.resources.items():
-            logical = meta["path"]
-            display_path = masker.mask_resource_path(logical) if masker else logical
-            raw_unit = store.units.get(meta["unit"], {}).get("label", meta["unit"])
-            unit_label = masker.scrub_text(raw_unit) if masker else raw_unit
+            logical = store.resource_name(res_key)
+            display_path = masker.mask_resource_name(logical) if masker else logical
+            raw_unit = store.unit_name(meta["unit"])
+            unit_label = self._unit_shown(store, meta["unit"], masker)
             entries.append({
                 "resource": display_path,
                 "size": meta.get("size", 0),
@@ -1148,7 +1208,7 @@ class Service:
         self._log_disclosure(path.parent, tool="list_resources", access=effective, items=disclosed, response=payload)
         return payload
 
-    def read_resource(self, scan_id: str, resource: str, access: str | None = None) -> dict:
+    def read_resource(self, scan_id: str, resource: str, access: str | None = None, line: int = 1, character: int = 0) -> dict:
         effective = self._access(access, minimum="masked")
         scrub = self._scrub_needed(effective)
         path, _ = self._result(scan_id)
@@ -1166,53 +1226,140 @@ class Service:
         else:
             real_path = cleaned
 
-        res_key = store.resolve_resource_key(real_path)
-        if res_key is None:
-            raise Refused(f"resource {resource!r} is not in this scan's code store; list_resources shows what is")
+        res_keys = store.resource_keys(real_path)
+        if not res_keys:
+            raise Refused(f"resource {resource!r} is not in this scan's code store; list_resources shows what is, and a "
+                          f"search of kind file the names of the others")
+        if len(res_keys) > 1:
+            names = [store.resource_name(key) for key in res_keys]
+            raise Refused(f"resource {resource!r} is in {len(res_keys)} places; read one of: "
+                          f"{', '.join(masker.mask_resource_name(name) if masker else name for name in names)}")
+        if line < 1 or character < 0:
+            raise Refused("line must be 1 or more and character 0 or more")
+        res_key = res_keys[0]
         meta = store.resources[res_key]
-        logical = meta["path"]
+        logical = store.resource_name(res_key)
         try:
             raw_text = store.read_resource_text(res_key)
         except codestore.StoreError as error:
             raise Refused(str(error)) from None
 
-        text = masker.mask_resource_content(logical, raw_text) if masker else raw_text
-        total_chars = len(text)
-        total_lines = len(text.splitlines()) if text else 0
-        if total_chars > RESOURCE_CHARS_SHOWN:
-            cut = text[:RESOURCE_CHARS_SHOWN]
-            last_nl = cut.rfind("\n")
-            if last_nl > RESOURCE_CHARS_SHOWN // 2:
-                cut = cut[:last_nl]
-            shown_text = cut
-            not_shown = total_chars - len(shown_text)
-        else:
-            shown_text = text
-            not_shown = 0
-
-        display_path = masker.mask_resource_path(logical) if masker else logical
-        raw_unit = store.units.get(meta["unit"], {}).get("label", meta["unit"])
-        unit_label = masker.scrub_text(raw_unit) if masker else raw_unit
+        source = masking.lines_of(raw_text)
+        lines = masker.mask_resource_lines(meta["path"], raw_text) if masker else list(enumerate(source, 1))
+        shown_text, following = _numbered(lines, line, character)
         payload = {
             "scan_id": scan_id,
             "access": effective,
             "server_access": self.config.code_access,
-            "resource": display_path,
-            "unit": unit_label,
+            "resource": masker.mask_resource_name(logical) if masker else logical,
+            "unit": self._unit_shown(store, meta["unit"], masker),
             "masked": scrub,
-            "total_lines": total_lines,
-            "total_characters": total_chars,
-            "not_shown": not_shown,
+            "total_lines": len(source),
             "content": shown_text,
+            **following,
         }
         self._log_disclosure(
             path.parent,
             tool="read_resource",
             access=effective,
-            items=[{"resource": logical, "unit": raw_unit}],
+            items=[{"resource": logical, "unit": store.unit_name(meta["unit"]), "line": line}],
             response=payload,
         )
         return payload
+
+    def search_code(self, scan_id: str, kind: str, query: str, unit: str | None = None, offset: int = 0, limit: int = PAGE,
+                    access: str | None = None) -> dict:
+        effective = self._access(access, minimum="library")
+        path, _ = self._result(scan_id)
+        store = self._store(scan_id)
+        masker = store.masker if self._scrub_needed(effective) else None
+        try:
+            answer = codesearch.search(store, kind, query, unit, effective)
+        except codesearch.SearchRefused as refusal:
+            raise Refused(str(refusal), *refusal.settled) from None
+        except codestore.StoreError as error:
+            raise Refused(str(error)) from None
+        located = [hit for hit in answer.hits if codesearch.located(store, hit, effective)]
+        shown, paging = _page(located, offset, limit)
+        unplaced = {}
+        if len(located) < len(answer.hits):
+            jars = sorted({self._unit_shown(store, hit["unit"], masker) for hit in answer.hits
+                           if not codesearch.located(store, hit, effective)})
+            # A total of 0 beside them reads as nothing found.
+            paging = {"total_shown" if key == "total" else key: number for key, number in paging.items()}
+            unplaced["hits_not_shown"] = {
+                "units": jars, "meaning": "there are hits in these, in code or text that this access level does not show: "
+                                          "they count as found, only their place is not told"}
+        payload = {
+            "scan_id": scan_id,
+            "access": effective,
+            "server_access": self.config.code_access,
+            "kind": kind,
+            "query": answer.query,
+            "found": answer.found,
+            "complete": answer.complete,
+            **unplaced,
+            "scope": masker.scrub_text(answer.scope) if masker and answer.units else answer.scope,
+            "searched": {key: number for key, number in (("classes", answer.classes), ("files", answer.files)) if number},
+            **paging,
+            "hits": [self._hit_shown(store, hit, masker) for hit in shown],
+        }
+        if answer.gaps:
+            payload["not_searched"] = [
+                {**({"unit": self._unit_shown(store, uid, masker) if uid in store.units else
+                     masker.scrub_text(uid) if masker else uid} if uid else {}), "why": why,
+                 **({"number": number} if number > 1 else {})}
+                for (uid, why), number in sorted(answer.gaps.items())[:codesearch.NAMES_SHOWN]]
+            if len(answer.gaps) > codesearch.NAMES_SHOWN:
+                payload["not_searched_not_shown"] = len(answer.gaps) - codesearch.NAMES_SHOWN
+        if answer.unresolved:
+            known = [name for name in sorted(answer.unresolved) if masker is None or masker.is_kept_class(name)]
+            some = codesearch.some([name.replace("/", ".") for name in known])
+            payload["may_be_related"] = {
+                "classes": some if len(known) == len(answer.unresolved) else
+                f"{some}, and classes of the application's own" if known else "classes of the application's own",
+                "meaning": "a method of this name is called on them, and what they extend is not known: search them too"}
+        if answer.notes:
+            payload["notes"] = [masker.scrub_text(note) for note in answer.notes] if masker else answer.notes
+        payload["cannot_see"] = codesearch.CANNOT_SEE[kind]
+        disclosed = [{"search": kind, "query": query, **({"unit": unit} if unit else {})}]
+        for hit in shown:
+            place = {"class": hit["class"].replace("/", ".")} if "class" in hit else \
+                {"resource": store.resource_name(hit["resource"])} if "resource" in hit else {"file": hit["file"]}
+            disclosed.append({**place, **{key: hit[key] for key in ("method", "at", "line") if hit.get(key) is not None},
+                              "unit": store.unit_name(hit["unit"])})
+        self._log_disclosure(path.parent, tool="search_code", access=effective, items=disclosed, response=payload)
+        return payload
+
+    def _hit_shown(self, store: codestore.CodeStore, hit: dict, masker: masking.Masker | None) -> dict:
+        shown: dict = {}
+        if "class" in hit:
+            name = hit["class"]
+            shown["class"] = masker.mask_class(name, dotted=True) if masker else name.replace("/", ".")
+            if member := hit.get("method"):
+                field = not (hit.get("descriptor") or "").startswith("(")
+                shown["field" if field else "method"] = member if masker is None else \
+                    masker.mask_field_name(name, member) if field else masker.mask_method_name(name, member, hit.get("flags"))
+                shown["descriptor"] = masker.mask_descriptor(hit["descriptor"]) if masker else hit["descriptor"]
+        elif "resource" in hit:
+            resource = store.resource_name(hit["resource"])
+            shown["resource"] = masker.mask_resource_name(resource) if masker else resource
+        if "file" in hit:
+            public = masker is None or store.units[hit["unit"]].get("published")
+            shown["file"] = hit["file"] if public else hit["file"].rpartition("/")[2]
+        if "member" in hit:
+            owner, member, descriptor = hit["member"]
+            shown["calls"] = f"{owner.replace('/', '.')}.{member}{descriptor}" if masker is None else \
+                f"{masker.mask_class(owner, dotted=True)}.{masker.mask_method_name(owner, member)}{masker.mask_descriptor(descriptor)}"
+        if between := hit.get("overridden_in"):
+            shown["overridden_in"] = masker.mask_class(between, dotted=True) if masker else between.replace("/", ".")
+        shown |= {key: hit[key] for key in ("at", "opcode", "through", "made_into", "as", "line", "text", "key", "entry")
+                  if hit.get(key) is not None}
+        if hit.get("times", 1) > 1:
+            shown["times"] = hit["times"]
+        if hit.get("application") is False:
+            shown["application"] = False
+        return {**shown, "unit": self._unit_shown(store, hit["unit"], masker)}
 
     def get_facts(self, scan_id: str, offset: int = 0, limit: int = MAX_PAGE, access: str | None = None) -> dict:
         effective = self._access(access, minimum="library")
@@ -1288,7 +1435,7 @@ class Service:
         if not isinstance(asked, list) or not asked or len(asked) > MAX_PAGE or not all(isinstance(v, str) for v in asked):
             raise Refused(f"vuln_id is one id, or a list of at least one and at most {MAX_PAGE}")
         named = [self._findings_and_candidates(result, self._unscrub_text(v, masker) or "", v) for v in asked]
-        about = self._find(result, self._unscrub_text(component, masker) or "")
+        about = self._find(result, component or "", masker)
         comp_purl = about["purl"]
         table, kinds = {}, {}
         for entries in named:
@@ -1316,6 +1463,7 @@ class Service:
             )
             records = []
             for key in table:
+                mine = reviews.evidence_for(resolved_evidence, key, verdict)
                 record_fields: dict = {
                     "vuln_id": key,
                     **({"kind": kinds[key]} if kinds[key] != "finding" else {}),
@@ -1324,12 +1472,15 @@ class Service:
                     "verdict": verdict,
                     "reason": reason,
                     "reason_resolved": reviews.resolve_reason_tokens(reason, store.masker if store is not None else None),
-                    "evidence": reviews.evidence_for(resolved_evidence, key, verdict),
+                    "evidence": mine,
                     "access": effective,
                     "server_access": ceiling,
                 }
-                if judged.caution:
-                    record_fields["caution"] = judged.caution
+                cautions = [judged.caution] if judged.caution else []
+                if verdict == "no" and kinds[key] == "finding" and all(item.keys() & {"record", "flag"} for item in mine):
+                    cautions.append(reviews.ONLY_QUOTED)
+                if cautions:
+                    record_fields["caution"] = "; ".join(cautions)
                 if client:
                     record_fields["client"] = client
                 records.append(record_fields)
@@ -1337,20 +1488,20 @@ class Service:
         except reviews.ReviewError as error:
             raise Refused(str(error)) from None
 
-        shown = [reviews.format_review_for_output(r, masker=masker, scrub=scrub) for r in stored]
+        shown = [reviews.format_review_for_output(r, store=store, level=effective, own=True) for r in stored]
         return {"scan_id": scan_id, **({"review": shown[0]} if isinstance(vuln_id, str) else {"reviews": shown})}
 
     def list_reviews(self, scan_id: str, vuln_id: str | None = None, offset: int = 0, limit: int = PAGE,
                      component: str | None = None, aspect: str | None = None, verdict: str | None = None) -> dict:
         path, result = self._result(scan_id)
         masker, _ = self._masked_context(scan_id)
-        scrub = self.config.code_access == "masked"
         vuln_arg = self._unscrub_text(vuln_id, masker)
 
         try:
             all_reviews = reviews.load_reviews(path.parent)
         except reviews.ReviewError as error:
             raise Refused(str(error)) from None
+        latest = reviews.latest_answers(all_reviews)
 
         if vuln_arg is not None and vuln_arg.strip():
             wanted = vuln_arg.strip().upper()
@@ -1365,25 +1516,22 @@ class Service:
                     raise Refused(f"{name} is one of {', '.join(allowed)}")
                 all_reviews = [r for r in all_reviews if r.get(name) == value]
         if component is not None and component.strip():
-            purl = self._find(result, (self._unscrub_text(component, masker) or "").strip())["purl"]
+            purl = self._find(result, component.strip(), masker)["purl"]
             all_reviews = [r for r in all_reviews if r.get("component") == purl]
 
-        formatted = [
-            reviews.format_review_for_output(r, masker=masker, scrub=scrub)
-            for r in all_reviews
-        ]
-        shown, paging = _page(formatted, offset, limit)
+        shown, paging = _page(all_reviews, offset, limit)
         return {
             "scan_id": scan_id,
             **paging,
-            "reviews": shown,
+            "reviews": self._reviews_shown(scan_id, shown, latest),
         }
 
     def review_queue(self, scan_id: str, kind: str | None = None, text: str | None = None,
                      min_severity: str | None = None, offset: int = 0, limit: int = PAGE) -> dict:
         path, result = self._result(scan_id)
         masker, _ = self._masked_context(scan_id)
-        text = (self._unscrub_text(text, masker) or "").lower()
+        self._unscrub_text(text, masker)        # refuses a token there is not
+        text = (text or "").lower()
         threshold = _threshold(self._unscrub_text(min_severity, masker))
         if kind is not None and kind not in QUEUE_KINDS:
             raise Refused(f"kind is one of {', '.join(QUEUE_KINDS)}")
@@ -1403,7 +1551,7 @@ class Service:
                     if (key, ref, "candidate" if candidate else "finding") in judged:
                         counts[of]["reviewed"] += 1
                     elif ((of == kind if kind else of != "no_path_found") and ref in named
-                          and (_is_called(named[ref], text) or any(text in name.lower() for name in
+                          and (_is_called(named[ref], text, masker) or any(text in name.lower() for name in
                                (key, *(entry.get("aliases") or []), *(entry.get("osv_ids") or []))))
                           and (min_severity is None or _rank(entry["severity"]) <= threshold)):
                         groups.setdefault((ref, of), []).append((entry, pair))
@@ -1451,10 +1599,11 @@ class Service:
             queue.append(entry_out)
         payload = {"coverage": self._coverage(result, path), "scan_id": scan_id, "counts": counts, **paging,
                    "queue": queue, "judging": QUEUE_JUDGING,
-                   "statement": "What the rules leave open, not a list of false alarms: every finding here is of an "
-                                "affected version. no_path_found is left out unless asked for by kind; it is not proof "
-                                "that the flaw cannot be used."}
-        return masker.scrub_value(payload) if masker else payload
+                   "statement": "What the rules leave open, not a list of false alarms: every finding here is of a "
+                                "version that an advisory names as affected. no_path_found is left out unless asked for "
+                                "by kind; it is not proof that the flaw cannot be used."}
+        summaries = _published([finding.get("summary") for entry in queue for finding in entry["findings"]])
+        return masker.scrub_value(payload, summaries) if masker else payload
 
     # ---- internals ----------------------------------------------------------------------------------
 
@@ -1526,6 +1675,17 @@ class Service:
     def _scrub_needed(self, effective_access: str | None = None) -> bool:
         return self.config.code_access == "masked" or effective_access == "masked"
 
+    def _typed(self, scan_id: str | None, access: str | None) -> masking.Typed | None:
+        if not self._scrub_needed(access):
+            return None
+        store = None
+        if scan_id:
+            try:
+                store = self._try_store(scan_id)
+            except Refused:
+                pass            # the call itself says so
+        return masking.Typed(store.masker if store else None)
+
     def _scrub_error_message(
         self,
         message: str,
@@ -1571,18 +1731,20 @@ class Service:
 
     def _store(self, scan_id: str) -> codestore.CodeStore:
         directory = self._directory(scan_id)
-        index_path = directory / codestore.CODE_DIR_NAME / "index.json"
-        mtime = index_path.stat().st_mtime_ns if index_path.is_file() else -1
+        signature = codestore.signature(directory / codestore.CODE_DIR_NAME)
         with self._lock:
             cached = self._stores.get(directory)
-            if cached and cached[0] == mtime and mtime != -1:
+            if cached and signature and cached[0] == signature:
                 return cached[1]
         try:
             store = codestore.CodeStore.open(directory)
         except codestore.StoreError as error:
             raise Refused(str(error)) from None
+        with contextlib.suppress(Refused):      # without its result nothing names a folder of the scan
+            store.masker.learn_folders(self._result(scan_id)[1])
+        store.number_names()
         with self._lock:
-            self._stores[directory] = (mtime, store)
+            self._stores[directory] = (signature, store)
         return store
 
     def _try_store(self, scan_id: str) -> codestore.CodeStore | None:
@@ -1645,27 +1807,39 @@ class Service:
             raise Refused(str(error)) from None
 
     @staticmethod
-    def _resolve_class_for_access(store: codestore.CodeStore, real_internal: str, effective: str) -> str:
-        """Pick an allowed unit holding ``real_internal``, or refuse without revealing existence above ``effective``."""
-        rank = CODE_ACCESS.index(effective)
-        units = store.classes_by_name.get(real_internal) or []
-        allowed = [u for u in units if CODE_ACCESS.index(store.required_access(u, real_internal)) <= rank]
+    def _unit_shown(store: codestore.CodeStore, uid: str, masker: masking.Masker | None) -> str:
+        return masker.scrub_text(store.unit_name(uid)) if masker else store.unit_name(uid)
+
+    def _copies_shown(self, store: codestore.CodeStore, copies: list[str], masker: masking.Masker | None) -> dict:
+        return {"other_copies": [self._unit_shown(store, uid, masker) for uid in copies]} if copies else {}
+
+    @staticmethod
+    def _resolve_class_for_access(store: codestore.CodeStore, asked: str, real_internal: str, effective: str,
+                                  unit: str | None = None) -> tuple[str, list[str]]:
+        """The unit whose copy of ``real_internal`` is shown and the others with one, or a refusal that does not tell
+        what there is above ``effective``. ``asked`` is the name as the client gave it."""
+        try:
+            allowed = codesearch.copies(store, real_internal, effective, unit)
+        except codesearch.SearchRefused as refusal:
+            raise Refused(str(refusal), *refusal.settled) from None
         if allowed:
-            # Prefer a unit where the class is a chain step or library class when multiple copies exist.
-            for u in allowed:
-                if (u, real_internal) in store.chain_steps:
-                    return u
-            return allowed[0]
+            return allowed[0], allowed[1:]
+        # A token's class is the application's own, and which public names are like it would tell what it is called.
+        similar = codesearch.similar(store, real_internal, effective) if asked.strip().replace(".", "/") == real_internal else []
+        named = [codesearch.some(similar)] if similar and effective != "full" else []       # public ones, below full
+        there = f"; there is {codesearch.some(similar)}" if similar else ""
+        within = " in that unit" if unit else ""
         if effective == "library":
             if store.is_chain_step_or_nested(real_internal):
                 raise Refused("this class is an application class on a finding chain; needs 'masked' or 'full' access")
-            raise Refused("class is not available at 'library' access (only kept library classes are served at "
-                          "'library'; application classes need 'masked' or 'full')")
+            raise Refused(f"class is not available{within} at 'library' access (only library classes are served at "
+                          f"'library'; application classes need 'masked' or 'full'){there}", *named)
         if effective == "masked":
-            raise Refused("class is not available at 'masked' access (only kept library classes and finding chain "
-                          "application classes are served at 'masked'; other application classes need 'full')")
-        raise Refused(f"class {real_internal.replace('/', '.')} is not in this scan's code store "
-                      f"(library classes are kept only when named in a finding's reachability chain, reached or targets)")
+            raise Refused(f"class is not available{within} at 'masked' access (only library classes and finding chain "
+                          f"application classes are served at 'masked'; other application classes need 'full'){there}",
+                          *named)
+        raise Refused(f"class {real_internal.replace('/', '.')} is not in this scan's code store{within}"
+                      + (there or "; a search of kind class finds a name by a part of it"))
 
     def _lookup(self, lookup: str | None) -> str:
         ceiling = self.config.lookup
@@ -1936,15 +2110,18 @@ class Service:
                 "locations": len(c.get("locations") or [])}
 
     @staticmethod
-    def _find(result: dict, wanted: str) -> dict:
+    def _find(result: dict, wanted: str, masker: masking.Masker | None = None) -> dict:
         """A purl, or a name with or without its version: group:artifact, the artifactId alone, an npm name
         (@scope/name too). Several exact matches are refused by name. A part of a name is never taken as the
         component: "log4j:log4j" is inside "org.apache.logging.log4j:log4j-api", and answering with that would
         hand over another library's findings, so the names containing it are offered instead."""
-        components = result["components"]
-        exact = [c for c in components if c["purl"] == wanted]
-        if exact:
-            return exact[0]
+        Service._unscrub_text(wanted, masker)       # refuses a token there is not
+        whole = {}
+        for component in result["components"]:
+            whole.setdefault(_named_as_shown(component, masker)["purl"], component)
+        if wanted in whole:
+            return whole[wanted]
+        components = [_named_as_shown(c, masker) for c in result["components"]]
         bare = wanted.removeprefix("pkg:")
         at = bare.rfind("@")
         name, version = (bare[:at], bare[at + 1:]) if at > 0 else (bare, "")
@@ -1956,7 +2133,7 @@ class Service:
                   of_version([c for c in components if c["ecosystem"] == "maven" and c["name"].split(":", 1)[1] == name]))
         for found in stages:
             if len(found) == 1:
-                return found[0]
+                return whole[found[0]["purl"]]
             if found:
                 raise Refused(f"{wanted} matches {len(found)} components: "
                               + ", ".join(c["purl"] for c in found[:10]) + "; give the version or the full purl")
@@ -2107,12 +2284,21 @@ def _scrub_withheld_error(message: str, result: dict) -> str:
 
 
 EVIDENCE_HELP = (
-    "evidence items. From the code store: {class, method[, descriptor, at]}, {fact}, {resource, line}. From the "
+    "evidence items. From the code store: {class, method[, descriptor, at, unit]}, {fact}, {resource, line}, and "
+    "{search: {kind, query[, unit]}, found}, a search_code that is made again: found false only where it is complete, and "
+    "not as the only evidence for a no. From the "
     "project's files under --root (not on a masked server), paths starting at the scanned directory's name (app/src/x.js) "
     "or absolute: {file, line, text}, text being the whole line, of an installed dependency's file as well; {absent[, in]}, one name as code writes it (the module's: "
     "yaml, not PyYAML) that no file has as a whole word, comments and built files included, dependency folders, lock files "
     "and dependency tables aside, in being a directory. From the scan: {record, text}, a quote of the "
     "advisory or CVE record word for word; {flag}, one of a candidate's flags, corroborated or dev_only")
+
+
+# Not looked up among the names of a scan: what a client says of itself, texts that are stored, paths of this machine, and what
+# has to be one of a few fixed words, which an application may have a package of ("config").
+NOT_GUESSED = frozenset({"scan_id", "access", "client", "reason", "path", "paths", "other_path", "kind", "aspect", "verdict",
+                         "min_severity", "ecosystem", "license_family"})
+ECHOED = frozenset({"scan_id", "access", "path", "paths", "other_path"})
 
 
 def _wrap_service_tools(cls):
@@ -2125,22 +2311,34 @@ def _wrap_service_tools(cls):
         def _make_wrapper(fn, signature):
             @functools.wraps(fn)
             def wrapped(self, *args, **kwargs):
+                scan_id, access = _extract_call_context(fn, (self, *args), kwargs)
+                typed = self._typed(scan_id, access)
+                if typed is not None:
+                    try:
+                        given = signature.bind(self, *args, **kwargs).arguments
+                    except TypeError:
+                        given = {}
+                    for key in given.keys() - {"self", *NOT_GUESSED}:
+                        given[key] = typed.taken(given[key])
+                    for key in given.keys() & ECHOED:
+                        typed.echoes(given[key])
+                    if given:
+                        args, kwargs = (), {key: value for key, value in given.items() if key != "self"}
                 try:
-                    return fn(self, *args, **kwargs)
+                    answer = fn(self, *args, **kwargs)
+                    return typed.restored(answer) if typed is not None else answer
                 except Refused as refusal:
-                    scan_id, access = _extract_call_context(fn, (self, *args), kwargs)
-                    cleaned = self._scrub_error_message(
-                        str(refusal), scan_id=scan_id, access=access, args=args, kwargs=kwargs
-                    )
+                    message = typed.hold(str(refusal), refusal.settled) if typed is not None else str(refusal)
+                    cleaned = self._scrub_error_message(message, scan_id=scan_id, access=access, args=args, kwargs=kwargs)
+                    cleaned = typed.restored(cleaned) if typed is not None else cleaned
                     if cleaned != str(refusal):
                         raise Refused(cleaned) from None
                     raise
                 except Exception as error:
-                    scan_id, access = _extract_call_context(fn, (self, *args), kwargs)
                     original = str(error)
-                    cleaned = self._scrub_error_message(
-                        original, scan_id=scan_id, access=access, args=args, kwargs=kwargs
-                    )
+                    message = typed.hold(original) if typed is not None else original
+                    cleaned = self._scrub_error_message(message, scan_id=scan_id, access=access, args=args, kwargs=kwargs)
+                    cleaned = typed.restored(cleaned) if typed is not None else cleaned
                     if cleaned != original:
                         try:
                             error.args = (cleaned,)
@@ -2172,7 +2370,9 @@ When reporting to the user:
 - Lead with coverage: name what was not identified, not covered (a project that came without its \
 build or lock file, an ecosystem not read: overview's warnings name them) or not checked. A component without findings has no \
 advisory in the data used, as of its date; do not present that as proof of absence.
-- A finding means the version is affected. Its reachability annotation answers one question only, at the \
+- A finding records a package and version match in OSV data. Distinguish products and platforms merely named from \
+conditions the issue requires. Neither the match nor a call establishes that those conditions hold. The finding's \
+reachability annotation answers one question only, at the \
 level of classes: can the application's code call the classes the fix changed or the advisory names \
 (potential_path, with the chain and how strong its evidence is; no_path_found; not_analysed, with why). Whether \
 attacker input reaches that code, and whether configuration or environment allow the flaw, is not judged. Never \
@@ -2209,6 +2409,11 @@ def build_server(service: Service):
     Access = Annotated[Literal["none", "library", "masked", "full"] | None,
                        Field(description=f"code access level for this call (server level: {service.config.code_access}; "
                                          f"may ask for less, never more)")]
+    Unit = Annotated[str | None, Field(description="only in this jar or folder, where several have it: the unit or one of "
+                                                   "other_copies in an answer, a jar's file name, purl or group:artifact")]
+    SearchUnit = Annotated[str | None, Field(description="where to search instead of the application's own code: "
+                                                         "'libraries' for all of them, or one jar by its file name, purl or "
+                                                         "group:artifact")]
     lookup_note = {"local": "this server sends nothing", "auto": "local, or auto (the default)",
                    "online": "local, auto or online (the default)"}[service.config.lookup]
     access_note = f"Server code_access is {service.config.code_access!r}: {CODE_ACCESS_LEVELS[service.config.code_access]}."
@@ -2244,7 +2449,9 @@ def build_server(service: Service):
                                                             "those class names to Maven Central; only when the "
                                                             "server allows it")] = False,
             first_party_groups: Annotated[list[str] | None, Field(description="Maven groupId prefixes of the "
-                                                                              "user's own code")] = None,
+                                                                              "user's own code. Needed when it is on "
+                                                                              "Maven Central too: without it, it is "
+                                                                              "read as third-party")] = None,
             first_party_jars: Annotated[list[str] | None, Field(description="jar file name prefixes of the "
                                                                             "user's own code")] = None,
             first_party_npm: Annotated[list[str] | None, Field(description="npm name prefixes of the user's own "
@@ -2396,20 +2603,22 @@ def build_server(service: Service):
         return await call(service.get_chain, scan_id, vuln_id, component, access)
 
     @server.tool(title="Inspect class outline", structured_output=True, annotations=reading,
-                 description="Outline of a class in the scan's code store: supertypes, annotations, fields (with "
-                             "constant values) and methods (descriptor, flags, instruction count). Library classes "
+                 description="Outline of a class in the scan's code store, which has all classes of the application "
+                             "and of its libraries: supertypes, annotations, fields (with constant values) and methods "
+                             "(descriptor, flags, instruction count). Library classes "
                              "require library+; chain-step application classes require masked+; other application "
                              f"classes require full. {access_note} Sends nothing.")
     async def get_class(
             scan_id: ScanId,
             class_name: Annotated[str, Field(description="class name (dotted, internal or masking token such as C1)")],
             access: Access = None,
+            unit: Unit = None,
     ) -> dict[str, Any]:
-        return await call(service.get_class, scan_id, class_name, access)
+        return await call(service.get_class, scan_id, class_name, access, unit)
 
     @server.tool(title="Disassemble method", structured_output=True, annotations=reading,
-                 description="Bytecode disassembly of a method (or all overloads when descriptor is omitted, capped "
-                             f"at {METHOD_INSTRUCTIONS_SHOWN} instructions). Same class visibility as get_class. "
+                 description="Bytecode disassembly of a method (or all overloads when descriptor is omitted), "
+                             f"{METHOD_INSTRUCTIONS_SHOWN} instructions at a time. Same class visibility as get_class. "
                              f"{access_note} Sends nothing.")
     async def get_method(
             scan_id: ScanId,
@@ -2417,12 +2626,16 @@ def build_server(service: Service):
             method: Annotated[str, Field(description="method name (or masking token such as m1 at masked access)")],
             descriptor: Annotated[str | None, Field(description="JVM method descriptor to pick one overload")] = None,
             access: Access = None,
+            unit: Unit = None,
+            from_at: Annotated[int, Field(description="read on from this bytecode offset, the next_from_at of the page before",
+                                          ge=0)] = 0,
     ) -> dict[str, Any]:
-        return await call(service.get_method, scan_id, class_name, method, descriptor, access)
+        return await call(service.get_method, scan_id, class_name, method, descriptor, access, unit, from_at)
 
     @server.tool(title="List application resources", structured_output=True, annotations=reading,
-                 description="List application text resources saved in the scan's code store (masked paths at masked "
-                             f"access). Needs masked or full code access. {access_note} Sends nothing.")
+                 description="List the application's configuration and other text files in the scan's code store: those "
+                             "in its jars, and those in the folders conf, config and etc beside the program. Paths are "
+                             f"masked at masked access. Needs masked or full code access. {access_note} Sends nothing.")
     async def list_resources(
             scan_id: ScanId,
             offset: Annotated[int, Field(description="start at this item", ge=0)] = 0,
@@ -2432,15 +2645,43 @@ def build_server(service: Service):
         return await call(service.list_resources, scan_id, offset, limit, access)
 
     @server.tool(title="Read application resource", structured_output=True, annotations=reading,
-                 description="Read an application text resource from the scan's code store (masked at masked access, "
-                             f"capped at {RESOURCE_CHARS_SHOWN} characters). Needs masked or full code access. "
+                 description="Read an application text resource from the scan's code store, each line with its number in "
+                             f"the file, {RESOURCE_CHARS_SHOWN} characters at a time (masked, and without comments and "
+                             "blank lines, at masked access). Needs masked or full code access. "
                              f"{access_note} Sends nothing.")
     async def read_resource(
             scan_id: ScanId,
             resource: Annotated[str, Field(description="resource path from list_resources (or masking token such as R1.xml)")],
             access: Access = None,
+            line: Annotated[int, Field(description="start at this line, the next_line of the page before", ge=1)] = 1,
+            character: Annotated[int, Field(description="start at this character of the line, the next_character of the "
+                                                        "page before", ge=0)] = 0,
     ) -> dict[str, Any]:
-        return await call(service.read_resource, scan_id, resource, access)
+        return await call(service.read_resource, scan_id, resource, access, line, character)
+
+    @server.tool(title="Search code and configuration", structured_output=True, annotations=reading,
+                 description="Search the scan's code store. Kinds: call (calls of a method, also through its subtypes "
+                             "and supertypes), type (every reference to a class: created, extended, annotated with, named "
+                             "in a string or a configuration file), string (string constants in code), class (class "
+                             "names), config (lines of configuration files), file (names of files). Searches the "
+                             "application's own code and files, or with unit the libraries; kind class searches all. "
+                             "The answer says what was searched; found false with complete true means that no reading of "
+                             "the scope shows one, and cannot_see what no reading shows. Below full access call and type "
+                             "take classes of published libraries and of the Java platform, config searches what "
+                             "read_resource shows, file takes names that frameworks define, and string is for libraries "
+                             f"only. Needs library, masked or full code access. {access_note} Sends nothing.")
+    async def search_code(
+            scan_id: ScanId,
+            kind: Annotated[Literal["call", "type", "string", "class", "config", "file"], Field(description="what to search for")],
+            query: Annotated[str, Field(description="call: org.example.Foo.bar, or with its descriptor "
+                                                    "org.example.Foo.bar(I)V; org.example.Foo.<init> for a constructor. "
+                                                    "type: org.example.Foo. Others: a part of the text, in any case")],
+            unit: SearchUnit = None,
+            offset: Offset = 0,
+            limit: Limit = PAGE,
+            access: Access = None,
+    ) -> dict[str, Any]:
+        return await call(service.search_code, scan_id, kind, query, unit, offset, limit, access)
 
     @server.tool(title="Get local facts", structured_output=True, annotations=reading,
                  description="Return locally computed predicates and locations from the scan's code store (Shiro "
@@ -2460,7 +2701,8 @@ def build_server(service: Service):
                                              openWorldHint=service.config.lookup != "local"),
                  description="Record a model review verdict (yes, no, or unsure) on one aspect of a finding or a "
                              "candidate, or of several of one component at once, backed by evidence that binwitness "
-                             "checks. Stored locally in reviews.json next to binwitness.json; never alters "
+                             "checks. Stored locally in reviews.json next to binwitness.json, and not deleted: to correct "
+                             "one, answer the same aspect again (unsure needs no evidence), the later answer counts. Never alters "
                              "reachability labels or counts. Evidence from the project's files and from records "
                              f"needs no code access, evidence from the code store does. {access_note} Sends " +
                              ("nothing." if service.config.lookup == "local" else
@@ -2476,8 +2718,9 @@ def build_server(service: Service):
                               Field(description="which question the review judges: call (is the flawed code called, in the way "
                                                 "the advisory describes: with the arguments it names), "
                                                 "input (does an attacker's input reach it), configuration (does the "
-                                                "configuration allow it), applies (is the record about this component "
-                                                "at this version)")],
+                                                "configuration allow it), applies (does the record cover this component "
+                                                "at this version? For findings, a different product name alone does not "
+                                                "invalidate the package and version match)")],
             verdict: Annotated[Literal["yes", "no", "unsure"],
                                Field(description="verdict: yes, no, or unsure (yes/no require evidence)")],
             reason: Annotated[str, Field(description=f"concise explanation (up to {reviews.REASON_MAX_CHARS} chars)")],
@@ -2543,8 +2786,21 @@ def serve(service: Service):
 
 def _code_access_instructions(level: str) -> str:
     levels = "; ".join(f"{name}: {desc}" for name, desc in CODE_ACCESS_LEVELS.items())
-    return (f"Code access on this server is {level!r}. Levels — {levels}. "
+    said = (f"Code access on this server is {level!r}. Levels — {levels}. "
             "Code tools never use the network and read only from the scan's code store (--keep-code).")
+    return said if level == "none" else said + """
+
+Judging a finding with the code tools:
+- get_chain shows one way to the library, get_method what is called with which arguments. search_code answers whether a \
+call, a class, a text, a setting or a file is there at all, and where: use it before you say that something is not used \
+or not configured, not the chain alone.
+- "Not found" counts only with complete true, and then for what was searched: not_searched, may_be_related and \
+cannot_see say what was not. Without a unit only the application's own code and files are searched; libraries can do the \
+same, so ask again with unit "libraries".
+- That a call is not there settles a finding only if the advisory says the flaw needs that call. Name both as evidence \
+in record_review: the search ({search: {kind, query}, found: false}) and the advisory's words ({record, text}).
+- What starts the program is outside the code store: JVM options, environment variables and scripts can change what a \
+configuration file says."""
 
 
 def _class_of_type(name: str) -> str:

@@ -26,13 +26,15 @@ try:
 except ImportError:  # pragma: no cover (non-POSIX)
     fcntl = None  # type: ignore[assignment]
 
-from . import codestore, evidence as checks, facts, masking, reachability
+from . import codesearch, codestore, evidence as checks, facts, masking, reachability
 from .nvd import flags_of
 from .output import _Sheet, brought_in
 
 REVIEWS_FORMAT = 1
 WRITTEN = ("id", "time", "vuln_id", "component", "aspect", "verdict", "reason")  # in every review, as text
 REVIEWS_FILENAME = "reviews.json"
+ONLY_QUOTED = ("only advisory quotes or flags were cited: a product or platform name alone does not justify a no, check whether "
+               "the evidence rules out the aspect under review")
 DISCLOSURES_FILENAME = "disclosures.jsonl"
 
 # "applies" asks whether the record is about this component at this version at all: the question of a candidate, and
@@ -41,8 +43,8 @@ ASPECTS = ("call", "input", "configuration", "applies")
 VERDICTS = ("yes", "no", "unsure")
 REASON_MAX_CHARS = 2000
 EVIDENCE_MAX_ITEMS = 50
-EVIDENCE_KINDS = ("{class, method[, descriptor, at]}, {fact}, {resource, line}, {file, line, text}, {absent[, in]}, "
-                  "{record, text}, or {flag}")
+EVIDENCE_KINDS = ("{class, method[, descriptor, at, unit]}, {fact}, {resource, line}, {search, found}, {file, line, text}, "
+                  "{absent[, in]}, {record, text}, or {flag}")
 
 _LOCKS_GUARD = threading.Lock()
 _PATH_LOCKS: dict[Path, threading.Lock] = {}
@@ -242,34 +244,54 @@ def validate_and_resolve_evidence(
                 real_res = masker.unscrub_resource(res_arg.strip()) if masker else res_arg.strip()
             except masking.UnknownToken as error:
                 raise ReviewError(f"evidence[{idx}]: {error}") from None
-            res_key = store.resolve_resource_key(real_res)
-            if res_key is None:
+            res_keys = store.resource_keys(real_res)
+            if not res_keys:
                 raise ReviewError(f"evidence[{idx}] resource {res_arg!r} is not in this scan's code store")
-            logical = store.resources[res_key]["path"]
+            if len(res_keys) > 1:
+                names = [store.resource_name(key) for key in res_keys]
+                shown_names = [masker.mask_resource_name(name) for name in names] if masker else names
+                raise ReviewError(f"evidence[{idx}] resource {res_arg!r} is in {len(res_keys)} jars; "
+                                  f"cite one of: {', '.join(shown_names)}")
+            res_key = res_keys[0]
+            logical = store.resource_name(res_key)
             try:
                 raw_text = store.read_resource_text(res_key)
             except codestore.StoreError as error:
                 raise ReviewError(f"evidence[{idx}]: {error}") from None
-            line_count = max(1, len(raw_text.splitlines()))
-            if line_arg > line_count:
+            lines = masking.lines_of(raw_text)
+            if not lines:
+                raise ReviewError(f"evidence[{idx}] resource {res_arg!r} is empty and has no line to cite")
+            if line_arg > len(lines):
                 raise ReviewError(
                     f"evidence[{idx}] line {line_arg} is out of range for resource {res_arg!r} "
-                    f"(1..{line_count})"
+                    f"(1..{len(lines)})"
                 )
+            if masker and line_arg not in dict(masker.mask_resource_lines(store.resources[res_key]["path"], raw_text)):
+                raise ReviewError(f"evidence[{idx}] line {line_arg} of resource {res_arg!r} is not shown at 'masked' access")
+            if not lines[line_arg - 1].strip():
+                raise ReviewError(f"evidence[{idx}] line {line_arg} of resource {res_arg!r} is empty")
             resolved.append({"resource": logical, "line": line_arg})
             continue
 
-        # 3. Class / method evidence: {"class": "...", "method": "...", "descriptor"?: "...", "at"?: N}
+        # 3. Search evidence: {"search": {"kind": "...", "query": "...", "unit"?: "..."}, "found": true|false}
+        if "search" in keys:
+            resolved.append(_search_again(store, item, effective_access, idx))
+            continue
+
+        # 4. Class / method evidence: {"class": "...", "method": "...", "descriptor"?: "...", "at"?: N, "unit"?: "..."}
         if "class" in keys:
-            allowed = {"class", "method", "descriptor", "at"}
+            allowed = {"class", "method", "descriptor", "at", "unit"}
             if not keys.issubset(allowed) or "method" not in keys:
                 raise ReviewError(
-                    f"evidence[{idx}] code item requires 'class' and 'method' (optional: 'descriptor', 'at')"
+                    f"evidence[{idx}] code item requires 'class' and 'method' (optional: 'descriptor', 'at', 'unit')"
                 )
             cls_arg = item["class"]
             method_arg = item["method"]
             desc_arg = item.get("descriptor")
             at_arg = item.get("at")
+            unit_arg = item.get("unit")
+            if unit_arg is not None and (not isinstance(unit_arg, str) or not unit_arg.strip()):
+                raise ReviewError(f"evidence[{idx}].unit must be a non-empty string when given")
             if not isinstance(cls_arg, str) or not cls_arg.strip():
                 raise ReviewError(f"evidence[{idx}].class must be a non-empty string")
             if not isinstance(method_arg, str) or not method_arg.strip():
@@ -284,11 +306,11 @@ def validate_and_resolve_evidence(
             except masking.UnknownToken as error:
                 raise ReviewError(f"evidence[{idx}]: {error}") from None
 
-            uid = _resolve_allowed_unit(store, real_internal, effective_access, idx)
+            uid = _resolve_allowed_unit(store, real_internal, effective_access, idx, unit_arg, masker)
+            named = method_arg.strip()
             try:
-                real_method = (
-                    masker.unscrub_method(real_internal, method_arg.strip()) if masker else method_arg.strip()
-                )
+                if masker:
+                    masker.unscrub_method(real_internal, named)     # refuses a token there is not
                 real_desc = (
                     masker.unscrub_descriptor(desc_arg.strip()) if (masker and desc_arg is not None)
                     else (desc_arg.strip() if desc_arg is not None else None)
@@ -301,12 +323,11 @@ def validate_and_resolve_evidence(
             except codestore.StoreError as error:
                 raise ReviewError(f"evidence[{idx}]: {error}") from None
 
-            matched = [
-                m for m in parsed.methods
-                if m.name == real_method and (real_desc is None or m.descriptor == real_desc)
-            ]
+            same_name = [m for m in parsed.methods
+                         if (masker.mask_method_name(real_internal, m.name, m.flags) if masker else m.name) == named]
+            matched = [m for m in same_name if real_desc is None or m.descriptor == real_desc]
             if not matched:
-                if real_desc is not None and any(m.name == real_method for m in parsed.methods):
+                if same_name:
                     raise ReviewError(
                         f"evidence[{idx}] no overload of {method_arg!r} with descriptor {desc_arg!r} in {cls_arg!r}"
                     )
@@ -321,12 +342,13 @@ def validate_and_resolve_evidence(
 
             out_item: dict[str, Any] = {
                 "class": real_internal.replace("/", "."),
-                "method": real_method,
+                "method": matched[0].name,
             }
             if real_desc is not None:
                 out_item["descriptor"] = real_desc
             if at_arg is not None:
                 out_item["at"] = at_arg
+            out_item["unit"] = store.unit_name(uid)
             resolved.append(out_item)
             continue
 
@@ -343,6 +365,11 @@ def validate_and_resolve_evidence(
             judged.caution = checks.left_open(resolved, judged.component, ways, judged.project.names)
     except checks.EvidenceError as error:
         raise ReviewError(str(error)) from None
+    nothing = [item for item in resolved if item.get("found") is False]
+    if verdict == "no" and nothing:
+        blind = "; ".join(dict.fromkeys(f"a search of kind {item['search']['kind']} does not see "
+                                        f"{codesearch.CANNOT_SEE[item['search']['kind']]}" for item in nothing))
+        judged.caution = f"{judged.caution}; {blind}" if judged.caution else blind
     return resolved
 
 
@@ -351,19 +378,54 @@ def evidence_for(resolved: list[dict[str, Any]], vuln_id: str, verdict: str) -> 
     mine = [item for item in resolved if item.get("record", vuln_id) == vuln_id]
     if verdict in ("yes", "no") and not mine:
         raise ReviewError(f"{vuln_id}: verdict {verdict!r} requires at least one evidence item about it")
+    if verdict == "no" and all(item.get("found") is False for item in mine):
+        raise ReviewError(f"{vuln_id}: a search that found nothing shows that a thing is not there, not that it is what the flaw "
+                          "needs: cite that as well, such as the advisory's sentence ({record, text}) or the library's code")
     return mine
 
 
-def _resolve_allowed_unit(store: codestore.CodeStore, real_internal: str, effective: str, idx: int) -> str:
+def _search_again(store: codestore.CodeStore, item: dict[str, Any], effective: str, idx: int) -> dict[str, Any]:
+    """The search a client cites, made here: with what it found, or that it found nothing in all of its scope."""
+    asked = item["search"]
+    if set(item) != {"search", "found"} or not isinstance(item["found"], bool):
+        raise ReviewError(f"evidence[{idx}] search item requires 'search' and 'found', which is true or false")
+    if not isinstance(asked, dict) or not {"kind", "query"} <= asked.keys() <= {"kind", "query", "unit"} \
+            or not all(isinstance(value, str) for value in asked.values()):
+        raise ReviewError(f"evidence[{idx}].search is {{kind, query[, unit]}}, as search_code takes them")
+    if _level_rank(effective) < _level_rank("library"):
+        raise ReviewError(f"evidence[{idx}] cites a search, which requires code access 'library' or higher "
+                          f"(effective is {effective!r}; enable with --code-access)")
+    try:
+        answer = codesearch.search(store, asked["kind"], asked["query"], asked.get("unit"), effective)
+    except (codesearch.SearchRefused, codestore.StoreError) as error:
+        raise ReviewError(f"evidence[{idx}]: {error}") from None
+    if answer.found != item["found"]:
+        raise ReviewError(f"evidence[{idx}] says found: {str(item['found']).lower()}, and the search finds "
+                          f"{'something' if answer.found else 'nothing'}")
+    if not answer.found and not answer.complete:
+        raise ReviewError(f"evidence[{idx}] says that nothing is found, but the search is not complete: search_code says "
+                          f"what it did not read")
+    return {"search": {"kind": answer.kind, "query": answer.query, **({"unit": asked["unit"]} if asked.get("unit") else {})},
+            "found": answer.found, "scope": answer.scope, "classes": answer.classes, "files": answer.files,
+            "complete": answer.complete, "access": effective, "version": codesearch.VERSION}
+
+
+def _resolve_allowed_unit(store: codestore.CodeStore, real_internal: str, effective: str, idx: int,
+                          unit: str | None, masker: masking.Masker | None) -> str:
     """Resolve ``real_internal`` in ``store`` if allowed at ``effective``; refuse without acting as an oracle."""
     if _level_rank(effective) < _level_rank("library"):
         raise ReviewError(
             f"evidence[{idx}] cites code, which requires code access 'library' or higher "
             f"(effective is {effective!r}; enable with --code-access)"
         )
-    units = store.classes_by_name.get(real_internal) or []
-    eff_rank = _level_rank(effective)
-    allowed = [u for u in units if _level_rank(store.required_access(u, real_internal)) <= eff_rank]
+    try:
+        allowed = codesearch.copies(store, real_internal, effective, unit)
+        if len(allowed) > 1 and len({store.read_class_bytes(u, real_internal) for u in allowed}) > 1:
+            names = [masker.scrub_text(store.unit_name(u)) if masker else store.unit_name(u) for u in allowed]
+            raise ReviewError(f"evidence[{idx}] class is in {len(allowed)} units and not the same in all; cite one of them "
+                              f"as unit: {', '.join(names)}")
+    except (codesearch.SearchRefused, codestore.StoreError) as error:
+        raise ReviewError(f"evidence[{idx}]: {error}") from None
     if allowed:
         return allowed[0]
     if effective == "library":
@@ -427,57 +489,76 @@ def append_reviews(scan_dir: Path, records: list[dict[str, Any]]) -> list[dict[s
         return stored
 
 
-def format_review_for_output(
-    record: dict[str, Any],
-    *,
-    masker: masking.Masker | None,
-    scrub: bool,
-) -> dict[str, Any]:
-    """Format a stored review for an MCP response, scrubbing real names when ``scrub`` is True."""
-    if not scrub:
-        # The text of a line stays in the local file: a server that shows no code does not show it from a review.
-        return {**record, "evidence": [{k: v for k, v in item.items() if not ("file" in item and k == "text")}
-                                       for item in (record.get("evidence") or ())]}
-
-    # At a masked server, NEVER expose reason_resolved or raw evidence names.
-    out = {k: v for k, v in record.items() if k != "reason_resolved"}
+def format_review_for_output(record: dict[str, Any], *, store: codestore.CodeStore | None, level: str,
+                             own: bool = False) -> dict[str, Any]:
+    """A stored review as a client with ``level`` may see it. One may have been written at a higher access than its reader
+    has: then the names that its reason and its evidence give are not for the reader. ``own`` is the writer's answer."""
+    if level == "full":
+        # The text of a line stays in the local file.
+        return {**record, "evidence": [_without_line_text(item) for item in record["evidence"]]}
+    masker = store.masker if store is not None and level == "masked" else None
+    # The names behind tokens that a client typed are what the level keeps from it.
+    out = {key: value for key, value in record.items() if key != "reason_resolved"}
+    written_at = record.get("server_access")
+    above = not own and (written_at not in _ACCESS_ORDER or _level_rank(written_at) > _level_rank(level))
+    if above:
+        out["reason"] = f"<withheld: written at a higher access than {level!r}>"
     if masker is not None:
-        out["component"] = masker.scrub_text(record.get("component", ""))
-        out["reason"] = masker.scrub_text(record.get("reason", ""))
-        if "caution" in out:
-            out["caution"] = masker.scrub_text(out["caution"])
-        out["evidence"] = [_scrub_evidence_item(item, masker) for item in (record.get("evidence") or ())]
-    else:
-        # No code store available on a masked server: withhold potentially identifying fields.
-        out["reason"] = "<withheld: no code store>"
-        if "caution" in out:  # it names packages
-            out["caution"] = "<withheld: no code store>"
-        out["evidence"] = [
-            item if item.keys() & {"fact", "record", "flag"} else {"withheld": "no code store"}
-            for item in (record.get("evidence") or ())
-        ]
+        out["component"] = masker.scrub_text(record["component"])
+    if "caution" in out:    # it names packages
+        out["caution"] = "<withheld: written at a higher access>" if above else masker.scrub_text(out["caution"]) if masker \
+            else "<withheld: no code store>" if level == "masked" else out["caution"]
+    out["evidence"] = [_evidence_shown(item, store, level) for item in record["evidence"]]
     return out
 
 
-def _scrub_evidence_item(item: dict[str, Any], masker: masking.Masker) -> dict[str, Any]:
-    if "fact" in item:
-        return {"fact": item["fact"]}
-    if "file" in item or "absent" in item:
-        return {"withheld": "names the project's own files"}
+def _without_line_text(item: dict[str, Any]) -> dict[str, Any]:
+    return {key: value for key, value in item.items() if key != "text"} if "file" in item else item
+
+
+def _evidence_shown(item: dict[str, Any], store: codestore.CodeStore | None, level: str) -> dict[str, Any]:
+    """An item of evidence with what ``level`` reads itself of the code, or that it is withheld."""
+    if item.keys() & {"fact", "record", "flag"}:
+        return item
+    if item.keys() & {"file", "absent"}:
+        return {"withheld": "names the project's own files"} if level == "masked" else _without_line_text(item)
+    if "search" in item:
+        asked_at = item.get("access")
+        if asked_at not in _ACCESS_ORDER or _level_rank(asked_at) > _level_rank(level):
+            return {"search": {"kind": item["search"].get("kind")}, "found": item.get("found"),
+                    "withheld": "asked at a higher access"}
+        if level == "masked" and store is None:
+            return {"withheld": "no code store"}
+        # What was asked at this level or below is a public name, a word of the masked view, or a unit's token.
+        return {**item, "scope": store.masker.scrub_text(item["scope"])} if level == "masked" else item
+    if store is None:
+        return {"withheld": "no code store"}
     if "resource" in item:
-        return {"resource": masker.mask_resource_path(item["resource"]), "line": item["line"]}
+        return {"resource": store.masker.mask_resource_name(item["resource"]), "line": item["line"]} if level == "masked" \
+            else {"withheld": "needs 'masked' access or higher"}
     if "class" in item:
         internal = item["class"].replace(".", "/")
-        scrubbed: dict[str, Any] = {
-            "class": masker.mask_class(internal, dotted=True),
-            "method": masker.mask_method_name(internal, item["method"]),
-        }
-        if "descriptor" in item:
-            scrubbed["descriptor"] = masker.mask_descriptor(item["descriptor"])
-        if "at" in item:
-            scrubbed["at"] = item["at"]
-        return scrubbed
-    return masker.scrub_value(item)
+        holding = store.units_holding(internal)
+        cited = [unit for unit in holding if "unit" not in item or unit in store.units_named(item["unit"])]
+        if not cited or any(_level_rank(store.required_access(unit, internal)) > _level_rank(level) for unit in cited):
+            return {"withheld": "code that this access does not read"}
+        return _scrub_evidence_class(item, store.masker) if level == "masked" else item
+    return {"withheld": "not known to this version"}
+
+
+def _scrub_evidence_class(item: dict[str, Any], masker: masking.Masker) -> dict[str, Any]:
+    internal = item["class"].replace(".", "/")
+    scrubbed: dict[str, Any] = {
+        "class": masker.mask_class(internal, dotted=True),
+        "method": masker.mask_method_name(internal, item["method"]),
+    }
+    if "descriptor" in item:
+        scrubbed["descriptor"] = masker.mask_descriptor(item["descriptor"])
+    if "at" in item:
+        scrubbed["at"] = item["at"]
+    if "unit" in item:
+        scrubbed["unit"] = masker.scrub_text(item["unit"])
+    return scrubbed
 
 
 # ---- export ---------------------------------------------------------------------------------------------
@@ -490,9 +571,14 @@ def question(record: dict[str, Any]) -> tuple[str, str, str]:
     return record.get("vuln_id") or "", record.get("component") or "", record.get("aspect") or ""
 
 
+def latest_answers(stored: list[dict[str, Any]]) -> dict[tuple[str, str, str], str]:
+    """The id of the review that answers each question last: it counts, and those before it stay on record."""
+    return {question(r): r["id"] for r in stored}
+
+
 def write_csv(result: dict[str, Any], stored: list[dict[str, Any]], out_dir: Path) -> Path:
     """One row per review, beside what the scan itself says of the pair; an earlier answer to a question stays."""
-    last = {question(r): r["id"] for r in stored}
+    last = latest_answers(stored)
     path = out_dir / "reviews.csv"
     out_dir.mkdir(parents=True, exist_ok=True)
     with path.open("w", newline="", encoding="utf-8-sig") as handle:
@@ -539,7 +625,12 @@ def _evidence_words(item: dict[str, Any]) -> str:
     if "resource" in item:
         return f"{item['resource']}:{item['line']}"
     if "class" in item:
-        return f"{item['class']}.{item['method']}{item.get('descriptor', '')}" + (f" at {item['at']}" if "at" in item else "")
+        return (f"{item['class']}.{item['method']}{item.get('descriptor', '')}" + (f" at {item['at']}" if "at" in item else "")
+                + (f" in {item['unit']}" if "unit" in item else ""))
+    if "search" in item:
+        read = " and ".join(f"{item[what]} {what}" for what in ("classes", "files") if item.get(what))
+        return (f"{'found' if item['found'] else 'not found'}: {item['search']['kind']} {item['search']['query']} "
+                f"in {item['scope']} ({read or 'nothing to read'})")
     return f"fact {item.get('fact')}"
 
 

@@ -6,7 +6,7 @@ predicates plus locations — never secrets, keys, or custom configuration value
 from __future__ import annotations
 
 import base64
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import json
 import re
 from typing import Any
@@ -467,7 +467,7 @@ def _scan_resource_facts(logical_path: str, text: str, out: list[RawFact]):
 
     # Line-level {nolookups} check for log4j2 configuration files
     if is_log4j_cfg:
-        for lineno, line in enumerate(text.splitlines(), 1):
+        for lineno, line in enumerate(masking.lines_of(text), 1):
             if _LOG4J_NOLOOKUPS_PATTERN.search(line):
                 out.append(RawFact(
                     kind="log4j_lookups",
@@ -537,7 +537,7 @@ def _emit_kv_fact(logical_path: str, base: str, key: str, value: str, lineno: in
 
 
 def _scan_kv_resource(logical_path: str, base: str, text: str, ini_comments: bool, out: list[RawFact]):
-    for lineno, raw in enumerate(text.splitlines(), 1):
+    for lineno, raw in enumerate(masking.lines_of(text), 1):
         stripped = raw.strip()
         if not stripped or stripped.startswith(("#", "!")) or (ini_comments and stripped.startswith(";")):
             continue
@@ -554,7 +554,7 @@ def _scan_kv_resource(logical_path: str, base: str, text: str, ini_comments: boo
 def _scan_yaml_resource(logical_path: str, text: str, out: list[RawFact]):
     base = logical_path.lower().rsplit("/", 1)[-1]
     stack: list[tuple[int, str]] = []
-    for lineno, raw_line in enumerate(text.splitlines(), 1):
+    for lineno, raw_line in enumerate(masking.lines_of(text), 1):
         stripped = raw_line.strip()
         if not stripped or stripped.startswith("#") or stripped in ("---", "..."):
             if stripped in ("---", "..."):
@@ -585,7 +585,7 @@ def _scan_json_resource(logical_path: str, text: str, out: list[RawFact]):
         parsed = json.loads(text)
     except ValueError:
         return
-    lines = text.splitlines()
+    lines = masking.lines_of(text)
 
     def find_line(needle: str) -> int:
         quoted = f'"{needle}"'
@@ -619,7 +619,7 @@ def _scan_xml_resource(logical_path: str, text: str, out: list[RawFact]):
     except ET.ParseError:
         return
 
-    raw_lines = text.splitlines()
+    raw_lines = masking.lines_of(text)
 
     def find_line(needle: str, fallback: str = "") -> int:
         low = needle.lower()
@@ -689,15 +689,19 @@ def _scan_xml_resource(logical_path: str, text: str, out: list[RawFact]):
 def compute_facts(store: codestore.CodeStore, result: dict) -> list[tuple[str, RawFact]]:
     """Compute all facts from ``store`` and ``result`` with deterministic IDs ``F1``, ``F2``, ..."""
     raw_facts: list[RawFact] = []
-    for unit_id, internal_name in store.iter_application_classes():
-        try:
-            cls = store.disassemble(unit_id, internal_name)
-        except codestore.StoreError:
-            continue
-        _scan_class_facts(unit_id, cls, raw_facts)
+    with store.reader() as reader:
+        for unit_id, internal_name in store.iter_application_classes():
+            try:
+                cls = store.disassemble(unit_id, internal_name, reader)
+            except codestore.StoreError:
+                continue
+            _scan_class_facts(unit_id, cls, raw_facts)
 
-    for _, logical_path, text in store.iter_resources():
-        _scan_resource_facts(logical_path, text, raw_facts)
+    for resource_key, logical_path, text in store.iter_resources():
+        found: list[RawFact] = []
+        _scan_resource_facts(logical_path, text, found)
+        # Two jars can hold a file of the same path: a fact names the one it is of.
+        raw_facts += (replace(fact, resource=store.resource_name(resource_key)) for fact in found)
 
     # Deduplicate identical raw facts before ordering.
     unique = sorted(set(raw_facts), key=lambda f: f.sort_key())
@@ -755,7 +759,7 @@ def format_fact(
         entry["location"] = loc
     elif fact.location_kind == "resource" and fact.resource:
         loc = {
-            "resource": masker.mask_resource_path(fact.resource) if scrub else fact.resource,
+            "resource": masker.mask_resource_name(fact.resource) if scrub else fact.resource,
         }
         if fact.line is not None:
             loc["line"] = fact.line

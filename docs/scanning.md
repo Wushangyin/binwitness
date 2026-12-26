@@ -24,7 +24,7 @@ binwitness identifies is named in a warning.
 | `--no-js` / `--no-licenses` / `--no-vulns` | do not look up vendored JavaScript files / licenses / vulnerabilities |
 | `--no-upgrades` | do not work out [upgrade advice](upgrades.md) (saves the advisory and version-list lookups of each vulnerable package) |
 | `--no-reachability` | do not search the findings' [reachability](reachability.md): every Java pair is annotated `not_analysed` (`turned_off`), class files are not parsed and no fix commit is fetched |
-| `--keep-code` | keep a local code store (`<out>/code/`) alongside the scan result for MCP code inspection (classes, application configuration resources, index and deterministic masking map; cannot be combined with `--no-reachability`) |
+| `--keep-code` | keep a local code store (`<out>/code/`) alongside the scan result for MCP code inspection (the application's classes and configuration files, the published libraries' jars up to 512 MiB, index and deterministic masking map, so it can be as large as the delivery; cannot be combined with `--no-reachability`). See [Code access](mcp.md#code-access) |
 | `--fail-on high` | exit with status 3 if anything at or above that severity is found, and with 4 if nothing is but the scan could not check everything or found nothing to check (for CI); see [below](#the-exit-status-of---fail-on) |
 | `--fail-on-ignore-dev` | with `--fail-on`: do not count findings that affect development dependencies alone. They stay in every output, marked. A malicious package counts wherever it is: it runs when it is installed. A dependency whose scope is not known counts |
 | `--unpacker PROGRAM` | the rar/7z extractor to use (`unrar`, `7z` or `bsdtar`); by default the first one on `PATH` |

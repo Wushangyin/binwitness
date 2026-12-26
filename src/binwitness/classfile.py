@@ -13,9 +13,10 @@ raises Malformed, as the JVM would refuse such a class too. This is not the JVM'
 (the types an instruction works on, the stack, most attributes) is not checked."""
 from __future__ import annotations
 
+import heapq
 import re
 import struct
-import heapq
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 
 MAGIC = b"\xca\xfe\xba\xbe"
@@ -23,6 +24,7 @@ MAGIC = b"\xca\xfe\xba\xbe"
 _FIXED = {3: 4, 4: 4, 5: 8, 6: 8, 7: 2, 8: 2, 9: 4, 10: 4, 11: 4, 12: 4, 15: 3, 16: 2, 17: 4, 18: 4, 19: 2, 20: 2}
 _UTF8, _CLASS, _STRING, _FIELD, _METHOD, _INTERFACE_METHOD, _NAME_AND_TYPE = 1, 7, 8, 9, 10, 11, 12
 _METHOD_HANDLE, _METHOD_TYPE, _DYNAMIC, _INVOKE_DYNAMIC = 15, 16, 17, 18
+_SHORT, _TWO = struct.Struct(">H").unpack_from, struct.Struct(">HH").unpack_from
 ACC_INTERFACE, ACC_ABSTRACT, ACC_STATIC, ACC_FINAL, ACC_PUBLIC, ACC_PRIVATE = 0x0200, 0x0400, 0x0008, 0x0010, 0x0001, 0x0002
 
 # A string that may be a class name (org.example.Foo, org/example/Foo) or a resource path
@@ -194,6 +196,141 @@ def strings(data: bytes) -> list[str]:
         return [texts[at] for at in wanted]
     except (struct.error, IndexError, KeyError) as error:
         raise Malformed(f"unreadable constant pool: {error.__class__.__name__}: {error}") from None
+
+
+def decoded(raw: bytes) -> str:
+    """Modified UTF-8 as text: a character beyond the BMP is two surrogates in it, and NUL two bytes."""
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        halves = raw.replace(b"\xc0\x80", b"\x00").decode("utf-8", "surrogatepass" if b"\xed" in raw else "replace")
+        return halves.encode("utf-16", "surrogatepass").decode("utf-16", "replace")
+
+
+def encoded(text: str) -> bytes:
+    """Text as a class file has it."""
+    halves = text.encode("utf-16-be", "surrogatepass")
+    return "".join(map(chr, struct.unpack(f">{len(halves) // 2}H", halves))).encode("utf-8", "surrogatepass").replace(
+        b"\x00", b"\xc0\x80")
+
+
+def text_constant(text: str) -> bytes:
+    """What a class file has that uses exactly this text as a name."""
+    raw = encoded(text)
+    return struct.pack(">BH", _UTF8, len(raw)) + raw
+
+
+@contextmanager
+def _malformed():
+    try:
+        yield
+    except (struct.error, IndexError, KeyError, ValueError) as error:
+        raise Malformed(f"unreadable class file: {error.__class__.__name__}: {error}") from None
+
+
+class _Constants:
+    """Where the constants of a class file are; none is read before it is asked for."""
+    __slots__ = ("data", "starts", "texts", "methods", "end")
+
+    def __init__(self, data: bytes):
+        if data[:4] != MAGIC or len(data) < 10:
+            raise Malformed("not a class file")
+        self.data = data
+        count, position, index = _SHORT(data, 8)[0], 10, 1
+        self.starts = starts = [0] * count
+        self.texts, self.methods = texts, methods = [], []
+        while index < count:
+            tag = data[position]
+            starts[index] = position
+            if tag == _UTF8:
+                texts.append(index)
+                position += 3 + _SHORT(data, position + 1)[0]
+            else:
+                if tag in (_METHOD, _INTERFACE_METHOD):
+                    methods.append(index)
+                position += 1 + _FIXED[tag]
+                if tag in (5, 6):
+                    index += 1
+            index += 1
+        if position > len(data):
+            raise Malformed("class file cut short in its constant pool")
+        self.end = position
+
+    def _start(self, at: int, tag: int) -> int:
+        start = self.starts[at]
+        if self.data[start] != tag:
+            raise Malformed(f"constant {at} is not of tag {tag}")
+        return start + 1
+
+    def text(self, at: int) -> str:
+        start = self._start(at, _UTF8)
+        return decoded(self.data[start + 2:start + 2 + _SHORT(self.data, start)[0]])
+
+    def class_name(self, at: int) -> str:
+        return self.text(_SHORT(self.data, self._start(at, _CLASS))[0])
+
+    def pair(self, at: int, tag: int) -> tuple[int, int]:
+        return _TWO(self.data, self._start(at, tag))
+
+
+def texts(data: bytes) -> dict[int, str]:
+    """Every text in the constant pool of a class file, by its index."""
+    with _malformed():
+        constants = _Constants(data)
+        return {at: constants.text(at) for at in constants.texts}
+
+
+def calls_of(data: bytes, name: str) -> tuple[set[tuple[str, str, str]], frozenset[int]]:
+    """The class, name and descriptor of each method of this name that a class file refers to, and the indexes of the name."""
+    with _malformed():
+        constants, named = _Constants(data), text_constant(name)
+        names = frozenset(at for at in constants.texts if data.startswith(named, constants.starts[at]))
+        found = set()
+        for at in constants.methods if names else ():
+            owner, pair = constants.pair(at, data[constants.starts[at]])
+            called, descriptor = constants.pair(pair, _NAME_AND_TYPE)
+            if called in names:
+                found.add((constants.class_name(owner), name, constants.text(descriptor)))
+        return found, names
+
+
+@dataclass(slots=True)
+class Outline:
+    """What a class file declares, without what its code does."""
+    name: str
+    super_name: str | None
+    interfaces: tuple[str, ...]
+    flags: int
+    methods: tuple[tuple[str, str, int], ...]           # name, descriptor, flags
+
+    @property
+    def supertypes(self) -> tuple[str, ...]:
+        return (*((self.super_name,) if self.super_name else ()), *self.interfaces)
+
+
+def outline(data: bytes) -> Outline:
+    """The outline of one class file; Malformed when it is not one."""
+    with _malformed():
+        constants = _Constants(data)
+        flags, this_index, super_index, interface_count = struct.unpack_from(">HHHH", data, constants.end)
+        position = constants.end + 8
+        interfaces = tuple(constants.class_name(_SHORT(data, position + 2 * k)[0]) for k in range(interface_count))
+        position += 2 * interface_count
+        declared = []
+        for methods in (False, True):
+            member_count = _SHORT(data, position)[0]
+            position += 2
+            for _ in range(member_count):
+                member_flags, name, descriptor, attribute_count = struct.unpack_from(">HHHH", data, position)
+                position += 8
+                for _ in range(attribute_count):
+                    position += 6 + struct.unpack_from(">I", data, position + 2)[0]
+                if methods:
+                    declared.append((constants.text(name), constants.text(descriptor), member_flags))
+        if position > len(data):
+            raise Malformed("class file cut short")
+        return Outline(constants.class_name(this_index), constants.class_name(super_index) if super_index else None, interfaces,
+                       flags, tuple(declared))
 
 
 def _read(data: bytes) -> ClassInfo:

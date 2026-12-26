@@ -162,7 +162,8 @@ def make_class(name: str, super_name: str = "java/lang/Object", interfaces: tupl
                virtual: tuple[tuple[str, str], ...] = (), interface_calls: tuple[tuple[str, str], ...] = (),
                declares: tuple[str, ...] = (), unused: tuple[tuple[str, str], ...] = (), abstract: bool = False,
                prefix: bytes = b"", lambdas: tuple[tuple[str, str], ...] = (),
-               handles: tuple[tuple[str, str], ...] = (), nesting: int = 0, extra_methods=()) -> bytes:
+               handles: tuple[tuple[str, str], ...] = (), nesting: int = 0, extra_methods=(),
+               marks: tuple[tuple[str, str], ...] = (), default: str | None = None) -> bytes:
     """A class file whose one method creates ``new``, takes the class literals of ``literals``, calls the static
     methods ``calls`` (owner, name), the methods ``virtual`` through invokevirtual and ``interface_calls`` through
     invokeinterface, reads the static fields ``fields`` and loads ``strings``; ``prefix`` is code before all that.
@@ -170,8 +171,9 @@ def make_class(name: str, super_name: str = "java/lang/Object", interfaces: tupl
     static one, "abstract name" for an abstract one). Its constant pool holds references ``unused`` that no code
     makes. ``lambdas`` (owner, name): a lambda made of each static method. ``handles``: a method handle of each
     loaded and left unused. ``nesting``:
-    the first annotation holds one in an element, that one another, so many deep. Its constructor calls its
-    superclass's. The code is meant to be read, not run: it does not verify."""
+    the first annotation holds one in an element, that one another, so many deep. ``marks`` (type, text): annotations
+    that the running program does not see, with a text each. ``default``: the class is an annotation's, whose element
+    ``value`` has this default. Its constructor calls its superclass's. The code is meant to be read, not run: it does not verify."""
     pool = _Pool()
     for owner, method_name in unused:
         pool.member(10, owner, method_name, "()V")
@@ -233,6 +235,11 @@ def make_class(name: str, super_name: str = "java/lang/Object", interfaces: tupl
         methods.append(method(0x0009 if static else 0x0001, declared_name, f"({descriptor}" if descriptor else "()V",
                               b"\xb1"))
 
+    if default is not None:
+        value = b"s" + u2(pool.utf8(default))
+        methods.append(u2(0x0401) + u2(pool.utf8("value")) + u2(pool.utf8("()Ljava/lang/String;")) + u2(1)
+                       + u2(pool.utf8("AnnotationDefault")) + u4(len(value)) + value)
+
     def annotation(type_name: str, depth: int) -> bytes:
         body = u2(pool.utf8(type_name)) + u2(0)
         for _ in range(depth):
@@ -243,6 +250,10 @@ def make_class(name: str, super_name: str = "java/lang/Object", interfaces: tupl
         body = u2(len(annotations)) + b"".join(annotation(a, nesting if i == 0 else 0)
                                                for i, a in enumerate(annotations))
         attributes.append(u2(pool.utf8("RuntimeVisibleAnnotations")) + u4(len(body)) + body)
+    if marks:
+        body = u2(len(marks)) + b"".join(u2(pool.utf8(type_name)) + u2(1) + u2(pool.utf8("value")) + b"s" + u2(pool.utf8(text))
+                                         for type_name, text in marks)
+        attributes.append(u2(pool.utf8("RuntimeInvisibleAnnotations")) + u4(len(body)) + body)
     if bootstraps:
         body = u2(len(bootstraps)) + b"".join(u2(handle) + u2(len(arguments)) + b"".join(u2(a) for a in arguments)
                                               for handle, arguments in bootstraps)

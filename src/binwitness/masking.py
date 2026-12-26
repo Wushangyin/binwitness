@@ -3,22 +3,33 @@
 At ``masked``, no application class name, member name, literal or configuration value leaves the machine
 except by explicit allowlists: platform and library names, framework callback method names, small numeric
 constants, safe string literals (format strings, log levels, HTTP methods, charsets, MIME types, crypto
-algorithms, date formats) and well-known framework configuration keys. When unsure, mask.
+algorithms, date formats) and the words that frameworks define for their configuration. When unsure, mask.
 """
 from __future__ import annotations
 
 import base64
+import bisect
+import functools
 import hashlib
 import ipaddress
 import json
 import math
+import pkgutil
 import re
-import xml.etree.ElementTree as ET
-from collections.abc import Iterable
+import secrets
+import string
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
+from types import CodeType
 from typing import Any
+from xml.parsers import expat
 
+import binwitness
 from binwitness import classfile, disassembly
+from binwitness.archive import CONFIG_FOLDERS
+from binwitness.public_names import (
+    JAVA_CLASSES, JAVA_EE_PACKAGES, KEY_WORDS, NAMESPACE_WORDS, XML_PREFIXES, XML_WORDS,
+)
 
 NAMES_FORMAT = 1
 
@@ -58,23 +69,29 @@ RESOURCE_EXTENSIONS = (
     ".xml", ".properties", ".yml", ".yaml", ".json", ".conf", ".cfg", ".ini", ".factories", ".imports",
 )
 
-# Well-known configuration file names under classpath root, WEB-INF/ or META-INF/ that keep their names.
-_WELL_KNOWN_FILE = re.compile(
-    r"^(?:"
-    r"application[^/]*\.(?:properties|yml|yaml)"
-    r"|bootstrap[^/]*\.(?:properties|yml|yaml|xml)"
-    r"|log4j2[^/]*\.xml"
-    r"|log4j[^/]*\.properties"
-    r"|logback[^/]*\.xml"
-    r"|web\.xml"
-    r"|shiro[^/]*\.ini"
-    r"|applicationContext[^/]*\.xml"
-    r"|spring[^/]*\.xml"
-    r"|struts[^/]*\.xml"
-    r"|mybatis-config\.xml"
-    r")$",
-    re.IGNORECASE,
-)
+# Names of the frameworks, none that an application chose. They are kept at the classpath root, in WEB-INF, META-INF and
+# configuration folders, and are what a client may ask for at ``masked``.
+PUBLIC_FILES = frozenset("""
+    web.xml web-fragment.xml application.properties application.yml application.yaml bootstrap.properties bootstrap.yml
+    bootstrap.yaml log4j.properties log4j.xml log4j2.xml log4j2.properties log4j2.yml log4j2.json log4j2-spring.xml
+    logback.xml logback-spring.xml logging.properties shiro.ini applicationcontext.xml struts.xml struts-default.xml
+    mybatis-config.xml spring.factories spring.handlers spring.schemas persistence.xml beans.xml faces-config.xml
+    ehcache.xml hibernate.cfg.xml quartz.properties jolokia-access.xml manifest.mf ejb-jar.xml context.xml server.xml
+    velocity.properties freemarker.properties hazelcast.xml jboss-web.xml jboss-deployment-structure.xml weblogic.xml
+    fastjson.properties jackson.properties commons-logging.properties dubbo.properties seata.conf
+""".split())
+# The same with what many add to them: application-prod.yml. Anything else behind the hyphen may be the client's name.
+_FILES_WITH_SUFFIX = {
+    "application": ("properties", "yml", "yaml"), "bootstrap": ("properties", "yml", "yaml", "xml"),
+    "log4j": ("xml", "properties"), "log4j2": ("xml", "properties", "yml", "yaml", "json"), "logback": ("xml",),
+    "applicationcontext": ("xml",), "spring": ("xml",), "struts": ("xml",), "shiro": ("ini",),
+}
+_FILE_SUFFIXES = frozenset("""
+    dev development test testing uat sit qa stage staging pre prd prod production release local docker k8s kubernetes default
+    cloud spring security mvc servlet web dao service jpa jdbc mybatis redis kafka datasource db common base core config context
+    sample example demo main all tx aop cache bean beans mq rabbitmq rocketmq dubbo nacos eureka quartz job task shiro swagger
+    logging log mail mysql oracle postgresql h2 ssl native
+""".split())
 
 # ---- literal allowlists (section 5.2) -------------------------------------------------------------------
 
@@ -141,7 +158,6 @@ _HEX = re.compile(r"^(?:0x)?[0-9a-fA-F]{16,}$")
 _BASE64 = re.compile(r"^[A-Za-z0-9+/_-]{16,}={0,2}$")
 _CJK = re.compile(r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af]")
 _IDENTIFIER = re.compile(r"^[A-Za-z_$][A-Za-z0-9_$.\-]*$")
-_XML_IDENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_.\-]{0,63}$")
 
 # Structured JVM descriptors (JVMS §4.2.1 only forbids '.', ';', '[', '/' in an unqualified name).
 _DESCRIPTOR_CLASS = re.compile(r"L([^.;\[/]+(?:/[^.;\[/]+)*);")
@@ -206,7 +222,30 @@ _NARROW_CONVERT_OPCODES = frozenset({"i2b", "i2c", "i2s"})
 _XML_DOCTYPE = re.compile(r"<!DOCTYPE\b(?:\[[^\]]*\]|[^>])*>", re.IGNORECASE | re.DOTALL)
 _XML_ENTITY = re.compile(r"<!ENTITY\b[^>]*>", re.IGNORECASE | re.DOTALL)
 _XML_COMMENT = re.compile(r"<!--.*?-->", re.DOTALL)
-_XML_CDATA = re.compile(r"<!\[CDATA\[(.*?)\]\]>", re.DOTALL)
+
+_XML_START_TAG = re.compile(rb"""<[^\s/>]+((?:\s+[^\s=]+\s*=\s*(?:"[^"]*"|'[^']*'))*)""")
+_XML_ATTRIBUTE = re.compile(rb"""\s([^\s=]+)\s*=\s*(?:"[^"]*"|'[^']*')""")
+_XML_NAMESPACE_HOST = re.compile(r"(?:https?://|urn:)([^/:\s]+)")
+# Who publishes the XML formats found in Java deliveries. A namespace of anyone else may name the client.
+_XML_PUBLIC_HOSTS = frozenset({
+    "www.springframework.org", "springframework.org", "www.w3.org", "java.sun.com", "xmlns.jcp.org", "jakarta.ee",
+    "maven.apache.org", "logging.apache.org", "jakarta.apache.org", "camel.apache.org", "activemq.apache.org", "cxf.apache.org",
+    "axis.apache.org", "ant.apache.org", "struts.apache.org", "tomcat.apache.org", "shiro.apache.org",
+    "ws.apache.org", "xml.apache.org", "code.alibabatech.com", "dubbo.apache.org", "mybatis.org", "www.hibernate.org",
+    "hibernate.org", "www.ehcache.org", "www.eclipse.org", "schemas.xmlsoap.org", "docs.oasis-open.org",
+    "www.oasis-open.org", "www.jboss.org", "jboss", "www.osgi.org", "oasis", "www.mulesoft.org", "www.quartz-scheduler.org",
+})
+# Root elements of the public configuration formats that are written without a namespace.
+_XML_PUBLIC_ROOTS = frozenset({
+    "beans", "web-app", "web-fragment", "ejb-jar", "application", "persistence", "faces-config", "taglib", "configuration",
+    "mapper", "sqlmap", "sqlmapconfig", "hibernate-configuration", "hibernate-mapping", "ehcache", "config", "project",
+    "server", "context", "struts", "struts-config", "validators", "job-scheduling-data",
+    "generatorconfiguration", "blueprint", "routes", "camelcontext", "definitions", "infinispan", "hazelcast",
+    "jboss-web", "jboss-deployment-structure", "weblogic-web-app", "glassfish-web-app", "sun-web-app", "included", "urlrewrite",
+    "module", "document", "properties", "tiles-definitions", "decorators",
+})
+_JSON_TOKEN = re.compile(r'"(?:[^"\\]|\\.)*"|[{}\[\]:,]|[^\s"{}\[\]:,]+')
+_PLACEHOLDER = re.compile(r"<(?:string:[a-z0-9_:\-]+|number|masked(?::[a-z\-]+)?)>")
 
 _XML_ID_ATTRS = frozenset({"id", "name", "ref", "bean"})
 _XML_CLASS_ATTRS = frozenset({
@@ -214,6 +253,15 @@ _XML_CLASS_ATTRS = frozenset({
     "oftype", "javatype", "servlet-class", "filter-class", "listener-class",
 })
 _XML_CLASS_TAGS = frozenset({"servlet-class", "filter-class", "listener-class", "class"})
+_XML_LOGGERS = frozenset({"logger", "asynclogger", "category"})
+_INI_SECTIONS = frozenset({"main", "users", "roles", "urls", "filters", "general", "default", "global"})
+
+# Keys that go on with the name of a logger, which is one name however many dots it has.
+_LOGGER_KEYS = re.compile(r"(?:logging\.level|log4j\.(?:logger|category|additivity))(?:\.\[?|\[)(.*?)\]?", re.IGNORECASE)
+_KEY_PARTS = re.compile(r"\[[^\]]*\]?|[^\[]+")
+# Behind one of these a key goes on with somebody's domain, turned around.
+_DOMAINS = frozenset({"com", "org", "net", "cn", "io", "edu", "gov", "me", "top"})
+_KEY_DEPTH = 24
 
 _ARCHIVE_EXTS = (".jar", ".war", ".ear", ".zip", ".hpi", ".jpi", ".aar", ".nar", ".kar")
 
@@ -226,14 +274,52 @@ def _sha256_key(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
+_LINE = re.compile(r"[^\r\n]*(?:\r\n|\r|\n)|[^\r\n]+")
+
+
+def lines_of(text: str, keepends: bool = False) -> list[str]:
+    """The lines as an editor numbers them: ``str.splitlines`` also ends one at a form feed and at other separators."""
+    lines = _LINE.findall(text)
+    return lines if keepends else [line.rstrip("\r\n") for line in lines]
+
+
 def is_well_known_resource(path: str) -> bool:
-    """Whether ``path`` keeps its name at ``masked`` (well-known filename at classpath root, WEB-INF or META-INF)."""
+    """Whether ``path`` keeps its name at ``masked`` (a well-known file name at the classpath root, in WEB-INF,
+    META-INF or a configuration folder)."""
     clean = path.lstrip("/")
     if "/" not in clean:
-        return bool(_WELL_KNOWN_FILE.fullmatch(clean))
+        return _is_public_file(clean)
     parent, filename = clean.rsplit("/", 1)
-    if parent in ("WEB-INF", "META-INF"):
-        return bool(_WELL_KNOWN_FILE.fullmatch(filename))
+    return parent in ("WEB-INF", "META-INF", *CONFIG_FOLDERS) and _is_public_file(filename)
+
+
+def _is_public_file(filename: str) -> bool:
+    stem, _, extension = filename.lower().rpartition(".")
+    name, *suffixes = stem.split("-")
+    return filename.lower() in PUBLIC_FILES or (
+        extension in _FILES_WITH_SUFFIX.get(name, ()) and _FILE_SUFFIXES.issuperset(suffixes))
+
+
+@functools.cache
+def _java_names() -> tuple[frozenset[str], frozenset[str]]:
+    """The classes of the Java platform, and its packages with those above them."""
+    classes, packages, package = set(), set(JAVA_EE_PACKAGES), ""
+    for word in JAVA_CLASSES.split():
+        if word.endswith(":"):
+            package = word[:-1]
+            packages.add(package)
+        else:
+            classes.add(f"{package}/{word}")
+    return frozenset(classes), frozenset(above for name in packages for above in _package_prefixes(name))
+
+
+def _is_public_word(word: str, words: frozenset[str]) -> bool:
+    if word.isdecimal():
+        return len(word) <= 4 and int(word) <= 1024
+    return word in words or not any(character.isalnum() for character in word)
+
+
+def _holds_none(_internal_name: str) -> bool:
     return False
 
 
@@ -375,6 +461,55 @@ def classify_string(text: str) -> str:
     return "text"
 
 
+_BEGINNING = 8
+
+
+@functools.cache
+def _own_words() -> dict[str, list[str]]:
+    """What binwitness's own source says, whole sentences and the parts of them between what they name, by how each begins, the
+    longest first. From the code itself: what is in memory may have come from a scan."""
+    said: set[str] = set()
+
+    def read(constant: Any):
+        if isinstance(constant, str):
+            said.update(part for part in (constant, *re.split(r"\{[^{}]*\}", constant)) if len(part.split()) > 1)
+        elif isinstance(constant, CodeType):
+            read(constant.co_consts)
+        elif isinstance(constant, (tuple, frozenset)):
+            for item in constant:
+                read(item)
+            if isinstance(constant, tuple) and all(isinstance(item, str) for item in constant):
+                read(", ".join(constant))       # as a refusal lists what it takes
+
+    for module in pkgutil.iter_modules(binwitness.__path__, "binwitness."):
+        read(module.module_finder.find_spec(module.name).loader.get_code(module.name))
+    index: dict[str, list[str]] = {}
+    for part in sorted(said, key=len, reverse=True):
+        index.setdefault(part[:_BEGINNING], []).append(part)
+    return index
+
+
+def _own_words_in(text: str) -> Iterable[tuple[int, int]]:
+    """Where ``text`` has words of binwitness's own. A name replaced in one of its sentences could be read in the source."""
+    if " " not in text:
+        return
+    index, at = _own_words(), 0
+    while at < len(text):
+        for part in index.get(text[at:at + _BEGINNING], ()):
+            end = at + len(part)
+            if text.startswith(part, at) and not (_joined(text, at) or _joined(text, end)):
+                yield at, end
+                at = end
+                break
+        else:
+            at += 1
+
+
+def _joined(text: str, at: int) -> bool:
+    """Whether a name may run across ``at``."""
+    return 0 < at < len(text) and all(c.isalnum() or c in "_$./-" for c in text[at - 1:at + 1])
+
+
 @dataclass
 class Masker:
     """Deterministic masking and scrubbing/unscrubbing engine backed by a store's ``names.json``."""
@@ -389,6 +524,9 @@ class Masker:
     config_keys: dict[str, str] = field(default_factory=dict)      # dotted config key -> K<n>
     purls: dict[str, str] = field(default_factory=dict)            # application/first-party purl -> masked purl
     public_purls: frozenset[str] = field(default_factory=frozenset, repr=False)
+    # Whether a library of the delivery has a class. Bytecode names only what it was compiled against; in a text anything can
+    # stand behind the package of a library.
+    holds_library_class: Callable[[str], bool] = field(default=_holds_none, repr=False, compare=False)
     # Reverse maps for unscrubbing (built in __post_init__).
     _rev_classes: dict[str, str] = field(default_factory=dict, repr=False)
     _rev_packages: dict[str, str] = field(default_factory=dict, repr=False)
@@ -403,7 +541,9 @@ class Masker:
     _public_coords_re: re.Pattern | None = field(default=None, repr=False)
     _scrub_jars_re: re.Pattern | None = field(default=None, repr=False)
     _scrub_res_re: re.Pattern | None = field(default=None, repr=False)
-    _scrub_class_path_re: re.Pattern | None = field(default=None, repr=False)
+    _folders: dict[str, str] = field(default_factory=dict, repr=False)      # name -> what stands for it
+    _inputs: tuple[str, ...] = field(default=(), repr=False)
+    _scrub_folders_re: re.Pattern | None = field(default=None, repr=False)
 
     def __post_init__(self):
         self._rev_classes = {tok: real for real, tok in self.classes.items()}
@@ -419,6 +559,15 @@ class Masker:
             prefixes.update(_package_prefixes(pkg))
         self._lib_prefixes = frozenset(prefixes)
         self._rebuild_regexes()
+
+    @functools.cached_property
+    def _scrub_class_path_re(self) -> re.Pattern | None:
+        """Matches internal class paths ending in .class (e.g. WEB-INF/classes/com/acme/App.class). Made on first use: with
+        thousands of classes it takes a second, which a scan that only writes the names need not spend."""
+        if not self.classes:
+            return None
+        ordered = sorted(self.classes, key=len, reverse=True)
+        return re.compile(r"(?<![\w$])(?:" + "|".join(re.escape(c) for c in ordered) + r")\.class\b")
 
     def _rebuild_regexes(self):
         self._scrub_purl_map: dict[str, str] = {}
@@ -479,14 +628,7 @@ class Masker:
             )
         else:
             self._scrub_res_re = None
-        if self.classes:
-            # Match internal class paths ending in .class (e.g. WEB-INF/classes/com/acme/App.class).
-            ordered = sorted(self.classes, key=len, reverse=True)
-            self._scrub_class_path_re = re.compile(
-                r"(?<![\w$])(?:" + "|".join(re.escape(c) for c in ordered) + r")\.class\b"
-            )
-        else:
-            self._scrub_class_path_re = None
+        self.__dict__.pop("_scrub_class_path_re", None)
 
     def to_json(self) -> dict:
         return {
@@ -504,7 +646,8 @@ class Masker:
     @classmethod
     def from_json(cls, data: dict, application_classes: frozenset[str],
                   library_packages: frozenset[str],
-                  public_purls: frozenset[str] = frozenset()) -> Masker:
+                  public_purls: frozenset[str] = frozenset(),
+                  holds_library_class: Callable[[str], bool] = _holds_none) -> Masker:
         if not isinstance(data, dict) or data.get("format") != NAMES_FORMAT:
             raise ValueError(f"unsupported names.json format: {data.get('format') if isinstance(data, dict) else None}")
         return cls(
@@ -519,6 +662,7 @@ class Masker:
             config_keys=dict(data.get("config_keys") or {}),
             purls=dict(data.get("purls") or {}),
             public_purls=frozenset(public_purls),
+            holds_library_class=holds_library_class,
         )
 
     # ---- name classification & mapping ------------------------------------------------------------------
@@ -539,6 +683,21 @@ class Masker:
         if any(pkg == p.rstrip("/") or pkg.startswith(p) for p in PLATFORM_PREFIXES):
             return True
         return pkg in self.library_packages or pkg in self._lib_prefixes
+
+    def _is_public_in_text(self, internal_name: str) -> bool:
+        """Whether a text may show ``internal_name``: a class or a package that is there for anybody to look up."""
+        java_classes, java_packages = _java_names()
+        if internal_name in self.application_classes or internal_name in self.packages:
+            return False
+        return internal_name in java_classes or internal_name in self._lib_prefixes or internal_name in java_packages or (
+            self.is_kept_class(internal_name) and self.holds_library_class(internal_name))
+
+    def _mask_named_class(self, name: str) -> str:
+        """A class as a file names it. One that only pretends to be of a public package is no class, but a name of the file's own."""
+        internal = name.replace(".", "/")
+        if self.is_kept_class(internal):
+            return name if self._is_public_in_text(internal) else self._ensure_config_key(name)
+        return self.mask_class(internal, dotted=True)
 
     def _ensure_class(self, internal_name: str) -> str:
         tok = self.classes.get(internal_name)
@@ -653,18 +812,51 @@ class Masker:
         self._rev_resources[tok] = logical_path
         return tok
 
-    def mask_config_key(self, dotted_key: str) -> str:
-        first = dotted_key.split(".", 1)[0].split("[", 1)[0].strip().lower()
-        if first in FRAMEWORK_CONFIG_PREFIXES:
-            return dotted_key
-        return self._ensure_config_key(dotted_key)
+    def mask_resource_name(self, name: str) -> str:
+        """A name of ``CodeStore.resource_name``, whose path may have its jar before it."""
+        unit, separator, path = name.rpartition("!/")
+        return f"{self.scrub_text(unit)}{separator}{self.mask_resource_path(path)}" if separator else self.mask_resource_path(name)
 
-    def mask_config_segment(self, full_dotted_path: str, segment: str) -> str:
-        """Mask a single YAML/JSON key segment based on its full dotted path's first segment."""
-        first = full_dotted_path.split(".", 1)[0].split("[", 1)[0].strip().lower()
-        if first in FRAMEWORK_CONFIG_PREFIXES:
-            return segment
-        return self._ensure_config_key(full_dotted_path)
+    def mask_config_key(self, key: str, above: str = "") -> str:
+        """``key`` as its file has it, below the path ``above``. Of a framework's key the words that frameworks define are
+        shown and any other is a token of its own; a key of the application's is one token for its whole path."""
+        path = f"{above}.{key}" if above else key
+        if path.split(".", 1)[0].split("[", 1)[0].strip().lower() not in FRAMEWORK_CONFIG_PREFIXES:
+            return self._ensure_config_key(path)
+        if logger := _LOGGER_KEYS.fullmatch(path):
+            start = max(0, logger.start(1) - (len(path) - len(key)))
+            name = logger.group(1)
+            shown = self._mask_logger(name)
+            return key if shown == name else f"{key[:start]}{shown}{']' if key.endswith(']') and not name.endswith(']') else ''}"
+        return "".join(f"[{self._mask_key_names(part.strip('[]'))}]" if part.startswith("[") else self._mask_key_names(part)
+                       for part in _KEY_PARTS.findall(key))
+
+    def _mask_logger(self, name: str) -> str:
+        if name.lower() in ("", "root", "web", "sql") or self._is_public_in_text(name.replace(".", "/")):
+            return name
+        return self._match_class_or_package_literal(name) or self._ensure_config_key(name)
+
+    def _mask_key_names(self, names: str) -> str:
+        left, shown = names.split("."), []
+        while left:
+            for end in range(min(len(left), _KEY_DEPTH), 0, -1):
+                internal = "/".join(left[:end])
+                if token := self.classes.get(internal) or self.packages.get(internal):
+                    break
+                if end > 1 and self._is_public_in_text(internal):
+                    token = ".".join(left[:end])
+                    break
+            else:
+                if left[0].lower() in _DOMAINS and len(left) > 1:
+                    end = len(left)
+                    token = self._ensure_config_key(".".join(left))
+                else:
+                    word = left[0].strip()
+                    known = _is_public_word(word.lower().replace("-", "").replace("_", ""), KEY_WORDS)
+                    token = left[0] if known else self._ensure_config_key(word)
+            shown.append(token)
+            del left[:end]
+        return ".".join(shown)
 
     # ---- literal masking (section 5.2) ------------------------------------------------------------------
 
@@ -698,7 +890,7 @@ class Masker:
             inner = core[1:-1]
             if inner in self.classes or inner in self.application_classes:
                 return f"L{self.mask_class(inner)};"
-            if self.is_kept_class(inner):
+            if self._is_public_in_text(inner):
                 return text
         internal = core.replace(".", "/")
         if internal in self.classes or internal in self.application_classes:
@@ -753,16 +945,12 @@ class Masker:
             core = text[:-6] if text.endswith(".class") else text
             trailing_sep = core.endswith((".", "/"))
             internal = core.rstrip("./").replace(".", "/")
-            if internal and all(part for part in internal.split("/")):
-                if trailing_sep:
-                    if self.is_kept_package(internal):
-                        return True
-                else:
-                    # Could be a kept class or a kept package.
-                    if self.is_kept_class(internal) and _INTERNAL_OR_NESTED.fullmatch(internal):
-                        return True
-                    if self.is_kept_package(internal) and "/" in internal:
-                        return True
+            if core.endswith((".*", "/*")):
+                internal, trailing_sep = core[:-2].replace(".", "/"), True
+            # Behind a public package anything can follow: type arguments, a query, a password.
+            if _PLAIN_NAME.fullmatch(internal):
+                if self._is_public_in_text(internal):
+                    return trailing_sep or "/" in internal
         return False
 
     # ---- disassembly masking (sections 5.1 & 5.2) -------------------------------------------------------
@@ -957,6 +1145,11 @@ class Masker:
     # ---- resource masking (section 5.3) -----------------------------------------------------------------
 
     def mask_resource_content(self, logical_path: str, text: str) -> str:
+        return "\n".join(line for _, line in self.mask_resource_lines(logical_path, text))
+
+    def mask_resource_lines(self, logical_path: str, text: str) -> list[tuple[int, str]]:
+        """The masked view as ``(line of the file, masked text)``: comments and blank lines are left out and continued
+        lines joined, so the lines are numbered as in the file, which is what evidence and facts cite."""
         lower = logical_path.lower()
         if "meta-inf/services/" in lower or lower.endswith(".imports"):
             return self._mask_class_list(text)
@@ -971,63 +1164,54 @@ class Masker:
         if lower.endswith(".json"):
             return self._mask_json(text)
         # Unknown text type: mask every non-empty line via section 5.2.
-        return "\n".join(self.mask_string(line.strip()) for line in text.splitlines() if line.strip())
+        return [(number, self.mask_string(line.strip())) for number, line in enumerate(lines_of(text), 1) if line.strip()]
 
     def _mask_class_name_text(self, raw: str) -> str:
         cleaned = raw.strip()
         if not cleaned:
             return ""
-        internal = cleaned.replace(".", "/")
-        if self.is_kept_class(internal):
-            return cleaned
-        return self.mask_class(internal, dotted=True)
+        return self._mask_named_class(cleaned)
 
-    def _mask_class_list(self, text: str) -> str:
+    def _mask_class_list(self, text: str) -> list[tuple[int, str]]:
         out = []
-        for raw_line in text.splitlines():
+        for number, raw_line in enumerate(lines_of(text), 1):
             line = raw_line.split("#", 1)[0].strip()
             if not line:
                 continue
-            out.append(self._mask_class_name_text(line))
-        return "\n".join(out)
+            out.append((number, self._mask_class_name_text(line)))
+        return out
 
-    def _mask_factories(self, text: str) -> str:
-        # Join backslash-continued lines, drop comments, mask keys and comma-separated class names.
-        joined: list[str] = []
-        current = ""
-        for raw_line in text.splitlines():
+    def _mask_factories(self, text: str) -> list[tuple[int, str]]:
+        """One line per class name, as the file has them after a continuation, so that each keeps its line."""
+        out: list[tuple[int, str]] = []
+        in_value = False
+        for number, raw_line in enumerate(lines_of(text), 1):
             stripped = raw_line.strip()
-            if not stripped or stripped.startswith(("#", "!")):
-                if current:
-                    joined.append(current)
-                    current = ""
+            if not stripped or (not in_value and stripped.startswith(("#", "!"))):
+                in_value = False
                 continue
-            if stripped.endswith("\\"):
-                current += stripped[:-1]
-            else:
-                current += stripped
-                joined.append(current)
-                current = ""
-        if current:
-            joined.append(current)
-        out = []
-        for entry in joined:
-            if "=" not in entry:
-                out.append(self._mask_class_name_text(entry))
-                continue
-            key, val = entry.split("=", 1)
-            masked_key = self._mask_class_name_text(key)
-            vals = [self._mask_class_name_text(part) for part in val.split(",") if part.strip()]
-            out.append(f"{masked_key} = {', '.join(vals)}")
-        return "\n".join(out)
+            continued = stripped.endswith("\\")
+            body = stripped[:-1].strip() if continued else stripped
+            shown = ""
+            if not in_value and "=" in body:
+                key, body = body.split("=", 1)
+                shown = f"{self._mask_class_name_text(key)} = "
+            names = [self._mask_class_name_text(part) for part in body.split(",") if part.strip()]
+            more = "," if body.rstrip().endswith(",") else ""
+            shown = (shown + ", ".join(names) + more).rstrip()
+            if shown:
+                out.append((number, shown if not in_value else f"  {shown}"))
+            in_value = continued
+        return out
 
-    def _mask_properties_like(self, text: str, ini_comments: bool = False) -> str:
-        out: list[str] = []
-        lines = text.splitlines()
+    def _mask_properties_like(self, text: str, ini_comments: bool = False) -> list[tuple[int, str]]:
+        out: list[tuple[int, str]] = []
+        lines = lines_of(text)
         idx = 0
         while idx < len(lines):
             raw = lines[idx]
             idx += 1
+            number = idx
             stripped = raw.strip()
             if not stripped or stripped.startswith(("#", "!")) or (ini_comments and stripped.startswith(";")):
                 continue
@@ -1037,40 +1221,37 @@ class Masker:
                 idx += 1
             if stripped.startswith("[") and stripped.endswith("]"):
                 inner = stripped[1:-1].strip()
-                if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_.\-]*", inner):
-                    out.append(f"[{inner}]")
-                else:
-                    out.append(f"[{self._ensure_config_key(inner)}]")
+                out.append((number, f"[{inner if inner.lower() in _INI_SECTIONS else self._ensure_config_key(inner)}]"))
                 continue
             sep = _find_kv_sep(stripped)
             if sep < 0:
-                out.append(self.mask_string(stripped))
+                out.append((number, self.mask_string(stripped)))
                 continue
             key = stripped[:sep].strip()
             val = stripped[sep + 1:].strip()
             masked_key = self.mask_config_key(key)
             masked_val = self.mask_string(val) if val != "" else "<string:empty>"
-            out.append(f"{masked_key} = {masked_val}")
-        return "\n".join(out)
+            out.append((number, f"{masked_key} = {masked_val}"))
+        return out
 
-    def _mask_yaml(self, text: str) -> str:
-        out: list[str] = []
+    def _mask_yaml(self, text: str) -> list[tuple[int, str]]:
+        out: list[tuple[int, str]] = []
         stack: list[tuple[int, str]] = []  # (indent, raw_key_segment)
         block_indent: int | None = None
-        for raw_line in text.splitlines():
+        for number, raw_line in enumerate(lines_of(text), 1):
             stripped = raw_line.strip()
             if not stripped or stripped.startswith("#"):
                 continue
             if stripped in ("---", "..."):
                 stack.clear()
                 block_indent = None
-                out.append(stripped)
+                out.append((number, stripped))
                 continue
             indent = len(raw_line) - len(raw_line.lstrip(" "))
             # Inside a block scalar (| or >)
             if block_indent is not None:
                 if indent > block_indent:
-                    out.append(" " * indent + self.mask_string(stripped))
+                    out.append((number, " " * indent + self.mask_string(stripped)))
                     continue
                 block_indent = None
             line_no_comment = _strip_yaml_comment(raw_line)
@@ -1084,45 +1265,43 @@ class Masker:
                 item = body[1:].strip()
                 item_colon = _find_yaml_colon(item) if item and not item.startswith(("'", '"', "{", "[")) else -1
                 if not item:
-                    out.append(" " * indent + "-")
+                    out.append((number, " " * indent + "-"))
                 elif item_colon > 0:
                     k_part = item[:item_colon]
                     v_part = item[item_colon + 1:]
                     k_clean = k_part.strip().strip("'\"")
                     if k_clean:
-                        full_path = ".".join([*(s for _, s in stack), k_clean])
-                        mk = self.mask_config_segment(full_path, k_clean)
+                        mk = self.mask_config_key(k_clean, ".".join(s for _, s in stack))
                         stack.append((indent + 2, k_clean))
                         v_clean = v_part.strip()
                         if v_clean in ("|", ">", "|-", ">-", "|+", ">+"):
                             block_indent = indent + 2
-                            out.append(" " * indent + f"- {mk}: {v_clean}")
+                            out.append((number, " " * indent + f"- {mk}: {v_clean}"))
                         elif v_clean == "":
-                            out.append(" " * indent + f"- {mk}:")
+                            out.append((number, " " * indent + f"- {mk}:"))
                         else:
-                            out.append(" " * indent + f"- {mk}: {self._mask_yaml_scalar(v_clean)}")
+                            out.append((number, " " * indent + f"- {mk}: {self._mask_yaml_scalar(v_clean)}"))
                     else:
-                        out.append(" " * indent + f"- {self._mask_yaml_scalar(item)}")
+                        out.append((number, " " * indent + f"- {self._mask_yaml_scalar(item)}"))
                 else:
-                    out.append(" " * indent + f"- {self._mask_yaml_scalar(item)}")
+                    out.append((number, " " * indent + f"- {self._mask_yaml_scalar(item)}"))
                 continue
             colon = _find_yaml_colon(body)
             if colon < 0:
-                out.append(" " * indent + self._mask_yaml_scalar(body))
+                out.append((number, " " * indent + self._mask_yaml_scalar(body)))
                 continue
             key_raw = body[:colon].strip().strip("'\"")
             val_raw = body[colon + 1:].strip()
-            full_path = ".".join([*(s for _, s in stack), key_raw])
-            masked_key = self.mask_config_segment(full_path, key_raw)
+            masked_key = self.mask_config_key(key_raw, ".".join(s for _, s in stack))
             stack.append((indent, key_raw))
             if val_raw == "":
-                out.append(" " * indent + f"{masked_key}:")
+                out.append((number, " " * indent + f"{masked_key}:"))
             elif val_raw in ("|", ">", "|-", ">-", "|+", ">+"):
                 block_indent = indent
-                out.append(" " * indent + f"{masked_key}: {val_raw}")
+                out.append((number, " " * indent + f"{masked_key}: {val_raw}"))
             else:
-                out.append(" " * indent + f"{masked_key}: {self._mask_yaml_scalar(val_raw)}")
-        return "\n".join(out)
+                out.append((number, " " * indent + f"{masked_key}: {self._mask_yaml_scalar(val_raw)}"))
+        return out
 
     def _mask_yaml_scalar(self, raw: str) -> str:
         s = raw.strip()
@@ -1142,124 +1321,215 @@ class Masker:
             s = s[1:-1]
         return self.mask_string(s)
 
-    def _mask_xml(self, text: str) -> str:
-        # Drop DOCTYPE, ENTITY declarations and comments; replace CDATA sections with masked placeholders.
-        cleaned = _XML_DOCTYPE.sub("", text)
-        cleaned = _XML_ENTITY.sub("", cleaned)
-        cleaned = _XML_COMMENT.sub("", cleaned)
+    def _mask_xml(self, text: str) -> list[tuple[int, str]]:
+        cleaned = text
+        for unwanted in (_XML_DOCTYPE, _XML_ENTITY, _XML_COMMENT):
+            cleaned = unwanted.sub(_line_breaks_only, cleaned)
+        data = cleaned.encode("utf-8", "replace")
+        line_at = _line_finder(lines_of(cleaned, keepends=True))
+        view = _LineView()
+        parser = expat.ParserCreate("UTF-8")
+        parser.ordered_attributes = True
+        opened: list[_XmlElement] = []
+        pending: list[str] = []
+        pending_line = 0
 
-        def _cdata_repl(match: re.Match) -> str:
-            masked = self.mask_string(match.group(1).strip())
-            return masked.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+        def flush_text():
+            nonlocal pending_line
+            raw = "".join(pending).strip()
+            pending.clear()
+            if raw and opened:
+                parent = opened[-1]
+                is_class = parent.name in _XML_CLASS_TAGS and not parent.has_child
+                masked = self._mask_xml_class_value(raw) if is_class else self.mask_string(raw)
+                view.add(pending_line, _xml_shown(masked), len(opened))
+            pending_line = 0
 
-        cleaned = _XML_CDATA.sub(_cdata_repl, cleaned)
+        def start(tag: str, attributes: list[str]):
+            flush_text()
+            parent = opened[-1] if opened else None
+            if parent:
+                parent.has_child = True
+            pairs = list(zip(attributes[::2], attributes[1::2]))
+            element = _XmlElement(tag.rsplit(":", 1)[-1].lower(), parent)
+            element.read_namespaces(pairs)
+            shown_tag = element.shown = self._mask_xml_name(element, tag)
+            index = parser.CurrentByteIndex
+            lines = _attribute_lines(data, index, len(pairs), line_at)
+            view.add(line_at(index), f"<{shown_tag}", len(opened))
+            in_kept_bean = parent is not None and parent.is_kept_bean
+            for (name, value), line in zip(pairs, lines):
+                local = name.rsplit(":", 1)[-1].lower()
+                if element.name == "bean" and local == "class" and value.strip():
+                    element.is_kept_bean = self._is_public_in_text(value.strip().replace(".", "/"))
+                shown = self._mask_xml_attribute(element, name, value, in_kept_bean)
+                view.add(line, f' {self._mask_xml_name(element, name)}="{_xml_shown(shown)}"', len(opened) + 1)
+            view.add(lines[-1] if lines else line_at(index), ">", len(opened))
+            opened.append(element)
+
+        def end(_tag: str):
+            flush_text()
+            element = opened.pop()
+            index = parser.CurrentByteIndex
+            if data[index:index + 2] == b"</":
+                view.add(line_at(index), f"</{element.shown}>", len(opened))
+            else:  # an empty element: its end is reported behind the "/>"
+                view.close_empty()
+
+        def characters(chunk: str):
+            nonlocal pending_line
+            if not pending_line and chunk.strip():
+                pending_line = line_at(parser.CurrentByteIndex)
+            pending.append(chunk)
+
+        parser.StartElementHandler, parser.EndElementHandler, parser.CharacterDataHandler = start, end, characters
         try:
-            root = ET.fromstring(cleaned)
-        except ET.ParseError:
-            return "<masked:malformed-xml>"
-        self._mask_xml_element(root)
-        return ET.tostring(root, encoding="unicode")
+            parser.Parse(data, True)
+        except expat.ExpatError:
+            return [(1, "<masked:malformed-xml>")]
+        return view.lines()
 
-    def _mask_xml_element(self, elem: ET.Element, in_kept_bean: bool = False):
-        local_tag = elem.tag.rsplit("}", 1)[-1]
-        local_tag_lower = local_tag.lower()
-        child_in_kept_bean = False
-        if local_tag_lower == "bean":
-            for attr_name, attr_val in elem.attrib.items():
-                if attr_name.rsplit("}", 1)[-1].lower() == "class":
-                    stripped = attr_val.strip()
-                    if stripped and self.is_kept_class(stripped.replace(".", "/")):
-                        child_in_kept_bean = True
-                    break
-        new_attrib: dict[str, str] = {}
-        for attr_name, attr_val in elem.attrib.items():
-            local_attr = attr_name.rsplit("}", 1)[-1].lower()
-            if local_attr in _XML_CLASS_ATTRS or local_attr.endswith(("class", "type")):
-                new_attrib[attr_name] = self._mask_xml_class_value(attr_val)
-            elif local_attr in _XML_ID_ATTRS:
-                if local_tag_lower == "property" and local_attr == "name" and in_kept_bean:
-                    new_attrib[attr_name] = attr_val if _XML_IDENT.fullmatch(attr_val) else self.mask_string(attr_val)
-                elif attr_val.strip():
-                    new_attrib[attr_name] = self._ensure_config_key(attr_val.strip())
-                else:
-                    new_attrib[attr_name] = "<string:empty>"
-            else:
-                new_attrib[attr_name] = self.mask_string(attr_val)
-        elem.attrib.clear()
-        elem.attrib.update(new_attrib)
-        if elem.text and elem.text.strip():
-            raw = elem.text.strip()
-            if local_tag_lower in _XML_CLASS_TAGS:
-                elem.text = self._mask_xml_class_value(raw)
-            elif raw.startswith("<string:") and raw.endswith(">"):
-                elem.text = raw
-            else:
-                elem.text = self.mask_string(raw)
-        for child in elem:
-            self._mask_xml_element(child, in_kept_bean=child_in_kept_bean)
-            if child.tail and child.tail.strip():
-                child.tail = self.mask_string(child.tail.strip())
+    def _mask_xml_name(self, element: _XmlElement, name: str) -> str:
+        """The name of a tag or an attribute: a public format may be carried on with names, and a prefix be anything."""
+        prefix, colon, local = name.rpartition(":")
+        if name == "xmlns":
+            return name
+        if prefix == "xmlns":
+            return f"xmlns:{local if element.is_public_prefix(local) else self._ensure_config_key(local)}"
+        shown = local if element.is_public(name) and _is_public_word(local.lower(), XML_WORDS) else self._ensure_config_key(local)
+        if not colon:
+            return shown
+        return f"{prefix if element.is_public_prefix(prefix) else self._ensure_config_key(prefix)}:{shown}"
+
+    def _mask_xml_attribute(self, element: _XmlElement, name: str, value: str, in_kept_bean: bool) -> str:
+        local = name.rsplit(":", 1)[-1].lower()
+        if name == "xmlns" or name.startswith("xmlns:"):
+            return value if _is_public_namespace(value) else self.mask_string(value)
+        if local in _XML_CLASS_ATTRS or local.endswith(("class", "type")):
+            return self._mask_xml_class_value(value)
+        if local in _XML_ID_ATTRS:
+            if element.name == "property" and local == "name" and in_kept_bean:
+                return self._mask_key_names(value.strip())
+            if element.name in _XML_LOGGERS and local == "name":
+                return self._mask_logger(value.strip())
+            return self._ensure_config_key(value.strip()) if value.strip() else "<string:empty>"
+        return self.mask_string(value)
 
     def _mask_xml_class_value(self, raw: str) -> str:
         stripped = raw.strip()
         if not stripped:
             return "<string:empty>"
         if "." in stripped or "/" in stripped:
-            internal = stripped.replace(".", "/")
-            if self.is_kept_class(internal):
-                return stripped
-            if not any(ch.isspace() for ch in stripped) and _INTERNAL_OR_NESTED.fullmatch(internal):
-                return self.mask_class(internal, dotted=True)
+            if not any(ch.isspace() for ch in stripped) and _INTERNAL_OR_NESTED.fullmatch(stripped.replace(".", "/")):
+                return self._mask_named_class(stripped)
         return self.mask_string(stripped)
 
-    def _mask_json(self, text: str) -> str:
+    def _mask_json(self, text: str) -> list[tuple[int, str]]:
         try:
-            parsed = json.loads(text)
-        except ValueError:
-            return "<masked:malformed-json>"
-        masked = self._mask_json_value(parsed, "")
-        return json.dumps(masked, ensure_ascii=False, indent=2)
-
-    def _mask_json_value(self, value: Any, prefix: str) -> Any:
-        if isinstance(value, dict):
-            out = {}
-            for k, v in value.items():
-                path = f"{prefix}.{k}" if prefix else str(k)
-                mk = self.mask_config_segment(path, str(k))
-                out[mk] = self._mask_json_value(v, path)
-            return out
-        if isinstance(value, list):
-            return [self._mask_json_value(item, prefix) for item in value]
-        if isinstance(value, bool) or value is None:
-            return value
-        if isinstance(value, (int, float)):
-            return self.mask_number(value)
-        if isinstance(value, str):
-            return self.mask_string(value)
-        return "<masked>"
+            json.loads(text)
+        except (ValueError, RecursionError):
+            return [(1, "<masked:malformed-json>")]
+        view = _LineView()
+        line_at = _line_finder(lines_of(text, keepends=True), encoded=False)
+        # One entry per open object or array: the path of what it holds, and for an object whether a key comes next.
+        opened: list[list] = []
+        path = ""
+        for token in _JSON_TOKEN.finditer(text):
+            raw, line = token.group(0), line_at(token.start())
+            depth = len(opened)
+            if raw in ("{", "["):
+                opened.append([path, raw == "{"])
+                view.add(line, raw, depth)
+            elif raw in ("}", "]"):
+                path = opened.pop()[0]
+                view.add(line, raw, depth - 1)
+            elif raw == ",":
+                holder, _ = opened[-1]
+                path = holder
+                opened[-1][1] = opened[-1][1] is not False
+                view.add(line, ", ", depth)
+            elif raw == ":":
+                opened[-1][1] = None
+                view.add(line, ": ", depth)
+            elif opened and opened[-1][1]:
+                key = json.loads(raw)
+                holder = opened[-1][0]
+                path = f"{holder}.{key}" if holder else key
+                view.add(line, json.dumps(self.mask_config_key(key, holder), ensure_ascii=False), depth)
+            else:
+                value = json.loads(raw)
+                if isinstance(value, str):
+                    value = self.mask_string(value)
+                elif isinstance(value, (int, float)) and not isinstance(value, bool):
+                    value = self.mask_number(value)
+                view.add(line, json.dumps(value, ensure_ascii=False), depth)
+        return view.lines()
 
     # ---- output scrubbing & input unscrubbing (sections 3 & 5.1) ----------------------------------------
 
-    def _shield_public_coords(self, text: str) -> tuple[str, list[tuple[str, str]]]:
-        if self._public_coords_re is None:
-            return text, []
+    def _shield_public_text(self, text: str) -> tuple[str, list[tuple[str, str]]]:
+        """``text`` with what is public in it set aside: published coordinates, and what binwitness itself says."""
         sentinel = "\x00#"
         while sentinel in text:
             sentinel += "#"
         saved: list[tuple[str, str]] = []
 
-        def repl(match: re.Match) -> str:
+        def set_aside(said: str) -> str:
             placeholder = f"{sentinel}{len(saved)}\x00"
-            saved.append((placeholder, match.group(0)))
+            saved.append((placeholder, said))
             return placeholder
 
-        return self._public_coords_re.sub(repl, text), saved
+        out, start = [], 0
+        for begin, end in _own_words_in(text):
+            out += [text[start:begin], set_aside(text[begin:end])]
+            start = end
+        text = "".join(out) + text[start:]
+        if self._public_coords_re is not None:
+            text = self._public_coords_re.sub(lambda match: set_aside(match.group(0)), text)
+        return text, saved
 
     @staticmethod
     def _restore_shielded(text: str, saved: list[tuple[str, str]]) -> str:
         for placeholder, original in saved:
             text = text.replace(placeholder, original)
         return text
+
+    def learn_folders(self, result: dict[str, Any]):
+        """Take the names of the folders in the locations of ``result``: a delivery's are mostly the product's."""
+        self._inputs = tuple(sorted({entry["name"] for entry in result.get("inputs") or () if entry.get("name")}))
+        public = {word.lower() for name in (*self.library_packages, *(p.partition(":")[2] for p in self.public_purls if p not in self.purls))
+                  for word in re.split(r"[/@]", name)} | _PUBLIC_FOLDERS
+        found: dict[str, None] = {}
+
+        def walk(value: Any, key: str = ""):
+            if isinstance(value, dict):
+                for name, item in value.items():
+                    walk(item, name)
+            elif isinstance(value, list):
+                for item in value:
+                    walk(item, key)
+            elif isinstance(value, str) and value.startswith(self._inputs):
+                if self._scrub_class_path_re is not None:
+                    value = self._scrub_class_path_re.sub("", value)
+                *above, last = value.split("/")
+                for name in (*above, last) if key in ("application", "scope", "name") else above:
+                    if not name.endswith("!") and name not in self.jars and name.lower() not in public and name.strip("."):
+                        found.setdefault(name)
+
+        if self._inputs:
+            walk(result)
+        self._folders = {name: f"<folder{number}>" for number, name in enumerate(found, 1)}
+        names, whole = ("|".join(re.escape(name) for name in sorted(some, key=len, reverse=True))
+                        for some in (found, found.keys() & set(self._inputs)))
+        # A word alone is a folder only where it is what was scanned; else a slash has to say so.
+        self._scrub_folders_re = re.compile(
+            rf"(?:(?<=[/\s\"'(,:=\[])|^)(?:{names})(?=!?/)|(?<=/)(?:{names})(?=[\s\"'),;:\]]|$)"
+            + (rf"|^(?:{whole})$" if whole else "")) if found else None
+
+    def _scrub_folders(self, text: str) -> str:
+        if self._scrub_folders_re is None:
+            return text
+        return self._scrub_folders_re.sub(lambda m: self._folders[m.group(0)], text)
 
     def scrub_text(self, text: str) -> str:
         """Rewrite any application class, member, package, jar or resource name in ``text``."""
@@ -1270,10 +1540,14 @@ class Masker:
         if self._scrub_purls_re is not None:
             out = self._scrub_purls_re.sub(lambda m: self._scrub_purl_map[m.group(0)], out)
         # 0b. Keep known public coordinates (e.g. published: differs or vulnerable unverified jars) intact.
-        out, shielded = self._shield_public_coords(out)
+        out, shielded = self._shield_public_text(out)
         # 1. Replace class file paths like com/acme/App.class before general path/name matching.
         if self._scrub_class_path_re is not None:
             out = self._scrub_class_path_re.sub(lambda m: self.classes[m.group(0)[:-6]] + ".class", out)
+        # In a location a folder comes before the names of packages, which would take a part of it. Elsewhere it comes
+        # last: an unpacked com/acme/web is a package before it is three folders.
+        if self._inputs and text.startswith(self._inputs):
+            out = self._scrub_folders(out)
         # 2. Replace application jar / archive filenames.
         if self._scrub_jars_re is not None:
             out = self._scrub_jars_re.sub(lambda m: self.jars[m.group(0)], out)
@@ -1284,7 +1558,7 @@ class Masker:
         out = self._scrub_descriptors_in_text(out)
         # 5. Replace name-like runs (dotted, slashed, with optional $nested and .member).
         out = _NAME_RUN_RE.sub(self._scrub_name_run, out)
-        return self._restore_shielded(out, shielded)
+        return self._restore_shielded(self._scrub_folders(out), shielded)
 
     def _is_known_app_internal(self, internal: str) -> bool:
         if internal in self.classes:
@@ -1591,14 +1865,15 @@ class Masker:
             out["text"] = self.scrub_text(out["text"])
         return out
 
-    def scrub_value(self, value: Any) -> Any:
-        """Recursively scrub a JSON-serializable tool response."""
+    def scrub_value(self, value: Any, public: frozenset[str] = frozenset()) -> Any:
+        """Recursively scrub a JSON-serializable tool response. ``public``: texts of advisories and CVE records. Who reads
+        one with a name replaced looks the record up and knows the name."""
         if isinstance(value, str):
-            return self.scrub_text(value)
+            return value if value in public else self.scrub_text(value)
         if isinstance(value, list):
-            return [self.scrub_value(item) for item in value]
+            return [self.scrub_value(item, public) for item in value]
         if isinstance(value, dict):
-            return {k: self.scrub_value(v) for k, v in value.items()}
+            return {k: self.scrub_value(v, public) for k, v in value.items()}
         return value
 
     # ---- unscrubbing (tokens -> real names) -------------------------------------------------------------
@@ -1738,6 +2013,15 @@ class Masker:
             return real
         return tok
 
+    def names_private(self, text: str) -> bool:
+        """Whether ``text`` holds a name of the application's own, as it is and not as a token. Gives out no token for it."""
+        left, _ = self._shield_public_text(text)
+        if any(known is not None and known.search(left) for known in (
+                self._scrub_purls_re, self._scrub_class_path_re, self._scrub_jars_re, self._scrub_res_re, self._scrub_folders_re)):
+            return True
+        return any(self._is_known_app_internal(name.replace(".", "/").strip("/")) or name.replace(".", "/") in self.packages
+                   for name in (*_NAME_RUN_RE.findall(left), *_TEXT_DESCRIPTOR_CLASS.findall(left)))
+
     def collect_unscrubbed_pairs(self, value: Any) -> list[tuple[str, str]]:
         """Collect ``(real_value, original_token)`` pairs for known tokens present in call arguments."""
         pairs: dict[str, str] = {}
@@ -1844,7 +2128,7 @@ class Masker:
         out = self.scrub_text(out)
         # 3. Fallback sweep for application config keys, simple class names, and bare member names that
         #    may appear inside unexpected exception messages without having come from call arguments.
-        out, shielded = self._shield_public_coords(out)
+        out, shielded = self._shield_public_text(out)
         fallback: dict[str, str] = {}
         for real, tok in self.config_keys.items():
             if len(real) >= 3 and real.lower() not in _ERROR_SAFE_WORDS:
@@ -1878,26 +2162,44 @@ def _replace_bounded(text: str, needle: str, replacement: str, *, ignore_case: b
     return re.sub(prefix + re.escape(needle) + suffix, lambda _: replacement, text, flags=flags)
 
 
+# The words of binwitness's own refusals, which an application's name may be too: a test holds the list against their texts.
 _ERROR_SAFE_WORDS = frozenset({
-    "access", "affect", "affects", "all", "allows", "among", "and", "are", "ask", "aspect",
-    "available", "below", "binwitness", "but", "call", "can", "candidate", "candidates", "cannot",
-    "chain", "checked", "choose", "class", "code", "component", "components", "config", "contain",
-    "contains", "could", "descriptor", "directory", "does", "each", "enable", "entry", "error",
-    "evidence", "exist", "fact", "failed", "file", "files", "find", "finding", "findings", "for",
-    "from", "full", "get", "give", "has", "have", "higher", "input", "instruction", "into", "jar",
-    "jars", "json", "keep", "kept", "key", "level", "levels", "library", "limit", "line", "list",
-    "local", "lookup", "lookups", "masked", "match", "matches", "max", "maximum", "may", "mcp",
-    "method", "missing", "more", "must", "name", "names", "need", "needs", "none", "non", "not",
-    "object", "offset", "one", "only", "open", "other", "out", "overload", "part", "pass", "path",
-    "paths", "positive", "potential", "purl", "range", "read", "reason", "record", "ref",
-    "required", "requires", "resource", "resources", "result", "results", "review", "reviews",
-    "root", "roots", "run", "running", "runs", "scan", "scans", "search", "server", "set",
-    "severity", "show", "shows", "start", "state", "status", "still", "store", "string", "target",
-    "targets", "text", "that", "the", "them", "these", "this", "time", "token", "tool", "type",
-    "unexpected", "unknown", "unreadable", "unsure", "use", "valid", "value", "verdict", "version",
-    "vuln", "when", "which", "with", "yes",
+    "about", "above", "absent", "access", "advisory", "affect", "affects", "again", "all", "allow", "allows",
+    "among", "and", "application", "archive", "are", "artifact", "ask", "asks", "aspect", "available", "bar",
+    "below", "binwitness", "brings", "brought", "but", "bytes", "call", "called", "calls", "can", "candidate",
+    "candidates", "cannot", "central", "chain", "character", "characters", "check", "checked", "choose", "cite",
+    "cited", "cites", "class", "class_name", "classes", "client", "clinit", "code", "complete", "component",
+    "components", "config", "contain", "contains", "could", "crosscheck", "csv", "cyclonedx", "damaged", "database",
+    "declares", "define", "delivery", "descriptor", "did", "digit", "digits", "dir", "directly", "directories",
+    "directory", "disagree", "does", "done", "each", "effective", "either", "empty", "enable", "entry", "error",
+    "evidence", "exact", "exactly", "example", "exceeds", "exist", "expected", "fact", "failed", "false",
+    "field", "file", "files", "find", "finding", "findings", "finds", "flag", "flags", "flaw", "foo", "for",
+    "format", "found", "frameworks", "from", "from_at", "full", "get", "get_candidate", "get_component",
+    "get_vulnerability", "github", "give", "given", "group", "has", "have", "here", "higher", "hold", "holds", "how",
+    "ids", "imported", "index", "initializes", "input", "inside", "instruction", "integer", "into", "item",
+    "items", "its", "jar", "jars", "java", "json", "judges", "keep", "keeps", "kept", "key", "keys", "kind",
+    "kinds", "known", "lang", "large", "leads", "least", "letter", "letters", "level", "levels", "libraries",
+    "library", "license_family", "lie", "limit", "line", "lines", "list", "list_candidates", "list_components",
+    "list_resources", "list_scans", "lists", "ljava", "local", "look", "looked", "lookup", "lookups", "made",
+    "malformed", "masked", "match", "matches", "maven", "max", "maximum", "may", "mcp", "method",
+    "min_severity", "missing", "more", "most", "must", "name", "named", "names", "need", "needs", "negative",
+    "node_modules", "non", "none", "not", "not_checked", "nothing", "object", "objects", "occurs", "off",
+    "offered", "offset", "one", "ones", "only", "open", "optional", "org", "osv", "other", "others", "out",
+    "outside", "overload", "own", "package", "packages", "part", "pass", "path", "paths", "places", "platform",
+    "positive", "potential", "potential_path", "project", "purl", "query", "quote", "quotes", "range",
+    "reachability", "read", "reads", "reason", "record", "ref", "required", "requires", "rescan", "resource",
+    "resources", "result", "results", "review", "reviews", "root", "roots", "run", "running", "runs", "same",
+    "say", "says", "scan", "scan_status", "scans", "search", "search_code", "send", "sends", "sentence",
+    "served", "server", "set", "shown", "severity", "show", "shows", "site", "something", "source", "start", "started",
+    "starting", "state", "status", "still", "store", "string", "such", "takes", "target", "targets", "tells",
+    "text", "than", "that", "the", "them", "there", "these", "thing", "this", "those", "time", "token", "too",
+    "tool", "tools", "true", "turned", "two", "type", "under", "unexpected", "unit", "units", "unknown",
+    "unreadable", "unsupported", "unsure", "use", "used", "valid", "value", "verdict", "verified", "version",
+    "vuln", "vuln_id", "vulnerability", "was", "well", "were", "what", "when", "which", "whole", "with",
+    "within", "without", "word", "would", "writes", "yes", "yet", "your", "zip",
 })
 
+_PLAIN_NAME = re.compile(r"[\w$\-]+(?:/[\w$\-]+)*")
 _INTERNAL_OR_NESTED = re.compile(r"[^.;\[/\s]+(?:/[^.;\[/\s]+)*")
 _NAME_RUN_RE = re.compile(r"(?<![\w$/])(?:[^\W\d]|\$)[\w$]*(?:[./][\w$]+)*(?![\w$/])")
 _CLASS_TOKEN_FULL = re.compile(r"^C[0-9]+$")
@@ -1905,9 +2207,180 @@ _METHOD_TOKEN_FULL = re.compile(r"^m[0-9]+$")
 _FIELD_TOKEN_FULL = re.compile(r"^f[0-9]+$")
 _RESOURCE_TOKEN_FULL = re.compile(r"^R[0-9]+\.[a-z0-9]+$")
 _CLASS_MEMBER_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9_$])(C[0-9]+)\.([mf][0-9]+)(?![A-Za-z0-9_$])")
+_ANY_TOKEN = re.compile(r"(?<![A-Za-z0-9_$\-])[CPKJRmf][0-9]+(?![A-Za-z0-9_$\-])")
+# The L that starts a class in a descriptor is no part of the name.
+_TYPED_WORD = re.compile(r"(?:(?<=[(\[;)])|(?<=^))L(?=\w[\w$]*(?:/[\w$]+)*;)|(?<=[(\[;)]L)\w+|(?<=^L)\w+(?=[\w$/]*;)|\w+")
+_WORDS_OF_FORM = frozenset("l pkg maven npm pypi jar war ear zip hpi jpi aar nar kar class xml properties yml yaml json conf cfg "
+                           "ini factories imports meta inf web boot lib classes config etc".split())
+_PUBLIC_FOLDERS = frozenset("""
+    agent app app-inf assets css fonts images img js application applications apps bin boot-inf build bundles classes client common conf config configuration data db
+    deploy deployments dist doc docs endorsed etc example examples ext extensions home jar jars java layers lib lib64 libs
+    license licenses local log logs main meta-inf modules node_modules opt plugin plugins public resources root sbin scripts
+    server services share shared site-packages sql src standalone static system target tmp tools usr var war web web-inf
+    webapp webapps www
+""".split())
 _JAR_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9_$\-])J[0-9]+\.(?:jar|war|ear|zip|hpi|jpi|aar|nar|kar)(?![A-Za-z0-9_$\-])")
 _RES_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9_$\-])R[0-9]+\.[a-z0-9]+(?![A-Za-z0-9_$\-])")
 _SIMPLE_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9_$\-])(?:C|P|K)[0-9]+(?![A-Za-z0-9_$\-])")
+
+
+class Typed:
+    """What a client typed in one call, so that a name it guesses right gets the answer of one it guesses wrong.
+
+    A name of the application's own is replaced, before the call sees it, by one that there is not. What else is echoed in
+    a refusal is held back from the scrubbing, which would turn a right guess into a token and leave a wrong one."""
+
+    def __init__(self, masker: Masker | None):
+        self._masker = masker
+        self._words: dict[str, str] = {}        # stand-in -> what was typed
+        self._echoes: set[str] = set()
+
+    def taken(self, value: Any) -> Any:
+        """The argument to call with."""
+        if isinstance(value, str):
+            if self._masker is not None and self._masker.names_private(value):
+                value = _TYPED_WORD.sub(self._stand_in, value)
+            if not _ANY_TOKEN.search(value):
+                self.echoes(value)
+            return value
+        if isinstance(value, dict):
+            return {self.taken(k): v if k == "text" and "search" not in value else self.taken(v) for k, v in value.items()}
+        if isinstance(value, (list, tuple)):
+            return type(value)(self.taken(item) for item in value)
+        return value
+
+    def _stand_in(self, match: re.Match) -> str:
+        word = match.group(0)
+        if word.lower() in _WORDS_OF_FORM or word.isdigit() or _ANY_TOKEN.fullmatch(word):
+            return word
+        for known, typed in self._words.items():
+            if typed == word:
+                return known
+        made = "".join(secrets.choice(string.ascii_lowercase) for _ in range(max(14, len(word))))
+        self._words[made] = word
+        return made
+
+    def echoes(self, value: Any):
+        """Text that is used as it is and may come back in a refusal."""
+        for text in [value] if isinstance(value, str) else value if isinstance(value, (list, tuple)) else ():
+            if not isinstance(text, str):
+                continue
+            # A method is looked up by its owner, its name and its descriptor, each of which a refusal can name.
+            name, opened, descriptor = text.strip().partition("(")
+            name = name.removesuffix(".class")
+            for part in (text.strip(), name, *name.rpartition(".")[::2], opened + descriptor):
+                self._echoes |= {form for form in (part, part.replace("/", ".")) if len(form) >= 3}
+
+    def hold(self, message: str, settled: Iterable[str] = ()) -> str:
+        """A refusal with what it echoes of the client's own words, and what is as it may be shown already, put out of
+        the scrubbing's reach."""
+        for shown in settled:
+            made = "".join(secrets.choice(string.ascii_lowercase) for _ in range(20))
+            self._words[made] = shown
+            message = message.replace(shown, made, 1)
+        for echo in sorted(self._echoes, key=len, reverse=True):
+            if echo in message:
+                made = "".join(secrets.choice(string.ascii_lowercase) for _ in range(20))
+                message, number = re.subn(rf"(?<![^\s'\"(\[]){re.escape(echo)}(?=[\s'\"),;:\]]|\.\s|\.?$)", made, message)
+                if number:
+                    self._words[made] = echo
+        return message
+
+    def restored(self, value: Any) -> Any:
+        if not self._words:
+            return value
+        if isinstance(value, str):
+            for made, typed in reversed(self._words.items()):      # what was put aside may hold a stand-in itself
+                value = value.replace(made, typed).replace(made.upper(), typed.upper())
+            return value
+        if isinstance(value, dict):
+            return {self.restored(k): self.restored(v) for k, v in value.items()}
+        if isinstance(value, list):
+            return [self.restored(item) for item in value]
+        return value
+
+
+class _LineView:
+    """Pieces of a masked view put together by the line of the file they come from."""
+
+    def __init__(self):
+        self._pieces: list[list] = []
+
+    def add(self, line: int, piece: str, depth: int):
+        if self._pieces and self._pieces[-1][0] == line:
+            self._pieces[-1][1] += piece
+        else:
+            self._pieces.append([line, "  " * depth + piece.lstrip()])
+
+    def close_empty(self):
+        self._pieces[-1][1] = self._pieces[-1][1][:-1] + "/>"
+
+    def lines(self) -> list[tuple[int, str]]:
+        return [(line, text.rstrip()) for line, text in self._pieces if text.strip()]
+
+
+class _XmlElement:
+    def __init__(self, name: str, parent: _XmlElement | None):
+        self.name = name
+        self.shown = ""
+        self.has_child = False
+        self.is_kept_bean = False
+        self._namespaces: dict[str, str] = parent._namespaces if parent else {}
+        # Without a namespace only the root says whose format it is: a format of the application's own has tags of its own.
+        self._is_public_format = parent._is_public_format if parent else name in _XML_PUBLIC_ROOTS
+
+    def read_namespaces(self, attributes: list[tuple[str, str]]):
+        declared = {name.partition(":")[2]: value for name, value in attributes
+                    if name == "xmlns" or name.startswith("xmlns:")}
+        if declared:
+            self._namespaces = {**self._namespaces, **declared}
+
+    def is_public(self, name: str) -> bool:
+        """Whether a tag or attribute name belongs to a public format."""
+        prefix, colon, _ = name.rpartition(":")
+        if prefix == "xml":
+            return True
+        namespace = self._namespaces.get(prefix)
+        if namespace is not None:
+            return _is_public_namespace(namespace)
+        return not colon and self._is_public_format
+
+    def is_public_prefix(self, prefix: str) -> bool:
+        return prefix == "xml" or (prefix in XML_PREFIXES and _is_public_namespace(self._namespaces.get(prefix, "")))
+
+
+def _is_public_namespace(namespace: str) -> bool:
+    match = _XML_NAMESPACE_HOST.match(namespace.strip())
+    if not match or match.group(1).lower() not in _XML_PUBLIC_HOSTS:
+        return False
+    words = re.split(r"[/.#:\-]+", namespace.strip()[match.end():].lower())
+    return all(re.fullmatch(r"v?\d{0,6}", word) or word in NAMESPACE_WORDS or word in XML_PREFIXES or word in XML_WORDS for word in words)
+
+
+def _xml_shown(value: str) -> str:
+    """A placeholder stays readable; anything else that is shown is escaped as in a file."""
+    if _PLACEHOLDER.fullmatch(value):
+        return value
+    return value.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace('"', "&quot;")
+
+
+def _line_breaks_only(match: re.Match) -> str:
+    return "".join(line[len(line.rstrip("\r\n")):] for line in lines_of(match.group(0), keepends=True))
+
+
+def _line_finder(lines: list[str], encoded: bool = True):
+    """From an offset (in bytes of UTF-8, or in characters) to the number of the line it is in."""
+    starts, offset = [], 0
+    for line in lines:
+        starts.append(offset)
+        offset += len(line.encode("utf-8", "replace")) if encoded else len(line)
+    return lambda position: max(1, bisect.bisect_right(starts, position))
+
+
+def _attribute_lines(data: bytes, index: int, expected: int, line_at) -> list[int]:
+    tag = _XML_START_TAG.match(data, index)
+    found = [line_at(tag.start(1) + m.start(1)) for m in _XML_ATTRIBUTE.finditer(tag.group(1))] if tag else []
+    return found if len(found) == expected else [line_at(index)] * expected
 
 
 def _find_kv_sep(line: str) -> int:
@@ -1952,6 +2425,7 @@ def build_masker(
     resource_entries: Iterable[tuple[str, str]],   # (logical_path, text_content)
     extra_classes: Iterable[str] = (),
     application_purls: Iterable[str] = (),
+    holds_library_class: Callable[[str], bool] = _holds_none,
 ) -> Masker:
     """Build a deterministic :class:`Masker` for a code store, ordered by SHA-256 of each real name."""
     app_classes = frozenset(application_classes)
@@ -1961,6 +2435,7 @@ def build_masker(
     for pkg in lib_pkgs:
         lib_prefixes.update(_package_prefixes(pkg))
 
+    @functools.cache
     def is_kept(internal_name: str) -> bool:
         if internal_name in app_classes:
             return False
@@ -1975,6 +2450,7 @@ def build_masker(
     masked_fields: dict[str, set[str]] = {}
     # Track declared private methods on masked classes so private callbacks are masked even if referenced.
     private_methods: dict[str, set[str]] = {}
+    strings: set[str] = set()
 
     def note_class(internal: str):
         if not internal:
@@ -1986,6 +2462,7 @@ def build_masker(
         if not is_kept(internal):
             masked_classes.add(internal)
 
+    @functools.cache
     def note_descriptor(desc: str):
         for m in _DESCRIPTOR_CLASS.finditer(desc):
             note_class(m.group(1))
@@ -2028,6 +2505,8 @@ def build_masker(
             inner = t_desc[1:-1] if t_desc.startswith("L") and t_desc.endswith(";") else t_desc
             if not is_kept(inner):
                 note_field(inner, c_name)
+        elif val.kind == "string":
+            note_constant(disassembly.ConstValue("string", val.value))
         elif val.kind == "class":
             note_descriptor(val.value)
         elif val.kind == "annotation":
@@ -2037,19 +2516,13 @@ def build_masker(
                 note_annotation_value(item)
 
     def note_constant(cv: disassembly.ConstValue):
-        if cv.kind == "class":
+        if cv.kind == "string":
+            if "." in cv.value or "/" in cv.value:
+                strings.add(cv.value)
+        elif cv.kind == "class":
             note_class(cv.value)
         elif cv.kind == "method_type":
             note_descriptor(cv.value)
-        elif cv.kind == "method_handle":
-            h: disassembly.MethodHandle = cv.value
-            note_member(h.member)
-        elif cv.kind == "dynamic":
-            d: disassembly.DynamicConst = cv.value
-            note_descriptor(d.descriptor)
-            note_member(d.bootstrap.member)
-            for a in d.static_args:
-                note_constant(a)
 
     def note_member(ref: disassembly.MemberRef):
         note_class(ref.owner)
@@ -2086,26 +2559,11 @@ def build_masker(
             for p_anns in m.parameter_annotations:
                 for ann in p_anns:
                     note_annotation(ann)
-            for ins in m.instructions:
-                op = ins.operand
-                if isinstance(op, disassembly.MemberRef):
-                    note_member(op)
-                elif isinstance(op, disassembly.ConstValue):
-                    note_constant(op)
-                elif isinstance(op, disassembly.InvokeDynamic):
-                    note_descriptor(op.descriptor)
-                    note_member(op.bootstrap.member)
-                    if op.bootstrap.member.owner != "java/lang/invoke/StringConcatFactory":
-                        ret_desc = op.descriptor.rsplit(")", 1)[-1]
-                        ret_cls = ret_desc[1:-1] if ret_desc.startswith("L") and ret_desc.endswith(";") else ""
-                        if ret_cls:
-                            note_method(ret_cls, op.name)
-                    for a in op.static_args:
-                        note_constant(a)
-                elif ins.opcode in ("new", "anewarray", "checkcast", "instanceof"):
-                    note_class(op)
-                elif ins.opcode == "multianewarray":
-                    note_class(op[0])
+        for ref in cls.named:
+            if isinstance(ref, disassembly.MemberRef):
+                note_member(ref)
+            else:
+                note_constant(ref)
 
     # Application-only packages: packages (and parent prefixes) of application classes that hold no library class.
     app_only_pkgs: set[str] = set()
@@ -2121,8 +2579,6 @@ def build_masker(
     purl_parts: list[tuple[str, str, str | None, str, str | None]] = []
     _STD_VER = re.compile(r"^[0-9]+(?:\.[0-9]+)*(?:[.-](?:SNAPSHOT|RELEASE|Final|GA|RC\d*|M\d*|alpha\d*|beta\d*|sp\d*))?$")
 
-    # Collect resource paths and configuration keys from resources so names.json is deterministic up front.
-    non_well_known_res: set[str] = set()
     config_keys: set[str] = set()
     for purl in app_purl_list:
         body = purl[4:]
@@ -2146,24 +2602,20 @@ def build_masker(
         if ver and not _STD_VER.fullmatch(ver):
             config_keys.add(ver)
         purl_parts.append((purl, ptype, ns, art, ver))
+
+    # Masking the files and strings once names whatever in them gets a token, so that it is the same token in every session.
+    packages = {name: f"P{i}" for i, name in enumerate(sorted(app_only_pkgs, key=_sha256_key), 1)}
+    met = Masker(application_classes=app_classes, library_packages=lib_pkgs, packages=packages,
+                 classes={name: f"C{i}" for i, name in enumerate(masked_classes, 1)},
+                 config_keys={key: f"K{i}" for i, key in enumerate(config_keys, 1)}, holds_library_class=holds_library_class)
     for logical_path, text in resource_entries:
-        if not is_well_known_resource(logical_path):
-            non_well_known_res.add(logical_path)
-        lower = logical_path.lower()
-        if lower.endswith((".properties", ".ini", ".conf", ".cfg")):
-            _collect_properties_keys(text, config_keys, ini_comments=not lower.endswith(".properties"))
-        elif lower.endswith((".yml", ".yaml")):
-            _collect_yaml_keys(text, config_keys)
-        elif lower.endswith(".json"):
-            _collect_json_keys(text, config_keys)
-        elif lower.endswith(".xml"):
-            _collect_xml_keys(text, config_keys, note_class, is_kept)
-        elif "meta-inf/services/" in lower or lower.endswith((".imports", ".factories")):
-            _collect_service_classes(text, lower.endswith(".factories"), note_class)
+        met.mask_resource_path(logical_path)
+        met.mask_resource_lines(logical_path, text)
+    for text in strings:
+        met.mask_string(text)
 
     # Deterministic SHA-256 ordering (never alphabetical).
-    class_map = {name: f"C{i}" for i, name in enumerate(sorted(masked_classes, key=_sha256_key), 1)}
-    pkg_map = {name: f"P{i}" for i, name in enumerate(sorted(app_only_pkgs, key=_sha256_key), 1)}
+    class_map = {name: f"C{i}" for i, name in enumerate(sorted(met.classes, key=_sha256_key), 1)}
     method_map = {
         cls_name: {m_name: f"m{i}" for i, m_name in enumerate(sorted(names, key=_sha256_key), 1)}
         for cls_name, names in sorted(masked_methods.items(), key=lambda kv: _sha256_key(kv[0]))
@@ -2180,16 +2632,16 @@ def build_masker(
     }
     res_map = {
         path: f"R{i}{_resource_extension(path)}"
-        for i, path in enumerate(sorted(non_well_known_res, key=_sha256_key), 1)
+        for i, path in enumerate(sorted(met.resources, key=_sha256_key), 1)
     }
     key_map = {
         key: f"K{i}"
-        for i, key in enumerate(sorted(config_keys, key=_sha256_key), 1)
+        for i, key in enumerate(sorted(met.config_keys, key=_sha256_key), 1)
     }
     purl_map: dict[str, str] = {}
     for purl, ptype, ns, art, ver in purl_parts:
         if ns:
-            ns_tok = pkg_map.get(ns.replace(".", "/")) or key_map.get(ns) or ns
+            ns_tok = packages.get(ns.replace(".", "/")) or key_map.get(ns) or ns
             art_tok = key_map.get(art, art)
             masked = f"pkg:{ptype}/{ns_tok}/{art_tok}"
         else:
@@ -2203,146 +2655,12 @@ def build_masker(
         application_classes=app_classes,
         library_packages=lib_pkgs,
         classes=class_map,
-        packages=pkg_map,
+        packages=packages,
         methods=method_map,
         fields=field_map,
         jars=jar_map,
         resources=res_map,
         config_keys=key_map,
         purls=purl_map,
+        holds_library_class=holds_library_class,
     )
-
-
-def _collect_properties_keys(text: str, keys: set[str], ini_comments: bool):
-    for raw in text.splitlines():
-        stripped = raw.strip()
-        if not stripped or stripped.startswith(("#", "!")) or (ini_comments and stripped.startswith(";")):
-            continue
-        if stripped.startswith("[") and stripped.endswith("]"):
-            continue
-        sep = _find_kv_sep(stripped)
-        if sep > 0:
-            key = stripped[:sep].strip()
-            first = key.split(".", 1)[0].split("[", 1)[0].strip().lower()
-            if key and first not in FRAMEWORK_CONFIG_PREFIXES:
-                keys.add(key)
-
-
-def _collect_yaml_keys(text: str, keys: set[str]):
-    stack: list[tuple[int, str]] = []
-    block_indent: int | None = None
-    for raw_line in text.splitlines():
-        stripped = raw_line.strip()
-        if not stripped or stripped.startswith("#"):
-            continue
-        if stripped in ("---", "..."):
-            stack.clear()
-            block_indent = None
-            continue
-        indent = len(raw_line) - len(raw_line.lstrip(" "))
-        if block_indent is not None:
-            if indent > block_indent:
-                continue
-            block_indent = None
-        body = _strip_yaml_comment(raw_line).strip()
-        if not body:
-            continue
-        while stack and stack[-1][0] >= indent:
-            stack.pop()
-        if body.startswith("- "):
-            item = body[2:].strip()
-            item_colon = _find_yaml_colon(item) if item and not item.startswith(("'", '"', "{", "[")) else -1
-            if item_colon > 0:
-                k_clean = item[:item_colon].strip().strip("'\"")
-                if k_clean:
-                    full_path = ".".join([*(s for _, s in stack), k_clean])
-                    if full_path.split(".", 1)[0].lower() not in FRAMEWORK_CONFIG_PREFIXES:
-                        keys.add(full_path)
-                    stack.append((indent + 2, k_clean))
-            continue
-        colon = _find_yaml_colon(body)
-        if colon > 0:
-            key_raw = body[:colon].strip().strip("'\"")
-            val_raw = body[colon + 1:].strip()
-            full_path = ".".join([*(s for _, s in stack), key_raw])
-            if full_path.split(".", 1)[0].lower() not in FRAMEWORK_CONFIG_PREFIXES:
-                keys.add(full_path)
-            stack.append((indent, key_raw))
-            if val_raw in ("|", ">", "|-", ">-", "|+", ">+"):
-                block_indent = indent
-
-
-def _collect_json_keys(text: str, keys: set[str]):
-    try:
-        parsed = json.loads(text)
-    except ValueError:
-        return
-
-    def walk(node: Any, prefix: str):
-        if isinstance(node, dict):
-            for k, v in node.items():
-                path = f"{prefix}.{k}" if prefix else str(k)
-                if path.split(".", 1)[0].lower() not in FRAMEWORK_CONFIG_PREFIXES:
-                    keys.add(path)
-                walk(v, path)
-        elif isinstance(node, list):
-            for item in node:
-                walk(item, prefix)
-
-    walk(parsed, "")
-
-
-def _collect_xml_keys(text: str, keys: set[str], note_class, is_kept):
-    cleaned = _XML_DOCTYPE.sub("", text)
-    cleaned = _XML_ENTITY.sub("", cleaned)
-    cleaned = _XML_COMMENT.sub("", cleaned)
-    cleaned = _XML_CDATA.sub("", cleaned)
-    try:
-        root = ET.fromstring(cleaned)
-    except ET.ParseError:
-        return
-
-    def walk(elem: ET.Element, in_kept_bean: bool = False):
-        tag_lower = elem.tag.rsplit("}", 1)[-1].lower()
-        child_in_kept_bean = False
-        if tag_lower == "bean":
-            for attr_name, attr_val in elem.attrib.items():
-                if attr_name.rsplit("}", 1)[-1].lower() == "class":
-                    stripped = attr_val.strip()
-                    if stripped and is_kept(stripped.replace(".", "/")):
-                        child_in_kept_bean = True
-                    break
-        for attr_name, attr_val in elem.attrib.items():
-            local_attr = attr_name.rsplit("}", 1)[-1].lower()
-            stripped = attr_val.strip()
-            if not stripped:
-                continue
-            if local_attr in _XML_CLASS_ATTRS or local_attr.endswith(("class", "type")):
-                if ("." in stripped or "/" in stripped) and not any(ch.isspace() for ch in stripped):
-                    internal = stripped.replace(".", "/")
-                    if _INTERNAL_OR_NESTED.fullmatch(internal):
-                        note_class(internal)
-            elif local_attr in _XML_ID_ATTRS:
-                if not (tag_lower == "property" and local_attr == "name" and in_kept_bean):
-                    keys.add(stripped)
-        if elem.text and elem.text.strip() and tag_lower in _XML_CLASS_TAGS:
-            raw = elem.text.strip()
-            if ("." in raw or "/" in raw) and not any(ch.isspace() for ch in raw):
-                internal = raw.replace(".", "/")
-                if _INTERNAL_OR_NESTED.fullmatch(internal):
-                    note_class(internal)
-        for child in elem:
-            walk(child, child_in_kept_bean)
-
-    walk(root, False)
-
-
-def _collect_service_classes(text: str, factories: bool, note_class):
-    for raw in text.splitlines():
-        line = raw.split("#", 1)[0].strip().rstrip("\\")
-        if not line:
-            continue
-        parts = [p.strip() for p in re.split(r"[=,]", line)] if factories else [line]
-        for part in parts:
-            if part and ("." in part or "/" in part):
-                note_class(part.replace(".", "/"))

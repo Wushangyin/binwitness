@@ -58,10 +58,11 @@ Claude Desktop、Cursor 等用 `mcpServers` JSON 文件配置的客户端填同�
 | `get_candidate` | 一条候选：截至上次同步的 NVD 记录，NVD 还没配 CPE 时则是 CNA 的记录（状态、描述、CVSS、CWE、参考链接、CNA 及其日期）、它落到的组件及版本范围和由谁判定、每个组件的标记、每个 CPE 是怎么学到的，以及把它当作发现之前要核对什么 | 无 |
 | `crosscheck` | 拿另一个扫描工具的导出结果与某次扫描核对归类，完整报告存盘 | 与 `crosscheck` 相同；`--lookup local` 时不提供 |
 | `get_chain` | 一条发现及对应组件的可达性调用链，含类信息和每步边的原因（`masked` 时同步脱敏） | 无 |
-| `get_class` | 反汇编出的类大纲（字段、注解与方法签名，不含方法体）；受 `--code-access` 限制 | 无 |
-| `get_method` | 单个方法的反汇编字节码（按指令偏移分页、限制长度）；受 `--code-access` 限制 | 无 |
+| `get_class` | 反汇编出的类大纲（字段、注解与方法签名，不含方法体）。几个 jar 都有这个类时，`other_copies` 列出它们，用 `unit` 指定其中一个；受 `--code-access` 限制 | 无 |
+| `get_method` | 单个方法的反汇编字节码，分页返回（`from_at` 从某个指令偏移接着读）；受 `--code-access` 限制 | 无 |
+| `search_code` | [搜索](#搜索代码)代码和配置：方法的调用、对类的引用、字符串、类名、配置项、文件名；受 `--code-access` 限制 | 无 |
 | `list_resources` | 列出代码库中收集的应用配置文件（仅 `masked` 与 `full` 可用；`masked` 时非常见路径按代号替换） | 无 |
-| `read_resource` | 读取代码库中的单个配置文件（`masked` 下保留结构与白名单值，`full` 下给原文） | 无 |
+| `read_resource` | 读取代码库中的单个配置文件，每行带它在文件里的行号，长文件分页（`masked` 下保留结构与白名单值，`full` 下给原文） | 无 |
 | `get_facts` | 在本地对代码库运行固定规则检查，返回布尔判断与稳定编号（`F1`、`F2`…），绝不返回原始密钥或配置前缀 | 无 |
 | `review_queue` | 规则定不下来、又还没有审阅过的，每个组件一条：有潜在路径的发现、可达性未分析的发现、候选；可按种类、文本或严重度筛选 | 无 |
 | `record_review` | 对一条发现或候选、或同一组件的几条一起，追加由助手给出的[审阅记录](#审阅记录)（`call`、`input`、`configuration`、`applies`；`yes`、`no`、`unsure`）到 `<scan dir>/reviews.json`，并核验所引证据 | 证据引用公告原文、本地数据集没有该记录且允许联网时，向 OSV 发送公告编号 |
@@ -88,17 +89,51 @@ Claude Desktop、Cursor 等用 `mcpServers` JSON 文件配置的客户端填同�
 | 级别 | 客户端能读到什么 |
 |---|---|
 | `none` | 默认——只有元数据、发现、候选和可达性摘要，不含任何代码、配置或本地事实 |
-| `library` | 已识别且发布在 Maven Central 的第三方库类的反汇编（纯公开代码），以及库级本地事实（`get_facts` 不带应用方法名） |
-| `masked` | 在 `library` 基础上，开放**落在可达性调用链上的应用类**、应用配置文件和 `get_facts`；应用类名、方法/字段名、包名、自有坐标、未识别 jar 名、字符串、大数字和字节数组初始化会被替换为确定性代号 |
+| `library` | 经核对确已发布在 Maven Central 的第三方库的全部类（纯公开代码），以及库级本地事实（`get_facts` 不带应用方法名） |
+| `masked` | 在 `library` 基础上，开放**落在可达性调用链上的应用类**、应用配置文件和 `get_facts`；应用类名、方法/字段名、包名、自有坐标、未识别 jar 名、交付物里的文件夹名、字符串、大数字和字节数组初始化会被替换为确定性代号 |
 | `full` | 代码库中所有类和全部配置文件的原始反汇编与原文，以及未脱敏的事实位置 |
 
-`masked` 的代号有 `C<n>`、`m<n>`、`f<n>`、`P<n>`、`J<n>.ext`、`R<n>.ext`、`K<n>`、`<string:KIND>`、`<number>` 和 `<bytes:N>`。所有既有工具的输出也用同一张映射表清洗。
+`masked` 的代号有 `C<n>`、`m<n>`、`f<n>`、`P<n>`、`J<n>.ext`、`R<n>.ext`、`K<n>`、`<folder<n>>`、`<string:KIND>`、`<number>` 和 `<bytes:N>`。所有既有工具的输出也用同一张映射表清洗。
 
-代码检查读取的是 `binwitness scan --keep-code` 写出的 `<scan dir>/code/`（服务以非 `none` 级别运行时，`start_scan` 会自动开启 `--keep-code`）。
+`masked` 级别下原样显示的，只有别人已经公开的名称：类名要在 Java 平台或交付物里某个已发布的库中确有其类；配置项、标签、配置节和文件名要在 binwitness 收录的常见框架与格式名单里。其余一律当作应用自己的名称替换，因此不太常见的库的配置项也可能被替换，在 `full` 级别可以看到。binwitness 自己的说明文字、公告和 CVE 记录的原文不替换。如果应用的顶层包恰好与 binwitness 给出的某个取值同名（如 `file`、`bytecode`），这个取值也会被替换，从代号出现的位置可以猜出它代表什么。
+
+代码检查读取的是 `binwitness scan --keep-code` 写出的 `<scan dir>/code/`（服务以非 `none` 级别运行时，`start_scan` 会自动开启 `--keep-code`）。其中有应用的类和配置文件（包括程序旁边 `conf`、`config`、`etc` 目录里的），以及整个保存的已发布库，jar 合计以 512 MiB 为限；没存下的会记录在案，搜索时会说明。旧版本写的代码库仍可打开，但里面只有发现所涉及的库类，所以在其中的搜索都不算完整。
 
 代码访问仅在 jar 的字节与已发布产物匹配（`identical`、`repackaged` 或 `same-artifact`）时，才将其视为公开库代码；未能核对的扫描（`--offline`、未同步数据集时的 `--lookup=local` 或查询失败）会在 `masked` 级别对这类 jar 脱敏并在 `library` 级别拒绝读取，而不是将其当作公开库暴露。合并进应用自己 jar 里的库也是如此：它们与应用自有模块只能靠名称区分，所以名称同样脱敏，除非交付物里某个已发布的 jar 有同一个类。1.10.0 及更早版本为这类 jar 写的代码库按没有处理，请用 `--keep-code` 重新扫描。
 
+如果应用自己的模块也发布在 Maven Central 上，扫描会把它们当作第三方库：这样就没有自有代码，没有从自有代码出发的调用链，`masked` 也不会替换其中任何名称。扫描时请用 `--first-party-group`（`start_scan` 的 `first_party_groups`）指明哪些是自己的。
+
 在 `--code-access masked` 下打开没有代码库的旧扫描结果时，服务会隐去调用链和入口类名，避免未脱敏的名称外泄。
+
+在 `masked` 级别，客户端拿名称去猜，从回答里得不到任何信息：猜对和猜错的回答一样。
+
+## 搜索代码
+
+`search_code` 回答调用链回答不了的问题：某样东西到底有没有。参数是 `kind` 和 `query`：
+
+| 种类 | 查什么 | 查询写法 |
+|---|---|---|
+| `call` | 方法的调用，包括通过它的子类、父类或接口发起的，`through` 写明是哪一种 | `org.example.Foo.bar`，只查一个重载时写 `org.example.Foo.bar(I)V` |
+| `type` | 对一个类的所有引用：创建、继承、调用、用作注解、写在字符串或配置文件里 | `org.example.Foo` |
+| `string` | 代码里的字符串常量 | 文本的一部分 |
+| `class` | 按名称找类，库里的也找 | 名称的一部分 |
+| `config` | 应用配置文件里的行；`max-http-size` 和 `maxHttpSize` 算同一个名称 | 一行的一部分 |
+| `file` | 按名称找文件 | 名称的一部分 |
+
+不写 `unit` 时搜索应用自己的代码和文件；`unit: "libraries"` 搜索全部库；写 jar 的文件名、purl 或 `group:artifact` 则只搜那一个。
+
+每个回答都写明搜到了什么程度：
+
+- `searched`：读了多少个类和文件
+- `not_searched`：哪些没读、为什么（太大、损坏、不在代码库里、超过 60 秒）
+- `complete`：范围内是否全部读过。对 `call` 来说，还要知道各个类继承了什么：同名方法如果是在父类不在交付物里的类上调用的，会列在 `may_be_related`
+- `cannot_see`：读代码看不出来的，例如反射调用
+
+因此 `found: false` 只有和 `complete: true` 一起才有意义，而且只对那个范围成立。
+
+多版本 jar（multi-release）为较新 Java 准备的类也会搜索，它们的 `unit` 以所在目录结尾，例如 `example-1.0.jar!/META-INF/versions/17`，`get_class` 和 `get_method` 可以直接使用。同一个 jar 里有两个路径相同、内容不同的文件时，搜索 Java 实际读取的那一个，并把结果标为不完整。
+
+低于 `full` 时，`call` 和 `type` 只接受已发布库和 Java 平台的类，`config` 搜索的是 `read_resource` 所展示的内容，`file` 只接受框架规定的文件名（`web.xml`、`logback.xml`），`class` 只找已发布库的类，`string` 只用于库。命中处如果在调用链以外的应用代码里，同样算搜到，由 `hits_not_shown` 给出所在的 jar，不给位置。`library` 级别只搜索库。
 
 ## 本地事实
 
@@ -126,7 +161,8 @@ Claude Desktop、Cursor 等用 `mcpServers` JSON 文件配置的客户端填同�
 
 | 证据 | 核对什么 |
 |---|---|
-| `{class, method[, descriptor, at]}`、`{fact}`、`{resource, line}` | 在本次扫描的代码库里，且在本次调用的访问级别允许范围内 |
+| `{class, method[, descriptor, at, unit]}`、`{fact}`、`{resource, line}` | 在本次扫描的代码库里，且在本次调用的访问级别允许范围内；该级别不显示的行不能引用。几个 jar 里的同名类内容不同时，要用 `unit` 指明是哪一个 |
+| `{search: {kind, query[, unit]}, found}` | 重新执行一次 `search_code`，结果必须相同。`found: false` 只有在搜索完整时才接受。审阅里会记下搜索范围和读了多少 |
 | `{file, line, text}` | `text` 是被扫描目录中该文件这一行的全部内容（空白多少不计）。`file` 从该目录的名字写起（`app/src/find.js`），或写完整路径。`node_modules` 和 `site-packages` 下的文件也可以引用 |
 | `{absent[, in]}` | 没有任何文件以完整单词的形式出现这个名字，出现在注释或构建产物里也算出现。不搜的有：依赖目录、锁文件、`package.json` 的依赖表、`pyproject.toml` / `setup.cfg` / `pom.xml` 一类文件的全部内容、二进制文件和超过 20 MB 的文件，审阅里会记下各有多少。`in` 把搜索限定在某个目录 |
 | `{record, text}` | 公告或 CVE 记录里确有这句原文 |
@@ -134,14 +170,18 @@ Claude Desktop、Cursor 等用 `mcpServers` JSON 文件配置的客户端填同�
 
 `file` 和 `absent` 不需要 `--keep-code`，npm 和 Python 包都能用。它们要求项目位于某个 `--root` 之下、保持扫描时的目录形式，`masked` 服务上不接受。binwitness 只回答这段文字或这个名字在不在，文件由助手用自己的工具读。它核对的是所引内容属实，不判断这些内容够不够回答问题：拼错的名字同样「不存在」。理由和证据都会保留，供人复查。
 
+搜索没有结果，只说明那样东西不在，不说明缺陷需要它。只凭这类搜索给出的 `no` 会被拒绝，还要引用公告原文（`{record, text}`）或其他证据；保存时附上 `caution`，写明这种搜索看不到什么。一次审阅几个漏洞时，每个漏洞都要满足这一条，有一个缺证据就全部不保存。
+
+一条发现之所以列出，是因为包和版本落在公告所列的受影响范围内。公告正文点名的产品或平台可能更窄，例如只写了最初报告时的那个产品。它可能是缺陷成立的条件，也可能只是举例，binwitness 不替人判断是哪一种：`get_vulnerability` 在正文旁边写明这一点；对发现给 `no` 时，如果只引用了公告原文或标记，保存时会附上 `caution`。
+
 按路径打开的扫描结果不记录项目原来放在哪里。如果同名目录在 `--root` 下更深的位置，或者有好几份副本，请写出当时所扫描那一份的完整路径。
 
 如果一个包是由别的包带入的，项目自己的文件说明不了多少。这种情况下，对 `call` 给 `no` 时如果只引用「名字不存在」，会被拒绝，直到证据写明带入它的包怎样使用它，或者那个包同样没被使用；Python 包还要按导入时的名字查（`beautifulsoup4` 导入时叫 `bs4`）；如果引用了项目自己的代码，则保存下来并附上 `caution`。以下情况的 `no` 也会附上 `caution`：扫描不能确定这个包都由谁带入、除项目自己外还有别的包带入它、只搜了项目的一部分。复查助手的判断时，先看带 `caution` 的。
 
-审阅以原子方式追加到本地的 `<scan dir>/reviews.json`（`format: 1`），保存真实名称（`masked` 服务展示时重新脱敏），不改变 binwitness 的可达性标签和发现数量；`get_vulnerability` 和 `get_candidate` 会一并展示。所引那一行的原文只留在这个文件里，不返回给客户端。
+审阅以原子方式追加到本地的 `<scan dir>/reviews.json`（`format: 1`），保存真实名称。访问级别低于写入时级别的服务只显示结论，不显示理由，也不显示该级别读不到的证据。审阅不改变 binwitness 的可达性标签和发现数量；`get_vulnerability` 和 `get_candidate` 会一并展示。所引那一行的原文只留在这个文件里，不返回给客户端。
 
-`binwitness reviews out` 给出汇总，加 `-o DIR` 则写出 `reviews.csv`：每条审阅一行，旁边是扫描自己对该发现的结论；如果后来的扫描覆盖了当时审阅的那一次，则写 `not in this result`。同一问题再次回答时，先前的答案保留，`latest` 标出以哪一条为准。
+`binwitness reviews out` 给出汇总，加 `-o DIR` 则写出 `reviews.csv`：每条审阅一行，旁边是扫描自己对该发现的结论；如果后来的扫描覆盖了当时审阅的那一次，则写 `not in this result`。审阅不能删除。要更正一条，就把同一个问题再答一次（两边都没有证据就答 `unsure`），以后一次的答案为准；先前的答案保留，服务的回答里用 `superseded_by` 写明被哪一条取代，表格里则没有 `latest` 标记。
 
 ## 披露日志
 
-披露日志是 `<scan dir>/disclosures.jsonl`。每当 `get_chain`、`get_class`、`get_method`、`list_resources`、`read_resource` 或 `get_facts` 返回了代码、资源或事实时，在本地追加一行 JSONL，记录 UTC 时间（`time`）、工具名（`tool`）、本次生效级别（`access`）与服务级别（`server_access`）、按真实名称记下的披露条目（`items`：类、方法、资源路径或事实编号），以及返回字符数（`characters`）。该文件只留本地，从不对外发送。
+披露日志是 `<scan dir>/disclosures.jsonl`。每当 `get_chain`、`get_class`、`get_method`、`search_code`、`list_resources`、`read_resource` 或 `get_facts` 返回了代码、资源或事实时，在本地追加一行 JSONL，记录 UTC 时间（`time`）、工具名（`tool`）、本次生效级别（`access`）与服务级别（`server_access`）、按真实名称记下的披露条目（`items`：类、方法、资源路径、搜索内容或事实编号），以及返回字符数（`characters`）。该文件只留本地，从不对外发送。

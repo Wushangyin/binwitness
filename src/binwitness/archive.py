@@ -100,6 +100,12 @@ CODE_RESOURCES = (".xml", ".properties", ".yml", ".yaml", ".factories", ".import
                   ".cfg", ".handlers", ".schemas", ".mf")
 CODE_FOLDERS = {"WEB-INF", "META-INF", "BOOT-INF", "classes"}
 CODE_MAX_SIZE = 1 << 20
+# Where a program that comes with its start scripts keeps its configuration, and what a Spring Boot jar reads beside it.
+CONFIG_FOLDERS = {"conf", "config", "configuration", "etc"}
+_CONFIG_FILES = (".xml", ".properties", ".yml", ".yaml", ".json", ".conf", ".cfg", ".cnf", ".config", ".ini", ".toml", ".env")
+_CONFIG_BESIDE = re.compile(r"(?:application|bootstrap|logback|log4j2?)(?:-[\w.\-]+)?\.(?:xml|properties|ya?ml|json)")
+# What says that a folder etc is the system's.
+SYSTEM_ACCOUNTS = "etc/passwd"
 # A class file is read whatever its size up to this: the largest a compiler makes are a few megabytes.
 CLASS_MAX_SIZE = 16 << 20
 # Vendored scripts below this size are almost never a library worth a registry lookup.
@@ -165,7 +171,8 @@ JAVA_HOME_MARKERS = ("bin/java", "bin/java.exe", "lib/modules", "lib/rt.jar", "j
 class Item:
     # "jar" | "runtime-jar" (in a JDK or JRE, though not known to be its own) | "lockfile" | "npm-package" | "npm-project" |
     # "npm-workspaces" | "python-lock" | "python-package" | "python-note" | "js" | "npm-script" (of an
-    # installed package that its package.json tells of) | "class" | "resource" (see Walker.code)
+    # installed package that its package.json tells of) | "class" | "resource" (see Walker.code) | "config" (see
+    # Walker.config_files)
     kind: str
     location: str
     # The content, or for jars the path of a file holding it: a file on disk, or an entry too large to keep
@@ -213,6 +220,9 @@ class Walker:
     code: bool = False
     # Also yield .json files inside CODE_FOLDERS when building the code store (never set during the scan pass).
     json_resources: bool = False
+    # Also yield the configuration files outside any jar ("config": see _is_config), and tell of every file by its location.
+    config_files: bool = False
+    told_of: Callable[[str], None] | None = None
     warnings: list[str] = field(default_factory=list)
     # Where something is that could not be opened or read whole: what it holds is not in the result.
     not_read: list[str] = field(default_factory=list)
@@ -421,7 +431,7 @@ class Walker:
             return False    # Debian's JDK links to its sources, which are in a package of their own
         for path in (link, target.replace("\\", "/").rstrip("/")):
             parts = path.split("/")
-            if (self._kind(path, parts[-1].lower()) not in (None, "sniff", "sniff-resource", "resource", "class", "js", "npm-script", "program", "npm-workspaces", "python-folder")
+            if (self._kind(path, parts[-1].lower()) not in (None, "sniff", "sniff-resource", "resource", "class", "js", "npm-script", "program", "npm-workspaces", "python-folder", "config")
                     or parts[-1] in _PACKAGE_FOLDERS or parts[-2:] in (["WEB-INF", "lib"], ["BOOT-INF", "lib"])):
                 return True
         # A package. One that a project links to where it would be installed is the lock file's to tell of.
@@ -438,6 +448,8 @@ class Walker:
         *folders, name = inner_name.split("/")
         if SKIP_DIRS & set(folders) or name.startswith(("._", ".wh.")) or _is_cache(folders):
             return
+        if self.told_of:
+            self.told_of(location)
         kind = self._kind(inner_name, posixpath.basename(inner_name).lower(), homes, told)
         if kind is None:
             return
@@ -486,7 +498,7 @@ class Walker:
                         return
                     yield Item(kind, location, data)
                 return
-            if kind == "resource":
+            if kind in ("resource", "config"):
                 # Read only for reachability, as a class is: one not read is listed there, and is no warning.
                 if entry.size is not None and entry.size > CODE_MAX_SIZE:
                     self.skipped_resources.append((location, f"larger than {CODE_MAX_SIZE} bytes, not read"))
@@ -614,6 +626,8 @@ class Walker:
                                                    or (self.json_resources and lower.endswith(".json"))
                                                    or parts[-3:-1] == ["META-INF", "services"]):
                 return "resource" if extension in NOT_ARCHIVES else "sniff-resource"
+            if self.config_files and _is_config(parts, lower):
+                return "config"
         # Shared libraries (libc.so.6) and manual pages carry numbered extensions.
         if extension in NOT_ARCHIVES or extension.isdigit():
             return None
@@ -1091,6 +1105,12 @@ def open_zip(source: bytes | Path) -> zipfile.ZipFile:
         archive.close()
         raise
     return archive
+
+
+def _is_config(parts: list[str], lower: str) -> bool:
+    """``lower``: the file's own name. The list of accounts is not kept: it tells which folder etc is the system's."""
+    return (bool(CONFIG_FOLDERS.intersection(parts[:-1])) and lower.endswith(_CONFIG_FILES)
+            or bool(_CONFIG_BESIDE.fullmatch(lower)) or "/".join(parts[-2:]) == SYSTEM_ACCOUNTS)
 
 
 def _is_of_one_inside(archive: zipfile.ZipFile) -> bool:
