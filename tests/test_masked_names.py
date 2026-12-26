@@ -7,13 +7,14 @@ requirements that are not found. A new field or warning that shows a name is the
 import hashlib
 import io
 import json
+import os
 import re
 import shutil
 import tarfile
 
 import pytest
 
-from binwitness import codesearch, codestore, masking
+from binwitness import basis, codesearch, codestore, masking
 from binwitness.mcp_server import Config, Refused, Service, _scrub_unidentified_reason
 from binwitness.net import Net
 from binwitness.output import write_all
@@ -196,7 +197,7 @@ def written(shape: str, place):
     return place / name
 
 
-def scanned(place, inputs, online: bool):
+def scanned(place, inputs, online: bool, **kept):
     digest = hashlib.sha1(library()).hexdigest()
 
     def flawed(method, url, body):
@@ -216,7 +217,7 @@ def scanned(place, inputs, online: bool):
         "known_exploited_vulnerabilities.json": {"vulnerabilities": []}}))
     out = place / "out"
     options = Options(licenses=online, upgrades=online, keep_code=True, first_party_groups=("net.zqxvendor",))
-    result = scan(inputs, net, options, log=lambda _: None, code_dir=out / "code")
+    result = scan(inputs, net, options, log=lambda _: None, code_dir=out / "code", **kept)
     write_all(result, out)
     return out, result
 
@@ -372,6 +373,50 @@ def test_no_name_of_the_application_is_in_any_answer(shape, online, with_store, 
         assert name in said, name
 
 
+def test_no_name_is_in_what_is_said_of_reviews_that_cite_the_projects_files(tmp_path):
+    place = tmp_path / "zqxclient"
+    place.mkdir()
+    source, kept = written("folder", place), place / "out"
+    kept.mkdir()
+    out, _ = scanned(place, [source], True, files_dir=kept)
+
+    def serve(access, *roots):
+        service = Service(Config(results=place / "results", lookup="local", code_access=access, roots=roots),
+                          net=Net(cache_dir=place / "server-cache", transport=ScriptedTransport({}), offline=True))
+        return service, service.open_result(str(out))["scan_id"]
+
+    lodash, script = "pkg:npm/lodash@4.17.4", "zqxdelivery/zqxweb/zqxassets/zqxlib-1.2.3.min.js"
+    line = {"file": script, "line": 1, "text": (source / script.partition("/")[2]).read_text("utf-8")}
+    added = source / "zqxweb" / "zqxadded.js"
+    states = set()
+    for lose_the_record in (False, True):
+        if lose_the_record:
+            (kept / "project-files.json").unlink()
+        service, scan_id = serve("full", source)
+        for aspect, cited in (("call", {"absent": "zqxnowhere"}), ("input", line), ("configuration", {"absent": "zqxnowhere", "in": "zqxdelivery/zqxweb"})):
+            shown = service.record_review(scan_id, CVE, lodash, aspect, "yes", "zqxreason", [cited])["review"]["evidence"][0]
+            assert ("unconfirmed" in shown) == lose_the_record
+        for change in (lambda: None, lambda: added.write_text("zqxnowhere", "utf-8")):
+            change()
+            for access in ("masked", "none"):
+                for roots in ((source,), ()):
+                    service, scan_id = serve(access, *roots)
+                    given = [("review_queue", service.review_queue(scan_id)), ("get_vulnerability", service.get_vulnerability(scan_id, CVE))]
+                    for state in (None, *basis.STATES):
+                        given.append(("list_reviews", service.list_reviews(scan_id, evidence_now=state)))
+                        states |= {state for _ in given[-1][1]["reviews"]}
+                    with pytest.raises(Refused) as refused:
+                        service.record_review(scan_id, CVE, lodash, "call", "yes", "zqxreason", [{**line, "text": "zqx other"}])
+                    given.append(("record_review", {"refused": str(refused.value)} if access == "masked" else {}))
+                    if access == "masked":
+                        assert not sorted({(tool, *found) for tool, answer in given for found in marked(answer)})
+                    # The result is named by the path that the client gave.
+                    said = json.dumps([answer for _, answer in given], ensure_ascii=False).replace(str(out / "binwitness.json"), "")
+                    assert str(place) not in said and "zqxreason" not in said
+        added.unlink()
+    assert states >= {None, "unchanged", "changed", "not_checkable"}
+
+
 # ---- the parts ----
 
 def learned(result: dict, **masks) -> masking.Masker:
@@ -436,6 +481,21 @@ def test_a_name_with_spaces_and_commas_is_one_name():
 ])
 def test_a_warning_keeps_what_it_says_and_loses_the_names(warning, shown):
     assert learned({"components": COMPONENTS[:0], "warnings": [warning]}).places.sentence(warning) == shown
+
+
+def test_the_reasons_that_a_warning_counts_by_are_our_own_words():
+    from pathlib import Path
+
+    from binwitness import nvd
+    # What is counted is in the table.
+    source = Path(nvd.__file__).read_text("utf-8")
+    counted = set(re.findall(r'"([a-z]+(?:_[a-z]+)+)"', "\n".join(re.findall(r"left_out\[[^\]]*\]|outcome = .*\n.*", source))))
+    assert "sibling_not_told" in counted and counted <= nvd.LEFT_OUT.keys()
+    warning = nvd.siblings_left_out({"pairs_left_out": dict.fromkeys(nvd.LEFT_OUT, 3)}, offline=True)
+    for start, shown in (("", ""), ("acme.zip!/portal/sibling_portal.war: ", "J1.zip!/<folder1>/J2.war: ")):
+        said = start + warning + "; left out portal_not_told 3, acme.zip!/portal/sibling_not_told.xml"
+        masked = learned({"components": COMPONENTS[:0], "warnings": [said]}).places.sentence(said)
+        assert masked.startswith(shown + warning) and not re.search("acme|portal|sibling_not_told.xml", masked)
 
 
 def test_a_log_of_a_scan_without_a_result_has_no_names():
@@ -654,8 +714,10 @@ def saved(folder, name):
 
 def test_a_new_scan_into_the_same_directory_has_its_own_names(tmp_path):
     service = Service(Config(results=tmp_path, code_access="masked", roots=(tmp_path,)))
-    for name in ("acme.zip", "demo.zip"):
+    for at, name in enumerate(("acme.zip", "demo.zip"), 1):
         saved(tmp_path / "out", name)
+        # The two are of one size, and may be written within one tick of the clock.
+        os.utime(tmp_path / "out" / "binwitness.json", (at, at))
         scan_id = service.open_result(str(tmp_path / "out"))["scan_id"]
         shown = service._masker_without_store(scan_id).scrub_text(f"{name}!/portal/portal.jar")
         assert re.fullmatch(r"J[12]\.zip!/<folder1>/J[12]\.jar", shown)

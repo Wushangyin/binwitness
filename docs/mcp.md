@@ -68,7 +68,7 @@ Claude Desktop, Cursor and other clients configured with an `mcpServers` JSON fi
 | `get_facts` | run fixed local predicates over the code store and return boolean verdicts with stable ids (`F1`, `F2`, …) — never raw keys or accepted prefixes | nothing |
 | `review_queue` | what the rules leave open and no review has judged yet, one entry per component: findings with a potential path, findings whose reachability is not analysed, candidates; filtered by kind, text or severity | nothing |
 | `record_review` | append a model-authored [review](#reviews) of a finding or a candidate, or of several of one component at once (`call`, `input`, `configuration` or `applies`; `yes`, `no` or `unsure`), with verified evidence, to `<scan dir>/reviews.json`; `unsure` can say what is missing | the advisory id to OSV, when evidence quotes a record that the local datasets lack and lookups are allowed |
-| `list_reviews` | list recorded reviews for a scan, filtered by finding, component, aspect, verdict or what is missing; each says whether [what it cites is still the same](#after-a-later-scan) | nothing |
+| `list_reviews` | list recorded reviews for a scan, filtered by finding, component, aspect, verdict, what is missing or the state of the evidence; each says whether [what it cites is still the same](#after-a-later-scan) | nothing |
 
 ## What every answer states
 
@@ -200,7 +200,9 @@ as found, and `hits_not_shown` gives the jar it is in, without the place. At `li
 `get_facts` runs fixed predicates locally over the code store without sending secrets to the client:
 
 - `shiro_cipher_key` checks whether a configured Shiro remember-me key matches any of 22 well-known public
-  keys (reporting only `found` and `matches_public_key`, never the key bytes)
+  keys (reporting only `found` and `publicly_listed`, never the key bytes). Where no key was recognised, `note` says
+  what the `shiro-core` of the delivery does without one, by its version: before 1.2.5 it uses the library's default
+  key, which is public, and from 1.2.5 on it generates a random one at each start
 - `log4j_lookups` checks `log4j2.formatMsgNoLookups` / `%m{nolookups}` in configuration (noting that JVM flags
   and environment variables are outside the archive)
 - `jackson_default_typing` finds `ObjectMapper.enableDefaultTyping` / `activateDefaultTyping`
@@ -231,8 +233,8 @@ Every `yes` or `no` must cite evidence, and binwitness checks each item before i
 |---|---|
 | `{class, method[, descriptor, at, unit]}`, `{fact}`, `{resource, line}` | it is in the scan's code store and permitted at the call's access level; a line that this level does not show cannot be cited. When jars hold differing copies of the class, `unit` has to name one |
 | `{search: {kind, query[, unit]}, found}` | `search_code` is run again and has to give the same answer. `found: false` is accepted only where the search is complete. The review keeps the scope and how much was read |
-| `{file, line, text}` | `text` is the whole of that line of a file of the scanned directory, spacing aside. `file` starts at that directory's name (`app/src/find.js`) or is a full path. Files under `node_modules` or `site-packages` can be cited too |
-| `{absent[, in]}` | no file has the name as a whole word; one in a comment or a built file counts. Not searched: dependency folders, lock files, the dependency tables of `package.json`, files such as `pyproject.toml`, `setup.cfg` and `pom.xml` as a whole, binary files and files over 20 MB. The review keeps how many there were. `in` narrows the search to a directory |
+| `{file, line, text}` | `text` is the whole of that line of a file of the scanned directory, spacing aside, and the file is [as it was scanned](#files-that-are-as-they-were-scanned). `file` starts at that directory's name (`app/src/find.js`) or is a full path. Files under `node_modules` or `site-packages` can be cited too |
+| `{absent[, in]}` | no file has the name as a whole word; one in a comment or a built file counts. Not searched: dependency folders, lock files, the dependency tables of `package.json`, files such as `pyproject.toml`, `setup.cfg` and `pom.xml` as a whole, binary files and files over 20 MB. The review keeps how many there were. `in` narrows the search to a directory. All files there that the scan read have to be [as they were](#files-that-are-as-they-were-scanned) |
 | `{record, text}` | the advisory or CVE record says so, word for word |
 | `{flag}` | the scan gave the candidate this flag (or `corroborated`), or the component is for development alone (`dev_only`) |
 
@@ -252,14 +254,39 @@ narrower product or platform, such as the one the flaw was reported for. That ca
 example, and binwitness does not decide which: `get_vulnerability` says so beside the text, and a `no` to a finding that cites
 nothing but the advisory's words or a flag is stored with a `caution`.
 
-A result opened by its path does not say where the project lay. When a directory of that name lies deeper below
-a `--root`, or there are several copies, give the full path of the one that was scanned.
-
 The project's own files show little about a package that another one brings in. A `no` on `call` that rests only
 on names missing from them is refused then, until the evidence shows how that other package uses it, or that it is
 not used either. A Python package is looked for by the name it is imported by too (`beautifulsoup4` as `bs4`). One that cites the project's own code instead is stored with a `caution`. So is a `no` where the scan does
 not know all that may bring the package in, knows others that do beside the project itself, or
 where only a part of the project was searched. Read these first when going through what an assistant judged.
+
+### Files that are as they were scanned
+
+Two deliveries are often unpacked to directories of the same name, and what one of them holds is no evidence for the
+scan of the other. A scan of a directory therefore keeps a digest of each of the project's own files, and of the
+files of the npm and Python packages that it has findings or candidates for or that bring these in, in
+`project-files.json` beside the result. `file` and `absent` are checked against it:
+
+- A line is accepted when its file is the one that was scanned, wherever the directory lies now and whatever it is
+  called. If the file was changed, is gone, or came after the scan, the evidence is refused. Where a link leads to
+  the file, the review names the file.
+- A name is absent when all files that the scan read there are the same and none has it. A file that came later does
+  not stand in for one that is missing, and when the name is in it the evidence is refused too, the refusal saying
+  that the scan did not read that file. In a dependency folder only packages with digests can be searched.
+- Where a file or folder cannot be read, no name is absent, since it may be in there: narrow the search with `in`, or
+  run the server as a user that may read it. Files over 20 MB and links that lead out of the project are only counted.
+- Of several copies under the `--root` directories, all that are as they were scanned are searched, whatever the
+  order of the roots. A full path means that place alone, and until the next scan the review is compared with that
+  copy; give it when the directory lies deeper below a `--root` or has another name than at the scan. A path from
+  the old name on, such as `app/src/find.js`, means a directory that is called so now, or a `--root` that is the
+  scanned directory itself under its new name. The review names the files as the scan does.
+
+After a refusal, name the directory that was scanned, or scan the one at hand.
+
+Where there are no digests to compare with, the evidence is stored with `unconfirmed: true` and a `caution`: a line
+of a package without digests, if the project's own files all lie under a `--root` and are as they were scanned; and any line
+or name if the result was written by binwitness 1.13.0 or older, or its `project-files.json` is lost or damaged. It may then be of another
+directory of the same name. The mark is shown at every access level, and is a column of `reviews.csv`.
 
 ### What an `unsure` lacks
 
@@ -275,8 +302,8 @@ Neither is required. An `unsure` without both is stored, with a hint in the answ
 
 ### After a later scan
 
-A review keeps digests of what it cites. When a later scan was written into the same directory, `evidence_now` says what has
-become of that:
+A review keeps digests of what it cites. When a later scan was written into the same directory, or the project's
+files were changed, `evidence_now` says what has become of that:
 
 | `evidence_now` | Meaning |
 |---|---|
@@ -293,12 +320,21 @@ Lines and names of project files are looked up again each time, scan or no scan,
 fetched for it: an advisory that is not in the local datasets or the cache is `not_checkable`. So are a review that 1.12.0 or
 older recorded, one that cites nothing, and one that cites code when the scan that is there now has no code store.
 
+The project's files are compared only where they are those that the scan that is there now has read. Without a
+`--root` that holds them, or where another copy is found, the review is `not_checkable`, and `evidence_now_because`
+says which it is. A review with `unconfirmed` evidence is never `unchanged`: it is `changed` where a difference is
+found and `not_checkable` otherwise.
+
 `unchanged` is no confirmation. It says that the cited things are the same, not that the conclusion holds: a new caller of a
 cited method, for one, is not noticed. If a `no` rests on nobody calling a method, cite the search that found no call
 (`found: false`). It is made again, and a new call shows.
 
 `review_queue` lists a finding again when the evidence of its latest answer has `changed`, with the questions to answer again
-in `evidence_changed_for`. That includes one that is `no_path_found` in the new scan, which the queue leaves out otherwise. How many answers are in which state is in `reviews_of_an_earlier_scan`.
+in `evidence_changed_for`. These come first in their component's entry, and are all named however many there are.
+A finding that is `no_path_found` in the new scan is listed too, which the queue leaves out otherwise. How many answers
+are in which state is in `reviews_of_an_earlier_scan`. An answer that is `not_checkable`, not compared yet,
+`unconfirmed` or without evidence counts as given and does not come back; `not_confirmed` counts these, and `of_these_not_confirmed`
+does by kind. `list_reviews` with `evidence_now` lists the latest answers in one state.
 
 A scan started over MCP always gets a directory of its own, so this is for results that `binwitness scan` writes to the same
 `-o` directory again.
@@ -323,11 +359,20 @@ recorded. Ask again then.
 
 `binwitness reviews out` sums them up, and with `-o DIR` writes `reviews.csv`: one row per review, beside what
 the scan itself says of the finding, or `not in this result` when a later scan was written over the one that was
-judged. The columns `evidence now` and `evidence now because` say the same as `evidence_now`. For reviews that cite the project's
+judged. The columns `evidence now` and `evidence now because` say the same as `evidence_now`, and
+`cites unconfirmed files` has `yes` where evidence is marked `unconfirmed`. For reviews that cite the project's
 own files, `--root DIR` names a directory that holds the project; `--cache-dir` and `--db-dir` say where the advisories
 are when they are not in the usual place. Reviews are not deleted. To correct one, answer the same question again, with `unsure` if there is no evidence for
 either: the later answer counts. The earlier ones stay, with `superseded_by` in the server's answers and without the
 mark `latest` in the table.
+
+The table is a working paper for the person who signs off, and holds every answer that was given. To go through it:
+
+1. Filter `latest` for `yes`. The other rows are answers that a later one replaced.
+2. Look at `evidence now`. Rows with `changed` have to be judged again. For `not_checkable` and for `yes` in
+   `cites unconfirmed files`, check by hand that the evidence is of this delivery.
+3. Of the rest, check the rows with the verdict `no` and a `caution` first: they rule a finding out, and the caution
+   says what the evidence does not show.
 
 ## Disclosure log
 

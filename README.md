@@ -105,6 +105,7 @@ each kind of file is identified.
 | `sbom.cdx.json`, `sbom.spdx.json` | CycloneDX 1.5 and SPDX 2.3 SBOMs |
 | `components.csv`, `vulnerabilities.csv` | the components and the vulnerabilities, for spreadsheets |
 | `candidates.csv` | [NVD candidates](#nvd-candidates) |
+| `project-files.json` | for a scanned directory: salted digests of its files, by which a [review's evidence](https://github.com/Wushangyin/binwitness/blob/main/docs/mcp.md#files-that-are-as-they-were-scanned) is checked |
 
 When a lookup fails, the summary has an `INCOMPLETE` line, and a component whose vulnerabilities could not be
 looked up says so: its zero means "not checked", not "none".

@@ -7,12 +7,14 @@ from __future__ import annotations
 
 import base64
 from dataclasses import dataclass, replace
+import functools
 import json
 import re
 from typing import Any
 import xml.etree.ElementTree as ET
 
 from . import codestore, disassembly, masking
+from .versions import compare
 
 # Publicly listed Apache Shiro rememberMe AES keys from SPEC section 8.1.
 # Each entry is verified to decode to exactly 16 bytes; any entry that does not is dropped.
@@ -71,6 +73,9 @@ _VALID_AES_KEY_BYTES = frozenset({16, 24, 32})
 
 _LOG4J_PROP_KEYS = frozenset({"log4j2.formatmsgnolookups", "log4j.formatmsgnolookups"})
 _LOG4J_NOLOOKUPS_PATTERN = re.compile(r"%(?:[-.\d]+)?(?:m|msg|message)\{[^}]*\bnolookups\b[^}]*\}", re.IGNORECASE)
+_SHIRO_RELEASE = re.compile(r"[0-9]+(?:\.[0-9]+){1,2}(?:-incubating|-alpha-?[0-9]+|-beta-?[0-9]+|-RC-?[0-9]+)?", re.IGNORECASE)
+_SHIRO_NOT_KNOWN = ("That no configured key was recognised does not mean that there is none: it can be set when the application runs. "
+                    "Whether rememberMe is enabled was not checked.")
 _LOG4J_NOTE = "JVM options (-D...) and environment variables are not visible in the delivery."
 
 _JACKSON_METHODS = frozenset({
@@ -178,6 +183,25 @@ def _has_shiro_versions(result: dict) -> list[str]:
             if isinstance(ver, str) and ver:
                 versions.add(ver)
     return sorted(versions)
+
+
+def _shiro_note(result: dict) -> str | None:
+    """What shiro-core does where no key is configured, by its version; None where that cannot be read. A vendor's build may
+    have another key than the release it is named after, so only the releases of Apache are told about."""
+    versions = {component.get("version") or "" for component in result.get("components") or ()
+                if (component.get("name") or "").lower() == "org.apache.shiro:shiro-core"}
+    versions = sorted((version for version in versions if _SHIRO_RELEASE.fullmatch(version)),
+                      key=functools.cmp_to_key(lambda left, right: compare("maven", left, right)))
+    if not versions:
+        return None
+    public = [version for version in versions if compare("maven", version, "1.2.5") < 0]
+    random = [version for version in versions if version not in public]
+    said = []
+    if public:
+        said.append(f"shiro-core {', '.join(public)}: without a configured key, the default key of the library is used, which is public.")
+    if random:
+        said.append(f"shiro-core {', '.join(random)}: without a configured key, a random one is generated at each start.")
+    return " ".join((*said, _SHIRO_NOT_KNOWN))
 
 
 def _has_log4j_core(result: dict) -> bool:
@@ -724,7 +748,7 @@ def compute_facts(store: codestore.CodeStore, result: dict, unread: list[tuple[s
         unique.append(RawFact(
             kind="shiro_cipher_key",
             location_kind="none",
-            details=(("found", False), ("versions", tuple(shiro_versions))),
+            details=(("found", False), ("versions", tuple(shiro_versions)), *((("note", note),) if (note := _shiro_note(result)) else ())),
         ))
 
     # If log4j-core is a component and no lookup setting was found, emit a found: false fact with the JVM/env note.

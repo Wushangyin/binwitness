@@ -222,7 +222,7 @@ def validate_and_resolve_evidence(
                     absences.append(idx)
                     resolved.append(item)
                 else:
-                    resolved.append(judged.project.line(item) if "file" in keys
+                    resolved.append(judged.project.line(item, effective_access == "full") if "file" in keys
                                     else checks.record(item, judged.texts, judged.ids) if "record" in keys
                                     else checks.flag(item, judged.flags))
             except checks.EvidenceError as error:
@@ -395,6 +395,8 @@ def validate_and_resolve_evidence(
             judged.caution = checks.left_open(resolved, judged.component, ways, judged.project.names)
     except checks.EvidenceError as error:
         raise ReviewError(str(error)) from None
+    if any("unconfirmed" in item for item in resolved):
+        judged.caution = "; ".join(filter(None, (judged.caution, judged.project.why_unconfirmed())))
     nothing = [item for item in resolved if item.get("found") is False]
     if verdict == "no" and nothing:
         blind = "; ".join(dict.fromkeys(f"a search of kind {item['search']['kind']} does not see "
@@ -527,9 +529,10 @@ def format_review_for_output(record: dict[str, Any], *, store: codestore.CodeSto
     then the names that its reason and its evidence give may not be for the reader. ``own`` is the writer's answer,
     ``of_this_scan`` that the store has the names of the scan that was judged, and ``components`` the purls of the present one."""
     out = {key: record[key] for key in SHOWN if key in record}
+    marks = [checks.UNCONFIRMED if is_unconfirmed else {} for is_unconfirmed in basis.unconfirmed(record)]
     if level == "full":
         # The text of a line stays in the local file.
-        return {**out, "evidence": [_without_line_text(item) for item in record["evidence"]]}
+        return {**out, "evidence": [{**_without_line_text(item), **mark} for item, mark in zip(record["evidence"], marks)]}
     masker = store.masker if store is not None and level == "masked" else None
     for key in ("reason_resolved", "assumes_resolved"):     # the names behind tokens are what the level keeps from a client
         out.pop(key, None)
@@ -546,7 +549,7 @@ def format_review_for_output(record: dict[str, Any], *, store: codestore.CodeSto
         out["caution"] = "<withheld: written at another access>" if other else "<withheld: no code store>" \
             if level == "masked" and masker is None else out["caution"] if masker is None else masker.scrub_text(out["caution"]) \
             if of_this_scan else "<withheld: of an earlier scan>"
-    out["evidence"] = [_evidence_shown(item, store, level) for item in record["evidence"]]
+    out["evidence"] = [{**_evidence_shown(item, store, level), **mark} for item, mark in zip(record["evidence"], marks)]
     return out
 
 
@@ -623,7 +626,7 @@ def _scrub_evidence_class(item: dict[str, Any], masker: masking.Masker) -> dict[
 # ---- export ---------------------------------------------------------------------------------------------
 
 COLUMNS = ["review", "time", "vulnerability", "kind", "severity", "component", "binwitness says", "question", "verdict",
-           "latest", "evidence now", "evidence now because", "missing", "assumes", "reason", "evidence", "caution", "recorded by"]
+           "latest", "evidence now", "evidence now because", "cites unconfirmed files", "missing", "assumes", "reason", "evidence", "caution", "recorded by"]
 
 
 def question(record: dict[str, Any]) -> tuple[str, str, str]:
@@ -654,7 +657,7 @@ def write_csv(result: dict[str, Any], stored: list[dict[str, Any]], out_dir: Pat
             client = r.get("client") or {}
             writer.writerow([r["id"], r["time"], r["vuln_id"], kind, entry.get("severity", ""), r["component"], says,
                              r["aspect"], r["verdict"], "yes" if last[question(r)] == r["id"] else "",
-                             *(text or "" for text in now),
+                             *(text or "" for text in now), "yes" if any(basis.unconfirmed(r)) else "",
                              _missing_words(r), r.get("assumes_resolved") or r.get("assumes") or "",
                              r.get("reason_resolved") or r["reason"], "; ".join(map(_evidence_text, r["evidence"])),
                              r.get("caution") or "", " ".join(filter(None, (client.get("name"), client.get("version"))))])
@@ -728,6 +731,9 @@ def render(result: dict[str, Any], stored: list[dict[str, Any]],
         lines.append("what the latest answers cite: " + ", ".join(f"{states[state]} {state.replace('_', ' ')}" for state in (
             basis.CHANGED, basis.NOT_CHECKABLE, basis.UNCHANGED) if states[state]))
         lines.append(basis.ONLY_CITED)
+    if number := sum(any(basis.unconfirmed(r)) for r in last.values()):
+        lines.append(f"{number} of the latest answers {'cites' if number == 1 else 'cite'} files of the project that are not known to be "
+                     f"those that were scanned")
     lines.append("These are the judgements of whoever recorded them, not binwitness's: its findings, counts and "
                  "reachability stay as they are.")
     return "\n".join(lines)

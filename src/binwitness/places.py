@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING, Any
 from binwitness.archive import (BUILD_FILES, FOREIGN_MANIFESTS, GRADLE_PROPERTIES, JAR_SUFFIXES, LOCKFILES, TAR_SUFFIXES,
                                 ZIP_SUFFIXES)
 from binwitness.localdb import DATASETS
+from binwitness.nvd import LEFT_OUT
 from binwitness.pypi import LOCKS
 
 if TYPE_CHECKING:
@@ -67,7 +68,7 @@ _KINDS = frozenset("""
 _PLAIN_WORDS = frozenset("""
     _unsupported a accepts an and another any are as asks at be before by candidate candidates component components could do does for from if in into is
     it its lock looked may more no not of offline older on one only or others project projects requirement requirements s state
-    states than that the them they this to up versions was were with without sibling_classes_not_in_jar sibling_not_read
+    states than that the them they this to up versions was were with without
     file files folder folders jar jars library libraries package packages entry entries
     bad bytes bz2 bzip2 central char character checksum closed column compressed compression crc-32 data decode decoding decompressing
     decrypt delimiter directory double empty enclosed encoding encrypted end end-of-stream ended error exist expected expecting extra
@@ -76,7 +77,7 @@ _PLAIN_WORDS = frozenset("""
     property quotes range read readable reached reading record required seek size stream successfully support supported tar toml
     truncated type unexpected unicode unknown unsupported unterminated utf-8 valid value version while xz zip zipinfo zlib zst zstd
     badzipfile largezipfile lzmaerror readerror compressionerror headererror streamerror tarerror jsondecodeerror tomldecodeerror
-""".split()) | {name.lower() for name in vars(builtins) if name.endswith(("Error", "Exception"))}
+""".split()) | {name.lower() for name in vars(builtins) if name.endswith(("Error", "Exception"))} | LEFT_OUT.keys()
 # Whom binwitness asks. Another host stands in for one of them, and is the client's.
 PUBLIC_HOSTS = frozenset("""
     api.deps.dev api.osv.dev data.jsdelivr.com ghcr.io github.com nvd.nist.gov osv-vulnerabilities.storage.googleapis.com

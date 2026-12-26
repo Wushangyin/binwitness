@@ -368,7 +368,8 @@ def test_our_own_sentences_are_not_masked_whatever_an_application_calls_its_meth
     """An application whose methods are called ``commit``, ``request`` and ``classes`` had these masked in every refusal."""
     import ast
     from pathlib import Path
-    raised, words = {"Refused", "ReviewError", "SearchRefused", "StoreError", "EvidenceError", "UnknownToken"}, set()
+    raised, words = {"Refused", "ReviewError", "SearchRefused", "StoreError", "EvidenceError", "UnknownToken",
+                     "NotThere", "NotOfTheScan", "NotAsScanned", "NotKept", "NotRead"}, set()
     for path in Path(codestore.__file__).parent.glob("*.py"):
         for node in ast.walk(ast.parse(path.read_text("utf-8"))):
             if isinstance(node, ast.Raise) and isinstance(node.exc, ast.Call) and getattr(node.exc.func, "id", "") in raised:

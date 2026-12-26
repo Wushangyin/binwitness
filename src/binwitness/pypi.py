@@ -159,7 +159,7 @@ def is_note(parts: list[str]) -> bool:
     """A file beside a package's metadata that says who installed it, or that somebody asked for it by name. pip's older
     way, for a source package without a wheel, leaves only the list of its files; a distribution's package has none."""
     folder = parts[-2].lower() if len(parts) > 1 else ""
-    if parts[-1] in _TELL_WHAT_IS_ITS and folder.endswith((".dist-info", ".egg-info")) and {"site-packages", "dist-packages"} & set(parts[:-2]):
+    if parts[-1] in TELL_WHAT_IS_ITS and folder.endswith((".dist-info", ".egg-info")) and {"site-packages", "dist-packages"} & set(parts[:-2]):
         return True
     if parts[-1] in (ASKED_FOR, _ALWAYS) and folder.endswith(".egg-info"):
         return any(_OF_SOURCES.search(part.lower()) for part in parts[:-2])
@@ -168,7 +168,7 @@ def is_note(parts: list[str]) -> bool:
 
 
 # Of the files beside a package's metadata, those that say which folders are the package's.
-_TELL_WHAT_IS_ITS = ("RECORD", "installed-files.txt", _ALWAYS)
+TELL_WHAT_IS_ITS = ("RECORD", "installed-files.txt", _ALWAYS)
 _PACKAGE_FOLDER = re.compile(r"((?:^|.*/)(?:site|dist)-packages)/([^/]+)(?=/)")
 # Folders that a package leaves there by mistake, or that are part of another: of setuptools.
 _NO_PACKAGE = {"test", "tests", "doc", "docs", "example", "examples", "samples", "benchmarks", "pkg_resources"}
@@ -185,7 +185,7 @@ def owned(location: str, data: bytes) -> set[str] | None:
     (setuptools/_vendor) says nothing of the other's folder."""
     info, name = posixpath.split(location)
     site = posixpath.dirname(info)
-    if name not in _TELL_WHAT_IS_ITS or posixpath.basename(site) not in ("site-packages", "dist-packages"):
+    if name not in TELL_WHAT_IS_ITS or posixpath.basename(site) not in ("site-packages", "dist-packages"):
         return None
     lines = {line.strip().strip('"').replace("\\", "/") for line in text_of(data).splitlines()}
     if name == _ALWAYS:

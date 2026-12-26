@@ -18,7 +18,7 @@ from functools import cache
 from pathlib import Path
 from types import MappingProxyType
 
-from binwitness import (__version__, codestore, dependencies, maven, npmtree, nvd, origins, pypi, pypitree, reachability,
+from binwitness import (__version__, codestore, dependencies, maven, npmtree, nvd, origins, pypi, pypitree, reachability, scanned_files,
                         staticjs, traces, uncovered, upgrades, vulns)
 from binwitness.archive import APPLICATIONS_OWN, Walker
 from binwitness.dependencies import containers, declared as declared_dependencies
@@ -842,11 +842,12 @@ def _input_labels(inputs: list[Path]) -> list[str]:
 
 
 def scan(inputs: list[Path], net: Net, options: Options, log=None, db=None, candidates_db=None,
-         code_dir: Path | None = None) -> dict:
+         code_dir: Path | None = None, files_dir: Path | None = None) -> dict:
     """``db``: a :class:`binwitness.localdb.LocalDb`; installed datasets answer before the network.
     ``candidates_db``: the store NVD candidates come from when it is not ``db`` (an online scan, whose
     findings come from the online services, can still have its candidates from local datasets).
-    ``code_dir``: when set with ``options.keep_code``, writes the code store atomically there after scanning."""
+    ``code_dir``: when set with ``options.keep_code``, writes the code store atomically there after scanning.
+    ``files_dir``: where the result will lie; what tells the scanned directories from others is written there."""
     if options.keep_code and not options.reachability:
         raise ValueError("--keep-code needs reachability analysis")
     log = log or (lambda message: print(message, file=sys.stderr, flush=True))
@@ -880,6 +881,7 @@ def scan(inputs: list[Path], net: Net, options: Options, log=None, db=None, cand
     lockfiles_not_read = 0
     lockfiles_without_packages = []     # those of npm that list none of the registry
     labels = _input_labels(inputs)
+    recorder = scanned_files.Recorder(inputs, labels) if files_dir is not None else None
     nothing_in = []
     for path, label in zip(inputs, labels):
         told_before, is_read = walker.told(), False
@@ -1793,6 +1795,9 @@ def scan(inputs: list[Path], net: Net, options: Options, log=None, db=None, cand
         codestore.write_store(
             code_dir, list(inputs), labels, options, store_delivery, jars, loose, items, final, log=log
         )
+    if recorder is not None and files_dir is not None:
+        recorder.add_packages(final)
+        recorder.write(files_dir, final)
     return final
 
 

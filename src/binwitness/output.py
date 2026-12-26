@@ -12,6 +12,7 @@ from pathlib import Path
 
 from binwitness import __version__, dependencies, reachability, uncovered
 from binwitness.licenses import is_spdx_expression, spdx_id
+from binwitness.nvd import LEFT_OUT
 from binwitness.scan import CONFIDENCE, HASH_INDEX_MISSING, OFFLINE_UNKNOWN, dev_only, known_by_a_trace, lookup_failed, scopes_of, trace_only
 from binwitness.tree import SCOPE_ORDER
 from binwitness.versions import compare
@@ -744,13 +745,6 @@ def _candidate_lines(summary: dict | None) -> list[str]:
     return lines
 
 
-LEFT_OUT = {"names_another_module": "the record names another module",
-            "package_name_narrows": "the CNA's package name leaves the build out",
-            "versions_not_told": "the CNA's record does not tell whether the version is affected",
-            "sibling_classes_not_in_jar": "the jar holds none of the code of the module OSV names",
-            "sibling_not_read": "the module OSV names could not be read",
-            "sibling_not_told": "nothing tells whether the jar holds the code of the module OSV names",
-            "sibling_on_another_module": "the CVE is placed on another module of the project"}
 INCOMPLETE = {
     "jars_not_looked_up": "{n} jars not looked up",
     "scripts_not_looked_up": "{n} scripts not looked up",

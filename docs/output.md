@@ -123,6 +123,14 @@ apostrophe.
 The [NVD candidates](candidates.md), one row per record and component. When candidates were not looked for, a
 single row says why.
 
+### `project-files.json`
+
+Written for a scanned directory: digests by which binwitness knows the project's files again when a [review cites
+them](mcp.md#files-that-are-as-they-were-scanned). Keep it beside `binwitness.json`; without it such evidence is
+marked `unconfirmed`. It holds no name and no path in plain text, but [names can be
+guessed](limitations.md#evidence-from-project-files-vouches-for-those-files-alone) from it, so treat it like the
+result.
+
 ### `reviews.json` and `reviews.csv`
 
 A scan does not write these. An assistant's [reviews](mcp.md#reviews) are kept in `reviews.json` beside

@@ -66,7 +66,7 @@ Claude Desktop、Cursor 等用 `mcpServers` JSON 文件配置的客户端填同�
 | `get_facts` | 在本地对代码库运行固定规则检查，返回布尔判断与稳定编号（`F1`、`F2`…），绝不返回原始密钥或配置前缀 | 无 |
 | `review_queue` | 规则定不下来、又还没有审阅过的，每个组件一条：有潜在路径的发现、可达性未分析的发现、候选；可按种类、文本或严重度筛选 | 无 |
 | `record_review` | 对一条发现或候选、或同一组件的几条一起，追加由助手给出的[审阅记录](#审阅记录)（`call`、`input`、`configuration`、`applies`；`yes`、`no`、`unsure`）到 `<scan dir>/reviews.json`，并核验所引证据；`unsure` 可以注明缺什么 | 证据引用公告原文、本地数据集没有该记录且允许联网时，向 OSV 发送公告编号 |
-| `list_reviews` | 列出本次扫描已记录的审阅，可按发现编号、组件、维度、结论或缺什么筛选；每条都写明[所引内容现在是否还一样](#重新扫描之后) | 无 |
+| `list_reviews` | 列出本次扫描已记录的审阅，可按发现编号、组件、维度、结论、缺什么或证据现在的状态筛选；每条都写明[所引内容现在是否还一样](#重新扫描之后) | 无 |
 
 ## 每个回答都写明什么
 
@@ -144,7 +144,7 @@ Claude Desktop、Cursor 等用 `mcpServers` JSON 文件配置的客户端填同�
 
 `get_facts` 在本地直接对代码库运行固定谓词，不向客户端暴露敏感原文：
 
-- `shiro_cipher_key` 检查配置或代码中设置的 Shiro remember-me 密钥是否命中 22 个常见公开默认密钥（只报 `found` 与 `matches_public_key`，绝不输出密钥字节）
+- `shiro_cipher_key` 检查配置或代码中设置的 Shiro remember-me 密钥是否命中 22 个常见公开默认密钥（只报 `found` 与 `publicly_listed`，绝不输出密钥字节）。没有认出密钥配置时，`note` 按 `shiro-core` 的版本说明不配置会怎样：1.2.5 之前用库里自带的默认密钥，那是公开的；1.2.5 起每次启动随机生成
 - `log4j_lookups` 检查配置里的 `log4j2.formatMsgNoLookups` / `%m{nolookups}`（同时注明 JVM 启动参数与环境变量不在交付包内）
 - `jackson_default_typing` 检查 `ObjectMapper.enableDefaultTyping` / `activateDefaultTyping`
 - `fastjson_autotype` 检查 `ParserConfig.setAutoTypeSupport` 并只报 `addAccept` 调用次数，不暴露允许列表前缀
@@ -168,8 +168,8 @@ Claude Desktop、Cursor 等用 `mcpServers` JSON 文件配置的客户端填同�
 |---|---|
 | `{class, method[, descriptor, at, unit]}`、`{fact}`、`{resource, line}` | 在本次扫描的代码库里，且在本次调用的访问级别允许范围内；该级别不显示的行不能引用。几个 jar 里的同名类内容不同时，要用 `unit` 指明是哪一个 |
 | `{search: {kind, query[, unit]}, found}` | 重新执行一次 `search_code`，结果必须相同。`found: false` 只有在搜索完整时才接受。审阅里会记下搜索范围和读了多少 |
-| `{file, line, text}` | `text` 是被扫描目录中该文件这一行的全部内容（空白多少不计）。`file` 从该目录的名字写起（`app/src/find.js`），或写完整路径。`node_modules` 和 `site-packages` 下的文件也可以引用 |
-| `{absent[, in]}` | 没有任何文件以完整单词的形式出现这个名字，出现在注释或构建产物里也算出现。不搜的有：依赖目录、锁文件、`package.json` 的依赖表、`pyproject.toml` / `setup.cfg` / `pom.xml` 一类文件的全部内容、二进制文件和超过 20 MB 的文件，审阅里会记下各有多少。`in` 把搜索限定在某个目录 |
+| `{file, line, text}` | `text` 是被扫描目录中该文件这一行的全部内容（空白多少不计），而且这个文件[跟扫描时一样](#跟扫描时一样的文件)。`file` 从该目录的名字写起（`app/src/find.js`），或写完整路径。`node_modules` 和 `site-packages` 下的文件也可以引用 |
+| `{absent[, in]}` | 没有任何文件以完整单词的形式出现这个名字，出现在注释或构建产物里也算出现。不搜的有：依赖目录、锁文件、`package.json` 的依赖表、`pyproject.toml` / `setup.cfg` / `pom.xml` 一类文件的全部内容、二进制文件和超过 20 MB 的文件，审阅里会记下各有多少。`in` 把搜索限定在某个目录。扫描在该范围内读过的文件必须全都[跟扫描时一样](#跟扫描时一样的文件) |
 | `{record, text}` | 公告或 CVE 记录里确有这句原文 |
 | `{flag}` | 扫描给该候选打过这个标记（或 `corroborated`），或该组件仅供开发（`dev_only`） |
 
@@ -179,9 +179,20 @@ Claude Desktop、Cursor 等用 `mcpServers` JSON 文件配置的客户端填同�
 
 一条发现之所以列出，是因为包和版本落在公告所列的受影响范围内。公告正文点名的产品或平台可能更窄，例如只写了最初报告时的那个产品。它可能是缺陷成立的条件，也可能只是举例，binwitness 不替人判断是哪一种：`get_vulnerability` 在正文旁边写明这一点；对发现给 `no` 时，如果只引用了公告原文或标记，保存时会附上 `caution`。
 
-按路径打开的扫描结果不记录项目原来放在哪里。如果同名目录在 `--root` 下更深的位置，或者有好几份副本，请写出当时所扫描那一份的完整路径。
-
 如果一个包是由别的包带入的，项目自己的文件说明不了多少。这种情况下，对 `call` 给 `no` 时如果只引用「名字不存在」，会被拒绝，直到证据写明带入它的包怎样使用它，或者那个包同样没被使用；Python 包还要按导入时的名字查（`beautifulsoup4` 导入时叫 `bs4`）；如果引用了项目自己的代码，则保存下来并附上 `caution`。以下情况的 `no` 也会附上 `caution`：扫描不能确定这个包都由谁带入、除项目自己外还有别的包带入它、只搜了项目的一部分。复查助手的判断时，先看带 `caution` 的。
+
+### 跟扫描时一样的文件
+
+两份交付物常常解压成同名目录，其中一份的内容不能作为另一份扫描结果的证据。因此扫描目录时，binwitness 会给项目自己的每个文件，以及有发现或候选的 npm、Python 包和带入它们的包里的文件各存一个摘要，放在扫描结果旁边的 `project-files.json` 里。`file` 和 `absent` 都要跟它核对：
+
+- 引用一行：该文件就是当时扫描的那个，才接受，目录现在放在哪里、叫什么名字都可以。文件改过、不在了，或者是扫描之后才有的，证据会被拒绝。路径经过链接时，审阅里记的是链接指向的那个文件。
+- 名字不存在：扫描在该范围内读过的文件全都没变，而且都没有这个名字，才接受。之后新增的文件不能顶替缺少的文件；其中出现了这个名字，同样会被拒绝，并写明扫描没有读过该文件。依赖目录里只能搜索存有摘要的包。
+- 范围内有读不了的文件或目录时，名字可能就在里面，证据会被拒绝：用 `in` 缩小范围，或者换一个有权读取的用户运行服务。超过 20 MB 的文件和指向项目之外的链接只计数。
+- `--root` 下有好几份副本时，搜索跟扫描时一样的那些，与 `--root` 的先后顺序无关。写完整路径则只认那一处，到下一次扫描之前，这条审阅也只跟那一份比较；目录在 `--root` 下更深的位置，或者扫描之后改了名，请写完整路径。从目录原来的名字写起的路径（如 `app/src/find.js`）指现在叫这个名字的目录，或者改名后由 `--root` 直接给出的那个目录。审阅里的文件一律按扫描时的名字显示。
+
+被拒绝后，请指明当时扫描的那个目录，或者重新扫描手头这一个。
+
+没有摘要可以核对时，证据照样保存，标上 `unconfirmed: true` 并附 `caution`。这样的情况有两种：所引的行属于没有存摘要的包（项目自己的文件须全部位于 `--root` 之下，而且跟扫描时一样）；扫描结果由 1.13.0 或更早的版本写出，或者 `project-files.json` 丢失、损坏，这时所有的行和名字都是如此。这样的证据有可能来自另一个同名目录。这个标记在各访问级别都显示，在 `reviews.csv` 里也占一列。
 
 ### `unsure` 缺什么
 
@@ -194,7 +205,7 @@ Claude Desktop、Cursor 等用 `mcpServers` JSON 文件配置的客户端填同�
 
 ### 重新扫描之后
 
-审阅会存下所引内容的摘要值。后来的扫描写进同一个目录时，`evidence_now` 说明这些内容现在怎样：
+审阅会存下所引内容的摘要值。后来的扫描写进同一个目录，或者项目的文件改动之后，`evidence_now` 说明这些内容现在怎样：
 
 | `evidence_now` | 含义 |
 |---|---|
@@ -205,9 +216,11 @@ Claude Desktop、Cursor 等用 `mcpServers` JSON 文件配置的客户端填同�
 
 方法比的是字节码、异常处理、注解和其中的 lambda，不比行号。所引的行可以在文件里挪位置，但不能换到别的键、代码块或元素下面。有些格式 binwitness 了解得不够，判断不了这一点，比如 shell 脚本、模板、HOCON、SQL、Dockerfile、PHP 和 C：整个文件一点没改，才算没变；那一行不见了，算 `changed`；其余情况是 `not_checkable`。搜索会重新执行，查「名字不存在」的也一样。项目文件里的行和名字、公告原文，不管有没有重新扫描，每次都重新核对。核对时不联网：本地数据集和缓存里都没有的公告，结果是 `not_checkable`。1.12.0 及更早版本记下的审阅、没有引用证据的审阅、引用了代码而现在这次扫描没有代码库的审阅，也是 `not_checkable`。
 
+项目的文件必须是现在这次扫描读过的那些，才拿来比较。没有 `--root` 指向它们，或者找到的是另一份副本时，结果是 `not_checkable`，`evidence_now_because` 写明是哪种情况。带 `unconfirmed` 证据的审阅不会是 `unchanged`：发现不同就是 `changed`，否则是 `not_checkable`。
+
 `unchanged` 不是对结论的确认。它只说明所引的内容没变，不说明结论仍然成立，比如所引的方法多了一个新的调用方，这里看不出来。如果 `no` 的依据是没有代码调用某个方法，请引用那次没有结果的搜索（`found: false`）：它会重新执行，多出来的调用就能看到。
 
-某条发现最近一次回答的证据变了（`changed`），`review_queue` 会把它重新列出，并在 `evidence_changed_for` 里写明要重答哪几个问题。新扫描里是 `no_path_found` 的也会列出，而平时队列不含这一类。各种状态分别有多少条，见 `reviews_of_an_earlier_scan`。
+某条发现最近一次回答的证据变了（`changed`），`review_queue` 会把它重新列出，并在 `evidence_changed_for` 里写明要重答哪几个问题。这些发现排在所属组件那一条的最前面，不论多少都全部列出。新扫描里是 `no_path_found` 的也会列出，而平时队列不含这一类。各种状态分别有多少条，见 `reviews_of_an_earlier_scan`。`not_checkable`、还没比完、带 `unconfirmed` 和没有引用证据的回答算已经答过，不会重新列出；`not_confirmed` 给出它们的数量，`of_these_not_confirmed` 按类别给出。用 `list_reviews` 的 `evidence_now` 可以列出处于某一状态的最近一次回答。
 
 通过 MCP 启动的扫描每次都写进新目录，所以这里说的是用 `binwitness scan` 反复写到同一个 `-o` 目录的结果。
 
@@ -219,7 +232,13 @@ Claude Desktop、Cursor 等用 `mcpServers` JSON 文件配置的客户端填同�
 
 记录审阅的过程中，如果有扫描写入该目录，或所引的文件被改动，这条审阅会被拒绝，什么都不保存，重新提交即可。
 
-`binwitness reviews out` 给出汇总，加 `-o DIR` 则写出 `reviews.csv`：每条审阅一行，旁边是扫描自己对该发现的结论；如果后来的扫描覆盖了当时审阅的那一次，则写 `not in this result`。`evidence now` 和 `evidence now because` 两列与 `evidence_now` 的内容相同。审阅引用了项目自己的文件时，用 `--root DIR` 指明项目所在的目录；公告不在默认位置时，用 `--cache-dir` 和 `--db-dir` 指明。审阅不能删除。要更正一条，就把同一个问题再答一次（两边都没有证据就答 `unsure`），以后一次的答案为准；先前的答案保留，服务的回答里用 `superseded_by` 写明被哪一条取代，表格里则没有 `latest` 标记。
+`binwitness reviews out` 给出汇总，加 `-o DIR` 则写出 `reviews.csv`：每条审阅一行，旁边是扫描自己对该发现的结论；如果后来的扫描覆盖了当时审阅的那一次，则写 `not in this result`。`evidence now` 和 `evidence now because` 两列与 `evidence_now` 的内容相同；证据带 `unconfirmed` 标记的，`cites unconfirmed files` 一列写 `yes`。审阅引用了项目自己的文件时，用 `--root DIR` 指明项目所在的目录；公告不在默认位置时，用 `--cache-dir` 和 `--db-dir` 指明。审阅不能删除。要更正一条，就把同一个问题再答一次（两边都没有证据就答 `unsure`），以后一次的答案为准；先前的答案保留，服务的回答里用 `superseded_by` 写明被哪一条取代，表格里则没有 `latest` 标记。
+
+这张表是给最终把关的人用的底稿，每一次回答都在里面。建议这样看：
+
+1. 先筛 `latest` 为 `yes` 的行，其余是已被后来的回答取代的。
+2. 再看 `evidence now`。`changed` 的要重新判断；`not_checkable` 的，以及 `cites unconfirmed files` 为 `yes` 的，要人工确认证据确实出自这份交付物。
+3. 剩下的先复核结论是 `no` 又带 `caution` 的：它们排除了一条发现，而 `caution` 写明了证据没能说明什么。
 
 ## 披露日志
 

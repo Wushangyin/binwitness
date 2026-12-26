@@ -226,8 +226,12 @@ or need to record `unsure`.
 ### The public Shiro key list is short, and "not listed" does not mean safe
 
 `get_facts` checks `shiro_cipher_key` against 22 widely circulated public keys only. A custom key that is
-weak, hardcoded in a shared repository or otherwise leaked is reported as `matches_public_key: false`, which
+weak, hardcoded in a shared repository or otherwise leaked is reported as `publicly_listed: false`, which
 is not evidence that the key is protected.
+
+`found: false` means that no configured key was recognised, not that none is configured: it can be set when the
+application runs. The `note` then says what `shiro-core` does without a key, by its version. It does not check
+whether rememberMe is enabled, and does not change the [reachability](reachability.md) of any finding.
 
 ### Reviews are the model's opinion, not binwitness's
 
@@ -249,9 +253,21 @@ a search that found nothing, or a fact that did not apply, is `not_checkable` in
 `reviews.json` carries a checksum of what each review was based on. It shows a damaged file, not a forged one: whoever can
 write to the directory can write a review that looks genuine.
 
+### Evidence from project files vouches for those files alone
+
+When a review cites the project's files, binwitness checks that [they are as they were
+scanned](mcp.md#files-that-are-as-they-were-scanned): the cited file, or all files of the directory that a name was
+searched in. It does not say that the whole copy at hand is the delivery that was scanned: other files of it may
+differ, and nothing is said of them. Of the packages in `node_modules` and `site-packages`, only those with findings
+or candidates, and those that bring them in, have digests.
+
+The digests are in `project-files.json`. No name and no path is in it in plain text, but the salt lies beside the
+digests: whoever has the file can test whether a name or a content that they already have or guess is in it.
+
 ### A name absent from the project's files does not prove that a package is unused
 
 `absent` looks for a name as a whole word. A name put together at run time, a command that is called
 differently from its package, a file that generates code, or a module with another name than its package (known
 for some thirty Python packages) escapes it. Binary files, files over 20 MB and
-links that lead out of the project are not read; the evidence counts them.
+links that lead out of the project are not read; the evidence counts them. A file that the server may not read is no
+such case: the evidence is refused.

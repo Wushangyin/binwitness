@@ -7,7 +7,6 @@ Answers are sized for a model's context: lists are paged, file locations are cou
 unless asked for, and every answer about a result starts with what the result does not cover.
 """
 # No ``from __future__ import annotations`` here: the SDK reads the tool signatures in build_server at runtime.
-import contextlib
 import functools
 import inspect
 import json
@@ -181,6 +180,9 @@ def candidate_judging(answer: dict) -> list[str]:
 
 QUEUE_KINDS = ("potential_path", "not_analysed", "no_path_found", "candidate")
 MEANWHILE = "the scan, or a file that is cited, was changed while the review was checked; look again and record it anew"
+NOT_CONFIRMED_MEANS = ("answers without evidence, or whose evidence could not be compared with this scan, or cites files that are not "
+                       "known to be those that were scanned: they count as reviewed and are not listed here. list_reviews shows them "
+                       "by evidence_now, with the reason")
 QUEUE_JUDGING = [
     "Where the upgrade clears a component's findings on the same line, upgrading is usually less work than judging them: "
     "say so first.",
@@ -324,6 +326,11 @@ def _threshold(min_severity: str | None) -> int:
     if min_severity.upper() not in SEVERITIES:
         raise Refused(f"min_severity is one of {', '.join(s.lower() for s in SEVERITIES)}")
     return SEVERITIES.index(min_severity.upper())
+
+
+def _late(compared: list[tuple[str, str | None]]) -> dict[str, int]:
+    late = sum(state == basis.NOT_COMPARED for state, _ in compared)
+    return {"not_compared_yet": late} if late else {}
 
 
 def _pair_of(record: dict) -> tuple[str, str, str]:
@@ -802,25 +809,22 @@ class Service:
                       if r.get("vuln_id") == key and r.get("kind", "finding") == kind]
         except reviews.ReviewError:
             return payload
-        return {**payload, **self._reviews_shown(scan_id, stored, reviews.latest_answers(stored))} if stored else payload
-
-    def _reviews_shown(self, scan_id: str, stored: list[dict], latest: dict[tuple, str]) -> dict:
-        level = self.config.code_access
-        try:
-            store = self._try_store(scan_id) if level != "full" else None
-        except Refused:
-            store = None        # reviews can be read beside a code store that cannot
+        if not stored:
+            return payload
         seen = self._seen(scan_id, basis.SECONDS)
-        compared = basis.compare_all(seen, stored)
+        return {**payload, **self._reviews_shown(seen, stored, basis.compare_all(seen, stored), reviews.latest_answers(stored))}
+
+    def _reviews_shown(self, seen: basis.Seen, stored: list[dict], compared: list[tuple[str, str | None]],
+                       latest: dict[tuple, str]) -> dict:
+        level = self.config.code_access
+        store = seen.store if level != "full" else None
         shown = []
         for record, (state, because) in zip(stored, compared):
             shown.append({**reviews.format_review_for_output(record, store=store, level=level, components=seen.components,
                                                              of_this_scan=basis.recorded_in(record) == seen.scan),
                           **({"superseded_by": by} if (by := latest[reviews.question(record)]) != record["id"] else {}),
                           "evidence_now": state, **({"evidence_now_because": because} if because else {})})
-        late = sum(state == basis.NOT_COMPARED for state, _ in compared)
-        return {"reviews": shown, **({"evidence_now_means": basis.ONLY_CITED} if shown else {}),
-                **({"not_compared_yet": late} if late else {})}
+        return {"reviews": shown, **({"evidence_now_means": basis.ONLY_CITED} if shown else {}), **_late(compared)}
 
     def _seen(self, scan_id: str, seconds: float = float("inf")) -> basis.Seen:
         """The scan as it is now, to keep what a review cites or to compare it."""
@@ -835,7 +839,7 @@ class Service:
             if for_store is not store:
                 known = {}
             self._compared[path] = store, known
-        return basis.Seen(result=result, store=store, project=checks.Project(result, self.roots, self._started_with(scan_id)),
+        return basis.Seen(result=result, store=store, project=checks.Project(result, self.roots, self._started_with(scan_id), path.parent),
                           advisories=basis.at_hand(self.net, self._local_db()), until=until, known=known)
 
     def upgrade_plan(self, scan_id: str, min_severity: str | None = None, offset: int = 0,
@@ -1572,7 +1576,7 @@ class Service:
 
     def list_reviews(self, scan_id: str, vuln_id: str | None = None, offset: int = 0, limit: int = PAGE,
                      component: str | None = None, aspect: str | None = None, verdict: str | None = None,
-                     missing: str | None = None) -> dict:
+                     missing: str | None = None, evidence_now: str | None = None) -> dict:
         path, result = self._result(scan_id)
         masker, _ = self._masked_context(scan_id)
         vuln_arg = self._unscrub_text(vuln_id, masker)
@@ -1600,12 +1604,19 @@ class Service:
             purl = self._find(result, component.strip(), masker)["purl"]
             all_reviews = [r for r in all_reviews if r.get("component") == purl]
 
-        shown, paging = _page(all_reviews, offset, limit)
-        return {
-            "scan_id": scan_id,
-            **paging,
-            **self._reviews_shown(scan_id, shown, latest),
-        }
+        seen = self._seen(scan_id, basis.SECONDS)
+        if evidence_now is None:
+            shown, paging = _page(all_reviews, offset, limit)
+            return {"scan_id": scan_id, **paging, **self._reviews_shown(seen, shown, basis.compare_all(seen, shown), latest)}
+        if evidence_now not in basis.STATES:
+            raise Refused(f"evidence_now is one of {', '.join(basis.STATES)}")
+        # Those that review_queue counts: an answer that a later one replaced is not judged again for it.
+        answers = [r for r in all_reviews if latest[reviews.question(r)] == r["id"]]
+        compared = list(zip(answers, basis.compare_all(seen, answers)))
+        shown, paging = _page([(r, told) for r, told in compared if told[0] == evidence_now], offset, limit)
+        return {"scan_id": scan_id, **paging,
+                **self._reviews_shown(seen, [r for r, _ in shown], [told for _, told in shown], latest),
+                **_late([told for _, told in compared])}
 
     def review_queue(self, scan_id: str, kind: str | None = None, text: str | None = None,
                      min_severity: str | None = None, offset: int = 0, limit: int = PAGE) -> dict:
@@ -1621,7 +1632,7 @@ class Service:
         except reviews.ReviewError as error:
             raise Refused(str(error)) from None
         judged = {_pair_of(r) for r in stored}
-        again, earlier = self._judged_on_other_evidence(scan_id, stored)
+        again, not_confirmed, earlier = self._judged_on_other_evidence(scan_id, stored)
         named = {c["purl"]: c for c in result["components"]}
         families = families_of(result)
         counts = {k: {"pairs": 0, "reviewed": 0} for k in QUEUE_KINDS}
@@ -1633,6 +1644,8 @@ class Service:
                     counts[of]["pairs"] += 1
                     if (pair_id := (key, ref, "candidate" if candidate else "finding")) in judged and pair_id not in again:
                         counts[of]["reviewed"] += 1
+                        if pair_id in not_confirmed:
+                            counts[of]["of_these_not_confirmed"] = counts[of].get("of_these_not_confirmed", 0) + 1
                     elif ((of == kind if kind else of != "no_path_found" or pair_id in again) and ref in named
                           and (_is_called(named[ref], text, masker) or any(text in name.lower() for name in
                                (key, *(entry.get("aliases") or []), *(entry.get("osv_ids") or []))))
@@ -1649,16 +1662,17 @@ class Service:
         queue = []
         for (ref, of), found in shown:
             component = named[ref]
-            found.sort(key=lambda x: (not (x[0]["kev_date_added"] or x[0].get("malicious")), _rank(x[0]["severity"]),
-                                      x[0]["id"]))
+            what = "candidate" if of == "candidate" else "finding"
+            found.sort(key=lambda x: ((x[0]["id"], ref, what) not in again, not (x[0]["kev_date_added"] or x[0].get("malicious")),
+                                      _rank(x[0]["severity"]), x[0]["id"]))
             listed = []
-            for entry, pair in found[:QUEUE_FINDINGS_SHOWN]:
+            for entry, pair in found[:max(QUEUE_FINDINGS_SHOWN, sum((e["id"], ref, what) in again for e, _ in found))]:
                 row = {"id": entry["id"], "severity": entry["severity"]}
                 if entry["kev_date_added"]:
                     row["known_exploited_since"] = entry["kev_date_added"]
                 if entry.get("malicious"):
                     row["malicious"] = True
-                if changed := again.get((entry["id"], ref, "candidate" if of == "candidate" else "finding")):
+                if changed := again.get((entry["id"], ref, what)):
                     row["evidence_changed_for"] = changed
                 if of == "candidate":
                     row |= {"versions": pair["versions"], "flags": flags_of(pair), "corroborated": bool(pair.get("corroborated"))}
@@ -1683,7 +1697,9 @@ class Service:
                                               "total": ways["total"] - len(ways["paths"]) + len(others)}
             queue.append(entry_out)
         payload = {"coverage": self._coverage(result, path, masker), "scan_id": scan_id, "counts": counts,
-                   **({"reviews_of_an_earlier_scan": earlier, "evidence_now_means": basis.ONLY_CITED} if earlier else {}), **paging,
+                   **({"reviews_of_an_earlier_scan": earlier, "evidence_now_means": basis.ONLY_CITED} if earlier else {}),
+                   **({"not_confirmed": dict(Counter(not_confirmed.values())), "not_confirmed_means": NOT_CONFIRMED_MEANS}
+                      if not_confirmed else {}), **paging,
                    "queue": queue, "judging": QUEUE_JUDGING,
                    "statement": "What the rules leave open, not a list of false alarms: every finding here is of a "
                                 "version that an advisory names as affected. no_path_found is left out unless asked for "
@@ -1694,18 +1710,33 @@ class Service:
 
     # ---- internals ----------------------------------------------------------------------------------
 
-    def _judged_on_other_evidence(self, scan_id: str, stored: list[dict]) -> tuple[dict[tuple, list[str]], dict[str, int]]:
-        """The pairs with an answer whose evidence is another in this scan, each with its questions; and how many of the
-        answers from before this scan are in which state."""
+    def _judged_on_other_evidence(self, scan_id: str, stored: list[dict]) \
+            -> tuple[dict[tuple, list[str]], dict[tuple, str], dict[str, int]]:
+        """The pairs with an answer whose evidence is another now, each with its questions; those with one of which that is not
+        known, each with the state of it; and how many of the answers from before this scan are in which state."""
         seen = self._seen(scan_id, basis.SECONDS)
-        latest = {reviews.question(r): r for r in stored}
-        before = [r for r in latest.values() if basis.recorded_in(r) != seen.scan]
-        compared = basis.compare_all(seen, before)
+        answers: dict[tuple, list[dict]] = {}       # to each question, the latest first
+        for r in reversed(stored):
+            told = answers.setdefault(reviews.question(r), [])
+            # One that nothing confirms does not settle that the evidence of the one before it is another now.
+            if not told or any(basis.unconfirmed(told[-1])):
+                told.append(r)
+        chosen = [told[0] for told in answers.values()] + [r for told in answers.values() for r in told[1:]]
+        chosen = [r for r in chosen if basis.recorded_in(r) != seen.scan or not r["evidence"]
+                  or any("file" in i or "absent" in i for i in r["evidence"])]
+        states = {r["id"]: state for r, (state, _) in zip(chosen, basis.compare_all(seen, chosen))}
         again: dict[tuple, list[str]] = {}
-        for r, (state, _) in zip(before, compared):
-            if state == basis.CHANGED:
-                again.setdefault(_pair_of(r), []).append(r["aspect"])
-        return again, dict(Counter(state for state, _ in compared))
+        not_confirmed: dict[tuple, str] = {}
+        earlier: Counter = Counter()
+        for told in answers.values():
+            latest, state = told[0], states.get(told[0]["id"])
+            if any(states.get(r["id"]) == basis.CHANGED for r in told):
+                again.setdefault(_pair_of(latest), []).append(latest["aspect"])
+            elif state in (basis.NOT_CHECKABLE, basis.NOT_COMPARED):
+                not_confirmed[_pair_of(latest)] = state
+            if basis.recorded_in(latest) != seen.scan:
+                earlier[state] += 1
+        return again, {pair: state for pair, state in not_confirmed.items() if pair not in again}, dict(earlier)
 
     @staticmethod
     def _findings_and_candidates(result: dict, wanted: str, given: str) -> list[tuple[str, str, dict]]:
@@ -2427,7 +2458,7 @@ EVIDENCE_HELP = (
     "{search: {kind, query[, unit]}, found}, a search_code that is made again: found false only where it is complete, and "
     "not as the only evidence for a no. From the "
     "project's files under --root (not on a masked server), paths starting at the scanned directory's name (app/src/x.js) "
-    "or absolute: {file, line, text}, text being the whole line, of an installed dependency's file as well; {absent[, in]}, one name as code writes it (the module's: "
+    "or absolute, each file as it was scanned: {file, line, text}, text being the whole line, of an installed dependency's file as well; {absent[, in]}, one name as code writes it (the module's: "
     "yaml, not PyYAML) that no file has as a whole word, comments and built files included, dependency folders, lock files "
     "and dependency tables aside, in being a directory. From the scan: {record, text}, a quote of the "
     "advisory or CVE record word for word; {flag}, one of a candidate's flags, corroborated or dev_only")
@@ -2894,8 +2925,8 @@ def build_server(service: Service):
     @server.tool(title="List stored reviews", structured_output=True, annotations=reading,
                  description="List stored model reviews from reviews.json for a scan, filtered by vulnerability, "
                              "component, aspect, verdict or what is missing, scrubbed when the server runs at masked code access. "
-                             "After a later scan into the same directory each says with evidence_now whether what it cites is "
-                             "still the same. Sends nothing.")
+                             "Each says with evidence_now whether what it cites is the same in the scan, and in the project's files, "
+                             "that are there now. Sends nothing.")
     async def list_reviews(
             scan_id: ScanId,
             vuln_id: Annotated[str | None, Field(description="optional vulnerability id to filter reviews")] = None,
@@ -2908,11 +2939,14 @@ def build_server(service: Service):
                                Field(description="only reviews with this verdict")] = None,
             missing: Annotated[Literal["deployment", "unreadable", "advisory", "other"] | None,
                                Field(description="only answers of unsure for want of this")] = None,
+            evidence_now: Annotated[Literal["unchanged", "changed", "not_checkable", "not_compared_yet"] | None,
+                                    Field(description="only the latest answers whose evidence is in this state now")] = None,
     ) -> dict[str, Any]:
-        return await call(service.list_reviews, scan_id, vuln_id, offset, limit, component, aspect, verdict, missing)
+        return await call(service.list_reviews, scan_id, vuln_id, offset, limit, component, aspect, verdict, missing, evidence_now)
 
     @server.tool(title="List what is left to judge", structured_output=True, annotations=reading,
-                 description="What the rules leave open and no review has judged yet, one entry per component: "
+                 description="What the rules leave open and no review has judged yet, or judged on evidence that is another now "
+                             "(evidence_changed_for, listed first), one entry per component: "
                              "findings with a potential path, findings whose reachability is not analysed (all npm "
                              "and Python ones), and NVD candidates. What ships comes before development "
                              "dependencies, known exploited and severe first, candidates last. Sends nothing.")

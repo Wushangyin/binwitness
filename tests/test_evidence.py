@@ -6,7 +6,7 @@ import os
 
 import pytest
 
-from binwitness import cli, evidence, reviews
+from binwitness import cli, evidence, reviews, scanned_files
 from binwitness.mcp_server import Config, Refused, Service
 from binwitness.net import Net
 from helpers import ScriptedTransport
@@ -47,6 +47,7 @@ def project(tmp_path):
     result["summary"]["candidates"] = {"checked": True, "total": 1, "pairs": 1, "components": {
         "with_link": 1, "without_link": 1, "not_checked": 0}}
     file.write_text(json.dumps(result), "utf-8")
+    kept_anew(tmp_path)
     return tmp_path
 
 
@@ -55,6 +56,14 @@ def serve(project, code_access="none", roots=None):
     service = Service(Config(results=project / "results", lookup="local", code_access=code_access,
                              db_dir=project / "db", roots=(project,) if roots is None else roots), net=net)
     return service, service.open_result(str(project / "out"))["scan_id"]
+
+
+def kept_anew(project):
+    """What a test wrote since is what the scan read."""
+    result = json.loads((project / "out" / "binwitness.json").read_text("utf-8"))
+    recorder = scanned_files.Recorder([project / "app"], ["app"])
+    recorder.add_packages(result)
+    recorder.write(project / "out", result)
 
 
 def record(served, cited, vuln_id="GHSA-glob-0001", component=GLOB, aspect="call", verdict="yes"):
@@ -116,10 +125,15 @@ def test_a_file_outside_what_was_scanned_is_not_evidence(project):
 def test_a_directory_of_the_same_name_that_was_not_scanned_is_not_the_project(project):
     elsewhere = project / "copies" / "app" / "src"
     elsewhere.mkdir(parents=True)
+    cited = {"file": str(elsewhere / "find.js"), "line": 3, "text": "export const find = (p) => glob(p)"}
+    (elsewhere / "find.js").write_text(CODE + "\n")
+    with pytest.raises(Refused, match="not as it was scanned"):
+        record(serve(project), [cited])
     (elsewhere / "find.js").write_text(CODE)
+    record(serve(project), [cited])
+    (project / "out/project-files.json").unlink()       # then only the files that the result names can tell
     with pytest.raises(Refused, match="not among the files of this scan"):
-        record(serve(project), [{"file": str(elsewhere / "find.js"), "line": 3,
-                                 "text": "export const find = (p) => glob(p)"}])
+        record(serve(project), [cited])
 
 
 def test_files_are_checked_only_under_a_root_and_never_on_a_masked_server(project):
@@ -160,6 +174,7 @@ def test_a_script_of_package_json_uses_a_package_too(project):
 
 def test_a_package_installed_under_another_name_is_named_by_package_json(project):
     (project / "app" / "package.json").write_text(json.dumps({"dependencies": {"old": "npm:unused@1.0.0", "unused": "1"}}))
+    kept_anew(project)
     with pytest.raises(Refused, match="occurs in 1 file"):
         record(serve(project), [{"absent": "unused"}], verdict="no")
 
@@ -177,6 +192,7 @@ def test_only_a_whole_name_can_be_asked_for(project):
 def test_a_search_of_no_source_file_shows_nothing(project):
     (project / "app" / "docs").mkdir()
     (project / "app" / "docs" / "README.md").write_text("Nothing here.\n")
+    kept_anew(project)
     with pytest.raises(Refused, match="no source file"):
         record(serve(project), [{"absent": "unused", "in": "app/docs"}], verdict="no")
 
@@ -348,7 +364,8 @@ def test_what_was_judged_leaves_the_worklist(project):
     assert [(e["component"], [f["id"] for f in e["findings"]]) for e in queue["queue"]] == [
         (GLOB, ["GHSA-glob-0002"]), (TOOL, ["GHSA-tool-0001"])]
     assert queue["counts"]["not_analysed"] == {"pairs": 3, "reviewed": 1}
-    assert queue["counts"]["candidate"] == {"pairs": 1, "reviewed": 1}
+    assert queue["counts"]["candidate"] == {"pairs": 1, "reviewed": 1, "of_these_not_confirmed": 1}      # it cites nothing
+    assert service.list_reviews(scan_id, evidence_now="not_checkable")["reviews"][0]["vuln_id"] == "CVE-2099-5000"
 
 
 def test_the_worklist_can_be_narrowed(project):
@@ -451,6 +468,7 @@ def test_odd_names_and_bytes_do_not_stop_a_search(project):
     (project / "app" / "src" / "package.json").write_text("[]")
     (project / "app" / "package.json").write_text("{broken globber")
     (project / "app" / "src" / "loop").symlink_to(project / "app")
+    kept_anew(project)
     record(serve(project), [{"absent": "unused"}], verdict="no")
     assert stored(project)[0]["evidence"][0]["files_searched"] == 4
 
@@ -502,6 +520,7 @@ def as_python(project, name, code):
     next(c for c in result["components"] if c["purl"].startswith("pkg:pypi/")).update(ecosystem="pypi", name=name)
     file.write_text(json.dumps(result), "utf-8")
     (project / "app" / "src" / "load.py").write_text(code)
+    kept_anew(project)
     return f"pkg:pypi/{name.lower()}@1.0.0"
 
 
@@ -556,11 +575,13 @@ def test_the_module_is_looked_for_wherever_the_package_is(project):
     purl = as_python(project, "idna", "import bs4\n")
     (project / "app" / "test").mkdir()
     (project / "app" / "test" / "test_a.py").write_text("assert True\n")
+    kept_anew(project)
     brought_in_by(project, ["beautifulsoup4@1.0.0", "idna@1.0.0"], component=purl)
     names = [{"absent": "idna"}, {"absent": "beautifulsoup4"}]
     with pytest.raises(Refused, match="beautifulsoup4 is imported as bs4: look for that name in app too"):
         record(serve(project), [*names, {"absent": "bs4", "in": "app/test"}], component=purl, verdict="no")
     (project / "app" / "src" / "load.py").write_text("import json\n")
+    kept_anew(project)
     record(serve(project), [*names, {"absent": "bs4", "in": "app"}], component=purl, verdict="no")
     # For a part of the project, a search of that part or of the whole will do.
     part = {"absent": "beautifulsoup4", "in": "app/test"}
@@ -606,6 +627,7 @@ def test_what_is_not_known_of_a_python_package_is_kept_with_the_review(project):
 @pytest.mark.parametrize("encoding", ["utf-16", "utf-8-sig"])
 def test_a_source_file_a_windows_editor_wrote_is_read(project, encoding):
     (project / "app" / "src" / "wide.js").write_text("require('unused')\r\n", encoding=encoding, newline="")
+    kept_anew(project)
     with pytest.raises(Refused, match="occurs in 1 file"):
         record(serve(project), [{"absent": "unused"}], verdict="no")
     record(serve(project), [{"file": "app/src/wide.js", "line": 1, "text": "require('unused')"}])
@@ -615,6 +637,7 @@ def test_a_search_of_a_part_of_the_project_says_so(project):
     (project / "app" / "test").mkdir()
     (project / "app" / "test" / "a.js").write_text("1\n")
     brought_in_by(project, direct=True)
+    kept_anew(project)
     record(serve(project), [{"absent": "globber", "in": "app/test"}], verdict="no")
     assert "only app/test was searched" in stored(project)[0]["caution"]
     # What brings it in is not shown unused by a part either.
@@ -630,7 +653,7 @@ def test_a_line_of_the_projects_own_does_not_show_what_another_package_calls(pro
         answer = record(serve(project), cited, verdict="no")
         assert "brought in by walker" in answer["review"]["caution"]
     installed = {"file": "app/node_modules/unused/index.js", "line": 1, "text": "module.exports = 'unused'"}
-    assert "caution" not in record(serve(project), [own, installed], verdict="no")["review"]
+    assert "walker" not in record(serve(project), [own, installed], verdict="no")["review"]["caution"]
     assert "caution" not in record(serve(project), [own], verdict="yes")["review"]
     brought_in_by(project, direct=True)
     assert "caution" not in record(serve(project), [own], verdict="no")["review"]
@@ -667,25 +690,29 @@ def test_a_path_in_another_case_is_the_same_on_windows(project):
 
 
 @pytest.mark.skipif(os.name == "nt" or not hasattr(os, "geteuid") or os.geteuid() == 0, reason="needs file rights")
-def test_a_folder_that_can_be_listed_but_not_entered_is_counted_as_not_read(project):
+def test_nothing_is_absent_from_a_folder_that_can_be_listed_but_not_entered(project):
     closed = project / "app" / "src" / "closed"
     closed.mkdir()
     (closed / "a.js").write_text("1\n")
+    (project / "app" / "lib").mkdir()
+    (project / "app" / "lib" / "b.js").write_text("2\n")
+    kept_anew(project)
     closed.chmod(0o400)
     try:
-        record(serve(project), [{"absent": "unused"}], verdict="no")
+        with pytest.raises(Refused, match="1 file of app cannot be read, and the name may be in there"):
+            record(serve(project), [{"absent": "unused"}], verdict="no")
+        record(serve(project), [{"absent": "unused", "in": "app/lib"}], verdict="no")
     finally:
         closed.chmod(0o700)
-    assert stored(project)[0]["evidence"][0]["files_not_read"] == 1
+    assert "files_not_read" not in stored(project)[0]["evidence"][0]
 
 
 def test_one_directory_is_read_once_however_it_is_written(project, monkeypatch):
-    searched = []
-    real = evidence.Project._search
-    monkeypatch.setattr(evidence.Project, "_search", staticmethod(lambda *a: searched.append(a) or real(*a)))
-    record(serve(project), [{"absent": "unused", "in": place} for place in ("app", "app/.", "./app", "app/src/..")],
-           verdict="no")
-    assert len(searched) == 1
+    served, read = serve(project), []
+    real = scanned_files.content
+    monkeypatch.setattr(scanned_files, "content", lambda path, status: read.append(path) or real(path, status))
+    record(served, [{"absent": "unused", "in": place} for place in ("app", "app/.", "./app", "app/src/..")], verdict="no")
+    assert read and len(read) == len(set(read))
 
 
 def test_what_brings_a_package_in_is_not_told_by_a_masked_server(project):

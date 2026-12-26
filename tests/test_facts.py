@@ -198,6 +198,55 @@ def test_shiro_negative_present_without_key_reports_found_false(tmp_path):
     assert shiro_facts[0]["versions"] == ["1.7.0"]
 
 
+PUBLIC, RANDOM = "the default key of the library is used, which is public", "a random one is generated at each start"
+
+
+@pytest.mark.parametrize("components, public, random", [
+    ([("shiro-core", "1.2.4")], "1.2.4", None),
+    ([("shiro-core", "1.0.0-incubating")], "1.0.0-incubating", None),
+    ([("shiro-core", "1.2.5")], None, "1.2.5"),
+    ([("shiro-core", "1.13.0")], None, "1.13.0"),
+    ([("shiro-core", "2.0.0-alpha-1")], None, "2.0.0-alpha-1"),
+    ([("shiro-core", "1.10.0"), ("shiro-core", "1.2.4"), ("shiro-core", "1.2.3"), ("shiro-core", "1.7.1")], "1.2.3, 1.2.4", "1.7.1, 1.10.0"),
+    # The key is in the core: what the other modules say does not count.
+    ([("shiro-core", "1.7.1"), ("shiro-spring", "1.2.4")], None, "1.7.1"),
+    ([("shiro-spring", "1.2.4")], None, None),
+    ([("shiro-core", "1.2.4.vendor-3")], None, None),
+    ([("shiro-core", "unknown")], None, None),
+    ([("shiro-core", None)], None, None),
+])
+def test_what_shiro_does_without_a_key_is_told_by_the_version_of_its_core(components, public, random):
+    note = facts._shiro_note({"components": [
+        {"purl": f"pkg:maven/org.apache.shiro/{name}@{version}", "name": f"org.apache.shiro:{name}", "version": version}
+        for name, version in components]})
+    if not public and not random:
+        assert note is None
+        return
+    assert (f"shiro-core {public}: without a configured key, {PUBLIC}." in note) if public else PUBLIC not in note
+    assert (f"shiro-core {random}: without a configured key, {RANDOM}." in note) if random else RANDOM not in note
+    assert "does not mean that there is none" in note and "Whether rememberMe is enabled was not checked." in note
+
+
+def test_what_is_said_of_shiro_is_the_same_at_every_level_and_not_said_beside_a_key(tmp_path):
+    # The application has methods called like words of the note.
+    classes = {"WEB-INF/classes/com/acme/App.class": make_class("com/acme/App", declares=("random", "generated", "enabled"))}
+    jars = {"shiro-core-1.2.4.jar": ("org.apache.shiro", "shiro-core", "1.2.4")}
+    out, _ = _scan_war(tmp_path, classes, lib_jars=jars)
+    said = set()
+    for level in ("library", "masked", "full"):
+        service = _service(tmp_path, code_access=level)
+        told, = (fact for fact in service.get_facts(service.open_result(str(out))["scan_id"])["facts"] if fact["kind"] == "shiro_cipher_key")
+        said.add(told["note"])
+    assert len(said) == 1 and PUBLIC in said.pop()
+    with_key = tmp_path / "with-key"
+    with_key.mkdir()
+    out, _ = _scan_war(with_key, {**classes, "WEB-INF/classes/shiro.ini": "[main]\nsecurityManager.rememberMeManager.cipherKey = "
+                                                                         "kPH+bIxk5D2deZiIxcaaaA==\n"}, lib_jars=jars)
+    service = _service(with_key, code_access="library")
+    told, = (fact for fact in service.get_facts(service.open_result(str(out))["scan_id"])["facts"] if fact["kind"] == "shiro_cipher_key")
+    assert told["publicly_listed"] is True and "note" not in told
+
+
 def test_log4j_lookups_positive_and_negative(tmp_path):
     p = _Pool()
     c_set = (

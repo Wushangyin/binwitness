@@ -84,6 +84,7 @@ binwitness scan INPUT... -o OUTDIR [options]
 | `sbom.cdx.json`、`sbom.spdx.json` | CycloneDX 1.5 和 SPDX 2.3 的 SBOM |
 | `components.csv`、`vulnerabilities.csv` | 组件和漏洞的表格形式 |
 | `candidates.csv` | [NVD 候选](#nvd-候选) |
+| `project-files.json` | 扫描目录时才有：目录中文件的加盐摘要，用来核对[审阅的证据](https://github.com/Wushangyin/binwitness/blob/main/docs/zh-CN/mcp.md#跟扫描时一样的文件) |
 
 查询失败时，摘要中会有一行 `INCOMPLETE`，没查到漏洞数据的组件也会标明：它的零是「没查」，不是「没有」。各文件的内容，以及严重等级、重复公告和许可证怎样处理，见[输出](https://github.com/Wushangyin/binwitness/blob/main/docs/zh-CN/output.md)。
 

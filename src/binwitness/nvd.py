@@ -24,6 +24,15 @@ from binwitness.net import NetError, map_parallel
 from binwitness.versions import compare
 from binwitness.vulns import SEVERITIES
 
+# Why a pair of a component and a candidate is not made, by the word that stands for it in a result.
+LEFT_OUT = {"names_another_module": "the record names another module",
+            "package_name_narrows": "the CNA's package name leaves the build out",
+            "versions_not_told": "the CNA's record does not tell whether the version is affected",
+            "sibling_classes_not_in_jar": "the jar holds none of the code of the module OSV names",
+            "sibling_not_read": "the module OSV names could not be read",
+            "sibling_not_told": "nothing tells whether the jar holds the code of the module OSV names",
+            "sibling_on_another_module": "the CVE is placed on another module of the project"}
+
 NVD_FEEDS = "https://nvd.nist.gov/feeds/json/cve/2.0"
 NVD_CVE = "https://nvd.nist.gov/vuln/detail"
 CVE_ORG = "https://www.cve.org/CVERecord?id="

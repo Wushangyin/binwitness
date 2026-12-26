@@ -13,7 +13,7 @@ from binwitness.mcp_server import Config, Refused, Service
 from binwitness.net import Net
 from binwitness.output import write_all
 from binwitness.scan import Options, scan
-from helpers import ScriptedTransport, make_class, make_jar, make_zip
+from helpers import ScriptedTransport, make_class, make_jar
 
 PURL = "pkg:maven/org.vulnlib/vulnlib@1.0.0"
 CVE = "CVE-2099-7001"
@@ -72,7 +72,7 @@ class Delivery:
                        transport=transport)
         keep = parts["keep_code"]
         result = scan([root], self.net, Options(scan_js=False, licenses=False, upgrades=False, keep_code=keep), log=lambda _: None,
-                      code_dir=self.out / "code" if keep else None)
+                      code_dir=self.out / "code" if keep else None, files_dir=self.out)
         write_all(result, self.out)
         return self
 
@@ -865,13 +865,13 @@ def test_a_search_that_did_not_end_in_time(delivery, monkeypatch):
 def test_reading_the_project_does_not_use_up_the_time_for_the_code(delivery, monkeypatch):
     delivery.review([LINE, RUN])
     service, scan_id = delivery.scan().server()
-    now, lines = [0.0], evidence.Project.lines
+    now, copies = [0.0], evidence.Project.copies
     monkeypatch.setattr(basis.time, "monotonic", lambda: now[0])
 
     def slowly(*arguments):
         now[0] += basis.SECONDS * 2
-        return lines(*arguments)
-    monkeypatch.setattr(evidence.Project, "lines", slowly)
+        return copies(*arguments)
+    monkeypatch.setattr(evidence.Project, "copies", slowly)
     assert service.list_reviews(scan_id)["reviews"][0]["evidence_now"] == "unchanged"
 
 

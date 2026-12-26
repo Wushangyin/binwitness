@@ -12,7 +12,6 @@ import re
 import time
 from collections import Counter
 from collections.abc import Callable, Iterable, Iterator
-from pathlib import Path
 from typing import Any
 
 from . import codesearch, codestore, disassembly, evidence as checks, facts, masking, upgrades, vulns
@@ -22,12 +21,16 @@ from .net import Net, NetError
 from .output import brought_in
 
 VERSION = 1
-UNCHANGED, CHANGED, NOT_CHECKABLE, NOT_COMPARED = "unchanged", "changed", "not_checkable", "not_compared_yet"
+STATES = UNCHANGED, CHANGED, NOT_CHECKABLE, NOT_COMPARED = "unchanged", "changed", "not_checkable", "not_compared_yet"
 ONLY_CITED = ("evidence_now compares only what a review cites, and what the scan itself says of the finding, with the scan "
               "that is there now: unchanged does not say that the conclusion still holds. A new caller of a cited method, "
               "for one, is not noticed; a cited search that found nothing is made again and would be.")
 NO_STORE = "this scan has no code store"
 NO_PROJECT = "the project's files are not at hand (--root names the directory that holds the project)"
+NOT_AS_SCANNED = ("the project's files at hand are not those that were scanned: it is another directory, or was changed since "
+                  "the scan")
+NOT_CONFIRMED = "it is not known whether the project's files at hand are those that were scanned, or were when the review was recorded"
+NOT_READABLE = "some of the project's files at hand cannot be read"
 NO_RECORD = "the advisory's text is not on this machine"
 WHICH_ONE = "which of several jars or folders is the one of the review is not certain any more"
 FILE_GONE, FILE_UNREAD = "the file is no longer there", "the file cannot be read"
@@ -85,7 +88,7 @@ class Seen:
     advisories: Callable[[str, str, str], dict | None]  # (OSV id, ecosystem, name) -> the record, None if it is not here
     until: float = float("inf")                         # of time.monotonic(), for what is read from the code store
     slowest: float = 0.0                                # of the searches made so far, in seconds
-    absences: list = dataclasses.field(default_factory=list)    # (item, purl) of all that is compared, to read the project once
+    absences: list = dataclasses.field(default_factory=list)    # (item, purl, at) of all that is compared, to read the project once
     known: dict = dataclasses.field(default_factory=dict)       # what was compared before, by what it depends on
     _once: dict = dataclasses.field(default_factory=dict)
 
@@ -161,6 +164,14 @@ def recorded_in(record: dict) -> str | None:
     return kept["scan"] if kept else None
 
 
+def unconfirmed(record: dict) -> list[bool]:
+    """Of each item of a review's evidence, whether it cites the project's files without it being known that they were those
+    that had been scanned: no version before 1.14.0 looked."""
+    kept, _ = _kept_with(record)
+    return [_kind(item) in ("file", "absent") and not (kept and kept["evidence"][number].get("as_scanned"))
+            for number, item in enumerate(record["evidence"])]
+
+
 def _kept_with(record: dict) -> tuple[dict | None, str | None]:
     kept = record.get("basis")
     if kept is None:
@@ -176,8 +187,14 @@ def _kept_with(record: dict) -> tuple[dict | None, str | None]:
 
 def compare_all(seen: Seen, records: list[dict]) -> list[tuple[str, str | None]]:
     """What compare says of each review, in their order."""
-    seen.absences = [(item, record["component"]) for record in records if (kept := _kept_with(record)[0])
-                     for item in _as_now(seen, record, kept) if _kind(item) == "absent"]
+    cited = [(record, kept, _as_now(seen, record, kept)) for record in records if (kept := _kept_with(record)[0])]
+    seen.absences = [(item, record["component"], at) for record, kept, items in cited
+                     for item, was in zip(items, kept["evidence"]) if _kind(item) == "absent" for at in _meant(seen, kept, was)]
+    files = {(item["file"], at) for _, kept, items in cited
+             for item, was in zip(items, kept["evidence"]) if _kind(item) == "file" for at in _meant(seen, kept, was)}
+    began = time.monotonic()
+    _read_project(seen, files)
+    seen.until += time.monotonic() - began      # the next call would read it anew, and get no further
     return [compare(seen, record) for record in records]
 
 
@@ -208,6 +225,8 @@ def compare(seen: Seen, record: dict) -> tuple[str, str | None]:
         if same_scan and kind not in _LIVE and (kind not in _OF_THE_STORE or seen.store is not None):
             continue
         try:
+            if kind in _OF_THE_FILES:
+                was = {**was, "at": _meant(seen, kept, was)}
             if "not_taken" in was:
                 raise CannotTell("it could not be kept when the review was recorded")
             if kind in _OF_THE_STORE and seen.store is not None and not seen.result.get("identity"):
@@ -225,6 +244,11 @@ def compare(seen: Seen, record: dict) -> tuple[str, str | None]:
     if late:
         return NOT_COMPARED, "the time for one call was over; ask again and it goes on from here"
     return (NOT_CHECKABLE, "; ".join(untold)) if untold else (UNCHANGED, None)
+
+
+def _meant(seen: Seen, kept: dict, was: dict) -> list[tuple[str, str] | None]:
+    """The directories that an item was said of, and where they lay, None for any of its name. The next scan may be of another."""
+    return [at and (at["is"], at.get("lies", "")) for at in was.get("at") or [None]] if kept["scan"] == seen.scan else [None]
 
 
 def _as_now(seen: Seen, record: dict, kept: dict) -> list[dict]:
@@ -245,7 +269,7 @@ def _known(seen: Seen, kind: str, item: dict, was: dict, record: dict):
         try:
             return _COMPARE[kind](seen, item, was, record)
         finally:
-            seen.until += time.monotonic() - began      # it is read anew in the next call, which would get no further either
+            seen.until += time.monotonic() - began
     key = (seen.scan, seen.store is None, _key(item), _key(was),
            *((record["vuln_id"], record["component"]) if kind == "flag" else ()))
     if key not in seen.known:
@@ -631,71 +655,128 @@ def _whole(store: codestore.CodeStore, key: str) -> str:
 
 
 def _take_file(seen: Seen, item: dict, _record: dict) -> dict:
-    layout = _project_layout(seen, item)
+    # The line that was checked and what is kept of its file are of one reading, or of two that agree.
     try:
-        seen.project.line(item)
+        lines, is_confirmed, at = seen.project.line_again(item)
     except checks.EvidenceError:
         raise Meanwhile from None
-    return layout.kept(item["line"] - 1)
+    return {**Layout(item["file"], lines).kept(item["line"] - 1), "as_scanned": is_confirmed, **_kept_at(at)}
+
+
+def _kept_at(at: list[dict | None]) -> dict:
+    return {"at": at} if any(at) else {}
+
+
+def _in_all(was: dict, check: Callable[[str | None], None]):
+    """Check each directory that an item was said of."""
+    untold = []
+    for at in was["at"]:
+        try:
+            check(at)
+        except CannotTell as reason:
+            untold.append(reason)
+    if untold:
+        raise untold[0]
 
 
 def _compare_file(seen: Seen, item: dict, was: dict, _record: dict):
-    _tell_line(_project_layout(seen, item).holds(was))
+    _in_all(was, lambda at: _compare_copy(_cited_file(seen, item["file"], at), was))
 
 
-def _project_layout(seen: Seen, item: dict) -> Layout:
+def _compare_copy(found: tuple[list[Layout], bool] | Exception, was: dict):
+    if isinstance(found, Exception):
+        raise found
+    copies, is_confirmed = found
+    states = {layout.holds(was) for layout in copies}
+    _tell_line(next(state for state in ("same", "unknown", "elsewhere", "gone") if state in states))
+    if not is_confirmed or not was.get("as_scanned"):
+        raise CannotTell(NOT_CONFIRMED)
+
+
+def _cited_file(seen: Seen, file: str, at: tuple[str, str] | None) -> tuple[list[Layout], bool] | Exception:
+    """The file of the project, or each that may be it."""
     def read():
         try:
-            return Layout(item["file"], seen.project.lines(item["file"]))
-        except checks.NotThere:
-            raise Differs(FILE_GONE) from None
-        except checks.EvidenceError:
-            raise CannotTell(NO_PROJECT) from None
-    return seen.once(("project", item["file"]), read)
+            copies, is_confirmed = seen.project.copies(file, at)
+            return [Layout(file, lines) for lines in copies], is_confirmed
+        except checks.EvidenceError as error:
+            return _why_not(error, FILE_GONE)
+    return seen.once(("project", file, at), read)
+
+
+def _why_not(error: checks.EvidenceError, gone: str) -> Differs | CannotTell:
+    if isinstance(error, checks.NotThere):      # nor is what came after the scan what it had
+        return Differs(gone)
+    if isinstance(error, checks.NotAsScanned):
+        return CannotTell(NOT_AS_SCANNED)
+    if isinstance(error, checks.NotKept):
+        return CannotTell(NOT_CONFIRMED)
+    return CannotTell(NOT_READABLE if isinstance(error, checks.NotRead) else NO_PROJECT)
 
 
 # ---- a name that is absent -------------------------------------------------------------------------------
 
 def _take_absent(seen: Seen, item: dict, _record: dict) -> dict:
-    return {"everywhere": item["in"] == ", ".join(seen.project.names)}      # also in what the next scan is given beside it
+    try:
+        at = seen.once("searched again", seen.project.search_again).get((item["absent"], item["in"]))
+    except checks.EvidenceError:
+        raise Meanwhile from None
+    if at is None:
+        raise Meanwhile
+    return {"everywhere": item["in"] == ", ".join(seen.project.names),      # also in what the next scan is given beside it
+            "as_scanned": "unconfirmed" not in item, **_kept_at(at)}
 
 
-def _compare_absent(seen: Seen, item: dict, _was: dict, record: dict):
-    found = seen.once("absent", lambda: _look_for(seen))[_place(seen, item, record["component"])]
+def _compare_absent(seen: Seen, item: dict, was: dict, record: dict):
+    found = seen.once("absent", lambda: _look_for(seen))
+    _in_all(was, lambda at: _compare_search_of(found[_place(seen, item, record["component"], at)], item, was))
+
+
+def _compare_search_of(found: tuple[set[str], Counter, bool] | Exception, item: dict, was: dict):
     if isinstance(found, Exception):
         raise found
-    held, unread, links, sources = found
+    held, counts, is_confirmed = found
     if item["absent"] in held:
         raise Differs("the name now occurs in the project")
-    if not sources:
+    if not counts["sources"]:
         raise CannotTell("the project has no source file any more")
-    if unread > item.get("files_not_read", 0) or links > item.get("links_not_followed", 0):
+    if counts["unread"] > item.get("files_not_read", 0) or counts["links"] > item.get("links_not_followed", 0):
         raise CannotTell("more of the project's files cannot be read than when the review was recorded")
+    if not is_confirmed or not was.get("as_scanned"):
+        raise CannotTell(NOT_CONFIRMED)
 
 
-def _place(seen: Seen, item: dict, purl: str) -> tuple[str, str, tuple[str, ...]]:
+def _place(seen: Seen, item: dict, purl: str, at: tuple[str, str] | None) -> tuple[str, tuple[str, str] | None, str, tuple[str, ...]]:
     """What one reading of the project's files answers for: a directory, the ecosystem whose sources count, and the
     packages whose names may be spelled in several ways."""
     component = seen.components[purl]
-    return item["in"], component["ecosystem"], tuple(sorted({component["name"], *checks.owners_of(brought_in(component))})) \
+    return item["in"], at, component["ecosystem"], tuple(sorted({component["name"], *checks.owners_of(brought_in(component))})) \
         if component["ecosystem"] == "pypi" else ()
 
 
-def _look_for(seen: Seen) -> dict[tuple, tuple[set[str], int, int, int] | Exception]:
+def _read_project(seen: Seen, files: set[tuple[str, str | None]]):
+    """The project's files, each once for all that the reviews cite: first those with a cited line, which are then known to the
+    searches."""
+    for item, purl, at in seen.absences:
+        if purl in seen.components:
+            seen.project.expect([item["absent"]], _place(seen, item, purl, at)[3])
+    for file, at in sorted(files, key=lambda cited: (checks.of_a_dependency(cited[0]), cited[0], cited[1] or ())):
+        _cited_file(seen, file, at)
+
+
+def _look_for(seen: Seen) -> dict[tuple, tuple[set[str], Counter, bool] | Exception]:
     """What becomes of the names that all these reviews say are absent."""
     asked: dict[tuple, set[str]] = {}
-    for item, purl in seen.absences:
+    for item, purl, at in seen.absences:
         if purl in seen.components:
-            asked.setdefault(_place(seen, item, purl), set()).add(item["absent"])
+            asked.setdefault(_place(seen, item, purl, at), set()).add(item["absent"])
     found: dict = {}
     for key, names in asked.items():
-        place, ecosystem, packages = key
+        place, at, ecosystem, packages = key
         try:
-            found[key] = seen.project.occurring(names, packages, None if place == ", ".join(seen.project.names) else place, ecosystem)
-        except checks.NotThere:
-            found[key] = Differs("the directory is no longer there")
-        except checks.EvidenceError:
-            found[key] = CannotTell(NO_PROJECT)
+            found[key] = seen.project.occurring(names, packages, None if place == ", ".join(seen.project.names) else place, ecosystem, at)
+        except checks.EvidenceError as error:
+            found[key] = _why_not(error, "the directory is no longer there")
     return found
 
 
@@ -1023,7 +1104,8 @@ def _unknown(*_):
 
 
 # What a scan does not decide: it can be another while the scan is the same.
-_LIVE = frozenset({"file", "absent", "record"})
+_OF_THE_FILES = frozenset({"file", "absent"})
+_LIVE = _OF_THE_FILES | {"record"}
 _OF_THE_STORE = frozenset({"class", "resource", "fact", "search"})
 _NOT_ALWAYS_TOLD = frozenset({"evidence", "reached_total", "reached_digest"})
 _TAKE = {"class": _take_method, "resource": _take_resource, "fact": _take_fact, "search": _take_search, "file": _take_file,

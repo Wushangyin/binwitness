@@ -450,7 +450,7 @@ def _main(argv: list[str] | None) -> int:
         except codestore.StoreError:
             store = None
         compared = basis.compare_all(basis.Seen(
-            result=result, store=store, project=evidence.Project(result, [root.resolve() for root in args.root]),
+            result=result, store=store, project=evidence.Project(result, [root.resolve() for root in args.root], directory=directory),
             advisories=basis.at_hand(Net(cache_dir=args.cache_dir or default_cache_dir(), offline=True), LocalDb.open(args.db_dir))),
             stored) if stored else []
         if args.out and stored:
@@ -483,7 +483,7 @@ def _main(argv: list[str] | None) -> int:
         # Candidates exist only locally; an online scan takes them from the datasets that are installed.
         result = scan(args.inputs, _net(args, offline=local), options, db=db,
                       candidates_db=LocalDb.open(args.db_dir) if args.lookup == "online" else None,
-                      code_dir=args.out / codestore.CODE_DIR_NAME if args.keep_code else None)
+                      code_dir=args.out / codestore.CODE_DIR_NAME if args.keep_code else None, files_dir=args.out)
         for path in write_all(result, args.out):
             print(f"wrote {path}", file=sys.stderr)
         print(render_summary(result))

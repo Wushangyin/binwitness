@@ -90,6 +90,10 @@ SPDX 2.3 SBOM，包与 CycloneDX 相同：每个输入、每个文件一个，�
 
 [NVD 候选](candidates.md)，每条记录、每个组件一行。没有查候选时，只有一行写明原因。
 
+### `project-files.json`
+
+扫描目录时才写。里面是文件的摘要，[审阅引用项目的文件](mcp.md#跟扫描时一样的文件)时，binwitness 靠它认出是不是当时扫描的那些。请跟 `binwitness.json` 放在一起，缺了它，这类证据会标成 `unconfirmed`。文件里没有明文的名称和路径，但[名称可以靠猜测来验证](limitations.md#引用项目文件的证据只对这些文件负责)，请跟扫描结果一样保管。
+
 ### `reviews.json` 和 `reviews.csv`
 
 扫描不写这两个文件。助手的[审阅记录](mcp.md#审阅记录)保存在 `binwitness.json` 旁边的 `reviews.json` 里，`binwitness reviews out -o DIR` 把它们做成表格。再次扫描到同一个目录时，审阅会保留，表格里会写明每条[所引的内容现在是否还一样](mcp.md#重新扫描之后)。
