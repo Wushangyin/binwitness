@@ -14,6 +14,7 @@ import struct
 import urllib.parse
 from collections import Counter
 
+from binwitness import pom
 from binwitness.jar import own_stem, split_name
 from binwitness.licenses import detect, pom_licenses
 from binwitness.net import Kind, Net, NetError
@@ -37,7 +38,18 @@ PACKAGING_TEXT = "the manifest, index, signatures and Maven build metadata"
 SHA1 = re.compile(rb"\b[0-9a-fA-F]{40}\b")
 # Some checksum files name the file too ("SHA1(lib-1.0.jar)= ..."); a page may hold 40 hex digits by chance.
 CHECKSUM = Kind("a SHA-1 checksum", lambda body: bool(SHA1.search(body)) and len(body) < 1024 and b"<" not in body)
-POM = Kind("a POM", lambda body: bool(re.search(rb"<(?:[\w.-]+:)?project\b", body.replace(b"\0", b""))))
+_PROJECT = rb"(?:[\w.-]+:)?project"
+
+
+def _is_pom(body: bytes) -> bool:
+    """To its end: one cut short would tell of a project without dependencies. Not whether it is well-formed: Maven
+    reads some that are not."""
+    text = body.replace(b"\0", b"")
+    return bool(re.search(rb"<" + _PROJECT + rb"\b", text)
+                and re.search(rb"</" + _PROJECT + rb"\s*>|<" + _PROJECT + rb"\b[^<>]*/>", text))
+
+
+POM = Kind("a POM", _is_pom)
 ZIP = Kind("part of a jar", lambda body: body.startswith(b"PK"))
 ZIP_END = Kind("the end of a jar", lambda body: b"PK\x05\x06" in body)
 HASH_RESULTS = Kind("a list of results", lambda d: isinstance(d, dict) and isinstance(d.get("results"), list))
@@ -45,7 +57,10 @@ SEARCH_RESULTS = Kind("a list of results", lambda d: isinstance(d, dict) and isi
                       and isinstance(d["response"].get("docs"), list)
                       and all(isinstance(doc, dict) for doc in d["response"]["docs"]))
 DEPS_DEV_VERSION = Kind("a version of a package", lambda d: isinstance(d, dict) and ("versionKey" in d or "licenses" in d)
-                        and isinstance(d.get("licenses", []), list))
+                        and isinstance(d.get("licenses", []), list) and all(isinstance(e, str) for e in d.get("licenses", [])))
+# Neither a path nor a URL: coordinates come from the files scanned, from POMs, and from lists that may have been edited.
+_PART = r"[A-Za-z0-9_][A-Za-z0-9_.+~-]*"
+COORDINATE = re.compile(rf"{_PART}(?::{_PART}){{2}}")
 
 
 def lookup_hash(net: Net, sha1: str, filename: str, db=None, declared: tuple[str, str, str] | None = None,
@@ -445,8 +460,16 @@ def _central_directory(net: Net, url: str, tail: bytes) -> dict[str, tuple[int, 
 def registry_licenses(net: Net, coordinate: tuple[str, str, str]) -> list[str]:
     group, artifact, version = coordinate
     quote = urllib.parse.quote
-    found = net.get_json(f"{DEPS_DEV}/systems/maven/packages/{quote(f'{group}:{artifact}', safe='')}"
-                         f"/versions/{quote(version, safe='')}", stable=True, kind=DEPS_DEV_VERSION) or {}
+    name = f"{group}:{artifact}"
+
+    def holds(answer) -> bool:
+        if not DEPS_DEV_VERSION.holds(answer):
+            return False
+        key = answer.get("versionKey", {})
+        return isinstance(key, dict) and key.get("name", name) == name and key.get("version", version) == version
+
+    found = net.get_json(f"{DEPS_DEV}/systems/maven/packages/{quote(name, safe='')}/versions/{quote(version, safe='')}",
+                         stable=True, kind=Kind(f"about {name}:{version}", holds)) or {}
     return [e for e in found.get("licenses", []) if e and e.lower() != "non-standard"]
 
 
@@ -455,10 +478,10 @@ def published_pom(net: Net, coordinate: tuple[str, str, str], repositories: tupl
     """The POM published for ``coordinate`` and the repository it came from: Maven Central, then ``repositories``."""
     group, artifact, version = coordinate
     for repository in (CENTRAL, *repositories):
-        pom = net.get(f"{repository}/{group.replace('.', '/')}/{artifact}/{version}/{artifact}-{version}.pom",
-                      stable=True, kind=POM)
-        if pom:
-            return pom.decode("utf-8", "replace"), repository
+        body = net.get(f"{repository}/{group.replace('.', '/')}/{artifact}/{version}/{artifact}-{version}.pom",
+                       stable=True, kind=POM)
+        if body:
+            return pom.decoded(body), repository
     return None
 
 
@@ -469,16 +492,13 @@ def central_licenses(net: Net, group: str, artifact: str, version: str, depth: i
     found = published_pom(net, (group, artifact, version), repositories)
     if not found:
         return []
-    text = found[0]
-    names = pom_licenses(text)
-    parent = re.search(r"<parent>(.*?)</parent>", re.sub(r"<!--.*?-->", "", text, flags=re.S), re.S)
-    if names or not parent or depth >= 4:
+    project = pom.project(found[0])
+    if not project:     # Maven reads some that are not well-formed; the parent of such a one is not asked for
+        return pom_licenses(found[0])
+    names = detect(project.licenses)
+    if names or not project.parent or depth >= 4 or not COORDINATE.fullmatch(":".join(project.parent)):
         return names
-    ref = {k: re.search(rf"<{k}>\s*([^<]+?)\s*</{k}>", parent.group(1)) for k in ("groupId", "artifactId", "version")}
-    if not all(ref.values()):
-        return []
-    return central_licenses(net, *(ref[k].group(1) for k in ("groupId", "artifactId", "version")), depth + 1,
-                            repositories)
+    return central_licenses(net, *project.parent, depth + 1, repositories)
 
 
 def licenses_for(net: Net, coordinate: tuple[str, str, str], hinted: list[str] | None,

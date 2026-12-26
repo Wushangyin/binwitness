@@ -1,4 +1,4 @@
-"""Command line: binwitness scan, compare, crosscheck, db and mcp."""
+"""Command line: binwitness scan, compare, crosscheck, cache, db and mcp."""
 from __future__ import annotations
 
 import argparse
@@ -9,7 +9,7 @@ import threading
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from binwitness import __version__, codestore, comparison, progress, reviews
+from binwitness import __version__, carried, codestore, comparison, progress, reviews
 from binwitness.crosscheck import CLASSES, crosscheck, load_other
 from binwitness.localdb import (DATASETS, GROUPS, HASHES_REFRESH_DAYS, STALE_DAYS, LocalDb, SyncError,
                                 default_db_dir, expand)
@@ -58,10 +58,18 @@ def _network_arguments(parser: argparse.ArgumentParser):
                        help="refetch vulnerability data older than this (default 12)")
     group.add_argument("--cache-dir", type=Path, default=None,
                        help=f"response cache (default {default_cache_dir()}, or $BINWITNESS_CACHE)")
-    group.add_argument("--workers", type=_at_least_one, default=16, help="parallel lookups (default 16)")
-    group.add_argument("--maven-mirror", metavar="URL",
-                       help="fetch Maven Central files (checksums, POMs, jar directories) from this mirror of it; "
-                            "hash search and deps.dev are unaffected")
+    _workers_argument(group)
+    _mirror_argument(group)
+
+
+def _workers_argument(parser):
+    parser.add_argument("--workers", type=_at_least_one, default=16, help="parallel lookups (default 16)")
+
+
+def _mirror_argument(parser):
+    parser.add_argument("--maven-mirror", metavar="URL",
+                        help="fetch Maven Central files (checksums, POMs, jar directories) from this mirror of it; "
+                             "hash search and deps.dev are unaffected")
 
 
 def _lookup_arguments(parser: argparse.ArgumentParser):
@@ -79,10 +87,13 @@ def _db_dir_argument(parser):
                         help=f"local datasets (default {default_db_dir()}, or $BINWITNESS_DB)")
 
 
+def _mirrors(args) -> dict[str, str]:
+    return {CENTRAL: args.maven_mirror.rstrip("/")} if args.maven_mirror else {}
+
+
 def _net(args, offline: bool | None = None) -> Net:
-    mirrors = {CENTRAL: args.maven_mirror.rstrip("/")} if args.maven_mirror else {}
     return Net(cache_dir=args.cache_dir or default_cache_dir(), offline=args.offline if offline is None else offline,
-               max_age_hours=args.max_age, mirrors=mirrors)
+               max_age_hours=args.max_age, mirrors=_mirrors(args))
 
 
 def _minute(stamp: str | None) -> str:
@@ -165,6 +176,60 @@ def _database(args) -> int:
     for name, outcome in outcomes.items():
         print(f"{name}: {outcome}")
     return 1 if any(o.startswith("failed") for o in outcomes.values()) else 0
+
+
+def _wanted(parser: argparse.ArgumentParser, args) -> int:
+    if args.out.is_dir():
+        parser.error(f"--out {args.out} is a directory; give the name of the list to write")
+    try:
+        result = comparison.load(args.result)
+    except ValueError as error:
+        parser.error(str(error))
+    db = LocalDb.open(args.db_dir)
+    if db is None or not db.has("maven-hashes"):
+        print("binwitness cache: without the maven-hashes dataset (binwitness db sync maven-hashes) nothing tells the "
+              "public artifacts from private ones; no list was written", file=sys.stderr)
+        return 2
+    cache = Net(cache_dir=args.cache_dir or default_cache_dir(), offline=True, mirrors=_mirrors(args))
+    artifacts, not_public = carried.wanted(result, db, cache)
+    if not_public:
+        # All of them: the ones to add by hand are among these.
+        print(f"left out {len(not_public)} that the maven-hashes dataset does not list, so that no private one goes out; "
+              "add a line for one that you know to be public:", *not_public, sep="\n  ", file=sys.stderr)
+    # Also when there is nothing to ask for: a list from before would still be taken for this one.
+    args.out.parent.mkdir(parents=True, exist_ok=True)
+    args.out.write_text(carried.written(artifacts, __version__), "utf-8")
+    if not artifacts:
+        print("nothing to look up: the scan or the cache has every license and published POM of the other artifacts"
+              if not_public else "nothing to look up: the scan or the cache has every license and published POM")
+        return 0
+    print(f"wrote {args.out}", file=sys.stderr)
+    count = {need: sum(need in needs for needs in artifacts.values()) for need in carried.ASKED}
+    print(f"{len(artifacts)} public artifact{'' if len(artifacts) == 1 else 's'} to look up: {count[carried.LICENSE]} without a "
+          f"license, {count[carried.POM]} without the POM that states their dependencies")
+    return 0
+
+
+def _fetch(parser: argparse.ArgumentParser, args) -> int:
+    try:
+        artifacts = carried.read(args.list.read_bytes().decode("utf-8-sig"))
+    except (OSError, ValueError) as error:
+        parser.error(f"cannot read {args.list}: {error}")
+    if not artifacts:
+        parser.error(f"{args.list} lists no artifact")
+    _output_directory(parser, args.out)
+    net = Net(cache_dir=args.out, mirrors=_mirrors(args))
+    with progress.stderr().work("published licenses and POMs", "artifacts", doing="reading") as work:
+        found, asked, failed = carried.fetch(artifacts, net, args.workers, work.counting)
+    for need, label in ((carried.LICENSE, "licenses"), (carried.POM, "POMs")):
+        if asked[need]:
+            print(f"{label}: {found[need]} of {asked[need]} found")
+    if failed:
+        print(f"binwitness cache: {len(failed)} lookup{'' if len(failed) == 1 else 's'} failed ({failed[0]}); the same "
+              "command again asks for what is missing", file=sys.stderr)
+    print(f"take {args.out} to the machine without internet access, and scan there again with --offline --cache-dir "
+          f"{args.out.name}" + (f" --maven-mirror {args.maven_mirror}" if args.maven_mirror else ""))
+    return 1 if failed else 0
 
 
 def _repositories(parser: argparse.ArgumentParser, urls: list[str]) -> tuple[str, ...]:
@@ -308,6 +373,24 @@ def _main(argv: list[str] | None) -> int:
     remove.add_argument("datasets", nargs="+", metavar="DATASET", help=choices)
     _db_dir_argument(remove)
 
+    cache = commands.add_parser("cache", help="licenses and dependencies for a machine without internet access: what an "
+                                              "offline scan lacks, looked up on another machine")
+    steps = cache.add_subparsers(dest="action", required=True)
+    lacking = steps.add_parser("wanted", help="list the public Maven artifacts whose license or published POM an offline scan "
+                                              "could not look up; uses no network")
+    lacking.add_argument("result", type=Path, help="binwitness.json from a scan, or its directory")
+    lacking.add_argument("-o", "--out", type=Path, required=True, help="the list to write, a text file")
+    lacking.add_argument("--cache-dir", type=Path, default=None,
+                         help=f"response cache; what it answers is not listed (default {default_cache_dir()}, or $BINWITNESS_CACHE)")
+    _mirror_argument(lacking)
+    _db_dir_argument(lacking)
+    fetched = steps.add_parser("fetch", help="look up what such a list names, on a machine with internet access")
+    fetched.add_argument("list", type=Path, help="the list that `binwitness cache wanted` wrote")
+    fetched.add_argument("-o", "--out", type=Path, required=True,
+                         help="directory for the answers: the --cache-dir of the next offline scan")
+    _workers_argument(fetched)
+    _mirror_argument(fetched)
+
     serve = commands.add_parser("mcp", help="serve scans and their results to an AI assistant over the Model "
                                             "Context Protocol (stdio); needs the mcp extra",
                                 description="Serve scans and their results to an AI assistant over the Model "
@@ -335,6 +418,8 @@ def _main(argv: list[str] | None) -> int:
         return _database(args)
     if args.command == "mcp":
         return _serve(parser, args)
+    if args.command == "cache":
+        return _wanted(parser, args) if args.action == "wanted" else _fetch(parser, args)
     if args.command == "compare":
         if args.out:
             _output_directory(parser, args.out)

@@ -13,6 +13,7 @@ from pathlib import Path
 
 from binwitness import traces
 from binwitness.archive import listed_once, open_zip
+from binwitness import pom
 from binwitness.dependencies import declared as declared_dependencies, shipped
 from binwitness.licenses import detect, manifest_value, pom_licenses
 
@@ -45,6 +46,9 @@ class JarFacts:
     manifest: dict[str, str] = field(default_factory=dict)
     licenses: list[str] = field(default_factory=list)
     license_source: str = ""
+    # Of each coordinate among those above, the licenses that the pom.xml beside its pom.properties states; more than one
+    # set when the jar holds several copies.
+    pom_licenses: dict[tuple[str, str, str], set[tuple[str, ...]]] = field(default_factory=dict)
     # groupId:artifactId of what the jar's own pom.xml depends on; None when it carries no pom.xml of its own.
     dependencies: list[str] | None = None
     readable: bool = True
@@ -125,16 +129,28 @@ def _read_facts(facts: JarFacts, archive: zipfile.ZipFile, collect=None):
             failed[info] = error
             return b""
 
+    listings: dict[str, list[zipfile.ZipInfo]] = {}
+    for name, info in listing:
+        listings.setdefault(name, []).append(info)
     gavs, hidden = [], set()
     for name in names:
         if name.endswith("/pom.properties") and (name.startswith("META-INF/maven/") or "/META-INF/maven/" in name):
             if not (stated := coordinates(read(name))):
                 continue
             if len(names) < len(listing):
-                others = {coordinates(read(name, info)) for each, info in listing if each == name and info is not by_name[name]}
+                others = {coordinates(read(name, info)) for info in listings[name] if info is not by_name[name]}
                 facts.twice += [(*stated, other[2]) for other in sorted(filter(None, others)) if other[:2] == stated[:2] and other != stated]
+            base = name.rsplit("/", 1)[0]
+            for info in listings.get(f"{base}/pom.xml", ()):
+                project = pom.project(pom.decoded(read(info.filename, info)))
+                # A pom.xml left from another library, or another version of it, says nothing of this one, and one that
+                # names no license leaves that to its parent. What cannot be read, or not be told which license it
+                # means, may say otherwise than the rest.
+                if not project or project.coordinate == stated and project.licenses:
+                    facts.pom_licenses.setdefault(stated, set()).add(
+                        tuple(sorted(detect(project.licenses))) if project else ())
             if name.startswith("META-INF/maven/"):
-                gavs.append((*stated, name.rsplit("/", 1)[0]))
+                gavs.append((*stated, base))
             else:
                 hidden.add(stated)
     pick = max(gavs, key=lambda entry: filename_match(facts.filename, entry[:3]), default=None)
@@ -145,13 +161,13 @@ def _read_facts(facts: JarFacts, archive: zipfile.ZipFile, collect=None):
         facts.coordinate = (g, a, v)
         facts.embedded = sorted({x[:3] for x in gavs if x[:3] != (g, a, v)})
         if f"{base}/pom.xml" in names:
-            pom = read(f"{base}/pom.xml").decode("utf-8", "replace")
-            found = pom_licenses(pom)
+            text = read(f"{base}/pom.xml").decode("utf-8", "replace")
+            found = pom_licenses(text)
             if found:
                 facts.licenses, facts.license_source = found, "jar: pom.xml"
             # An entry that could not be read says nothing, not "no dependencies".
-            facts.dependencies = declared_dependencies(pom) if "<project" in pom else None
-            facts.asks = shipped(pom)
+            facts.dependencies = declared_dependencies(text) if "<project" in text else None
+            facts.asks = shipped(text)
     else:
         # No pom.properties matches the file: every embedded GAV is a candidate, none is the jar itself.
         facts.embedded = sorted({x[:3] for x in gavs})
@@ -299,5 +315,6 @@ def _properties(raw: bytes) -> dict[str, str]:
         elif match := _PROPERTY.match(line):
             key, value = (re.sub(r"\\(u[0-9a-fA-F]{4}|.)", lambda m: chr(int(m[1][1:], 16)) if len(m[1]) > 1 else m[1], part)
                           for part in match.groups())
-            out[key] = value
+            # A character outside the basic plane is written as two; half of one is no text, and cannot be written.
+            out[key] = value.encode("utf-16", "surrogatepass").decode("utf-16", "replace")
     return out

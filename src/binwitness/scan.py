@@ -101,6 +101,12 @@ def _where(repository: str | None) -> str:
     return "Maven Central" if repository in (None, maven.CENTRAL) else repository
 
 
+def in_groups(group: str, prefixes: Iterable[str]) -> bool:
+    """Whether a groupId is one of ``prefixes`` or below one."""
+    prefixes = [prefix.rstrip(".") for prefix in prefixes]
+    return any(prefix and (group == prefix or group.startswith(prefix + ".")) for prefix in prefixes)
+
+
 def _is_one_release(version: str, other: str) -> bool:
     """Whether one says no more than the other of the same release: "1.2.83" and "1.2.83_noneautotype"."""
     short, long = sorted((version, other), key=len)
@@ -990,10 +996,8 @@ def scan(inputs: list[Path], net: Net, options: Options, log=None, db=None, cand
     components = _Components()
     first_party, unidentified = [], []
 
-    prefixes = tuple(prefix.rstrip(".") for prefix in options.first_party_groups)
-
     def first_party_group(group: str) -> bool:
-        return any(prefix and (group == prefix or group.startswith(prefix + ".")) for prefix in prefixes)
+        return in_groups(group, options.first_party_groups)
 
     def is_first_party_jar(facts: JarFacts, coordinate=None) -> bool:
         group = (coordinate or facts.coordinate or ("",))[0]
@@ -1329,6 +1333,7 @@ def scan(inputs: list[Path], net: Net, options: Options, log=None, db=None, cand
         return verdict["published"]
 
     jar_hints = {}
+    merged_licenses: dict[str, set[tuple[str, ...]]] = {}
     merged_twice: dict[tuple[str, str, str], dict] = {}
     also_published, namesakes = {}, {}
     resources_of_third_party = 0
@@ -1424,11 +1429,15 @@ def scan(inputs: list[Path], net: Net, options: Options, log=None, db=None, cand
         for group, artifact, version in embedded:
             if first_party_group(group):
                 continue
+            if said := facts.pom_licenses.get((group, artifact, version)):
+                merged_licenses.setdefault(purl("maven", f"{group}:{artifact}", version), set()).update(said)
             for location in jar.locations:
                 components.add("maven", f"{group}:{artifact}", version, location=location, scope="runtime",
                                method="pom.properties of a library shaded into another jar",
                                confidence="declared", contained_in=parent_label, host_sha1=sha1)
         for group, artifact, version in facts.merged:
+            if first_party_group(group):
+                continue
             for location in jar.locations:
                 components.add("maven", f"{group}:{artifact}", version, location=location, scope="runtime",
                                method="module list of an all-in-one artifact (io.netty.versions.properties)",
@@ -1581,7 +1590,7 @@ def scan(inputs: list[Path], net: Net, options: Options, log=None, db=None, cand
     licenses_not_looked_up = 0
     if options.licenses:
         licenses_not_looked_up = _attach_licenses(net, items, jar_hints, options.workers, warnings,
-                                                  options.maven_repos)
+                                                  options.maven_repos, merged_licenses)
     dependencies_not_read = _attach_published_dependencies(net, items, options.workers, warnings,
                                                            options.maven_repos)
     kev_dates = {}
@@ -2122,19 +2131,35 @@ def _manifest_hint(facts: JarFacts) -> str | None:
     return " ".join(x for x in (name, version) if x) or None
 
 
-def _attach_licenses(net, items, jar_hints, workers, warnings, repositories=()) -> int:
-    """Sets each item's ``license``; returns how many could not be looked up."""
+_CARRIED = " (binwitness cache wanted lists the public Maven artifacts among them, to look up on a machine that does)"
+
+
+def _attach_licenses(net, items, jar_hints, workers, warnings, repositories=(), merged_licenses=MappingProxyType({})) -> int:
+    """Sets each item's ``license``; returns how many could not be looked up. ``merged_licenses``: purl -> what the
+    pom.xml files say that came with a library into the jars it is merged into. It is taken where no registry answers."""
+    def stated(item):
+        said = merged_licenses.get(item["purl"], ())
+        # Copies that say different things: one of them, or its pom.xml, was changed. An empty one cannot be told.
+        names = next(iter(said)) if len(said) == 1 else ()
+        return _classified({"names": list(names), "source": "pom.xml in the jar it is merged into"}) if names else None
+
     def resolve(item):
         declared = item["declared_license"]
         try:
             if declared and (declared.get("names") or declared.get("expressions")):
                 return declared
             return _declared_license(net, item["ecosystem"], item["name"], item["version"],
-                                     jar_hints.get(item["purl"]), repositories)
+                                     jar_hints.get(item["purl"]), repositories) or stated(item)
         except OfflineMiss:
+            if found := stated(item):
+                # A POM in the cache, for the dependencies it states, goes before that one here as it does online,
+                # whether or not the rest of what a registry has to say on the license is there.
+                return _license_of_published_pom(net, item) or found
             unresolved.append(item["purl"])
             return None
         except NetError as error:
+            if found := stated(item):
+                return found
             warnings.append(f"license lookup failed for {item['purl']}: {error}")
             failed.append(item["purl"])
             return None
@@ -2144,10 +2169,24 @@ def _attach_licenses(net, items, jar_hints, workers, warnings, repositories=()) 
     # One line for all of them: one per component would bury the other warnings.
     if unresolved:
         warnings.append(f"license unknown for {len(unresolved)} component{'' if len(unresolved) == 1 else 's'}: "
-                        "the registry's answer is not in the cache, and this scan does not go online")
+                        "the registry's answer is not in the cache, and this scan does not go online"
+                        + (_CARRIED if any(gone.startswith("pkg:maven/") for gone in unresolved) else ""))
     for item, found in zip(items, found_all):
         item["license"] = _classified(found) if found else {"family": UNKNOWN, "source": None}
     return len(unresolved) + len(failed)
+
+
+def _license_of_published_pom(net, item) -> dict | None:
+    try:
+        names = maven.central_licenses(net, *item["name"].split(":", 1), item["version"])
+    except NetError:
+        return None
+    return {"names": names, "source": "Maven Central POM"} if names else None
+
+
+def awaits_published_pom(file: dict) -> bool:
+    """Whether what a component's file depends on is only told by the POM published with it."""
+    return "dependencies" not in file and file["confidence"] in ("exact", "content")
 
 
 def _attach_published_dependencies(net, items, workers, warnings, repositories=()) -> int:
@@ -2159,7 +2198,7 @@ def _attach_published_dependencies(net, items, workers, warnings, repositories=(
         if item["ecosystem"] != "maven":
             continue
         for file in item["files"]:
-            if "dependencies" not in file and file["confidence"] in ("exact", "content"):
+            if awaits_published_pom(file):
                 group, artifact = item["name"].split(":", 1)
                 pending.setdefault((group, artifact, item["version"]), []).append(file)
 
@@ -2190,7 +2229,7 @@ def _attach_published_dependencies(net, items, workers, warnings, repositories=(
                         f"published POM could not be read ({':'.join(failed[0][0])}: {failed[0][1]})")
     if offline:
         warnings.append(f"dependencies not known for {offline} jar{'' if offline == 1 else 's'} without a pom.xml "
-                        "of their own: the published POM is not in the cache, and this scan does not go online")
+                        "of their own: the published POM is not in the cache, and this scan does not go online" + _CARRIED)
     return offline + len(failed)
 
 

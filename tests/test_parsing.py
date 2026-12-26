@@ -819,3 +819,10 @@ def test_an_npm_prerelease_without_its_hyphen_is_one(version):
     assert prerelease("npm", version) and compare("npm", "0.9.9", version) < 0 < compare("npm", "1.0.0", version)
     assert compare("npm", version, "1.0.0-" + version.lstrip("v")[5:]) == 0
     assert not prerelease("npm", "1.0.0+rc1") and compare("npm", "1.0.0+rc1", "1.0.0") == 0
+
+
+@pytest.mark.parametrize("written, expected", [(r"\uD83D\uDE00", "\U0001f600"), (r"\uD800", "\ufffd")], ids=["a pair", "half of one"])
+def test_a_character_written_as_two_in_a_properties_file(written, expected):
+    """Half of one stopped the scan: it cannot be written to the result."""
+    found = jar_facts("a.jar", make_zip({"META-INF/maven/g/a/pom.properties": f"groupId=g\nartifactId=a\nversion=1{written}\n"}))
+    assert found.coordinate == ("g", "a", f"1{expected}")

@@ -10,6 +10,8 @@ import pytest
 
 from binwitness import net
 
+from helpers import ScriptedTransport
+
 
 @pytest.fixture(autouse=True)
 def fresh_addresses():
@@ -232,3 +234,10 @@ def test_connect_passes_timeout_to_resolver(monkeypatch):
     monkeypatch.setattr(net, "resolve", resolve)
     with pytest.raises(TimeoutError, match="no answer"):
         net._connect(("search.maven.org", 443), timeout=8)
+
+
+def test_a_part_of_what_was_asked_for_whole_is_a_failed_lookup(tmp_path):
+    asking = net.Net(cache_dir=tmp_path, transport=ScriptedTransport({"": (206, b"<project/>")}), sleep=lambda s: None)
+    with pytest.raises(net.NetError, match="206"):
+        asking.get("https://example.org/a.pom")
+    assert asking.get("https://example.org/a.jar", headers={"Range": "bytes=0-9"}) == b"<project/>"

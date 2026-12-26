@@ -165,7 +165,9 @@ binwitness db status
 With them installed, `--lookup local` identifies jars and matches advisories without sending anything. The
 hash index is a download of 1 GB, the others are smaller. [Local
 datasets](https://github.com/Wushangyin/binwitness/blob/main/docs/datasets.md) lists them with their sizes and
-sources, and says what still needs the network.
+sources, and says what still needs the network. On a machine without internet access, `binwitness cache` lists the
+licenses and dependencies that a scan lacked, for [another machine to look
+up](https://github.com/Wushangyin/binwitness/blob/main/docs/network.md#machines-without-internet-access).
 
 ## Comparing two scans
 

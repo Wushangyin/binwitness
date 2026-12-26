@@ -193,6 +193,11 @@ Licenses are taken from the artifact first: the embedded `pom.xml`, the `Bundle-
 file, read in full so that exceptions appended after a GPL text are seen. When the artifact has none,
 binwitness uses the registry (deps.dev) and then the published POM, including its parents.
 
+For a library merged into another jar, the registry goes first. When it has no answer, as in an offline scan, the license is
+the one in the `pom.xml` that came along with the library. That file has to state the coordinate of the `pom.properties`
+beside it, and the copies in the delivery must not state different licenses, or one that binwitness does not recognize. The
+source is then `pom.xml in the jar it is merged into`.
+
 Licenses are grouped into families: `permissive`, `weak-copyleft`, `copyleft-with-exception`,
 `strong-copyleft`, `source-available`, `unknown`.
 

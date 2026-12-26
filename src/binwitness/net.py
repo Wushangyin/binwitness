@@ -259,8 +259,9 @@ class Net:
         body = self._body(payload)
         path = self._path(method, url, body, headers, digest[0] if digest else None)
         cached = self._load(path)
-        if digest and cached and cached["status"] not in (200, 404):
-            # Never stored now; an earlier version kept part of a body's digest, which reads as all of it.
+        ranged = "Range" in (headers or {}) and not digest
+        if cached and cached["status"] not in (200, 404) and not ranged:
+            # Never stored now; an earlier version kept part of a body, or its digest, which reads as all of it.
             cached = None
         # "Not there" is stable only until it is published: a release the registry had not indexed yet would
         # otherwise stay unidentified for a month.
@@ -288,8 +289,8 @@ class Net:
                 content = json.dumps(digest[1](content)).encode()
             except ValueError as error:
                 raise NetError(f"{method} {url}: {error}") from None
-        # A digest is of a whole body: part of one is not kept in its place.
-        if status in (200, 404) or status == 206 and not digest:
+        # Part of a body that was asked for whole, or for a digest of it, is not kept in its place.
+        if status in (200, 404) or status == 206 and ranged:
             self._store(path, {"url": url, "status": status, "fetched": now,
                                "body": base64.b64encode(content).decode()})
             self._note(url, now)

@@ -50,6 +50,31 @@ disclosure of code, resources or facts is logged locally in `<scan dir>/disclosu
 To scan a machine with no internet access, copy the dataset directory and, optionally, the response cache
 (`--cache-dir`, default `~/.cache/binwitness`) from a connected one.
 
+The datasets hold neither licenses nor published POMs. What an offline scan lacks of them can be looked up on another
+machine and brought back:
+
+```
+binwitness cache wanted result -o wanted.txt                       # where the scan ran; result is its output directory
+binwitness cache fetch wanted.txt -o answers                       # on a connected machine; needs no dataset
+binwitness scan INPUT... -o result --offline --cache-dir answers   # where the scan ran, with the directory brought back
+```
+
+`wanted.txt` is a text file with one Maven artifact per line: `groupId:artifactId:version`, then what is missing. That is
+`license`, or `pom` for the published POM, which tells the dependencies of a jar that carries no `pom.xml`. The list names
+only artifacts that the `maven-hashes` dataset has, the local copy of Maven Central's public index; without the dataset
+there is no list. The others are printed and left out: private ones, and a few public ones that the dataset lacks, for which
+you can add a line. Your own components are not mentioned, and there are no file names, paths, hashes or findings in it. You
+can delete lines before the list leaves the machine.
+
+`cache fetch` asks deps.dev and Maven Central for these artifacts, and Maven Central for the parents that their POMs name.
+An artifact that lacks only the POM is not sent to deps.dev. A list with anything else in it is refused, and nothing is sent
+then. Each answer is read back from the directory. When a lookup failed, the command says so and exits with status 1; run
+again, it asks for what is missing.
+
+`--cache-dir` takes the place of the default cache in that scan. To use both, copy what is in the directory into the default
+cache. With `--maven-mirror`, give the same URL to both commands and to the scan. npm and Python packages are not
+covered, nor are repositories given with `--maven-repo`.
+
 ## Services contacted
 
 | Service | Used for |

@@ -1169,7 +1169,8 @@ def test_local_lookup_needs_no_network(tmp_path, bundle):
     unknown = [c for c in result["components"] if c["license"]["family"] == "unknown"]
     assert unknown
     assert f"license unknown for {len(unknown)} components: the registry's answer is not in the cache, and this " \
-           "scan does not go online" in result["warnings"]
+           "scan does not go online (binwitness cache wanted lists the public Maven artifacts among them, to look up on a " \
+           "machine that does)" in result["warnings"]
     offline = next(w for w in result["warnings"] if w.startswith("offline: "))
     hosts = dict(part.rsplit(" ", 1) for part in offline.split("(", 1)[1].rstrip(")").split(", "))
     assert sum(map(int, hosts.values())) == int(offline.split()[1])

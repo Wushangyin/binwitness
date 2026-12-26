@@ -133,7 +133,8 @@ module metadata, shading). A groupId left to a property the POM does not define 
 when one jar delivered with it has that artifactId. Jars loose in a scanned directory are delivered together,
 so a directory holding several applications is linked across them.
 
-With `--lookup local` or `--offline`, published POMs are read only from the cache. npm and Python packages
+With `--lookup local` or `--offline`, published POMs are read only from the cache, which can be
+[filled on another machine](network.md#machines-without-internet-access). npm and Python packages
 have no edges; for those with findings, [what brings them in](output.md#what-brings-a-package-in) is told apart from
 the graph.
 

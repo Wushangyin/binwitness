@@ -29,6 +29,20 @@ MCP 服务对外发往公共服务的，只是它所运行的扫描和工具发�
 
 要在不联网的机器上扫描，从联网的机器上拷贝数据集目录，需要的话再拷贝响应缓存（`--cache-dir`，默认 `~/.cache/binwitness`）。
 
+数据集里没有许可证，也没有已发布的 POM。离线扫描缺的这两样，可以拿到另一台机器上查，再带回来：
+
+```
+binwitness cache wanted result -o wanted.txt                       # 在扫描的机器上；result 是扫描的输出目录
+binwitness cache fetch wanted.txt -o answers                       # 在联网的机器上；不需要数据集
+binwitness scan INPUT... -o result --offline --cache-dir answers   # 把目录带回扫描的机器，重扫一遍
+```
+
+`wanted.txt` 是文本文件，每行一个 Maven 构件：先写 `groupId:artifactId:version`，后面写缺什么。`license` 是许可证；`pom` 是已发布的 POM，不带 `pom.xml` 的 jar 依赖什么要从它得知。清单只列 `maven-hashes` 数据集（Maven Central 公开索引的本地副本）里有的构件，没装这个数据集就不生成清单。数据集里没有的只在屏幕上列出，不写进清单：其中有私有构件，也有少数数据集没收录的公开构件，后者可以自己加一行。自有组件不会提到，文件名、路径、哈希和漏洞发现也不会写进去。清单带出去之前可以自行删行。
+
+`cache fetch` 就这些构件查询 deps.dev 和 Maven Central，并向 Maven Central 取它们的 POM 写明的父 POM。只缺 POM 的构件不会发给 deps.dev。清单里有别的内容时拒绝执行，什么也不发。每个答案都会从目录里读回一遍。有查询失败时会写明，并以状态码 1 退出；再运行一次，只查还缺的。
+
+那次扫描用 `--cache-dir` 指定的目录代替默认缓存。两边都要用时，把目录里的内容拷进默认缓存。用了 `--maven-mirror` 的，两条命令和扫描都要给同一个地址。npm 包、Python 包，以及用 `--maven-repo` 指定的仓库，不在此列。
+
 ## 访问的服务
 
 | 服务 | 用途 |

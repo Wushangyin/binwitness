@@ -76,7 +76,7 @@ Java 项目交付的内容以它自己的 war 或 jar 为准。构建文件改�
 
 父 POM 或 profile 里加的依赖不追，构建在 POM 之外解析出的东西（Gradle 模块元数据、shade）也不追。groupId 交给 POM 自己没定义的属性的，只有在一起交付的 jar 里恰好一个有该 artifactId 时才按 artifactId 连上。散放在被扫描目录里的 jar 算作一起交付，所以一个目录里放了几个应用时，会跨应用连线。
 
-使用 `--lookup local` 或 `--offline` 时，已发布的 POM 只从缓存里读。npm 包和 Python 包没有依赖边；有发现的包由谁带入，在图之外[单独给出](output.md#包由谁带入)。
+使用 `--lookup local` 或 `--offline` 时，已发布的 POM 只从缓存里读，缓存可以[在另一台机器上补](network.md#不联网的机器)。npm 包和 Python 包没有依赖边；有发现的包由谁带入，在图之外[单独给出](output.md#包由谁带入)。
 
 ### 非常规许可证需要人工判断
 

@@ -45,6 +45,7 @@ The datasets cover jar identification by hash, vulnerability matching and the KE
 need the network or a cached answer from an earlier online scan: the checksum Maven Central publishes for a
 jar the hash index does not list, licenses that the artifact itself does not state, the entry-by-entry
 comparison of rebuilt jars with their published originals, `--class-search`, and vendored JavaScript files.
+Licenses and dependencies can be [looked up on another machine](network.md#machines-without-internet-access).
 
 In `local` mode, what is neither in a dataset nor in the cache is left out and counted in a warning; a jar
 that stays unidentified for that reason says so, since an online scan may identify it.

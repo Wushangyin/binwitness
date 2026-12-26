@@ -118,7 +118,7 @@ binwitness db sync                    # 更新已安装的数据集
 binwitness db status
 ```
 
-装好之后，用 `--lookup local` 识别 jar、匹配漏洞时不向外发送任何内容。哈希索引要下载 1 GB，其余的较小。各数据集的内容、大小和来源，以及哪些查询仍需联网，见[本地数据集](https://github.com/Wushangyin/binwitness/blob/main/docs/zh-CN/datasets.md)。
+装好之后，用 `--lookup local` 识别 jar、匹配漏洞时不向外发送任何内容。哈希索引要下载 1 GB，其余的较小。各数据集的内容、大小和来源，以及哪些查询仍需联网，见[本地数据集](https://github.com/Wushangyin/binwitness/blob/main/docs/zh-CN/datasets.md)。在不联网的机器上，`binwitness cache` 可以列出扫描缺的许可证和依赖，[拿到另一台机器上查](https://github.com/Wushangyin/binwitness/blob/main/docs/zh-CN/network.md#不联网的机器)。
 
 ## 对比两次扫描
 

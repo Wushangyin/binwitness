@@ -19,6 +19,7 @@ SHIPPED = ("compile", "runtime")
 # Sections whose <dependency> elements are not the project's own: managed versions, plugins' classpaths,
 # profiles that may not be active.
 _OTHER_SECTIONS = ("dependencyManagement", "build", "profiles", "reporting")
+_LONGEST = 256      # of a groupId, artifactId or version, and of a property in one
 
 
 @dataclass
@@ -102,7 +103,7 @@ def _project(pom: str) -> tuple[str, str, dict[str, str]]:
     group = _field(head, "groupId") or parent_group
     properties = {}
     for block in _blocks(text, "properties")[:1]:
-        properties.update(re.findall(r"<([\w.-]+)>\s*([^<]*?)\s*</\1>", block))
+        properties.update((name, value.strip()) for name, value in re.findall(r"<([\w.-]+)>([^<]*)</\1>", block))
     for key in ("project.groupId", "pom.groupId", "groupId"):
         if group:
             properties[key] = group
@@ -122,13 +123,20 @@ def _stated(text: str, properties: dict[str, str]) -> Iterator[tuple[tuple[str, 
 
 
 def _field(body: str, name: str) -> str | None:
-    match = re.search(rf"<{name}>\s*([^<]+?)\s*</{name}>", body)
-    return match.group(1) if match else None
+    match = re.search(rf"<{name}>([^<]+)</{name}>", body)
+    return match.group(1).strip() or None if match else None
 
 
 def expand(value: str, properties: dict[str, str]) -> str:
+    def defined(reference):
+        stated = properties.get(reference.group(1), "")
+        return stated if 0 < len(stated) <= _LONGEST else reference.group(0)
+
     for _ in range(3):  # a property defined by another
-        expanded = re.sub(r"\$\{([^}]+)\}", lambda m: properties.get(m.group(1), m.group(0)), value)
+        # One that refers to itself many times over grows with each round.
+        if len(value) > _LONGEST:
+            break
+        expanded = re.sub(r"\$\{([^}]+)\}", defined, value)
         if expanded == value:
             break
         value = expanded

@@ -128,6 +128,8 @@ OSV 重复返回翻页令牌时，扫描保留已读到的发现，并标记查�
 
 许可证优先从构件本身取：内嵌的 `pom.xml`、`Bundle-License` 头或 LICENSE 文件。LICENSE 会完整读取，以免漏看附在 GPL 正文之后的例外条款。构件本身没有时，依次查 deps.dev 和已发布的 POM（包括其父 POM）。
 
+合并进其他 jar 的库，先查登记处；登记处没有答案时（例如离线扫描），取随这个库一起合并进来的 `pom.xml` 写的许可证。这份文件写的坐标必须与旁边的 `pom.properties` 一致，交付物里的几份不能写着不同的许可证，也不能有认不出的。这时来源写作 `pom.xml in the jar it is merged into`。
+
 许可证分为以下几类：`permissive`、`weak-copyleft`、`copyleft-with-exception`、`strong-copyleft`、`source-available`、`unknown`。
 
 许可证名称写成 SPDX 编号，并带上原文写明的版本（`The Apache Software License, Version 2.0` 写作 `Apache-2.0`，`New BSD License` 写作 `BSD-3-Clause`）。原文没说明版本或变体的，例如单写一个 `BSD`，保持原样。GPL 原文既没写「only」也没写「or later」的，沿用 SPDX 的旧编号（`GPL-2.0`、`GPL-2.0-with-classpath-exception`），不替原文多说什么。

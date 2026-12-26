@@ -4,7 +4,7 @@ import hashlib
 
 import pytest
 
-from binwitness.dependencies import declared, unit
+from binwitness.dependencies import declared, expand, unit
 from binwitness.licenses import is_spdx_expression
 from binwitness.net import Net
 from binwitness.output import cyclonedx, render_summary, spdx, write_all
@@ -97,6 +97,10 @@ def test_a_pom_declares_its_projects_own_dependencies_and_not_the_others_it_ment
     </project>"""
     assert declared(text) == ["org.parent:sibling", "io.netty:netty-buffer", "${grandparent.group}:loose",
                               "javax.servlet:servlet-api", "org.later:after-exclusions"]
+
+
+def test_properties_of_themselves_do_not_grow_without_end():
+    assert len(expand("${a}" * 100, {"a": "${a}" * 60})) <= 100 * 240
 
 
 def test_a_projects_own_group_wins_over_its_parents():
@@ -217,7 +221,8 @@ def test_a_published_pom_not_read_leaves_the_dependencies_unknown_and_says_why(t
     assert offline["summary"]["incomplete"]["dependencies_not_read"] == 1
     assert [w for w in offline["warnings"] if w.startswith("dependencies not known")] == [
         "dependencies not known for 1 jar without a pom.xml of their own: the published POM is not in the cache, "
-        "and this scan does not go online"]
+        "and this scan does not go online (binwitness cache wanted lists the public Maven artifacts among them, to look up "
+        "on a machine that does)"]
     assert "dependencies not read for 1 jars" in render_summary(offline)
 
 
