@@ -108,6 +108,13 @@ def test_a_line_that_does_not_say_what_is_cited_is_refused(project, item, said):
     assert not (project / "out" / reviews.REVIEWS_FILENAME).exists()
 
 
+@pytest.mark.parametrize("path", ["app/\0", "\0", "/\0", "C:/app/\0"])
+def test_no_path_has_a_null_character(project, path):
+    for cited in ({"absent": "unused", "in": path}, {"file": path, "line": 1, "text": "x1"}):
+        with pytest.raises(Refused, match="no such file"):
+            record(serve(project), [cited], verdict="no")
+
+
 def test_a_file_outside_what_was_scanned_is_not_evidence(project):
     (project / "other").mkdir()
     (project / "other" / "find.js").write_text(CODE)

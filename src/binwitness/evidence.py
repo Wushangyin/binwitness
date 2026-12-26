@@ -542,6 +542,8 @@ class Project:
         if not self.roots:
             raise EvidenceError("the server was started without --root, so it does not check files; start it with "
                                 "--root DIR, a directory that holds the project")
+        if "\0" in given:       # what a system does with one differs between versions of Python
+            raise EvidenceError("no such file: the path is not valid")
         given = _written(given)
         meant = self._meant(given)
         if at:
@@ -557,16 +559,15 @@ class Project:
                 places.append(Place("/".join([name, *parts]) if self._kept else shown, path, name, base, parts))
             except EvidenceError as error:
                 refused = refused or error
-            except (OSError, ValueError, RuntimeError):  # a loop of links, a NUL in the name
-                refused = refused or EvidenceError(f"no such file: {shown}".replace("\0", "?"))
+            except (OSError, ValueError, RuntimeError):  # a loop of links
+                refused = refused or EvidenceError(f"no such file: {shown}")
         if refused and not any(exists(place.path) for place in places):
             raise refused
         if places:
             return places
         start = " or ".join(name + "/" for name in self.names[:SHOWN])
         raise EvidenceError(f"{given or 'the project'} is not among the files of this scan; give it as the scan does, from "
-                            f"{start}, or by its full path when that directory does not lie directly in a --root or has another name now"
-                            .replace("\0", "?"))
+                            f"{start}, or by its full path when that directory does not lie directly in a --root or has another name now")
 
     def _meant(self, given: str) -> list[tuple[str, Path, Path]]:
         """What a path may mean: the name of the scanned directory, where that may be, and the path."""
