@@ -917,13 +917,15 @@ def _check_whole(code_dir: Path, index: dict[str, Any]):
 
 
 def signature(code_dir: Path) -> tuple[tuple[str, int, int], ...]:
-    """By which a store that was replaced or changed is told from the one that was read."""
+    """By which a store that was replaced or changed is told from the one that was read. The time of the folder of jars is
+    left out: Windows gives the one before until the folder is opened, so that a new store seemed to change at once."""
     found = []
     for folder in (code_dir, code_dir / JARS_DIR_NAME):
         if folder.is_dir():
             for entry in os.scandir(folder):
-                state = entry.stat()
-                found.append((entry.name, state.st_mtime_ns, state.st_size))
+                if not entry.is_dir():
+                    state = entry.stat()
+                    found.append((entry.name, state.st_mtime_ns, state.st_size))
     return tuple(sorted(found))
 
 

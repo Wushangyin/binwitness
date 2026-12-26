@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import zipfile
 
 import pytest
@@ -296,3 +297,18 @@ def test_a_damaged_list_of_files_is_refused(tmp_path, files):
     (tmp_path / "out/code/files.json").write_text(json.dumps(files), "utf-8")
     with pytest.raises(codestore.StoreError, match="damaged"):
         store.file_names()
+
+
+def test_a_store_is_told_by_its_files_and_not_by_the_time_of_a_folder(tmp_path):
+    """Windows shows the new time of a folder only once something has opened it, without a change to anything in it."""
+    war_path, net, _ = _sample_war_and_net(tmp_path)
+    code_dir = tmp_path / "out/code"
+    scan([war_path], net, Options(licenses=False, upgrades=False, scan_js=False, keep_code=True), log=lambda _: None,
+         code_dir=code_dir)
+    before = codestore.signature(code_dir)
+    os.utime(code_dir / "jars", (1, 1))
+    assert codestore.signature(code_dir) == before
+    [jar] = (code_dir / "jars").iterdir()
+    assert jar.name in {name for name, *_ in before}
+    os.utime(jar, (1, 1))
+    assert codestore.signature(code_dir) != before

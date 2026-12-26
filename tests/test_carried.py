@@ -192,7 +192,8 @@ def test_answers_that_cannot_be_written_are_failures(tmp_path, monkeypatch):
 
 def test_an_older_answer_does_not_hide_that_the_new_one_was_not_written(tmp_path, monkeypatch):
     def fetch(routes):
-        net = Net(cache_dir=tmp_path, transport=ScriptedTransport(routes), sleep=lambda s: None, max_age_hours=0)
+        # Not 0: the clock of Windows may still show the same time at the second fetch.
+        net = Net(cache_dir=tmp_path, transport=ScriptedTransport(routes), sleep=lambda s: None, max_age_hours=-1)
         return carried.fetch({"org.example:lib:1.0": ["pom"]}, net, 1)
 
     assert fetch({"lib-1.0.pom": None}) == ({"license": 0, "pom": 0}, {"license": 0, "pom": 1}, [])
