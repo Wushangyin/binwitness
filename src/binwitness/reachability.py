@@ -10,7 +10,9 @@ a Spring Boot jar, what is in neither) is searched on its own: one cannot call a
 """
 from __future__ import annotations
 
+import hashlib
 import heapq
+import json
 import re
 import threading
 from bisect import bisect_left
@@ -1333,6 +1335,8 @@ def _judge(delivery: Delivery | None, item: dict, advisory: dict, classes_of, re
             "reached": [{"class": dotted(name), "evidence": EVIDENCE[each_grade]}
                         for name, (each_grade, _) in reached[:LISTED]],
             "reached_total": len(reached),
+            "reached_digest": hashlib.sha256(json.dumps([[name, each_grade] for name, (each_grade, _) in sorted(reached)])
+                                             .encode()).hexdigest(),
             "entry": _entry(program, target, chain),
             "application": program.label, "chain": chain, "judged": JUDGED}
 

@@ -15,6 +15,7 @@ from collections.abc import Callable, Collection, Iterable
 from pathlib import Path
 
 from binwitness import pypi
+from binwitness.nvd import flags_of
 
 LINE_MAX_CHARS = 1000
 QUOTE_MIN_CHARS = 4
@@ -57,6 +58,17 @@ class EvidenceError(ValueError):
     """The evidence does not show what it is cited for; the message says why."""
 
 
+class NotThere(EvidenceError):
+    """The project is there, and does not have the file."""
+
+
+def _lines(content: str) -> list[str]:
+    lines = re.split(r"\r\n|\r|\n", content)  # as an editor numbers them, not at a form feed or U+2028
+    if lines[-1] == "":
+        lines.pop()
+    return lines
+
+
 def quoted(text) -> str:
     """A quote on one line, however its source breaks and indents it."""
     return " ".join(text.split()) if isinstance(text, str) else ""
@@ -90,15 +102,13 @@ class Project:
         shown, path = self._locate(item["file"])
         try:
             if not path.is_file():
-                raise EvidenceError(f"no such file: {shown}")
+                raise NotThere(f"no such file: {shown}")
             if path.stat().st_size > FILE_MAX_BYTES:
                 raise EvidenceError(f"{shown} is too large to check a line of")
             content = _decoded(path.read_bytes())
         except OSError as error:
             raise EvidenceError(f"{shown} cannot be read ({error.strerror})") from None
-        lines = re.split(r"\r\n|\r|\n", content)  # as an editor numbers them, not at a form feed or U+2028
-        if lines[-1] == "":
-            lines.pop()
+        lines = _lines(content)
         if number > len(lines):
             raise EvidenceError(f"{shown} has {len(lines)} lines")
         if quoted(lines[number - 1]) != text:
@@ -106,6 +116,34 @@ class Project:
             raise EvidenceError(f"the text is not the whole of line {number} of {shown}; "
                                 + (f"it is line {at}" if at else "quote the line in full, as the file has it"))
         return {"file": shown, "line": number, "text": text}
+
+    def lines(self, given: str) -> list[str]:
+        """The lines of a file, so read that two that differ never read the same."""
+        shown, path = self._locate(given)
+        try:
+            if not path.is_file():
+                raise NotThere(f"no such file: {shown}")
+            if path.stat().st_size > FILE_MAX_BYTES:
+                raise EvidenceError(f"{shown} is too large to check a line of")
+            data = path.read_bytes()
+        except OSError as error:
+            raise EvidenceError(f"{shown} cannot be read ({error.strerror})") from None
+        if data.startswith(UTF16):
+            try:
+                return _lines(data.decode("utf-16", "surrogatepass"))
+            except UnicodeDecodeError:
+                pass
+        return _lines(data.decode("utf-8", "surrogateescape"))
+
+    def occurring(self, names: Iterable[str], packages: Iterable[str], place: str | None,
+                  ecosystem: str) -> tuple[set[str], int, int, int]:
+        """Which of the names, absent once, now occur in a directory; how many files could not be read, how many links
+        were not followed, and how many source files there are."""
+        _, directories = self._directories(place)
+        packages = {pypi.normalized(name) for name in packages} if ecosystem == "pypi" else set()
+        held, counts, _ = self._search(directories, {name: _pattern(name, packages) for name in names},
+                                       SOURCES.get(ecosystem, set()))
+        return {name for name, files in held.items() if files}, counts["unread"], counts["links"], counts["sources"]
 
     def absent(self, items: list[dict], component: dict, show_files: bool, owners: Iterable[str] = ()) -> list[dict]:
         """Names that no file of the project holds as whole words. Each directory is read once for all of them.
@@ -213,7 +251,7 @@ class Project:
         located = [self._locate(name) for name in ([place] if place else self.names or [""])]
         for shown, path in located:
             if not path.is_dir():
-                raise EvidenceError(f"no such directory: {shown}")
+                raise NotThere(f"no such directory: {shown}")
         return ", ".join(shown for shown, _ in located), located
 
     @staticmethod
@@ -287,6 +325,18 @@ def record(item: dict, texts: Callable[[str], list[str]], ids: dict[str, str]) -
     if not any(text in quoted(said) for said in texts(key)):
         raise EvidenceError(f"the record of {key} does not say that; quote it word for word, as this server shows it")
     return {"record": key, "text": text}
+
+
+def said_by_nvd(entry: dict, pair: dict) -> list[str]:
+    """The texts of a candidate's record, to check a quote against."""
+    return [entry["description"], pair.get("versions") or "", pair.get("cna_product") or "", pair.get("cpe") or "",
+            *entry["references"], *entry["cwe"]]
+
+
+def flags_of_pair(kind: str, pair: dict, component: dict) -> list[str]:
+    """What the scan flags a finding or a candidate with, for this component."""
+    flags = [*flags_of(pair), *(["corroborated"] if pair.get("corroborated") else [])] if kind == "candidate" else []
+    return flags + (["dev_only"] if component.get("scope") == "dev" else [])
 
 
 def flag(item: dict, flags: list[str]) -> dict:

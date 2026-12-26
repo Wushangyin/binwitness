@@ -63,7 +63,9 @@ dataset, and without it the summary says they were not checked (see [NVD candida
 
 Everything: components with evidence, locations, file hashes, published-artifact comparison, other coordinates
 of the same file, licenses, vulnerabilities with the [reachability](reachability.md) of each affected
-component, upgrade advice; first-party and unidentified files; warnings; data sources with fetch times.
+component, upgrade advice; first-party and unidentified files; warnings; data sources with fetch times. `identity` is a random value
+that tells one scan from the next into the same directory, and `script_files` has the SHA-256 of the scripts that components were
+recognised in.
 
 ### `sbom.cdx.json`
 
@@ -124,7 +126,8 @@ single row says why.
 ### `reviews.json` and `reviews.csv`
 
 A scan does not write these. An assistant's [reviews](mcp.md#reviews) are kept in `reviews.json` beside
-`binwitness.json`, and `binwitness reviews out -o DIR` makes a table of them.
+`binwitness.json`, and `binwitness reviews out -o DIR` makes a table of them. A later scan into the same directory leaves them
+there; the table then says of each whether [what it cites is still the same](mcp.md#after-a-later-scan).
 
 ## Incomplete results
 

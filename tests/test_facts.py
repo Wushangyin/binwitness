@@ -288,6 +288,31 @@ def test_jackson_default_typing_positive_and_negative(tmp_path):
     assert all(f["location"]["class"] == "com.acme.JsonSetup" for f in jfacts)
 
 
+_TYPE_INFO = [("Lcom/fasterxml/jackson/annotation/JsonTypeInfo;",
+               [("use", ("Lcom/fasterxml/jackson/annotation/JsonTypeInfo$Id;", "CLASS"))])]
+
+
+def _calling(kind: int, owner: str, name: str, descriptor: str) -> bytes:
+    pool = _Pool()
+    code = (b"\xb2" if kind == 9 else b"\xb6") + _u2(pool.member(kind, owner, name, descriptor)) + b"\xb1"
+    return _build_custom_class("com/acme/One", methods=[(0x0001, "run", "()V", code, [])], pool=pool)
+
+
+@pytest.mark.parametrize("data, kind", [
+    (_calling(10, "com/fasterxml/jackson/databind/ObjectMapper", "setDefaultTyping", "()V"), "jackson_default_typing"),
+    (_build_custom_class("com/acme/One", class_annotations=_TYPE_INFO), "jackson_default_typing"),
+    (_build_custom_class("com/acme/One", fields=[(2, "held", "Ljava/lang/Object;", _TYPE_INFO)]), "jackson_default_typing"),
+    (_calling(10, "com/alibaba/fastjson/parser/ParserConfig", "setAutoTypeSupport", "(Z)V"), "fastjson_autotype"),
+    (_calling(10, "com/alibaba/fastjson/parser/ParserConfig", "addAccept", "(Ljava/lang/String;)V"), "fastjson_autotype"),
+    (_calling(9, "com/alibaba/fastjson2/JSONReader$Feature", "SupportAutoType", "Ljava/lang/Object;"), "fastjson_autotype"),
+], ids=range(6))
+def test_a_class_with_one_of_the_names_alone_is_read(tmp_path, data, kind):
+    out_dir, _ = _scan_war(tmp_path, {"WEB-INF/classes/com/acme/One.class": data})
+    service = _service(tmp_path)
+    found = service.get_facts(service.open_result(str(out_dir))["scan_id"])["facts"]
+    assert [fact["kind"] for fact in found] == [kind]
+
+
 def test_fastjson_autotype_positive_and_negative_never_leaks_prefixes(tmp_path):
     p = _Pool()
     # iconst_1 -> setAutoTypeSupport(true), iconst_0 -> setAutoTypeSupport(false), iload_1 -> unknown,

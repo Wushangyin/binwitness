@@ -14,16 +14,21 @@ from collections.abc import Container, Iterator
 from dataclasses import dataclass, field
 
 from binwitness import classfile, codestore, disassembly, masking
+from binwitness.context import digest
 
 # Raised when the same query can give another answer: a stored review says by which it was made.
-VERSION = 1
+VERSION = 2
 LEVELS = ("library", "masked", "full")
 KINDS = ("call", "type", "string", "class", "config", "file")
 SECONDS = 60
+SEARCHES_KEPT = 64      # a review can cite 50
 QUERY_MAX = 300
 TEXT_SHOWN = 300
 NAMES_SHOWN = 20
 LIBRARIES = "libraries"         # as a unit: all of them
+MASKED_VIEW = "the masked view was searched, which leaves out names and values"
+NOT_DECODED = "configuration files in an encoding that is not known"
+NOT_HELD = "is not in the code store, so what it extends is not known"
 AT_MASKED = ("call", "type", "config", "file")
 
 CANNOT_SEE = {
@@ -42,6 +47,7 @@ _PLATFORM_ONLY = ("java/", "jdk/", "sun/", "com/sun/", "javax/crypto/", "javax/m
                   "javax/script/", "javax/security/auth/", "javax/sql/", "javax/xml/parsers/", "javax/xml/transform/",
                   "javax/xml/stream/", "javax/xml/xpath/", "javax/xml/validation/", "org/w3c/dom/", "org/xml/sax/")
 _OBJECT = "java/lang/Object"
+_STAND_IN_AT_THE_END = re.compile(r"(?:\b[CJKPR]|\.[mf])[1-9]\d*$", re.IGNORECASE)
 _METHOD = re.compile(r"(?P<owner>[^\s()#]+)(?:#|\.)(?P<name>[^\s().#/;\[]+)(?P<descriptor>\(\S*\)\S*)?")
 _NOT_PUBLIC = ("this query is not offered at this access level: it takes a class of a library that is verified as published, "
                "or of the Java platform; anything else needs 'full'")
@@ -56,6 +62,10 @@ class SearchRefused(ValueError):
         self.settled = settled
 
 
+class NotPublic(SearchRefused):
+    """The query is not of what this access level may be told of."""
+
+
 @dataclass
 class Answer:
     kind: str
@@ -68,6 +78,7 @@ class Answer:
     gaps: Counter = field(default_factory=Counter)      # (unit, why) -> how many
     unresolved: set[str] = field(default_factory=set)   # the classes that may, or may not, be related to the queried one
     notes: list[str] = field(default_factory=list)
+    late: bool = False                                  # stopped at its time limit
 
     @property
     def found(self) -> bool:
@@ -88,7 +99,9 @@ def search(store: codestore.CodeStore, kind: str, query: str, unit: str | None =
     key = (kind, query, unit, level)
     if key not in store.searches:
         answer = _Search(store, kind, query, unit, level, time.monotonic() + seconds).run()
-        if len(store.searches) >= 16:
+        if answer.late:
+            return answer       # with more time it finds more
+        if len(store.searches) >= SEARCHES_KEPT:
             store.searches.clear()
         store.searches[key] = answer
     return store.searches[key]
@@ -174,7 +187,7 @@ class _Search:
             self.answer.classes += 1
             yield unit, "", application, data
         for unit in self.units or ():
-            if self._not_whole(unit):
+            if not_whole(self.store, unit):
                 self._gap(unit, "of its libraries' classes only those that findings are about are in the code store")
             jar = unit.partition("!")[0]
             if unit not in store.whole_jars or jar != unit and jar in self.units:
@@ -212,17 +225,11 @@ class _Search:
                 self.answer.classes += 1
                 yield holder, entry, application, data
 
-    def _not_whole(self, unit: str) -> bool:
-        """Whether a unit has classes of libraries that the store does not hold, though nothing was left out of it."""
-        meta = self.store.units[unit]
-        return (unit not in self.store.whole_jars and meta.get("kind") != "config" and meta.get("application") is not True
-                and meta.get("class_files") != (len(meta["application"]) if meta["application"] else 0)
-                and not any(left["unit"] == unit and left["kind"] == "jar" for left in self.store.left_out))
-
     def _late(self, unit: str) -> bool:
         if time.monotonic() < self.until:
             return False
         self._gap(unit, "the search was stopped at its time limit; one unit at a time takes less")
+        self.answer.late = True
         return True
 
     def _texts(self, unit: str, data: bytes) -> dict[int, str]:
@@ -271,7 +278,7 @@ class _Search:
                 there = some(sorted({d for _, d, _ in declared}))
                 raise SearchRefused(f"{_dotted(owner)}.{name} has no descriptor {descriptor}; it has: {there}", there)
         elif not _platform(owner):
-            self._gap("", f"{_dotted(owner)} is not in the code store, so what it extends is not known")
+            self._gap("", f"{_dotted(owner)} {NOT_HELD}")
         elif self.public_only and not self.library:
             self._known_of_platform(name)
         asked = [method for method in declared if not descriptor or method[1] == descriptor]
@@ -337,7 +344,7 @@ class _Search:
 
     def _only_public(self, name: str):
         if self.public_only and not self.library and not is_public(self.store, name):
-            raise SearchRefused(_NOT_PUBLIC)
+            raise NotPublic(_NOT_PUBLIC)
 
     def _known_of_platform(self, name: str):
         """Refuse a method that nothing published shows to be the platform's: a hit through a class of the application that
@@ -364,8 +371,8 @@ class _Search:
                             return
                     except codestore.StoreError:
                         continue
-        raise SearchRefused("this query is not offered at this access level: no library of the delivery calls a method of "
-                            "that name of the Java platform, so nothing shows that it is one; it needs 'full'")
+        raise NotPublic("this query is not offered at this access level: no library of the delivery calls a method of "
+                        "that name of the Java platform, so nothing shows that it is one; it needs 'full'")
 
     # ---- type, string
 
@@ -411,7 +418,8 @@ class _Search:
             for member, descriptor, at, how, text in _strings(parsed):
                 if wanted in text.lower():
                     self._add({"class": parsed.name, "unit": unit, "application": application, "method": member,
-                               "descriptor": descriptor, "at": at, "as": how, "text": _around(text, wanted)}, entry)
+                               "descriptor": descriptor, "at": at, "as": how, "text": _around(text, wanted),
+                               **({"whole": digest(text)} if len(text) > TEXT_SHOWN else {})}, entry)
 
     # ---- class, file, config
 
@@ -423,7 +431,7 @@ class _Search:
         for unit, entries in self.store.entries_in_jars().items():
             held.update({(unit, name): entry for name, entry in entries.items()})
         for unit, meta in self.store.units.items():
-            if unit in units and (meta.get("published") or not self.public_only) and self._not_whole(unit):
+            if unit in units and (meta.get("published") or not self.public_only) and not_whole(self.store, unit):
                 self._gap(unit, "of its libraries' classes only those that findings are about are in the code store")
         for (unit, name), entry in held.items():
             if unit not in units or self.public_only and not self.store.units[unit].get("published"):
@@ -470,10 +478,14 @@ class _Search:
             raise SearchRefused("a search of kind config is of the application's files; kind file lists those of a library")
         wanted, loose = self.query.lower(), _loose(self.query)
         self._recorded_gaps("resource")
-        self._lines(lambda text: wanted in text.lower() or bool(loose) and loose in _loose(text))
+        if self.public_only and _STAND_IN_AT_THE_END.search(self.query):
+            whole = re.compile(re.escape(wanted) + r"(?!\d)")       # K1 is another setting than K10
+            self._lines(lambda text: bool(whole.search(text.lower())))
+        else:
+            self._lines(lambda text: wanted in text.lower() or bool(loose) and loose in _loose(text))
         if self.public_only:
             # Of the view that is searched, the names and values that are left out are not known.
-            self._gap("", "the masked view was searched, which leaves out names and values")
+            self._gap("", MASKED_VIEW)
 
     def _lines(self, matches, name_is_public: bool = False):
         for key, meta in self.store.resources.items():
@@ -487,7 +499,7 @@ class _Search:
             self.answer.files += 1
             doubt = self.store.undecoded.get(key)
             if doubt == "all" or doubt and not self.query.isascii():
-                self._gap(meta["unit"], "configuration files in an encoding that is not known")
+                self._gap(meta["unit"], NOT_DECODED)
             lines = self.store.masker.mask_resource_lines(meta["path"], text) if self.public_only else \
                 list(enumerate(masking.lines_of(text), 1))
             keys = _yaml_keys(lines) if meta["path"].lower().endswith((".yml", ".yaml")) else {}
@@ -600,6 +612,14 @@ class _Family:
                 if any(name == ref[1] and _parameters(descriptor) == _parameters(ref[2]) for name, descriptor, _ in outline.methods):
                     return of
         return None
+
+
+def not_whole(store: codestore.CodeStore, unit: str) -> bool:
+    """Whether a unit has classes of libraries that the store does not hold, though nothing was left out of it."""
+    meta = store.units[unit]
+    return (unit not in store.whole_jars and meta.get("kind") != "config" and meta.get("application") is not True
+            and meta.get("class_files") != (len(meta["application"]) if meta["application"] else 0)
+            and not any(left["unit"] == unit and left["kind"] == "jar" for left in store.left_out))
 
 
 def resolve_units(store: codestore.CodeStore, text: str, level: str) -> list[str]:
@@ -794,7 +814,7 @@ def _places(parsed: disassembly.DisassembledClass, name: str, named: re.Pattern)
     if parsed.signature and named.search(parsed.signature) and name not in parsed.supertypes:
         add(None, None, "a type argument")
     annotated(parsed.annotations)
-    for member, descriptor, annotation in parsed.unshown:
+    for member, descriptor, annotation, _ in parsed.unshown:
         annotated((annotation,), member, descriptor)
     for one in parsed.fields:
         if named.search(one.descriptor) or one.signature and named.search(one.signature):
@@ -866,7 +886,7 @@ def _strings(parsed: disassembly.DisassembledClass) -> Iterator[tuple[str | None
                 yield member, descriptor, None, "a value of an annotation", text
 
     yield from annotated(parsed.annotations)
-    for member, descriptor, annotation in parsed.unshown:
+    for member, descriptor, annotation, _ in parsed.unshown:
         yield from annotated((annotation,), member, descriptor)
     for one in parsed.fields:
         if one.constant_value is not None and one.constant_value.kind == "string":

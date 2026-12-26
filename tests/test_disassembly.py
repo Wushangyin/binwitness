@@ -234,3 +234,33 @@ def test_malformed_classfiles_raise_malformed():
     data = _build_custom_class("com/example/Bad", pool, methods_bytes=method_bytes, methods_count=1)
     with pytest.raises(classfile.Malformed):
         disassembly.read(data)
+
+
+def test_an_annotation_that_is_not_shown_says_what_it_is_on():
+    u2 = lambda n: n.to_bytes(2, "big")  # noqa: E731
+    u4 = lambda n: n.to_bytes(4, "big")  # noqa: E731
+    pool = _Pool()
+    mark = u2(pool.utf8("Lcom/acme/Mark;")) + u2(0)
+    attribute = lambda name, body: u2(pool.utf8(name)) + u4(len(body)) + body  # noqa: E731
+    types = [
+        b"\x16\x01" + b"\x00",                                             # the second parameter
+        b"\x16\x01" + b"\x01\x03\x00",                                     # its first type argument
+        b"\x40" + u2(2) + u2(0) + u2(1) + u2(4) + u2(1) + u2(1) + u2(5) + b"\x00",     # a variable, in two ranges
+        b"\x44" + u2(1) + b"\x00",                                          # a new
+        b"\x47" + u2(1) + b"\x02" + b"\x00",                                # the third part of a cast
+    ]
+    inner = attribute("RuntimeInvisibleTypeAnnotations", u2(3) + b"".join(one + mark for one in types[2:]))
+    code = u2(1) + u2(6) + u4(2) + b"\x00\xb1" + u2(0) + u2(1) + inner
+    method = (u2(1) + u2(pool.utf8("run")) + u2(pool.utf8("(II)V")) + u2(3) + attribute("Code", code)
+              + attribute("RuntimeInvisibleParameterAnnotations", b"\x02" + u2(0) + u2(1) + mark)
+              + attribute("RuntimeInvisibleTypeAnnotations", u2(2) + b"".join(one + mark for one in types[:2])))
+    part = u2(pool.utf8("name")) + u2(pool.utf8("I")) + u2(1) + attribute("RuntimeVisibleAnnotations", u2(1) + mark)
+    record = attribute("Record", u2(2) + u2(pool.utf8("id")) + u2(pool.utf8("I")) + u2(0) + part)
+    parsed = disassembly.read(_build_custom_class("com/acme/Marked", pool, methods_bytes=method, methods_count=1,
+                                                  attrs_bytes=record, attrs_count=1))
+    assert not parsed.unread_annotations
+    assert {on for member, _, _, on in parsed.unshown if member == "run"} == {
+        ("RuntimeInvisibleParameterAnnotations", 1, "", (), ()), ("RuntimeInvisibleTypeAnnotations", 0x16, "", (), (1,)),
+        ("RuntimeInvisibleTypeAnnotations", 0x16, "0300", (), (1,)), ("RuntimeInvisibleTypeAnnotations", 0x40, "", (0, 1, 1, 2), (4, 5)),
+        ("RuntimeInvisibleTypeAnnotations", 0x44, "", (1,), ()), ("RuntimeInvisibleTypeAnnotations", 0x47, "", (1,), (2,))}
+    assert [on for member, _, _, on in parsed.unshown if member != "run"] == [("1 RuntimeVisibleAnnotations", 0, "", (), ())]

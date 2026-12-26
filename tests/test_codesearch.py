@@ -43,6 +43,7 @@ SETTINGS = "server.port=8080\nacme.ledger.secret=hunter2pass\nspring.jackson.def
 
 
 def _scan(tmp_path, delivery: dict, second_advisory: str = "", **options):
+    tmp_path.mkdir(exist_ok=True)
     vulnlib = make_jar("org.vulnlib", "vulnlib", "1.0.0", extra=LIBRARY)
     otherlib = make_jar("org.otherlib", "otherlib", "2.0.0", extra=OTHER)
     routes = {
@@ -575,6 +576,14 @@ def test_what_the_limits_left_out_is_named_in_every_search_it_bears_on(tmp_path,
         assert not answer["found"] and not answer["complete"] and answer["not_searched"], (kind, query, unit)
 
 
+def test_the_stand_in_of_a_setting_is_not_found_in_a_longer_one(tmp_path):
+    service, scan_id = _application(tmp_path, {}, **{"shop/conf/shop.properties": "".join(f"acme.s{n}={n}\n" for n in range(12))})
+    masker = service._store(scan_id).masker
+    first, longer = (next(token for token in masker._rev_config_keys if token == name) for name in ("K1", "K10"))
+    texts = [hit["text"] for query in (first, longer) for hit in service.search_code(scan_id, "config", query, access="masked")["hits"]]
+    assert len(texts) == 2 and [text.split(" ")[0] for text in texts] == [first, longer]
+
+
 def test_a_file_too_large_to_be_read_is_still_found_by_its_name(tmp_path):
     service, scan_id = _application(tmp_path, {}, **{"shop/conf/logback.xml": "<configuration>" + " " * (1 << 20) + "</configuration>"})
     assert service.search_code(scan_id, "file", "logback.xml")["found"]
@@ -734,3 +743,138 @@ def test_the_facts_are_read_without_opening_a_jar_once_per_class(tmp_path, monke
     monkeypatch.setattr(codestore, "open_zip", lambda path, real=codestore.open_zip: opened.append(path) or real(path))
     service.get_facts(scan_id)
     assert 0 < len(opened) < 10
+
+
+WEB_XML = """<web-app xmlns="http://java.sun.com/xml/ns/javaee">
+  <servlet>
+    <servlet-name>ledgerGate</servlet-name>
+    <servlet-class>org.vulnlib.GateServlet</servlet-class>
+    <init-param><param-name>gateMode</param-name><param-value>ledgerValue</param-value></init-param>
+    <init-param>
+      <param-name>
+        gatePath
+      </param-name>
+      <param-value>false</param-value>
+    </init-param>
+    <init-param><param-name>ledgerOfNight</param-name><param-value>1</param-value></init-param>
+    <init-param><param-name>fieldOnly</param-name><param-value>1</param-value></init-param>
+    <init-param><param-name>otherMode</param-name><param-value>1</param-value></init-param>
+  </servlet>
+  <servlet>
+    <servlet-class>com.acme.web.Entry</servlet-class>
+    <init-param><param-name>gateMode</param-name><param-value>1</param-value></init-param>
+  </servlet>
+  <servlet>
+    <init-param><param-name>gateMode</param-name><param-value>1</param-value></init-param>
+    <servlet-class>org.vulnlib.GateServlet</servlet-class>
+  </servlet>
+  <filter>
+    <filter-class>org.vulnlib.GateServlet</filter-class>
+    <init-param><param-name>gateMode</param-name><param-value>1</param-value></init-param>
+  </filter>
+  <filter>
+    <filter-class>org.vulnlib.LedgerFilter</filter-class>
+    <init-param><param-name>gateMode</param-name><param-value>1</param-value></init-param>
+  </filter>
+  <context-param><param-name>gateMode</param-name><param-value>1</param-value></context-param>
+</web-app>
+"""
+
+
+@pytest.fixture
+def gated(tmp_path, monkeypatch):
+    """A delivery whose web.xml sets parameters of a published servlet, of its own one, and of one that is not there."""
+    monkeypatch.setitem(LIBRARY, "org/vulnlib/GateServlet.class", make_class(
+        "org/vulnlib/GateServlet", strings=("gateMode", "com.acme.hidden"), declares=("setGatePath(Ljava/lang/String;)V", "fieldOnly")))
+    monkeypatch.setitem(OTHER, "org/otherlib/Modes.class", make_class("org/otherlib/Modes", strings=("otherMode",)))
+    return _scan(tmp_path, {**_delivery(), "shop/web/WEB-INF/web.xml": WEB_XML})
+
+
+def _masked_web_xml(store) -> list[str]:
+    key = next(key for key, meta in store.resources.items() if meta["path"].endswith("web.xml"))
+    shown = dict(store.masker.mask_resource_lines("WEB-INF/web.xml", store.read_resource_text(key)))
+    return [shown.get(number, "") for number in range(1, len(masking.lines_of(WEB_XML)) + 1)]
+
+
+def test_the_init_parameters_of_a_published_servlet_are_named_below_full_access(gated):
+    store = codestore.CodeStore.open(gated)
+    lines = _masked_web_xml(store)
+    named = {number for number, line in enumerate(lines, 1) if "gateMode" in line or "gatePath" in line}
+    # A string of its jar and a property of its classes; not under the application's servlet, nor under a class that no
+    # published jar has, nor before the class is known, nor as a parameter of the whole application.
+    assert named == {5, 8, 26}
+    everything = "\n".join(lines)
+    for own in ("ledgerGate", "ledgerOfNight", "ledgerValue", "fieldOnly", "otherMode", "LedgerFilter", "acme"):
+        assert own not in everything
+    assert "false" in lines[9]
+
+
+@pytest.mark.parametrize("name, text", {
+    "a class of another namespace": '<web-app xmlns:x="urn:private"><servlet>{own}<x:servlet-class>{theirs}</x:servlet-class>{set}</servlet></web-app>',
+    "only one of another namespace": '<web-app xmlns:x="urn:private"><servlet><x:servlet-class>{theirs}</x:servlet-class>{set}</servlet></web-app>',
+    "only one in another case": "<web-app><servlet><Servlet-Class>{theirs}</Servlet-Class>{set}</servlet></web-app>",
+    "a setting in another case": "<web-app><servlet><servlet-class>{theirs}</servlet-class>"
+                                 "<Init-Param><param-name>gateMode</param-name></Init-Param></servlet></web-app>",
+    "two classes in different cases": "<web-app><servlet>{own}<SERVLET-CLASS>{theirs}</SERVLET-CLASS>{set}</servlet></web-app>",
+    "a filter's class in a servlet": "<web-app><servlet>{own}<filter-class>{theirs}</filter-class>{set}</servlet></web-app>",
+    "two classes": "<web-app><servlet>{own}<servlet-class>{theirs}</servlet-class>{set}</servlet></web-app>",
+    "two classes, the library's first": "<web-app><servlet><servlet-class>{theirs}</servlet-class>{own}{set}</servlet></web-app>",
+    "two classes around it": "<web-app><servlet><servlet-class>{theirs}</servlet-class>{set}{own}</servlet></web-app>",
+    "deeper": "<web-app><servlet>{own}<more><servlet-class>{theirs}</servlet-class></more>{set}</servlet></web-app>",
+    "another root": "<gateway><servlet><servlet-class>{theirs}</servlet-class>{set}</servlet></gateway>",
+    "another namespace": '<web-app xmlns="urn:private"><servlet><servlet-class>{theirs}</servlet-class>{set}</servlet></web-app>',
+    "another element": "<web-app><gate><servlet-class>{theirs}</servlet-class>{set}</gate></web-app>",
+}.items())
+def test_only_a_deployment_descriptor_tells_whose_a_parameter_is(gated, name, text):
+    masker = codestore.CodeStore.open(gated).masker
+    parts = {"own": "<servlet-class>com.acme.web.Entry</servlet-class>", "theirs": "org.vulnlib.GateServlet",
+             "set": "<init-param><param-name>gateMode</param-name><param-value>1</param-value></init-param>"}
+    shown = lambda text: "".join(line for _, line in masker.mask_resource_lines("WEB-INF/web.xml", text.format(**parts)))  # noqa: E731
+    assert "gateMode" in shown("<web-app><servlet><servlet-class>{theirs}</servlet-class>{set}</servlet></web-app>")
+    assert "gateMode" not in shown(text)
+
+
+def test_a_name_of_the_application_s_own_stays_masked_though_a_library_has_it_too(gated):
+    text = WEB_XML.replace("gatePath", "com.acme.hidden")
+    masker = codestore.CodeStore.open(gated).masker
+    assert "acme" not in "\n".join(line for _, line in masker.mask_resource_lines("WEB-INF/web.xml", text))
+
+
+def test_a_library_that_is_not_verified_as_published_names_no_init_parameter(gated):
+    store = codestore.CodeStore.open(gated)
+    for meta in store.units.values():
+        meta["published"] = False
+    assert not [line for line in _masked_web_xml(store) if "gateMode" in line]
+
+
+def test_what_only_a_changed_copy_of_the_library_reads_stays_masked(gated, tmp_path):
+    """Beside the published jar the delivery has one of the same class that nobody published."""
+    changed = make_jar(extra={"org/vulnlib/GateServlet.class": make_class("org/vulnlib/GateServlet", strings=("ledgerOfNight",))})
+    text = "\n".join(_masked_web_xml(codestore.CodeStore.open(_scan(tmp_path / "changed", {
+        **_delivery(), "shop/web/WEB-INF/web.xml": WEB_XML, "shop/lib/patched-gate.jar": changed}))))
+    assert "ledgerOfNight" not in text
+    # A class that the application's own jar brings along is the application's, and so are its parameters.
+    own = make_jar(extra={**APPLICATION, "org/vulnlib/GateServlet.class": LIBRARY["org/vulnlib/GateServlet.class"]})
+    store = codestore.CodeStore.open(_scan(tmp_path / "own", {**_delivery(), "shop/web/WEB-INF/web.xml": WEB_XML,
+                                                              "shop/lib/shop-app-1.0.jar": own}))
+    shown = "\n".join(_masked_web_xml(store))
+    assert "GateServlet" not in shown and "gateMode" not in shown
+
+
+def test_what_the_application_s_classes_say_beside_a_merged_library_names_no_init_parameter(gated, tmp_path):
+    merged = make_jar("com.acme", "shop-app", "1.0", extra={
+        **APPLICATION, "org/vulnlib/GateServlet.class": LIBRARY["org/vulnlib/GateServlet.class"],
+        "com/acme/hidden/Night.class": make_class("com/acme/hidden/Night", strings=("ledgerOfNight",)),
+        "META-INF/maven/org.vulnlib/vulnlib/pom.properties": "groupId=org.vulnlib\nartifactId=vulnlib\nversion=1.0.0\n"})
+    store = codestore.CodeStore.open(_scan(tmp_path / "merged", {
+        **_delivery(), "shop/web/WEB-INF/web.xml": WEB_XML, "shop/lib/shop-app-1.0.jar": merged}))
+    shown = "\n".join(_masked_web_xml(store))
+    assert "org.vulnlib.GateServlet" in shown and "gateMode" in shown and "ledgerOfNight" not in shown
+
+
+def test_an_init_parameter_that_is_named_can_be_searched_for_and_cited(gated, tmp_path):
+    server = Service(Config(results=tmp_path / "results", lookup="local", code_access="masked"),
+                     net=Net(cache_dir=tmp_path / "c", transport=ScriptedTransport({}), offline=True))
+    scan_id = server.open_result(str(gated))["scan_id"]
+    assert {hit["line"] for hit in server.search_code(scan_id, "config", "gateMode")["hits"]} == {5, 26}
+    assert not server.search_code(scan_id, "config", "ledgerOfNight")["found"]

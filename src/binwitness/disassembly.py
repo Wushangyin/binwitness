@@ -9,9 +9,9 @@ from __future__ import annotations
 
 import math
 import struct
-from collections.abc import Container, Iterator
+from collections.abc import Container, Iterator, Sequence
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, NamedTuple
 
 from binwitness import classfile
 from binwitness.classfile import (
@@ -184,6 +184,15 @@ class Annotation:
     elements: tuple[tuple[str, AnnotationValue], ...] = ()
 
 
+class AnnotatedAt(NamedTuple):
+    """What an annotation that is not shown is on, beside its member: a parameter, or a part of a type."""
+    attribute: str
+    target: int = 0                 # the target_type of a type annotation, or the number of the parameter
+    path: str = ""                  # to the part of the type, in hexadecimal
+    offsets: Sequence[int] = ()     # of instructions
+    others: tuple[int, ...] = ()
+
+
 @dataclass(slots=True)
 class Instruction:
     offset: int
@@ -217,6 +226,8 @@ class MethodInfo:
     annotations: tuple[Annotation, ...] = ()
     parameter_annotations: tuple[tuple[Annotation, ...], ...] = ()
     signature: str | None = None
+    # (first offset, offset after the last, the handler's offset, the class caught or None for any), as the JVM tries them
+    handlers: tuple[tuple[int, int, int, str | None], ...] = ()
 
 
 @dataclass(slots=True)
@@ -233,8 +244,9 @@ class DisassembledClass:
     source_file: str | None = None
     signature: str | None = None
     named: tuple[MemberRef | ConstValue, ...] = ()      # with ``read(instructions=False)``: what its constant pool refers to
-    # (member, its descriptor, annotation) of the annotations that are searched and not shown, and how many are unreadable
-    unshown: tuple[tuple[str | None, str | None, Annotation], ...] = ()
+    # (member, its descriptor, annotation, what it is on) of the annotations that are searched and not shown, and how many are
+    # unreadable
+    unshown: tuple[tuple[str | None, str | None, Annotation, AnnotatedAt], ...] = ()
     unread_annotations: int = 0
 
     @property
@@ -484,19 +496,26 @@ def _read(data: bytes, instructions: bool, texts: Container[int] | None, with_un
             raise Malformed("parameter annotations that do not fill their attribute")
         return tuple(params)
 
-    def read_type_annotations(start: int, end: int) -> Iterator[Annotation]:
+    def read_type_annotations(attribute: str, start: int, end: int) -> Iterator[tuple[Annotation, AnnotatedAt]]:
         at = start + 2
         for _ in range(unpack_u2(data, start)[0]):
-            target = data[at]
+            target, offsets, others = data[at], (), ()
             at += 1
-            if target in (0x40, 0x41):
-                at += 2 + 6 * unpack_u2(data, at)[0]
+            if target in (0x40, 0x41):      # a variable: from where to where in the code, and in which slot
+                ranges = [struct.unpack_from(">HHH", data, at + 2 + 6 * k) for k in range(unpack_u2(data, at)[0])]
+                offsets = tuple(offset for first, length, _ in ranges for offset in (first, first + length))
+                others = tuple(slot for *_, slot in ranges)
+                at += 2 + 6 * len(ranges)
             elif target in _TARGET_BYTES:
+                others = tuple(data[at:at + _TARGET_BYTES[target]])
+                if target >= 0x43:          # an instruction, and for some which of its type arguments
+                    offsets, others = unpack_u2(data, at), others[2:]
                 at += _TARGET_BYTES[target]
             else:
                 raise Malformed(f"type annotation on a target of type {target:#x}")
-            found, at = read_annotation(at + 1 + 2 * data[at], end, 0)
-            yield found
+            path = data[at + 1:at + 1 + 2 * data[at]]
+            found, at = read_annotation(at + 1 + len(path), end, 0)
+            yield found, AnnotatedAt(attribute, target, path.hex(), offsets, others)
         if at != end:
             raise Malformed("type annotations that do not fill their attribute")
 
@@ -508,35 +527,36 @@ def _read(data: bytes, instructions: bool, texts: Container[int] | None, with_un
             yield attribute, at + 8, at + 8 + length
             at += 6 + length
 
-    def read_unshown(attribute: str, start: int, end: int) -> Iterator[Annotation]:
+    def read_unshown(attribute: str, start: int, end: int) -> Iterator[tuple[Annotation, AnnotatedAt]]:
         if attribute == "AnnotationDefault":
-            yield Annotation("", (("", read_element_value(start, end, 0)[0]),))
+            yield Annotation("", (("", read_element_value(start, end, 0)[0]),)), AnnotatedAt(attribute)
         elif attribute == "RuntimeInvisibleAnnotations":
-            yield from read_annotations(start, end)
+            yield from ((one, AnnotatedAt(attribute)) for one in read_annotations(start, end))
         elif attribute == "RuntimeInvisibleParameterAnnotations":
-            for group in read_parameter_annotations(start, end):
-                yield from group
+            for number, group in enumerate(read_parameter_annotations(start, end)):
+                yield from ((one, AnnotatedAt(attribute, number)) for one in group)
         elif attribute.endswith("TypeAnnotations"):
-            yield from read_type_annotations(start, end)
+            yield from read_type_annotations(attribute, start, end)
         elif attribute == "Code":
             handlers = start + 8 + unpack_u4(data, start + 4)[0]
             for inner in attributes(handlers + 2 + 8 * unpack_u2(data, handlers)[0], end):
                 if inner[0].endswith("TypeAnnotations"):
-                    yield from read_type_annotations(*inner[1:])
+                    yield from read_type_annotations(*inner)
         elif attribute == "Record":
             at = start + 2
-            for _ in range(unpack_u2(data, start)[0]):
+            for number in range(unpack_u2(data, start)[0]):
                 at += 4
                 after = at + 2
                 for inner in attributes(at, end):
                     after = inner[2]
                     if inner[0] == "RuntimeVisibleAnnotations":
-                        yield from read_annotations(*inner[1:])
-                    elif inner[0] in _UNSHOWN:
-                        yield from read_unshown(*inner)
+                        found = [(one, AnnotatedAt(inner[0])) for one in read_annotations(*inner[1:])]
+                    else:
+                        found = read_unshown(*inner) if inner[0] in _UNSHOWN else ()
+                    yield from ((one, on._replace(attribute=f"{number} {on.attribute}")) for one, on in found)
                 at = after
 
-    unshown: list[tuple[str | None, str | None, Annotation]] = []
+    unshown: list[tuple[str | None, str | None, Annotation, AnnotatedAt]] = []
     unread_annotations = 0
 
     def note_unshown(attribute: str, start: int, end: int, member: str | None = None, descriptor: str | None = None):
@@ -544,9 +564,16 @@ def _read(data: bytes, instructions: bool, texts: Container[int] | None, with_un
         if not with_unshown or attribute not in _UNSHOWN:
             return
         try:
-            unshown.extend((member, descriptor, one) for one in read_unshown(attribute, start, end))
+            unshown.extend((member, descriptor, one, on) for one, on in read_unshown(attribute, start, end))
         except (Malformed, struct.error, IndexError, ValueError, KeyError, RecursionError):
             unread_annotations += 1     # Java does not refuse the class for it
+
+    def handlers_after(at: int, end: int) -> tuple[tuple[int, int, int, str | None], ...]:
+        count = unpack_u2(data, at)[0]
+        if at + 2 + 8 * count > end:
+            raise Malformed("exception table longer than its attribute")
+        return tuple((first, after, handler, class_name(caught) if caught else None) for first, after, handler, caught in
+                     (struct.unpack_from(">HHHH", data, at + 2 + 8 * k) for k in range(count)))
 
     # First pass reads class header, fields, methods (deferring Code decoding until BootstrapMethods is read).
     flags, this_index, super_index, interface_count = struct.unpack_from(">HHHH", data, position)
@@ -588,7 +615,7 @@ def _read(data: bytes, instructions: bool, texts: Container[int] | None, with_un
                                 constant_value=f_const, annotations=tuple(f_anns), signature=f_sig))
 
     raw_methods: list[tuple[int, str, str, tuple[int, int] | None, tuple[Annotation, ...],
-                            tuple[tuple[Annotation, ...], ...], str | None]] = []
+                            tuple[tuple[Annotation, ...], ...], str | None, tuple]] = []
     method_count = unpack_u2(data, position)[0]
     position += 2
     for _ in range(method_count):
@@ -598,6 +625,7 @@ def _read(data: bytes, instructions: bool, texts: Container[int] | None, with_un
         m_anns: list[Annotation] = []
         m_param_anns: tuple[tuple[Annotation, ...], ...] = ()
         m_sig: str | None = None
+        m_handlers: tuple = ()
         for _ in range(attr_count):
             attr_name = utf8(unpack_u2(data, position)[0])
             attr_len = unpack_u4(data, position + 2)[0]
@@ -613,6 +641,7 @@ def _read(data: bytes, instructions: bool, texts: Container[int] | None, with_un
                 if start + 8 + code_len > end:
                     raise Malformed("code longer than its attribute")
                 code_span = (start + 8, code_len)
+                m_handlers = handlers_after(start + 8 + code_len, end)
             elif attr_name == "RuntimeVisibleAnnotations":
                 m_anns.extend(read_annotations(start, end))
             elif attr_name == "RuntimeVisibleParameterAnnotations":
@@ -623,7 +652,7 @@ def _read(data: bytes, instructions: bool, texts: Container[int] | None, with_un
                 m_sig = utf8(unpack_u2(data, start)[0])
             position = end
         raw_methods.append((m_flags, utf8(m_name_idx), utf8(m_desc_idx), code_span, tuple(m_anns),
-                            m_param_anns, m_sig))
+                            m_param_anns, m_sig, m_handlers))
 
     class_anns: list[Annotation] = []
     source_file: str | None = None
@@ -845,8 +874,9 @@ def _read(data: bytes, instructions: bool, texts: Container[int] | None, with_un
             instructions=decode_code(*code_span) if code_span is not None and has_wanted(*code_span) else (),
             has_code=code_span is not None,
             annotations=m_anns, parameter_annotations=m_param_anns, signature=m_sig,
+            handlers=m_handlers,
         )
-        for m_flags, m_name, m_desc, code_span, m_anns, m_param_anns, m_sig in raw_methods
+        for m_flags, m_name, m_desc, code_span, m_anns, m_param_anns, m_sig, m_handlers in raw_methods
     )
     return DisassembledClass(
         name=name, super_name=super_name, interfaces=interfaces, flags=flags,

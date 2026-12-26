@@ -153,11 +153,11 @@ def test_keep_code_preserves_binwitness_json_and_writes_expected_store(tmp_path)
     opts_keep = Options(scan_js=False, licenses=False, upgrades=False, keep_code=True)
     res_keep = scan([war_path], net, opts_keep, log=lambda _: None, code_dir=out_dir / "code")
 
-    # binwitness.json must be identical except timestamps and options.keep_code.
+    # binwitness.json must be identical except which scan it is of, timestamps and options.keep_code.
     assert "keep_code" not in res_plain["options"]
     assert res_keep["options"]["keep_code"] is True
-    plain_cmp = {k: v for k, v in res_plain.items() if k not in ("started", "finished")}
-    keep_cmp = {k: v for k, v in res_keep.items() if k not in ("started", "finished")}
+    plain_cmp = {k: v for k, v in res_plain.items() if k not in ("identity", "started", "finished")}
+    keep_cmp = {k: v for k, v in res_keep.items() if k not in ("identity", "started", "finished")}
     keep_cmp["options"] = {k: v for k, v in keep_cmp["options"].items() if k != "keep_code"}
     assert plain_cmp == keep_cmp
 
@@ -260,3 +260,39 @@ def test_classes_zip_holds_exact_entry_bytes(tmp_path):
         names = set(zf.namelist())
     assert f"{lib_sha1}/org/vulnlib/Parser.class" in names
     assert f"{lib_sha1}/org/vulnlib/Parser$Helper.class" in names
+
+
+@pytest.mark.parametrize("file, damage", [
+    ("index.json", lambda index: index["classes"].update({next(iter(index["classes"])): None})),
+    ("index.json", lambda index: index["units"].update({next(iter(index["units"])): []})),
+    ("index.json", lambda index: next(iter(index["units"].values())).clear()),
+    ("index.json", lambda index: index["resources"].update({"R": {"unit": 7, "path": "a"}})),
+    ("index.json", lambda index: index["left_out"].append("a")),
+    ("index.json", lambda index: index["targets"].append(7)),
+    ("index.json", lambda index: index["application_classes"].append(None)),
+    ("names.json", lambda names: []),
+    ("names.json", lambda names: 7),
+])
+def test_a_damaged_code_store_is_refused_and_not_stumbled_over(tmp_path, file, damage):
+    war_path, net, _ = _sample_war_and_net(tmp_path)
+    scan([war_path], net, Options(licenses=False, upgrades=False, scan_js=False, keep_code=True), log=lambda _: None,
+         code_dir=tmp_path / "out/code")
+    codestore.CodeStore.open(tmp_path / "out")
+    path = tmp_path / "out/code" / file
+    content = json.loads(path.read_text("utf-8"))
+    changed = damage(content)
+    path.write_text(json.dumps(content if changed is None else changed), "utf-8")
+    with pytest.raises(codestore.StoreError, match="damaged"):
+        codestore.CodeStore.open(tmp_path / "out")
+
+
+@pytest.mark.parametrize("files", [[], {"a": "b"}])
+def test_a_damaged_list_of_files_is_refused(tmp_path, files):
+    war_path, net, _ = _sample_war_and_net(tmp_path)
+    scan([war_path], net, Options(licenses=False, upgrades=False, scan_js=False, keep_code=True), log=lambda _: None,
+         code_dir=tmp_path / "out/code")
+    store = codestore.CodeStore.open(tmp_path / "out")
+    assert isinstance(store.file_names(), dict)
+    (tmp_path / "out/code/files.json").write_text(json.dumps(files), "utf-8")
+    with pytest.raises(codestore.StoreError, match="damaged"):
+        store.file_names()

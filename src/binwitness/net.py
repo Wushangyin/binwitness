@@ -212,8 +212,13 @@ class Net:
             raise NetError(f"GET {url}: the cached digest cannot be read") from None
 
     def get_json(self, url: str, *, stable: bool = False, headers: dict | None = None, refresh: bool = False,
-                 kind: Kind | None = None):
-        body = self.get(url, stable=stable, headers=headers, refresh=refresh)
+                 kind: Kind | None = None, cached_only: bool = False):
+        """``cached_only``: what the cache has, however old, else OfflineMiss."""
+        if cached_only:
+            status, body = self.request("GET", url, stable=stable, headers=headers, cached_only=True)
+            body = None if status == 404 else body
+        else:
+            body = self.get(url, stable=stable, headers=headers, refresh=refresh)
         return None if body is None else self._json("GET", url, None, headers, body, kind)
 
     def post_json(self, url: str, payload, *, stable: bool = False, kind: Kind | None = None):

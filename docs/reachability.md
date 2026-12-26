@@ -25,7 +25,8 @@ step is confirmed by bytecode or inferred from a name or a framework's rule, and
 that of the weakest step, the entry point's included.
 
 The chain is in `chain`, the entry point in `entry` (with `inferred_from` when only a file or a rule makes it
-one), the application searched in `application`, the targets reached in `reached`.
+one), the application searched in `application`, the targets reached in `reached`. That list is cut off at a length;
+`reached_total` counts all of them, and `reached_digest` tells whether they and their evidence are the same in two scans.
 
 `same_name` says when the chain starts at the application's own class of the target's name, so that which copy
 runs is not known; such an answer is `name_rule` at best.

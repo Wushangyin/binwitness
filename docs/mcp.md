@@ -67,8 +67,8 @@ Claude Desktop, Cursor and other clients configured with an `mcpServers` JSON fi
 | `read_resource` | read one configuration file from the code store, each line with its number in the file, long files a page at a time (structure and allowlisted values at `masked`, raw at `full`) | nothing |
 | `get_facts` | run fixed local predicates over the code store and return boolean verdicts with stable ids (`F1`, `F2`, …) — never raw keys or accepted prefixes | nothing |
 | `review_queue` | what the rules leave open and no review has judged yet, one entry per component: findings with a potential path, findings whose reachability is not analysed, candidates; filtered by kind, text or severity | nothing |
-| `record_review` | append a model-authored [review](#reviews) of a finding or a candidate, or of several of one component at once (`call`, `input`, `configuration` or `applies`; `yes`, `no` or `unsure`), with verified evidence, to `<scan dir>/reviews.json` | the advisory id to OSV, when evidence quotes a record that the local datasets lack and lookups are allowed |
-| `list_reviews` | list recorded reviews for a scan, filtered by finding, component, aspect or verdict | nothing |
+| `record_review` | append a model-authored [review](#reviews) of a finding or a candidate, or of several of one component at once (`call`, `input`, `configuration` or `applies`; `yes`, `no` or `unsure`), with verified evidence, to `<scan dir>/reviews.json`; `unsure` can say what is missing | the advisory id to OSV, when evidence quotes a record that the local datasets lack and lookups are allowed |
+| `list_reviews` | list recorded reviews for a scan, filtered by finding, component, aspect, verdict or what is missing; each says whether [what it cites is still the same](#after-a-later-scan) | nothing |
 
 ## What every answer states
 
@@ -109,18 +109,33 @@ whether a finding's flawed method is actually called or configured:
 |---|---|
 | `none` | default — metadata, findings, candidates and reachability summaries only; no code, resources or local facts |
 | `library` | every class of the third-party libraries verified as published on Maven Central (public code only) plus library-level facts (`get_facts` omits application method names) |
-| `masked` | `library` plus application classes **on a reachability chain**, application configuration files and `get_facts`, with application names, first-party coordinates, unidentified jar names, folder names of the delivery, strings, large numbers and byte-array initialisers replaced by deterministic tokens |
+| `masked` | `library` plus application classes **on a reachability chain**, application configuration files and `get_facts`, with application names, first-party coordinates, unidentified jar names, folder and file names of the delivery, strings, large numbers and byte-array initialisers replaced by deterministic tokens |
 | `full` | raw disassembly of every class and every configuration resource in the code store, plus raw fact locations |
 
-The tokens of `masked` are `C<n>`, `m<n>`, `f<n>`, `P<n>`, `J<n>.ext`, `R<n>.ext`, `K<n>`, `<folder<n>>`, `<string:KIND>`,
-`<number>` and `<bytes:N>`. Every existing tool's output is scrubbed with the same map.
+The tokens of `masked` are `C<n>`, `m<n>`, `f<n>`, `P<n>`, `J<n>.ext`, `R<n>.ext`, `K<n>`, `<folder<n>>`, `<file<n>>.ext`,
+`<string:KIND>`, `<number>` and `<bytes:N>`. Every existing tool's output is scrubbed with the same map, and a token can be
+used in the next question. `<name>` stands for a name that has no token of its own, in a warning for example, and
+`<mirror<n>>` for the host of a package mirror.
 
 What stays readable at `masked` is what others have published. A class name does if the Java platform or a published
 library of the delivery has that class; a setting, tag, section or file name does if it is on binwitness's list of the
 names that common frameworks and formats define. All else is taken for the application's own and masked. That can hit
-the name of a less common library's setting too; `full` shows it. binwitness's own sentences and the texts of advisories
+the name of a less common library's setting too; `full` shows it. The parameters that a `web.xml` gives a servlet or filter
+of a published library are readable where that library's own code has the name; their values are masked. If it is not certain
+whose class the servlet or filter is, none of that file's parameter names are shown. binwitness's own sentences and the texts of advisories
 and CVE records are not masked. If a top-level package of yours has the name of a value that binwitness gives, such as
 `file` or `bytecode`, that value is masked as well, and what its token stands for can be guessed from where it is.
+
+In a location, a warning or the coordinates that a jar asks for, too, a name is shown only if it is known to be public: the
+folders that every delivery has (`WEB-INF`, `lib`, `node_modules`), the files that a framework or a package manager defines
+(`web.xml`, `pom.xml`, `package-lock.json`), and jars, scripts and packages called after a published package that the scan
+found. Two things are shown all the same:
+
+- The names of npm and Python packages that a project file, a lock file or an installed package states. Nothing in a delivery
+  says which of them are from a private registry. Name your own npm packages when scanning, with `--first-party-npm`
+  (`first_party_npm` of `start_scan`), and they are not in the result; for Python packages there is no such option.
+- What the client itself said, and in `list_scans` and `start_scan` the server's `--results` and `--root` directories, which it
+  needs to start a scan. Do not name them after a client.
 
 Code inspection reads `<scan dir>/code/` created by `binwitness scan --keep-code` (enabled automatically by
 `start_scan` when the server runs with `--code-access` other than `none`). It holds the application's classes and
@@ -141,7 +156,7 @@ no code of your own then, no chain starts in it, and `masked` masks nothing of i
 `--first-party-group` (`first_party_groups` of `start_scan`).
 
 At `--code-access masked`, opening an older scan without a code store withholds chain and entry-class names
-rather than risking an unmasked leak.
+rather than risking an unmasked leak. Coordinates, jars, folders and files have tokens there as well.
 
 A client at `masked` that guesses a name learns nothing from the answer: a right guess is answered as a wrong one is.
 
@@ -246,15 +261,71 @@ not used either. A Python package is looked for by the name it is imported by to
 not know all that may bring the package in, knows others that do beside the project itself, or
 where only a part of the project was searched. Read these first when going through what an assistant judged.
 
-Reviews are appended atomically to `<scan dir>/reviews.json` (`format: 1`), locally and with real names. A server
+### What an `unsure` lacks
+
+An `unsure` can say what would settle it, so that a question for whoever runs the system is told from one that was too hard:
+
+- `missing`: `deployment` (how it is run or set up there), `unreadable` (code or files that could not be read), `advisory` (it does not
+  say what the flaw needs), or `other`, which the reason then names. Only an `unsure` can have it.
+- `assumes`: in a sentence, the condition of the deployment that the answer hangs on, such as "the management port is reachable
+  from outside". A `yes` or `no` can have it too.
+
+Neither is required. An `unsure` without both is stored, with a hint in the answer. Both are columns of `reviews.csv`, and
+`list_reviews` can be filtered by `missing`.
+
+### After a later scan
+
+A review keeps digests of what it cites. When a later scan was written into the same directory, `evidence_now` says what has
+become of that:
+
+| `evidence_now` | Meaning |
+|---|---|
+| `unchanged` | the component's files, what the scan says of the finding, and all that is cited are the same |
+| `changed` | at least one of them is not, or the scan no longer finds the vulnerability for the component; `evidence_now_because` says which |
+| `not_checkable` | nothing is known to have changed, but something could not be compared; `evidence_now_because` says why |
+| `not_compared_yet` | the time for one call was over; ask again and it goes on from there |
+
+A method is compared with its bytecode, its exception handlers, its annotations and the lambdas in it, not with line numbers.
+A cited line may move in its file, but not to another key, block or element. Where binwitness does not know a format well enough
+to tell that, such as shell scripts, templates, HOCON, SQL, Dockerfiles, PHP or C, a line counts as the same only in a file that
+did not change at all, as `changed` if it is gone, and as `not_checkable` otherwise. A search is made again, and so is one for a name that was absent.
+Lines and names of project files are looked up again each time, scan or no scan, as is the text of the advisory. Nothing is
+fetched for it: an advisory that is not in the local datasets or the cache is `not_checkable`. So are a review that 1.12.0 or
+older recorded, one that cites nothing, and one that cites code when the scan that is there now has no code store.
+
+`unchanged` is no confirmation. It says that the cited things are the same, not that the conclusion holds: a new caller of a
+cited method, for one, is not noticed. If a `no` rests on nobody calling a method, cite the search that found no call
+(`found: false`). It is made again, and a new call shows.
+
+`review_queue` lists a finding again when the evidence of its latest answer has `changed`, with the questions to answer again
+in `evidence_changed_for`. That includes one that is `no_path_found` in the new scan, which the queue leaves out otherwise. How many answers are in which state is in `reviews_of_an_earlier_scan`.
+
+A scan started over MCP always gets a directory of its own, so this is for results that `binwitness scan` writes to the same
+`-o` directory again.
+
+### Where reviews are kept
+
+Reviews are appended atomically to `<scan dir>/reviews.json` (`format: 2`), locally and with real names. A server
 with a lower access than the review was written at shows its verdict, but not the reason, nor the evidence that this
 access does not read. Reviews never modify binwitness's reachability labels or finding
-counts; `get_vulnerability` and `get_candidate` show them alongside. The text of a cited line is kept in that
-file and not returned to the client.
+counts; `get_vulnerability` and `get_candidate` show them alongside. The text of a cited line and the digests are kept in that
+file and not returned to the client. A file of `format: 1` is read as before and becomes `format: 2` with the next review;
+binwitness 1.12.0 and older refuse it then.
+
+A `masked` server shows the reason, `assumes` and `caution` of a review only if it was written at `masked`, since their text may
+hold names that this scan does not know. For the same reason the names in a review of an earlier scan are replaced by
+`<withheld: …>` where this scan does not have them.
+
+The path of a cited project file is shown at every level but `masked`.
+
+A review is refused, and nothing is stored, if a scan writes to the directory or a cited file is changed while it is being
+recorded. Ask again then.
 
 `binwitness reviews out` sums them up, and with `-o DIR` writes `reviews.csv`: one row per review, beside what
 the scan itself says of the finding, or `not in this result` when a later scan was written over the one that was
-judged. Reviews are not deleted. To correct one, answer the same question again, with `unsure` if there is no evidence for
+judged. The columns `evidence now` and `evidence now because` say the same as `evidence_now`. For reviews that cite the project's
+own files, `--root DIR` names a directory that holds the project; `--cache-dir` and `--db-dir` say where the advisories
+are when they are not in the usual place. Reviews are not deleted. To correct one, answer the same question again, with `unsure` if there is no evidence for
 either: the later answer counts. The earlier ones stay, with `superseded_by` in the server's answers and without the
 mark `latest` in the table.
 

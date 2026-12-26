@@ -1,7 +1,9 @@
 """Tests for reviews (SPEC section 9) and disclosure logging (SPEC section 10)."""
 from concurrent.futures import ThreadPoolExecutor
+import csv
 import hashlib
 import json
+import os
 
 import pytest
 
@@ -242,6 +244,67 @@ def test_review_storage_scrubbing_labels_untouched_and_concurrency(tmp_path):
     assert len(disk_after["reviews"]) == 17
 
 
+PURL = "pkg:maven/org.vulnlib/vulnlib@1.0.0"
+
+
+def test_an_open_answer_says_what_is_missing_and_any_answer_what_it_assumes(tmp_path):
+    out_dir = _build_review_scan(tmp_path)
+    server = _service(tmp_path / "f")
+    sid = server.open_result(str(out_dir))["scan_id"]
+    record = lambda aspect, verdict, evidence=(), **said: server.record_review(  # noqa: E731
+        sid, "CVE-2099-1234", PURL, aspect, verdict, "because", list(evidence), **said)["review"]
+    waits = record("configuration", "unsure", missing="deployment", assumes="the admin port is open to the network")
+    assert (waits["missing"], waits["assumes"]) == ("deployment", "the admin port is open to the network")
+    record("input", "unsure", missing="unreadable")
+    record("applies", "unsure", missing="advisory")
+    # What older clients send is taken as it is, and the answer says what would help.
+    plain = record("call", "unsure")
+    assert "missing" not in plain and "missing" in plain["hint"]
+    stands = record("call", "yes", [{"fact": "F1"}], assumes="the servlet is deployed")
+    assert stands["assumes"] == "the servlet is deployed" and "hint" not in stands and "hint" not in waits
+    assert "hint" not in json.dumps(json.loads((out_dir / "reviews.json").read_text("utf-8")))
+    assert [r["aspect"] for r in server.list_reviews(sid, missing="deployment")["reviews"]] == ["configuration"]
+
+    reviews.write_csv(json.loads((out_dir / "binwitness.json").read_text("utf-8")), reviews.load_reviews(out_dir), tmp_path)
+    rows = list(csv.DictReader((tmp_path / "reviews.csv").read_text("utf-8-sig").splitlines()))
+    assert [(row["missing"], row["assumes"]) for row in rows] == [
+        ("deployment information", "the admin port is open to the network"), ("content that could not be read", ""),
+        ("clear advisory", ""), ("", ""), ("", "the servlet is deployed")]
+    said = reviews.render(json.loads((out_dir / "binwitness.json").read_text("utf-8")), reviews.load_reviews(out_dir))
+    assert "1 deployment information" in said and "1 clear advisory" in said
+
+
+def test_what_is_missing_goes_with_unsure_only_and_what_is_assumed_has_a_limit(tmp_path):
+    server = _service(tmp_path / "f")
+    sid = server.open_result(str(_build_review_scan(tmp_path)))["scan_id"]
+    ask = lambda verdict, evidence=(), **said: server.record_review(  # noqa: E731
+        sid, "CVE-2099-1234", PURL, "call", verdict, "because", list(evidence), **said)
+    for said, complaint in (({"missing": "time"}, "missing is one of"), ({"assumes": "x" * 501}, "500"), ({"assumes": 7}, "assumes")):
+        with pytest.raises(Refused, match=complaint):
+            ask("unsure", **said)
+    with pytest.raises(Refused, match="unsure"):
+        ask("yes", [{"fact": "F1"}], missing="deployment")
+    assert "assumes" not in ask("unsure", assumes="  ")["review"]
+    with pytest.raises(Refused, match="missing is one of"):
+        server.list_reviews(sid, missing="time")
+
+
+def test_what_an_answer_assumes_is_withheld_like_its_reason(tmp_path):
+    out_dir = _build_review_scan(tmp_path)
+    token = codestore.CodeStore.open(out_dir).masker.mask_class("com/acme/web/PortalController")
+    masked, full = _service(tmp_path / "m", code_access="masked"), _service(tmp_path / "f")
+    of = lambda server: server.open_result(str(out_dir))["scan_id"]  # noqa: E731
+    mine = masked.record_review(of(masked), "CVE-2099-1234", PURL, "call", "unsure", "r", [], missing="deployment",
+                                assumes=f"{token} is deployed")["review"]
+    assert mine["assumes"] == f"{token} is deployed" and "PortalController" not in json.dumps(mine)
+    assert "com.acme.web.PortalController is deployed" in json.dumps(full.list_reviews(of(full)))
+    full.record_review(of(full), "CVE-2099-1234", PURL, "call", "unsure", "r", [], missing="deployment",
+                       assumes="PortalController is reachable")
+    shown = masked.list_reviews(of(masked))["reviews"]
+    assert "PortalController" not in json.dumps(shown) and "withheld" in shown[1]["assumes"]
+    assert shown[1]["missing"] == "deployment"
+
+
 def test_disclosure_log_records_every_code_tool_with_real_names(tmp_path):
     out_dir = _build_review_scan(tmp_path)
     store = codestore.CodeStore.open(out_dir)
@@ -299,6 +362,7 @@ def test_mcp_protocol_captures_client_info_on_record_review(tmp_path):
             "verdict": "yes",
             "reason": "Checked fact F1",
             "evidence": [{"fact": "F1"}],
+            "assumes": "the portal is deployed",
         })
         return res
 
@@ -307,4 +371,52 @@ def test_mcp_protocol_captures_client_info_on_record_review(tmp_path):
     disk = json.loads((out_dir / reviews.REVIEWS_FILENAME).read_text("utf-8"))
     saved = disk["reviews"][0]
     assert isinstance(saved.get("client"), dict)
-    assert saved["client"].get("name")
+    assert saved["client"].get("name") and saved["assumes"] == "the portal is deployed"
+
+
+def test_a_blank_jar_in_a_search_is_none(tmp_path):
+    out_dir = _build_review_scan(tmp_path)
+    server = _service(tmp_path / "f")
+    sid = server.open_result(str(out_dir))["scan_id"]
+    ask = lambda unit: server.record_review(sid, "CVE-2099-1234", PURL, "call", "unsure", "r", [  # noqa: E731
+        {"search": {"kind": "class", "query": "NoSuchClass", "unit": unit}, "found": False}])["review"]["evidence"][0]["search"]
+    assert ask("  ") == {"kind": "class", "query": "NoSuchClass"}
+    assert ask(" libraries ") == {"kind": "class", "query": "NoSuchClass", "unit": "libraries"}
+
+
+@pytest.mark.parametrize("value", [[], {}, False, 1])
+def test_what_is_no_text_is_refused_with_a_sentence(tmp_path, value):
+    server = _service(tmp_path / "f")
+    sid = server.open_result(str(_build_review_scan(tmp_path)))["scan_id"]
+    with pytest.raises(Refused, match="missing is one of"):
+        server.record_review(sid, "CVE-2099-1234", PURL, "call", "unsure", "r", [], missing=value)
+    for name in ("missing", "aspect", "verdict"):
+        with pytest.raises(Refused, match=f"{name} is one of"):
+            server.list_reviews(sid, **{name: value})
+
+
+def test_two_processes_wait_for_each_other_where_there_is_no_fcntl(tmp_path, monkeypatch):
+    """As on Windows, whose lock is of bytes of a file and fails at once where another holds it."""
+    held, tried = [], []
+
+    class Bytes:
+        LK_NBLCK, LK_UNLCK = 1, 2
+
+        @staticmethod
+        def locking(descriptor, mode, count):
+            assert count == 1 and os.lseek(descriptor, 0, os.SEEK_CUR) == 0
+            if mode == Bytes.LK_UNLCK:
+                return held.append("freed")
+            tried.append(descriptor)
+            if len(tried) < 3:
+                raise OSError("held by another process")
+            held.append("held")
+    monkeypatch.setattr(reviews, "fcntl", None)
+    monkeypatch.setattr(reviews, "msvcrt", Bytes, raising=False)
+    record = {"vuln_id": "CVE-2099-1234", "component": PURL, "aspect": "call", "verdict": "unsure", "reason": "r", "evidence": []}
+    assert reviews.append_reviews(tmp_path, [record])[0]["id"] == "R1"
+    assert len(tried) == 3 and held == ["held", "freed"]
+    tried.clear()
+    monkeypatch.setattr(reviews, "LOCK_SECONDS", -1)
+    with pytest.raises(reviews.ReviewError, match="another process"):
+        reviews.append_reviews(tmp_path, [record])

@@ -50,7 +50,7 @@ licenses     permissive 34
 
 ### `binwitness.json`
 
-全部信息：组件及其证据、位置、文件哈希、与发布件的比对、同一文件的其他坐标、许可证、漏洞及每个受影响组件的[可达性](reachability.md)、升级建议；自有文件和未识别文件；警告；各数据源及获取时间。
+全部信息：组件及其证据、位置、文件哈希、与发布件的比对、同一文件的其他坐标、许可证、漏洞及每个受影响组件的[可达性](reachability.md)、升级建议；自有文件和未识别文件；警告；各数据源及获取时间。`identity` 是一个随机值，用来区分写进同一目录的前后两次扫描；`script_files` 是认出组件的那些脚本各自的 SHA-256。
 
 ### `sbom.cdx.json`
 
@@ -92,7 +92,7 @@ SPDX 2.3 SBOM，包与 CycloneDX 相同：每个输入、每个文件一个，�
 
 ### `reviews.json` 和 `reviews.csv`
 
-扫描不写这两个文件。助手的[审阅记录](mcp.md#审阅记录)保存在 `binwitness.json` 旁边的 `reviews.json` 里，`binwitness reviews out -o DIR` 把它们做成表格。
+扫描不写这两个文件。助手的[审阅记录](mcp.md#审阅记录)保存在 `binwitness.json` 旁边的 `reviews.json` 里，`binwitness reviews out -o DIR` 把它们做成表格。再次扫描到同一个目录时，审阅会保留，表格里会写明每条[所引的内容现在是否还一样](mcp.md#重新扫描之后)。
 
 ## 结果不完整时
 

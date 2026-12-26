@@ -6,6 +6,7 @@ import json
 import os
 import posixpath
 import re
+import secrets
 import sys
 import urllib.parse
 from collections import Counter, defaultdict
@@ -1675,6 +1676,7 @@ def scan(inputs: list[Path], net: Net, options: Options, log=None, db=None, cand
         warnings.append(f"{unknown_offline} jar{'' if unknown_offline == 1 else 's'} not identified offline: "
                         + HASH_INDEX_MISSING)
     unread = {*walker.not_read, *not_read, *python.installed_not_read}
+    of_scripts = {at for item in items if item["ecosystem"] == "npm" and item["confidence"] != "declared" for at in item["locations"]}
     items.sort(key=lambda c: (c["ecosystem"], c["name"], c["version"]))
     for item in items:
         item["locations"].sort()
@@ -1682,6 +1684,7 @@ def scan(inputs: list[Path], net: Net, options: Options, log=None, db=None, cand
         item.pop("declared_license", None)
     result = {
         "tool": {"name": "binwitness", "version": __version__},
+        "identity": secrets.token_hex(16),
         "started": started.isoformat(timespec="seconds"),
         "finished": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "inputs": [_describe_input(Path(path), label) for path, label in zip(inputs, labels)],
@@ -1708,6 +1711,9 @@ def scan(inputs: list[Path], net: Net, options: Options, log=None, db=None, cand
         "bundled_scripts": sorted(set(bundled_scripts)),
         # For compare: what was a script of its own, or in a lock file, may be in one of these now, unseen.
         "packed_scripts": dict(sorted(packed_scripts.items())),
+        "script_files": {at: held for at, held in sorted((at, held) for held, entry in [
+            *scripts.items(), *((digest.hex(), entry) for digest, entry in in_packages.items())] for at in entry["locations"])
+            if at in of_scripts},
         "scripts_without_version": sorted(unpinned_scripts, key=lambda x: (x["package"], x["locations"])),
         "project_scripts": sorted([location for entry in project_scripts for location in entry["locations"]] + own_scripts),
         "lockfiles_without_packages": sorted(lockfiles_without_packages),

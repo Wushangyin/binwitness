@@ -11,7 +11,9 @@ def make_zip(entries: dict[str, bytes | str]) -> bytes:
     buffer = io.BytesIO()
     with zipfile.ZipFile(buffer, "w") as archive:
         for name, content in entries.items():
-            archive.writestr(name, content.encode() if isinstance(content, str) else content)
+            entry = zipfile.ZipInfo(name)       # of one date: the same content is the same file whenever it is made
+            entry.external_attr = 0o600 << 16
+            archive.writestr(entry, content.encode() if isinstance(content, str) else content)
     return buffer.getvalue()
 
 
@@ -163,7 +165,8 @@ def make_class(name: str, super_name: str = "java/lang/Object", interfaces: tupl
                declares: tuple[str, ...] = (), unused: tuple[tuple[str, str], ...] = (), abstract: bool = False,
                prefix: bytes = b"", lambdas: tuple[tuple[str, str], ...] = (),
                handles: tuple[tuple[str, str], ...] = (), nesting: int = 0, extra_methods=(),
-               marks: tuple[tuple[str, str], ...] = (), default: str | None = None) -> bytes:
+               marks: tuple[tuple[str, str], ...] = (), default: str | None = None, catches: str | None = None,
+               first_line: int | None = None, synthetic: tuple[tuple[str, str], ...] = ()) -> bytes:
     """A class file whose one method creates ``new``, takes the class literals of ``literals``, calls the static
     methods ``calls`` (owner, name), the methods ``virtual`` through invokevirtual and ``interface_calls`` through
     invokeinterface, reads the static fields ``fields`` and loads ``strings``; ``prefix`` is code before all that.
@@ -173,7 +176,9 @@ def make_class(name: str, super_name: str = "java/lang/Object", interfaces: tupl
     loaded and left unused. ``nesting``:
     the first annotation holds one in an element, that one another, so many deep. ``marks`` (type, text): annotations
     that the running program does not see, with a text each. ``default``: the class is an annotation's, whose element
-    ``value`` has this default. Its constructor calls its superclass's. The code is meant to be read, not run: it does not verify."""
+    ``value`` has this default. ``catches``: the exception that ``run`` has a handler for. ``first_line``: the source line
+    that debugging data gives for its first instruction. ``synthetic`` (name, text): static methods that the compiler made,
+    as of a lambda's body, each loading a text. Its constructor calls its superclass's. The code is meant to be read, not run: it does not verify."""
     pool = _Pool()
     for owner, method_name in unused:
         pool.member(10, owner, method_name, "()V")
@@ -211,12 +216,17 @@ def make_class(name: str, super_name: str = "java/lang/Object", interfaces: tupl
         code += b"\x13" + u2(pool.handle(6, owner, method_name, "()V")) + b"\x57"
     code += b"\xb1"
 
-    def method(access: int, method_name: str, descriptor: str, body: bytes) -> bytes:
-        attribute = u2(2) + u2(2) + u4(len(body)) + body + u2(0) + u2(0)
+    def method(access: int, method_name: str, descriptor: str, body: bytes, handlers: bytes = b"", attributes: bytes = b"") -> bytes:
+        attribute = (u2(2) + u2(2) + u4(len(body)) + body + u2(len(handlers) // 8) + handlers
+                     + u2(1 if attributes else 0) + attributes)
         return (u2(access) + u2(pool.utf8(method_name)) + u2(pool.utf8(descriptor)) + u2(1)
                 + u2(pool.utf8("Code")) + u4(len(attribute)) + attribute)
 
-    methods = [method(0x0009, "run", "()V", bytes(code))]
+    methods = [method(0x0009, "run", "()V", bytes(code),
+                      u2(0) + u2(len(code) - 1) + u2(len(code) - 1) + u2(pool.cls(catches)) if catches else b"",
+                      u2(pool.utf8("LineNumberTable")) + u4(6) + u2(1) + u2(0) + u2(first_line) if first_line else b"")]
+    for method_name, text in synthetic:
+        methods.append(method(0x100A, method_name, "()V", b"\x13" + u2(pool.string(text)) + b"\x57\xb1"))
     # Sharing the pool lets two methods use the very same constant or call site.
     for index, build in enumerate(extra_methods):
         methods.append(method(0x0009, f"extra{index}", "()V", build(pool, bootstraps)))

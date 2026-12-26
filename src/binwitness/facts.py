@@ -684,16 +684,28 @@ def _scan_xml_resource(logical_path: str, text: str, out: list[RawFact]):
     walk(root)
 
 
+# Every fact of a class comes from one of these names, and each stands as it is in the bytes of a class that has it. Reading a class
+# in full takes some fifty times as long.
+_TELLING = re.compile(b"|".join(sorted(re.escape(name.encode()) for name in (
+    *_SHIRO_SETTER_NAMES, *_JACKSON_METHODS, *_JACKSON_TYPE_INFO_DESCS, "setProperty", "setAutoTypeSupport", "addAccept",
+    "SupportAutoType"))))
+
+
 # ---- public API -----------------------------------------------------------------------------------------
 
-def compute_facts(store: codestore.CodeStore, result: dict) -> list[tuple[str, RawFact]]:
-    """Compute all facts from ``store`` and ``result`` with deterministic IDs ``F1``, ``F2``, ..."""
+def compute_facts(store: codestore.CodeStore, result: dict, unread: list[tuple[str, str]] | None = None) -> list[tuple[str, RawFact]]:
+    """Compute all facts from ``store`` and ``result`` with deterministic IDs ``F1``, ``F2``, ... ``unread`` is given the
+    application's classes that may have one and cannot be read."""
     raw_facts: list[RawFact] = []
     with store.reader() as reader:
         for unit_id, internal_name in store.iter_application_classes():
             try:
+                if not _TELLING.search(reader.class_bytes(unit_id, internal_name)):
+                    continue
                 cls = store.disassemble(unit_id, internal_name, reader)
             except codestore.StoreError:
+                if unread is not None:
+                    unread.append((unit_id, internal_name))
                 continue
             _scan_class_facts(unit_id, cls, raw_facts)
 

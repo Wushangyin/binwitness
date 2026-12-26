@@ -235,6 +235,20 @@ Even when backed by verified evidence, a review recorded via `record_review` ref
 and can be wrong: binwitness checks that a cited line, name or sentence is there, not that it proves the point.
 Reviews never alter binwitness's finding counts or reachability labels.
 
+### `unchanged` evidence does not mean that a review still holds
+
+After a later scan binwitness compares [what a review cites](mcp.md#after-a-later-scan), not what the reviewer read without
+citing it. A new caller, a new setting elsewhere or a filter that was removed goes unnoticed unless the review cites the
+code, or a search, that shows it. So does a value that the cited line only names: a placeholder, a constant defined elsewhere,
+or a setting that another file overrides.
+
+Some things can be compared only by name and version. Of a package that is known from a lock file or from installed Python
+metadata, a changed file goes unnoticed unless the review cites it. In a folder of loose classes where one could not be read,
+a search that found nothing, or a fact that did not apply, is `not_checkable` in the next scan.
+
+`reviews.json` carries a checksum of what each review was based on. It shows a damaged file, not a forged one: whoever can
+write to the directory can write a review that looks genuine.
+
 ### A name absent from the project's files does not prove that a package is unused
 
 `absent` looks for a name as a whole word. A name put together at run time, a command that is called

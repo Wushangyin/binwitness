@@ -18,7 +18,7 @@ import pkgutil
 import re
 import secrets
 import string
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Collection, Iterable
 from dataclasses import dataclass, field
 from types import CodeType
 from typing import Any
@@ -27,6 +27,7 @@ from xml.parsers import expat
 import binwitness
 from binwitness import classfile, disassembly
 from binwitness.archive import CONFIG_FOLDERS
+from binwitness.places import ARCHIVE_TOKEN, PLACE_TOKEN, Places, archive_suffix
 from binwitness.public_names import (
     JAVA_CLASSES, JAVA_EE_PACKAGES, KEY_WORDS, NAMESPACE_WORDS, XML_PREFIXES, XML_WORDS,
 )
@@ -85,6 +86,7 @@ _FILES_WITH_SUFFIX = {
     "application": ("properties", "yml", "yaml"), "bootstrap": ("properties", "yml", "yaml", "xml"),
     "log4j": ("xml", "properties"), "log4j2": ("xml", "properties", "yml", "yaml", "json"), "logback": ("xml",),
     "applicationcontext": ("xml",), "spring": ("xml",), "struts": ("xml",), "shiro": ("ini",),
+    "requirements": ("txt", "in"),
 }
 _FILE_SUFFIXES = frozenset("""
     dev development test testing uat sit qa stage staging pre prd prod production release local docker k8s kubernetes default
@@ -253,6 +255,10 @@ _XML_CLASS_ATTRS = frozenset({
     "oftype", "javatype", "servlet-class", "filter-class", "listener-class",
 })
 _XML_CLASS_TAGS = frozenset({"servlet-class", "filter-class", "listener-class", "class"})
+_XML_CONFIGURED_CLASS = frozenset({"servlet-class", "filter-class"})
+_XML_WEB_NAMESPACES = frozenset({
+    "http://java.sun.com/xml/ns/j2ee", "http://java.sun.com/xml/ns/javaee", "http://xmlns.jcp.org/xml/ns/javaee",
+    "https://jakarta.ee/xml/ns/jakartaee"})
 _XML_LOGGERS = frozenset({"logger", "asynclogger", "category"})
 _INI_SECTIONS = frozenset({"main", "users", "roles", "urls", "filters", "general", "default", "global"})
 
@@ -262,8 +268,6 @@ _KEY_PARTS = re.compile(r"\[[^\]]*\]?|[^\[]+")
 # Behind one of these a key goes on with somebody's domain, turned around.
 _DOMAINS = frozenset({"com", "org", "net", "cn", "io", "edu", "gov", "me", "top"})
 _KEY_DEPTH = 24
-
-_ARCHIVE_EXTS = (".jar", ".war", ".ear", ".zip", ".hpi", ".jpi", ".aar", ".nar", ".kar")
 
 
 class UnknownToken(ValueError):
@@ -323,6 +327,10 @@ def _holds_none(_internal_name: str) -> bool:
     return False
 
 
+def _names_none(_internal_name: str) -> frozenset[str]:
+    return frozenset()
+
+
 def _resource_extension(path: str) -> str:
     lower = path.lower()
     for ext in RESOURCE_EXTENSIONS:
@@ -331,14 +339,6 @@ def _resource_extension(path: str) -> str:
     if "meta-inf/services/" in lower:
         return ".service"
     return ".res"
-
-
-def _archive_extension(filename: str) -> str:
-    lower = filename.lower()
-    for ext in _ARCHIVE_EXTS:
-        if lower.endswith(ext):
-            return ext
-    return ".jar"
 
 
 def _package_of(internal_class: str) -> str:
@@ -527,6 +527,8 @@ class Masker:
     # Whether a library of the delivery has a class. Bytecode names only what it was compiled against; in a text anything can
     # stand behind the package of a library.
     holds_library_class: Callable[[str], bool] = field(default=_holds_none, repr=False, compare=False)
+    # The names that the published jar with a class has as strings and as properties. Without the jars, none.
+    names_beside_class: Callable[[str], Collection[str]] = field(default=_names_none, repr=False, compare=False)
     # Reverse maps for unscrubbing (built in __post_init__).
     _rev_classes: dict[str, str] = field(default_factory=dict, repr=False)
     _rev_packages: dict[str, str] = field(default_factory=dict, repr=False)
@@ -541,11 +543,10 @@ class Masker:
     _public_coords_re: re.Pattern | None = field(default=None, repr=False)
     _scrub_jars_re: re.Pattern | None = field(default=None, repr=False)
     _scrub_res_re: re.Pattern | None = field(default=None, repr=False)
-    _folders: dict[str, str] = field(default_factory=dict, repr=False)      # name -> what stands for it
-    _inputs: tuple[str, ...] = field(default=(), repr=False)
-    _scrub_folders_re: re.Pattern | None = field(default=None, repr=False)
+    places: Places = field(init=False, repr=False, compare=False)
 
     def __post_init__(self):
+        self.places = Places(self)
         self._rev_classes = {tok: real for real, tok in self.classes.items()}
         self._rev_packages = {tok: real for real, tok in self.packages.items()}
         self._rev_methods = {cls: {tok: real for real, tok in m.items()} for cls, m in self.methods.items()}
@@ -692,6 +693,27 @@ class Masker:
         return internal_name in java_classes or internal_name in self._lib_prefixes or internal_name in java_packages or (
             self.is_kept_class(internal_name) and self.holds_library_class(internal_name))
 
+    def is_public_code(self, internal_name: str) -> bool:
+        return self._is_public_in_text(internal_name)
+
+    @staticmethod
+    def is_public_file_name(filename: str) -> bool:
+        return _is_public_file(filename)
+
+    @staticmethod
+    def has_own_words(text: str) -> bool:
+        """Whether binwitness says a part of ``text``."""
+        return next(iter(_own_words_in(text)), None) is not None
+
+    def package_roots(self) -> frozenset[str]:
+        """What the name of a class or a package that is known can begin with."""
+        return frozenset(name.partition("/")[0] for names in (
+            self.classes, self.packages, self._lib_prefixes, _java_names()[1]) for name in names)
+
+    def mask_name(self, name: str) -> str:
+        """A token for a name of no other kind."""
+        return self._ensure_config_key(name)
+
     def _mask_named_class(self, name: str) -> str:
         """A class as a file names it. One that only pretends to be of a public package is no class, but a name of the file's own."""
         internal = name.replace(".", "/")
@@ -787,15 +809,22 @@ class Masker:
         tok = self.jars.get(filename) or self.jars.get(base)
         if tok is not None:
             return tok
-        ext = _resource_extension(base)
-        idx = len(self.jars) + 1
-        while f"J{idx}{ext}" in self._rev_jars:
-            idx += 1
-        tok = f"J{idx}{ext}"
-        self.jars[base] = tok
-        self._rev_jars[tok] = base
+        tok = self.add_archive(base, archive_suffix(base))
         self._rebuild_regexes()
         return tok
+
+    def add_archive(self, filename: str, suffix: str) -> str:
+        """A new token for ``filename``. ``archives_were_added`` has to follow the last of them."""
+        idx = len(self.jars) + 1
+        while f"J{idx}{suffix}" in self._rev_jars:
+            idx += 1
+        tok = f"J{idx}{suffix}"
+        self.jars[filename] = tok
+        self._rev_jars[tok] = filename
+        return tok
+
+    def archives_were_added(self):
+        self._rebuild_regexes()
 
     def mask_resource_path(self, logical_path: str) -> str:
         if is_well_known_resource(logical_path):
@@ -1321,7 +1350,8 @@ class Masker:
             s = s[1:-1]
         return self.mask_string(s)
 
-    def _mask_xml(self, text: str) -> list[tuple[int, str]]:
+    def _mask_xml(self, text: str, with_parameters: bool = True) -> list[tuple[int, str]]:
+        """``with_parameters``: show the names of init parameters that are those of a published library's class."""
         cleaned = text
         for unwanted in (_XML_DOCTYPE, _XML_ENTITY, _XML_COMMENT):
             cleaned = unwanted.sub(_line_breaks_only, cleaned)
@@ -1333,15 +1363,23 @@ class Masker:
         opened: list[_XmlElement] = []
         pending: list[str] = []
         pending_line = 0
+        doubtful = False        # a servlet or filter does not say as the format has it which class it is
 
         def flush_text():
-            nonlocal pending_line
+            nonlocal pending_line, doubtful
             raw = "".join(pending).strip()
             pending.clear()
             if raw and opened:
                 parent = opened[-1]
                 is_class = parent.name in _XML_CLASS_TAGS and not parent.has_child
-                masked = self._mask_xml_class_value(raw) if is_class else self.mask_string(raw)
+                if len(opened) > 1 and parent.name in _XML_CONFIGURED_CLASS:
+                    owner = opened[-2]
+                    doubtful = doubtful or not is_class or bool(owner.configures) or not _is_web_app(opened, f"{owner.name}-class")
+                    owner.configures = raw.replace(".", "/")
+                if with_parameters and self._is_library_parameter(opened, raw):
+                    masked = raw
+                else:
+                    masked = self._mask_xml_class_value(raw) if is_class else self.mask_string(raw)
                 view.add(pending_line, _xml_shown(masked), len(opened))
             pending_line = 0
 
@@ -1351,7 +1389,7 @@ class Masker:
             if parent:
                 parent.has_child = True
             pairs = list(zip(attributes[::2], attributes[1::2]))
-            element = _XmlElement(tag.rsplit(":", 1)[-1].lower(), parent)
+            element = _XmlElement(tag, parent)
             element.read_namespaces(pairs)
             shown_tag = element.shown = self._mask_xml_name(element, tag)
             index = parser.CurrentByteIndex
@@ -1387,7 +1425,16 @@ class Masker:
             parser.Parse(data, True)
         except expat.ExpatError:
             return [(1, "<masked:malformed-xml>")]
-        return view.lines()
+        return self._mask_xml(text, with_parameters=False) if doubtful and with_parameters else view.lines()
+
+    def _is_library_parameter(self, opened: list[_XmlElement], name: str) -> bool:
+        """Whether ``name`` is an init parameter that the servlet or filter of a published library is known to have. Its class
+        alone does not say so: an application can give any name to a servlet that is not its own."""
+        if not _is_web_app(opened, "init-param", "param-name"):
+            return False
+        internal = opened[1].configures
+        return bool(internal) and self._is_public_in_text(internal) and name in self.names_beside_class(internal) and \
+            name not in self.config_keys and self._match_class_or_package_literal(name) is None
 
     def _mask_xml_name(self, element: _XmlElement, name: str) -> str:
         """The name of a tag or an attribute: a public format may be carried on with names, and a prefix be anything."""
@@ -1467,7 +1514,7 @@ class Masker:
 
     # ---- output scrubbing & input unscrubbing (sections 3 & 5.1) ----------------------------------------
 
-    def _shield_public_text(self, text: str) -> tuple[str, list[tuple[str, str]]]:
+    def shield(self, text: str) -> tuple[str, list[tuple[str, str]]]:
         """``text`` with what is public in it set aside: published coordinates, and what binwitness itself says."""
         sentinel = "\x00#"
         while sentinel in text:
@@ -1489,65 +1536,26 @@ class Masker:
         return text, saved
 
     @staticmethod
-    def _restore_shielded(text: str, saved: list[tuple[str, str]]) -> str:
+    def unshield(text: str, saved: list[tuple[str, str]]) -> str:
         for placeholder, original in saved:
             text = text.replace(placeholder, original)
         return text
-
-    def learn_folders(self, result: dict[str, Any]):
-        """Take the names of the folders in the locations of ``result``: a delivery's are mostly the product's."""
-        self._inputs = tuple(sorted({entry["name"] for entry in result.get("inputs") or () if entry.get("name")}))
-        public = {word.lower() for name in (*self.library_packages, *(p.partition(":")[2] for p in self.public_purls if p not in self.purls))
-                  for word in re.split(r"[/@]", name)} | _PUBLIC_FOLDERS
-        found: dict[str, None] = {}
-
-        def walk(value: Any, key: str = ""):
-            if isinstance(value, dict):
-                for name, item in value.items():
-                    walk(item, name)
-            elif isinstance(value, list):
-                for item in value:
-                    walk(item, key)
-            elif isinstance(value, str) and value.startswith(self._inputs):
-                if self._scrub_class_path_re is not None:
-                    value = self._scrub_class_path_re.sub("", value)
-                *above, last = value.split("/")
-                for name in (*above, last) if key in ("application", "scope", "name") else above:
-                    if not name.endswith("!") and name not in self.jars and name.lower() not in public and name.strip("."):
-                        found.setdefault(name)
-
-        if self._inputs:
-            walk(result)
-        self._folders = {name: f"<folder{number}>" for number, name in enumerate(found, 1)}
-        names, whole = ("|".join(re.escape(name) for name in sorted(some, key=len, reverse=True))
-                        for some in (found, found.keys() & set(self._inputs)))
-        # A word alone is a folder only where it is what was scanned; else a slash has to say so.
-        self._scrub_folders_re = re.compile(
-            rf"(?:(?<=[/\s\"'(,:=\[])|^)(?:{names})(?=!?/)|(?<=/)(?:{names})(?=[\s\"'),;:\]]|$)"
-            + (rf"|^(?:{whole})$" if whole else "")) if found else None
-
-    def _scrub_folders(self, text: str) -> str:
-        if self._scrub_folders_re is None:
-            return text
-        return self._scrub_folders_re.sub(lambda m: self._folders[m.group(0)], text)
 
     def scrub_text(self, text: str) -> str:
         """Rewrite any application class, member, package, jar or resource name in ``text``."""
         if not text:
             return text
-        out = text
+        if (place := self.places.shown(text)) is not None:
+            return place
+        out = self.places.odd_in_text(text)
         # 0. Replace application / first-party component purls before name-run scrubbing.
         if self._scrub_purls_re is not None:
             out = self._scrub_purls_re.sub(lambda m: self._scrub_purl_map[m.group(0)], out)
         # 0b. Keep known public coordinates (e.g. published: differs or vulnerable unverified jars) intact.
-        out, shielded = self._shield_public_text(out)
+        out, shielded = self.shield(out)
         # 1. Replace class file paths like com/acme/App.class before general path/name matching.
         if self._scrub_class_path_re is not None:
             out = self._scrub_class_path_re.sub(lambda m: self.classes[m.group(0)[:-6]] + ".class", out)
-        # In a location a folder comes before the names of packages, which would take a part of it. Elsewhere it comes
-        # last: an unpacked com/acme/web is a package before it is three folders.
-        if self._inputs and text.startswith(self._inputs):
-            out = self._scrub_folders(out)
         # 2. Replace application jar / archive filenames.
         if self._scrub_jars_re is not None:
             out = self._scrub_jars_re.sub(lambda m: self.jars[m.group(0)], out)
@@ -1558,7 +1566,8 @@ class Masker:
         out = self._scrub_descriptors_in_text(out)
         # 5. Replace name-like runs (dotted, slashed, with optional $nested and .member).
         out = _NAME_RUN_RE.sub(self._scrub_name_run, out)
-        return self._restore_shielded(self._scrub_folders(out), shielded)
+        # 6. Folders come last: an unpacked com/acme/web is a package before it is three of them.
+        return self.unshield(self.places.in_text(out), shielded)
 
     def _is_known_app_internal(self, internal: str) -> bool:
         if internal in self.classes:
@@ -1873,7 +1882,9 @@ class Masker:
         if isinstance(value, list):
             return [self.scrub_value(item, public) for item in value]
         if isinstance(value, dict):
-            return {k: self.scrub_value(v, public) for k, v in value.items()}
+            # Of what comes from outside only a place is a key.
+            return {self.scrub_text(k) if isinstance(k, str) and "/" in k else k: self.scrub_value(v, public)
+                    for k, v in value.items()}
         return value
 
     # ---- unscrubbing (tokens -> real names) -------------------------------------------------------------
@@ -1958,7 +1969,15 @@ class Masker:
         out = _RES_TOKEN_RE.sub(self._replace_resource_token, out)
         # Standalone C<n>, P<n>, K<n>
         out = _SIMPLE_TOKEN_RE.sub(self._replace_simple_token, out)
-        return out
+        # Folders and files: <folder<n>>, <file<n>>.<ext>
+        return _PLACE_TOKEN_RE.sub(self._replace_place_token, out)
+
+    def _replace_place_token(self, match: re.Match) -> str:
+        tok = match.group(0)
+        real = self.places.real.get(tok)
+        if real is None:
+            raise UnknownToken(f"unknown token {tok!r}")
+        return real
 
     def _resolve_class_token(self, token: str) -> str:
         real = self._rev_classes.get(token)
@@ -2015,9 +2034,9 @@ class Masker:
 
     def names_private(self, text: str) -> bool:
         """Whether ``text`` holds a name of the application's own, as it is and not as a token. Gives out no token for it."""
-        left, _ = self._shield_public_text(text)
-        if any(known is not None and known.search(left) for known in (
-                self._scrub_purls_re, self._scrub_class_path_re, self._scrub_jars_re, self._scrub_res_re, self._scrub_folders_re)):
+        left, _ = self.shield(text)
+        if self.places.holds_name(text) or any(known is not None and known.search(left) for known in (
+                self._scrub_purls_re, self._scrub_class_path_re, self._scrub_jars_re, self._scrub_res_re)):
             return True
         return any(self._is_known_app_internal(name.replace(".", "/").strip("/")) or name.replace(".", "/") in self.packages
                    for name in (*_NAME_RUN_RE.findall(left), *_TEXT_DESCRIPTOR_CLASS.findall(left)))
@@ -2067,6 +2086,8 @@ class Masker:
                     real = self._rev_resources.get(tok)
                     if real:
                         note(real, tok)
+                for m in _PLACE_TOKEN_RE.finditer(s):
+                    note(self.places.real.get(m.group(0), ""), m.group(0))
                 for m in _SIMPLE_TOKEN_RE.finditer(s):
                     tok = m.group(0)
                     prefix = tok[0]
@@ -2128,7 +2149,7 @@ class Masker:
         out = self.scrub_text(out)
         # 3. Fallback sweep for application config keys, simple class names, and bare member names that
         #    may appear inside unexpected exception messages without having come from call arguments.
-        out, shielded = self._shield_public_text(out)
+        out, shielded = self.shield(out)
         fallback: dict[str, str] = {}
         for real, tok in self.config_keys.items():
             if len(real) >= 3 and real.lower() not in _ERROR_SAFE_WORDS:
@@ -2152,7 +2173,7 @@ class Masker:
         for real, repl in sorted(fallback.items(), key=lambda kv: len(kv[0]), reverse=True):
             if real in out:
                 out = _replace_bounded(out, real, repl, ignore_case=False)
-        return self._restore_shielded(out, shielded)
+        return self.unshield(out, shielded)
 
 
 def _replace_bounded(text: str, needle: str, replacement: str, *, ignore_case: bool) -> str:
@@ -2165,38 +2186,38 @@ def _replace_bounded(text: str, needle: str, replacement: str, *, ignore_case: b
 # The words of binwitness's own refusals, which an application's name may be too: a test holds the list against their texts.
 _ERROR_SAFE_WORDS = frozenset({
     "about", "above", "absent", "access", "advisory", "affect", "affects", "again", "all", "allow", "allows",
-    "among", "and", "application", "archive", "are", "artifact", "ask", "asks", "aspect", "available", "bar",
+    "among", "and", "anew", "another", "answer", "application", "archive", "are", "artifact", "ask", "asks", "aspect", "assumes", "available", "bar",
     "below", "binwitness", "brings", "brought", "but", "bytes", "call", "called", "calls", "can", "candidate",
-    "candidates", "cannot", "central", "chain", "character", "characters", "check", "checked", "choose", "cite",
+    "candidates", "cannot", "central", "chain", "changed", "character", "characters", "check", "checked", "choose", "cite",
     "cited", "cites", "class", "class_name", "classes", "client", "clinit", "code", "complete", "component",
     "components", "config", "contain", "contains", "could", "crosscheck", "csv", "cyclonedx", "damaged", "database",
     "declares", "define", "delivery", "descriptor", "did", "digit", "digits", "dir", "directly", "directories",
-    "directory", "disagree", "does", "done", "each", "effective", "either", "empty", "enable", "entry", "error",
+    "directory", "disagree", "does", "done", "each", "effective", "either", "else", "empty", "enable", "entry", "error",
     "evidence", "exact", "exactly", "example", "exceeds", "exist", "expected", "fact", "failed", "false",
     "field", "file", "files", "find", "finding", "findings", "finds", "flag", "flags", "flaw", "foo", "for",
     "format", "found", "frameworks", "from", "from_at", "full", "get", "get_candidate", "get_component",
-    "get_vulnerability", "github", "give", "given", "group", "has", "have", "here", "higher", "hold", "holds", "how",
+    "get_vulnerability", "github", "give", "given", "goes", "group", "has", "have", "here", "higher", "hold", "holds", "how",
     "ids", "imported", "index", "initializes", "input", "inside", "instruction", "integer", "into", "item",
     "items", "its", "jar", "jars", "java", "json", "judges", "keep", "keeps", "kept", "key", "keys", "kind",
-    "kinds", "known", "lang", "large", "leads", "least", "letter", "letters", "level", "levels", "libraries",
+    "kinds", "known", "lacks", "lang", "large", "leads", "least", "letter", "letters", "level", "levels", "libraries",
     "library", "license_family", "lie", "limit", "line", "lines", "list", "list_candidates", "list_components",
-    "list_resources", "list_scans", "lists", "ljava", "local", "look", "looked", "lookup", "lookups", "made",
-    "malformed", "masked", "match", "matches", "maven", "max", "maximum", "may", "mcp", "method",
-    "min_severity", "missing", "more", "most", "must", "name", "named", "names", "need", "needs", "negative",
+    "list_resources", "list_scans", "lists", "ljava", "local", "locked", "look", "looked", "lookup", "lookups", "made",
+    "malformed", "masked", "match", "matches", "maven", "max", "maximum", "may", "mcp", "merged", "method",
+    "min_severity", "missing", "modules", "more", "most", "must", "name", "named", "names", "need", "needs", "negative",
     "node_modules", "non", "none", "not", "not_checked", "nothing", "object", "objects", "occurs", "off",
-    "offered", "offset", "one", "ones", "only", "open", "optional", "org", "osv", "other", "others", "out",
+    "offered", "offset", "older", "one", "ones", "only", "open", "optional", "org", "osv", "other", "others", "out",
     "outside", "overload", "own", "package", "packages", "part", "pass", "path", "paths", "places", "platform",
-    "positive", "potential", "potential_path", "project", "purl", "query", "quote", "quotes", "range",
+    "positive", "potential", "potential_path", "process", "project", "public", "purl", "query", "quote", "quotes", "range",
     "reachability", "read", "reads", "reason", "record", "ref", "required", "requires", "rescan", "resource",
-    "resources", "result", "results", "review", "reviews", "root", "roots", "run", "running", "runs", "same",
+    "resources", "rests", "result", "results", "review", "reviews", "root", "roots", "run", "running", "runs", "same",
     "say", "says", "scan", "scan_status", "scans", "search", "search_code", "send", "sends", "sentence",
     "served", "server", "set", "shown", "severity", "show", "shows", "site", "something", "source", "start", "started",
-    "starting", "state", "status", "still", "store", "string", "such", "takes", "target", "targets", "tells",
-    "text", "than", "that", "the", "them", "there", "these", "thing", "this", "those", "time", "token", "too",
-    "tool", "tools", "true", "turned", "two", "type", "under", "unexpected", "unit", "units", "unknown",
+    "starting", "state", "status", "still", "store", "string", "such", "take", "takes", "target", "targets", "tells",
+    "text", "than", "that", "the", "them", "there", "these", "thing", "this", "those", "through", "time", "token", "too",
+    "tool", "tools", "true", "try", "turned", "two", "type", "under", "unexpected", "unit", "units", "unknown",
     "unreadable", "unsupported", "unsure", "use", "used", "valid", "value", "verdict", "verified", "version",
-    "vuln", "vuln_id", "vulnerability", "was", "well", "were", "what", "when", "which", "whole", "with",
-    "within", "without", "word", "would", "writes", "yes", "yet", "your", "zip",
+    "vuln", "vuln_id", "vulnerability", "was", "well", "were", "what", "when", "which", "while", "whole", "with",
+    "within", "without", "word", "would", "write", "writes", "wrote", "yes", "yet", "your", "zip",
 })
 
 _PLAIN_NAME = re.compile(r"[\w$\-]+(?:/[\w$\-]+)*")
@@ -2207,19 +2228,13 @@ _METHOD_TOKEN_FULL = re.compile(r"^m[0-9]+$")
 _FIELD_TOKEN_FULL = re.compile(r"^f[0-9]+$")
 _RESOURCE_TOKEN_FULL = re.compile(r"^R[0-9]+\.[a-z0-9]+$")
 _CLASS_MEMBER_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9_$])(C[0-9]+)\.([mf][0-9]+)(?![A-Za-z0-9_$])")
-_ANY_TOKEN = re.compile(r"(?<![A-Za-z0-9_$\-])[CPKJRmf][0-9]+(?![A-Za-z0-9_$\-])")
+_ANY_TOKEN = re.compile(r"(?<![A-Za-z0-9_$\-])(?:[CPKJRmf]|folder|file)[0-9]+(?![A-Za-z0-9_$\-])")
 # The L that starts a class in a descriptor is no part of the name.
 _TYPED_WORD = re.compile(r"(?:(?<=[(\[;)])|(?<=^))L(?=\w[\w$]*(?:/[\w$]+)*;)|(?<=[(\[;)]L)\w+|(?<=^L)\w+(?=[\w$/]*;)|\w+")
-_WORDS_OF_FORM = frozenset("l pkg maven npm pypi jar war ear zip hpi jpi aar nar kar class xml properties yml yaml json conf cfg "
+_WORDS_OF_FORM = frozenset("l pkg maven npm pypi jar war ear zip hpi jpi aar nar kar tar gz tgz class xml properties yml yaml json conf cfg "
                            "ini factories imports meta inf web boot lib classes config etc".split())
-_PUBLIC_FOLDERS = frozenset("""
-    agent app app-inf assets css fonts images img js application applications apps bin boot-inf build bundles classes client common conf config configuration data db
-    deploy deployments dist doc docs endorsed etc example examples ext extensions home jar jars java layers lib lib64 libs
-    license licenses local log logs main meta-inf modules node_modules opt plugin plugins public resources root sbin scripts
-    server services share shared site-packages sql src standalone static system target tmp tools usr var war web web-inf
-    webapp webapps www
-""".split())
-_JAR_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9_$\-])J[0-9]+\.(?:jar|war|ear|zip|hpi|jpi|aar|nar|kar)(?![A-Za-z0-9_$\-])")
+_JAR_TOKEN_RE = re.compile(rf"(?<![A-Za-z0-9_$\-]){ARCHIVE_TOKEN}(?![A-Za-z0-9_$\-])")
+_PLACE_TOKEN_RE = re.compile(PLACE_TOKEN)
 _RES_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9_$\-])R[0-9]+\.[a-z0-9]+(?![A-Za-z0-9_$\-])")
 _SIMPLE_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9_$\-])(?:C|P|K)[0-9]+(?![A-Za-z0-9_$\-])")
 
@@ -2320,11 +2335,13 @@ class _LineView:
 
 
 class _XmlElement:
-    def __init__(self, name: str, parent: _XmlElement | None):
-        self.name = name
+    def __init__(self, tag: str, parent: _XmlElement | None):
+        self.tag = tag
+        self.name = name = tag.rpartition(":")[2].lower()
         self.shown = ""
         self.has_child = False
         self.is_kept_bean = False
+        self.configures = ""        # the class of a servlet or filter, once it was read
         self._namespaces: dict[str, str] = parent._namespaces if parent else {}
         # Without a namespace only the root says whose format it is: a format of the application's own has tags of its own.
         self._is_public_format = parent._is_public_format if parent else name in _XML_PUBLIC_ROOTS
@@ -2345,8 +2362,20 @@ class _XmlElement:
             return _is_public_namespace(namespace)
         return not colon and self._is_public_format
 
+    def is_of_web_app(self) -> bool:
+        """Whether its tag is one of the servlet API's, or without a namespace."""
+        namespace = self._namespaces.get(self.tag.rpartition(":")[0])
+        return namespace in _XML_WEB_NAMESPACES or not namespace and ":" not in self.tag
+
     def is_public_prefix(self, prefix: str) -> bool:
         return prefix == "xml" or (prefix in XML_PREFIXES and _is_public_namespace(self._namespaces.get(prefix, "")))
+
+
+def _is_web_app(opened: list[_XmlElement], *below: str) -> bool:
+    """Whether ``opened`` leads in a deployment descriptor through a servlet or filter to ``below``, as Java reads it."""
+    tags = [element.tag.rpartition(":")[2] for element in opened]
+    return len(tags) == 2 + len(below) and tags[0] in ("web-app", "web-fragment") and tags[1] in ("servlet", "filter") \
+        and tags[2:] == [*below] and all(element.is_of_web_app() for element in opened)
 
 
 def _is_public_namespace(namespace: str) -> bool:
@@ -2627,7 +2656,7 @@ def build_masker(
         if names
     }
     jar_map = {
-        name: f"J{i}{_archive_extension(name)}"
+        name: f"J{i}{archive_suffix(name)}"
         for i, name in enumerate(sorted(application_jars, key=_sha256_key), 1)
     }
     res_map = {

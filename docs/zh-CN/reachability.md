@@ -19,7 +19,7 @@
 
 从应用的代码出发，有一条类链通到修复改动的类或公告点名的类。每一步注明是字节码确认的，还是按名称或框架规则推断的；`evidence` 取最弱一步的证据，起点也算在内。
 
-类链在 `chain`，起点在 `entry`（只因某个文件或规则才算入口的，带 `inferred_from`），搜索的是哪个应用在 `application`，到达的目标在 `reached`。
+类链在 `chain`，起点在 `entry`（只因某个文件或规则才算入口的，带 `inferred_from`），搜索的是哪个应用在 `application`，到达的目标在 `reached`。这个列表有长度上限：总数见 `reached_total`；前后两次扫描到达的目标及其证据是否相同，可以比较 `reached_digest`。
 
 链从应用自己的、与目标同名的类出发时带 `same_name`：运行时加载的是哪一份不确定，这样的答案最高只到 `name_rule`。
 

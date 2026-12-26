@@ -52,11 +52,12 @@ RESOURCE_MAX = reachability.RESOURCE_MAX
 RESOURCE_EXTENSIONS = (
     ".xml", ".properties", ".yml", ".yaml", ".json", ".conf", ".cfg", ".ini", ".factories", ".imports",
 )
-_ARCHIVE_EXTS = (".jar", ".war", ".ear", ".zip", ".hpi", ".jpi", ".aar", ".nar", ".kar")
+ARCHIVE_SUFFIXES = (".jar", ".war", ".ear", ".zip", ".hpi", ".jpi", ".aar", ".nar", ".kar")
 _INF_DIR = re.compile(r"(?:^|/)(WEB-INF|BOOT-INF)/")
 _CLASSES_DIR = re.compile(r"(?:^|/)(?:WEB-INF|BOOT-INF)/classes/")
 _MR_SERVICES = re.compile(r"^META-INF/versions/[0-9]+/(?=META-INF/services/)")
 _FOR_JAVA = re.compile(r"META-INF/versions/([0-9]+)/")
+_ONE_ARGUMENT = re.compile(r"\(\[*(?:[BCDFIJSZ]|L[^;]+;)\)V")
 _XML_ENCODING = re.compile(rb"""<\?xml[^>]{0,100}?\sencoding\s*=\s*["']([A-Za-z0-9._\-]{1,40})["']""")
 _BYTE_ORDER_MARKS = ((codecs.BOM_UTF8, "utf-8"), (codecs.BOM_UTF32_LE, "utf-32-le"), (codecs.BOM_UTF32_BE, "utf-32-be"),
                      (codecs.BOM_UTF16_LE, "utf-16-le"), (codecs.BOM_UTF16_BE, "utf-16-be"))
@@ -64,6 +65,10 @@ _BYTE_ORDER_MARKS = ((codecs.BOM_UTF8, "utf-8"), (codecs.BOM_UTF32_LE, "utf-32-l
 
 class StoreError(RuntimeError):
     """Raised when a code store cannot be opened or its format is unsupported."""
+
+
+OTHER_SCAN = ("this scan has no code store: the one beside it is of another scan into the same directory; run "
+              "`binwitness scan --keep-code`")
 
 
 class StoreMissing(StoreError):
@@ -207,6 +212,28 @@ def _is_public_coordinate(comp: dict, verified_filenames: set[str] | frozenset[s
         if any(host in verified_filenames for host in (comp.get("contained_in") or ())):
             return True
     return False
+
+
+def _own_names(result: dict, verified_filenames: set[str]) -> tuple[set[str], set[str]]:
+    """The file names of the application's jars and its coordinates, as far as the result by itself tells them."""
+    jars = {entry["filename"] for key in ("first_party", "unidentified") for entry in result.get(key) or () if entry.get("filename")}
+    jars |= {posixpath.basename(entry["name"]) for entry in result.get("inputs") or ()
+             if (entry.get("name") or "").lower().endswith(ARCHIVE_SUFFIXES)}
+    return jars, {component["purl"] for component in result.get("components") or ()
+                  if not _is_public_coordinate(component, verified_filenames)}
+
+
+def masker_without_store(result: dict) -> masking.Masker:
+    """What masks a result that no code store belongs to. It knows the names in the result, but none that are in the code only."""
+    maven = [component for component in result.get("components") or () if component.get("ecosystem") == "maven"]
+    verified = {file["filename"] for component in maven for file in component.get("files") or ()
+                if file.get("filename") and file.get("published") in _VERIFIED_PUBLISHED}
+    jars, purls = _own_names(result, verified)
+    masker = masking.build_masker(
+        application_classes=set(), disassembled_classes=(), application_jars=jars, resource_entries=(), application_purls=purls,
+        library_packages={component["name"].partition(":")[0].replace(".", "/") for component in maven if component["purl"] not in purls})
+    masker.places.learn(result)
+    return masker
 
 
 def write_store(
@@ -676,28 +703,16 @@ def write_store(
                         application_jars.add(fname)
                 elif meta["scope"]:
                     base = posixpath.basename(meta["scope"].rstrip("/"))
-                    if base.lower().endswith(_ARCHIVE_EXTS):
+                    if base.lower().endswith(ARCHIVE_SUFFIXES):
                         application_jars.add(base)
-        for entry in (*(result.get("first_party") or ()), *(result.get("unidentified") or ())):
-            fname = entry.get("filename")
-            if isinstance(fname, str) and fname:
-                application_jars.add(fname)
-        for inp in result.get("inputs") or ():
-            name = inp.get("name")
-            if isinstance(name, str) and name.lower().endswith(_ARCHIVE_EXTS):
-                application_jars.add(posixpath.basename(name))
-        # Collect non-public Maven component purls so masked servers never leak internal coordinates.
-        application_purls: set[str] = set()
-        for comp in result.get("components") or ():
-            purl = comp.get("purl")
-            if isinstance(purl, str) and not _is_public_coordinate(comp, verified_public_filenames):
-                application_purls.add(purl)
+        jars_of_result, application_purls = _own_names(result, verified_public_filenames)
+        application_jars |= jars_of_result
 
         # Also include any non-verified archive names found inside locations (e.g. a war wrapping jars).
         for program in delivery.programs:
             if program.scope:
                 base = posixpath.basename(program.scope.rstrip("/"))
-                if base.lower().endswith(_ARCHIVE_EXTS) and base not in verified_public_filenames:
+                if base.lower().endswith(ARCHIVE_SUFFIXES) and base not in verified_public_filenames:
                     application_jars.add(base)
 
         # Build names.json by streaming each kept class and resource out of the zips one at a time.
@@ -740,6 +755,7 @@ def write_store(
 
         index = {
             "format": STORE_FORMAT,
+            "identity": result.get("identity"),
             "units": units_out,
             "classes": {k: written_classes[k] for k in sorted(written_classes)},
             "resources": {k: written_resources[k] for k in sorted(written_resources)},
@@ -869,6 +885,7 @@ def _atomic_swap_dir(src: Path, dst: Path):
 
 _TABLES = {"units": dict, "classes": dict, "resources": dict, "jars": dict, "for_java": dict, "left_out": list,
            "chain_steps": list, "targets": list, "library_packages": list, "application_classes": list}
+_TOLD = {"units": ("label", "kind"), "classes": ("unit", "class"), "resources": ("unit", "path"), "left_out": ("unit", "kind", "name")}
 
 
 def _check_whole(code_dir: Path, index: dict[str, Any]):
@@ -885,6 +902,14 @@ def _check_whole(code_dir: Path, index: dict[str, Any]):
         if names != index[table].keys():
             raise StoreError(f"the code store at {code_dir} is damaged: {archive_name} does not hold what index.json says")
     units = index["units"]
+    for table, told in _TOLD.items():
+        entries = index[table].values() if isinstance(index[table], dict) else index[table]
+        if not all(isinstance(entry, dict) and all(isinstance(entry.get(key), str) for key in told) for entry in entries):
+            raise StoreError(f"the code store at {code_dir} is damaged: an entry of {table} in index.json is not one")
+    if (not all(isinstance(name, str) for table in ("library_packages", "application_classes") for name in index[table])
+            or not all(isinstance(pair, list) and [type(one) for one in pair] == [str, str]
+                       for table in ("chain_steps", "targets") for pair in index[table])):
+        raise StoreError(f"the code store at {code_dir} is damaged: a list in index.json holds something else than names")
     if (not (code_dir / "files.json").is_file() or any(not (code_dir / JARS_DIR_NAME / f"{sha1}.jar").is_file() for sha1 in index["jars"])
             or not {*index["jars"], *index["for_java"], *(entry.get("unit") for table in ("classes", "resources")
                                                           for entry in index[table].values())} <= units.keys()):
@@ -900,6 +925,14 @@ def signature(code_dir: Path) -> tuple[tuple[str, int, int], ...]:
                 state = entry.stat()
                 found.append((entry.name, state.st_mtime_ns, state.st_size))
     return tuple(sorted(found))
+
+
+def _property_set_by(method: str, descriptor: str) -> str:
+    """The property that a bean's setter is for, named as java.beans.Introspector does; "" for any other method."""
+    if not method.startswith("set") or len(method) == 3 or not _ONE_ARGUMENT.fullmatch(descriptor):
+        return ""
+    name = method[3:]
+    return name if name[:2].isupper() and len(name) > 1 else name[0].lower() + name[1:]
 
 
 class ClassReader:
@@ -995,6 +1028,7 @@ class CodeStore:
         self.index = index
         self.masker = masker
         masker.holds_library_class = self.holds_library_class
+        masker.names_beside_class = self.names_beside_class
         self.units: dict[str, dict[str, Any]] = dict(index.get("units") or {})
         self.classes: dict[str, dict[str, Any]] = index.get("classes") or {}
         self.resources: dict[str, dict[str, Any]] = index.get("resources") or {}
@@ -1033,6 +1067,7 @@ class CodeStore:
         self.undecoded: dict[str, str] = {}         # resource -> what of its text cannot be relied on
         self._entries_in_jars: dict[str, dict[str, str]] | None = None
         self._units_in_jars: dict[str, list[str]] | None = None
+        self._names_beside: dict[str, frozenset[str]] = {}
         self._disassembly_cache: dict[tuple[str, str], disassembly.DisassembledClass] = {}
         self._resource_cache: dict[str, str] = {}
         self.searches: dict[tuple, Any] = {}        # of codesearch: a page after the first is of the same answer
@@ -1041,6 +1076,13 @@ class CodeStore:
     def open(cls, scan_dir: Path) -> CodeStore:
         """Open ``<scan_dir>/code`` and validate its format."""
         code_dir = scan_dir / CODE_DIR_NAME
+        try:
+            return cls._open(code_dir)
+        except (AttributeError, IndexError, KeyError, TypeError, ValueError) as error:      # not as a scan writes it
+            raise StoreError(f"the code store at {code_dir} is damaged: what index.json or names.json holds is not a scan's") from error
+
+    @classmethod
+    def _open(cls, code_dir: Path) -> CodeStore:
         if not code_dir.is_dir():
             raise StoreMissing(
                 "this scan has no code store; run `binwitness scan --keep-code` (or start a scan through "
@@ -1086,6 +1128,20 @@ class CodeStore:
         except (OSError, ValueError, KeyError) as error:
             raise StoreError(f"cannot read code store names.json: {error}") from error
         return cls(code_dir, index, masker)
+
+    @classmethod
+    def of_scan(cls, scan_dir: Path, result: dict[str, Any]) -> CodeStore:
+        """The code store beside a result, with the names that the result knows of the scan's folders."""
+        store = cls.open(scan_dir)
+        if not store.is_of(result):
+            raise StoreMissing(OTHER_SCAN)
+        store.masker.places.learn(result, (unit["label"] for unit in store.units.values() if unit.get("label")))
+        store.number_names()
+        return store
+
+    def is_of(self, result: dict[str, Any]) -> bool:
+        """Whether the scan that wrote the result wrote the store too: one without --keep-code leaves that of the scan before."""
+        return self.index.get("identity") == result.get("identity")
 
     def is_application_class(self, unit_id: str, internal_name: str) -> bool:
         entry = self.classes.get(f"{unit_id}/{internal_name}.class")
@@ -1178,6 +1234,25 @@ class CodeStore:
             any(internal_name in entries for unit_id, entries in self.entries_in_jars().items()
                 if self.units.get(unit_id, {}).get("published"))
 
+    def names_beside_class(self, internal_name: str) -> frozenset[str]:
+        """The strings and the properties of all classes in the published jars that have this one: a servlet reads a parameter
+        by a string, or as Spring's do has it set through a method of its name."""
+        if internal_name not in self._names_beside:
+            names: set[str] = set()
+            with self.reader() as reader:
+                for unit_id, entries in self.entries_in_jars().items():
+                    if internal_name not in entries or not self.units.get(unit_id, {}).get("published"):
+                        continue
+                    for name in entries:
+                        try:
+                            data = reader.class_bytes(unit_id, name)
+                            names.update(classfile.strings(data))
+                            names.update(_property_set_by(method, descriptor) for method, descriptor, _ in classfile.outline(data).methods)
+                        except (StoreError, classfile.Malformed):
+                            continue
+            self._names_beside[internal_name] = frozenset(names - {""})
+        return self._names_beside[internal_name]
+
     def number_names(self):
         """Give the names in the files of a store of 1.11.0 their tokens now, in the order of the files: it has none for some of
         them, and one made when it is first met would be another in the next session."""
@@ -1220,9 +1295,12 @@ class CodeStore:
         """unit -> the files in it that are neither classes nor jars; empty for a store of an older version."""
         path = self.code_dir / "files.json"
         try:
-            return json.loads(path.read_text("utf-8")) if path.is_file() else {}
+            files = json.loads(path.read_text("utf-8")) if path.is_file() else {}
         except (OSError, ValueError) as error:
             raise StoreError(f"cannot read code store files.json: {error}") from error
+        if not isinstance(files, dict) or not all(isinstance(names, list) for names in files.values()):
+            raise StoreError("files.json of the code store is damaged")
+        return files
 
     def read_class_bytes(self, unit_id: str, internal_name: str) -> bytes:
         with self.reader() as reader:

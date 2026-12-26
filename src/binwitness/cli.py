@@ -9,7 +9,7 @@ import threading
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from binwitness import __version__, carried, codestore, comparison, progress, reviews
+from binwitness import __version__, basis, carried, codestore, comparison, evidence, progress, reviews
 from binwitness.crosscheck import CLASSES, crosscheck, load_other
 from binwitness.localdb import (DATASETS, GROUPS, HASHES_REFRESH_DAYS, STALE_DAYS, LocalDb, SyncError,
                                 default_db_dir, expand)
@@ -352,6 +352,13 @@ def _main(argv: list[str] | None) -> int:
                                                  "beside what the scan says")
     judged.add_argument("result", type=Path, help="binwitness.json from a scan, or its directory")
     judged.add_argument("-o", "--out", type=Path, help="also write reviews.csv to this directory")
+    judged.add_argument("--root", type=Path, action="append", default=[], metavar="DIR",
+                        help="a directory that holds the scanned project, to compare the lines and names of its files that "
+                             "reviews cite (repeatable)")
+    judged.add_argument("--cache-dir", type=Path, default=None,
+                        help=f"response cache, for the advisories that reviews quote (default {default_cache_dir()}, or "
+                             f"$BINWITNESS_CACHE); nothing is fetched")
+    _db_dir_argument(judged)
 
     database = commands.add_parser("db", help="local copies of public datasets: sync, status, remove")
     actions = database.add_subparsers(dest="action", required=True)
@@ -434,13 +441,22 @@ def _main(argv: list[str] | None) -> int:
     if args.command == "reviews":
         try:
             result = comparison.load(args.result)
-            stored = reviews.load_reviews(args.result if args.result.is_dir() else args.result.parent)
+            directory = args.result if args.result.is_dir() else args.result.parent
+            stored = reviews.load_reviews(directory)
         except (ValueError, OSError) as error:
             parser.error(str(error))
+        try:
+            store = codestore.CodeStore.of_scan(directory, result) if stored else None
+        except codestore.StoreError:
+            store = None
+        compared = basis.compare_all(basis.Seen(
+            result=result, store=store, project=evidence.Project(result, [root.resolve() for root in args.root]),
+            advisories=basis.at_hand(Net(cache_dir=args.cache_dir or default_cache_dir(), offline=True), LocalDb.open(args.db_dir))),
+            stored) if stored else []
         if args.out and stored:
             _output_directory(parser, args.out)
-            print(f"wrote {reviews.write_csv(result, stored, args.out)}", file=sys.stderr)
-        print(reviews.render(result, stored))
+            print(f"wrote {reviews.write_csv(result, stored, args.out, compared)}", file=sys.stderr)
+        print(reviews.render(result, stored, compared))
         return 0
     if args.command == "scan":
         missing = [str(p) for p in args.inputs if not p.exists()]

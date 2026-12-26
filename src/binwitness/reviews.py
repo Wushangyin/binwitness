@@ -16,8 +16,9 @@ from pathlib import Path
 import re
 import secrets
 import threading
+import time
 from collections import Counter
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -25,13 +26,17 @@ try:
     import fcntl
 except ImportError:  # pragma: no cover (non-POSIX)
     fcntl = None  # type: ignore[assignment]
+    import msvcrt
 
-from . import codesearch, codestore, evidence as checks, facts, masking, reachability
+from . import basis, codesearch, codestore, evidence as checks, facts, masking, reachability
 from .nvd import flags_of
 from .output import _Sheet, brought_in
 
-REVIEWS_FORMAT = 1
+REVIEWS_FORMAT = 2                  # 1, of binwitness 1.12.0 and before, has no "basis"
 WRITTEN = ("id", "time", "vuln_id", "component", "aspect", "verdict", "reason")  # in every review, as text
+# in some, as text, and what else there is: nothing but these is shown of what the file has
+ALSO_WRITTEN = ("kind", "missing", "reason_resolved", "assumes", "assumes_resolved", "access", "server_access", "caution")
+SHOWN = (*WRITTEN, *ALSO_WRITTEN, "evidence", "client")
 REVIEWS_FILENAME = "reviews.json"
 ONLY_QUOTED = ("only advisory quotes or flags were cited: a product or platform name alone does not justify a no, check whether "
                "the evidence rules out the aspect under review")
@@ -41,8 +46,15 @@ DISCLOSURES_FILENAME = "disclosures.jsonl"
 # of a finding whose advisory gives no upper bound.
 ASPECTS = ("call", "input", "configuration", "applies")
 VERDICTS = ("yes", "no", "unsure")
+# What an answer of unsure lacks: a person who goes through them can then ask for it.
+MISSING = {"deployment": "deployment information", "unreadable": "content that could not be read", "advisory": "clear advisory",
+           "other": "something else"}
 REASON_MAX_CHARS = 2000
+ASSUMES_MAX_CHARS = 500
+HINT = ("say with missing what would settle it (deployment, unreadable, advisory or other), and with assumes the condition of the "
+        "deployment that it hangs on: answer again with them")
 EVIDENCE_MAX_ITEMS = 50
+LOCK_SECONDS = 60
 EVIDENCE_KINDS = ("{class, method[, descriptor, at, unit]}, {fact}, {resource, line}, {search, found}, {file, line, text}, "
                   "{absent[, in]}, {record, text}, or {flag}")
 
@@ -79,13 +91,31 @@ def _locked_file(lock_path: Path):
     with tlock:
         lock_path.parent.mkdir(parents=True, exist_ok=True)
         with open(lock_path, "a+", encoding="utf-8") as handle:
-            if fcntl is not None:
-                fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+            _lock(handle)
             try:
                 yield
             finally:
                 if fcntl is not None:
                     fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+                else:
+                    handle.seek(0)
+                    msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+
+
+def _lock(handle):
+    """Wait until no other process has the file."""
+    if fcntl is not None:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+        return
+    until = time.monotonic() + LOCK_SECONDS
+    while True:
+        handle.seek(0)
+        try:
+            return msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+        except OSError:
+            if time.monotonic() > until:
+                raise ReviewError("another process keeps the reviews of this scan locked; try again") from None
+            time.sleep(0.02)
 
 
 def resolve_reason_tokens(reason: str, masker: masking.Masker | None) -> str:
@@ -392,11 +422,12 @@ def _search_again(store: codestore.CodeStore, item: dict[str, Any], effective: s
     if not isinstance(asked, dict) or not {"kind", "query"} <= asked.keys() <= {"kind", "query", "unit"} \
             or not all(isinstance(value, str) for value in asked.values()):
         raise ReviewError(f"evidence[{idx}].search is {{kind, query[, unit]}}, as search_code takes them")
+    unit = asked.get("unit", "").strip()
     if _level_rank(effective) < _level_rank("library"):
         raise ReviewError(f"evidence[{idx}] cites a search, which requires code access 'library' or higher "
                           f"(effective is {effective!r}; enable with --code-access)")
     try:
-        answer = codesearch.search(store, asked["kind"], asked["query"], asked.get("unit"), effective)
+        answer = codesearch.search(store, asked["kind"], asked["query"], unit or None, effective)
     except (codesearch.SearchRefused, codestore.StoreError) as error:
         raise ReviewError(f"evidence[{idx}]: {error}") from None
     if answer.found != item["found"]:
@@ -405,7 +436,7 @@ def _search_again(store: codestore.CodeStore, item: dict[str, Any], effective: s
     if not answer.found and not answer.complete:
         raise ReviewError(f"evidence[{idx}] says that nothing is found, but the search is not complete: search_code says "
                           f"what it did not read")
-    return {"search": {"kind": answer.kind, "query": answer.query, **({"unit": asked["unit"]} if asked.get("unit") else {})},
+    return {"search": {"kind": answer.kind, "query": answer.query, **({"unit": unit} if unit else {})},
             "found": answer.found, "scope": answer.scope, "classes": answer.classes, "files": answer.files,
             "complete": answer.complete, "access": effective, "version": codesearch.VERSION}
 
@@ -457,7 +488,7 @@ def _read_reviews_unlocked(path: Path) -> list[dict[str, Any]]:
         data = json.loads(path.read_text("utf-8"))
     except (OSError, ValueError) as error:
         raise ReviewError(f"cannot read {path.name}: {error}") from error
-    if isinstance(data, dict) and data.get("format") == REVIEWS_FORMAT and isinstance(data.get("reviews"), list):
+    if isinstance(data, dict) and data.get("format") in (1, REVIEWS_FORMAT) and isinstance(data.get("reviews"), list):
         for number, stored in enumerate(data["reviews"], 1):
             if not _is_review(stored):
                 raise ReviewError(f"entry {number} of {path.name} is not a review as binwitness writes them")
@@ -467,6 +498,7 @@ def _read_reviews_unlocked(path: Path) -> list[dict[str, Any]]:
 
 def _is_review(stored: Any) -> bool:
     return (isinstance(stored, dict) and all(isinstance(stored.get(k), str) for k in WRITTEN)
+            and all(isinstance(stored.get(k) or "", str) for k in ALSO_WRITTEN) and isinstance(stored.get("client") or {}, dict)
             and isinstance(stored.get("evidence"), list) and all(isinstance(item, dict) for item in stored["evidence"]))
 
 
@@ -489,27 +521,44 @@ def append_reviews(scan_dir: Path, records: list[dict[str, Any]]) -> list[dict[s
         return stored
 
 
-def format_review_for_output(record: dict[str, Any], *, store: codestore.CodeStore | None, level: str,
-                             own: bool = False) -> dict[str, Any]:
-    """A stored review as a client with ``level`` may see it. One may have been written at a higher access than its reader
-    has: then the names that its reason and its evidence give are not for the reader. ``own`` is the writer's answer."""
+def format_review_for_output(record: dict[str, Any], *, store: codestore.CodeStore | None, level: str, components: Iterable[str],
+                             own: bool = False, of_this_scan: bool = False) -> dict[str, Any]:
+    """A stored review as a client with ``level`` may see it. One may have been written at another access than its reader has:
+    then the names that its reason and its evidence give may not be for the reader. ``own`` is the writer's answer,
+    ``of_this_scan`` that the store has the names of the scan that was judged, and ``components`` the purls of the present one."""
+    out = {key: record[key] for key in SHOWN if key in record}
     if level == "full":
         # The text of a line stays in the local file.
-        return {**record, "evidence": [_without_line_text(item) for item in record["evidence"]]}
+        return {**out, "evidence": [_without_line_text(item) for item in record["evidence"]]}
     masker = store.masker if store is not None and level == "masked" else None
-    # The names behind tokens that a client typed are what the level keeps from it.
-    out = {key: value for key, value in record.items() if key != "reason_resolved"}
+    for key in ("reason_resolved", "assumes_resolved"):     # the names behind tokens are what the level keeps from a client
+        out.pop(key, None)
     written_at = record.get("server_access")
-    above = not own and (written_at not in _ACCESS_ORDER or _level_rank(written_at) > _level_rank(level))
-    if above:
-        out["reason"] = f"<withheld: written at a higher access than {level!r}>"
+    # Below "masked" a client knows the names of the project's own files, which "masked" keeps from one.
+    other = not own and (written_at != level if level == "masked" else
+                         written_at not in _ACCESS_ORDER or _level_rank(written_at) > _level_rank(level))
+    if other:
+        out |= {key: f"<withheld: not written at {level!r} access>" if level == "masked" else
+                f"<withheld: written at a higher access than {level!r}>" for key in ("reason", "assumes") if key in out}
     if masker is not None:
-        out["component"] = masker.scrub_text(record["component"])
+        out["component"] = _component_shown(record["component"], masker, of_this_scan, components)
     if "caution" in out:    # it names packages
-        out["caution"] = "<withheld: written at a higher access>" if above else masker.scrub_text(out["caution"]) if masker \
-            else "<withheld: no code store>" if level == "masked" else out["caution"]
+        out["caution"] = "<withheld: written at another access>" if other else "<withheld: no code store>" \
+            if level == "masked" and masker is None else out["caution"] if masker is None else masker.scrub_text(out["caution"]) \
+            if of_this_scan else "<withheld: of an earlier scan>"
     out["evidence"] = [_evidence_shown(item, store, level) for item in record["evidence"]]
     return out
+
+
+def _component_shown(purl: str, masker: masking.Masker, of_this_scan: bool, components: Iterable[str]) -> str:
+    """Of a component that this scan does not have, nothing says whether its name is the application's own: unless another
+    version of it is here, and is not."""
+    def named(one: str) -> str:
+        return one.partition("?")[0].rpartition("@")[0]
+    if of_this_scan or purl in masker.purls or any(named(one) == named(purl) and one not in masker.purls
+                                                   and masker.scrub_text(one) == one for one in components):
+        return masker.scrub_text(purl)
+    return "<withheld: not in this scan>"
 
 
 def _without_line_text(item: dict[str, Any]) -> dict[str, Any]:
@@ -529,13 +578,18 @@ def _evidence_shown(item: dict[str, Any], store: codestore.CodeStore | None, lev
                     "withheld": "asked at a higher access"}
         if level == "masked" and store is None:
             return {"withheld": "no code store"}
-        # What was asked at this level or below is a public name, a word of the masked view, or a unit's token.
-        return {**item, "scope": store.masker.scrub_text(item["scope"])} if level == "masked" else item
+        # What was asked at this level or below is a public name, a word of the masked view, or a unit's token. The scope of a
+        # search in one jar is the jar's name.
+        of_one = item["search"].get("unit", codesearch.LIBRARIES) != codesearch.LIBRARIES
+        return {**item, "scope": _unit_shown(item["scope"], store) if of_one else item["scope"]} if level == "masked" else item
     if store is None:
         return {"withheld": "no code store"}
     if "resource" in item:
-        return {"resource": store.masker.mask_resource_name(item["resource"]), "line": item["line"]} if level == "masked" \
-            else {"withheld": "needs 'masked' access or higher"}
+        if level != "masked":
+            return {"withheld": "needs 'masked' access or higher"}
+        unit, separator, path = item["resource"].rpartition("!/")
+        return {"resource": f"{_unit_shown(unit, store)}{separator}{store.masker.mask_resource_path(path)}" if separator
+                else store.masker.mask_resource_path(path), "line": item["line"]}
     if "class" in item:
         internal = item["class"].replace(".", "/")
         holding = store.units_holding(internal)
@@ -544,6 +598,11 @@ def _evidence_shown(item: dict[str, Any], store: codestore.CodeStore | None, lev
             return {"withheld": "code that this access does not read"}
         return _scrub_evidence_class(item, store.masker) if level == "masked" else item
     return {"withheld": "not known to this version"}
+
+
+def _unit_shown(name: str, store: codestore.CodeStore) -> str:
+    """A jar's or folder's name in the masked view. Of one that an earlier scan had, nothing says any more whose it is."""
+    return store.masker.scrub_text(name) if store.units_named(name) else "<withheld: not in this scan>"
 
 
 def _scrub_evidence_class(item: dict[str, Any], masker: masking.Masker) -> dict[str, Any]:
@@ -564,7 +623,7 @@ def _scrub_evidence_class(item: dict[str, Any], masker: masking.Masker) -> dict[
 # ---- export ---------------------------------------------------------------------------------------------
 
 COLUMNS = ["review", "time", "vulnerability", "kind", "severity", "component", "binwitness says", "question", "verdict",
-           "latest", "reason", "evidence", "caution", "recorded by"]
+           "latest", "evidence now", "evidence now because", "missing", "assumes", "reason", "evidence", "caution", "recorded by"]
 
 
 def question(record: dict[str, Any]) -> tuple[str, str, str]:
@@ -576,15 +635,17 @@ def latest_answers(stored: list[dict[str, Any]]) -> dict[tuple[str, str, str], s
     return {question(r): r["id"] for r in stored}
 
 
-def write_csv(result: dict[str, Any], stored: list[dict[str, Any]], out_dir: Path) -> Path:
-    """One row per review, beside what the scan itself says of the pair; an earlier answer to a question stays."""
+def write_csv(result: dict[str, Any], stored: list[dict[str, Any]], out_dir: Path,
+              compared: list[tuple[str, str | None]] | None = None) -> Path:
+    """One row per review, beside what the scan itself says of the pair; an earlier answer to a question stays.
+    ``compared`` is what basis.compare_all says of them, in their order."""
     last = latest_answers(stored)
     path = out_dir / "reviews.csv"
     out_dir.mkdir(parents=True, exist_ok=True)
     with path.open("w", newline="", encoding="utf-8-sig") as handle:
         writer = _Sheet(handle)
         writer.writerow(COLUMNS)
-        for r in stored:
+        for r, now in zip(stored, compared or [("", None)] * len(stored)):
             kind = r.get("kind", "finding")
             entry, pair = _judged_pair(result, r)
             says = ("not in this result" if pair is None else reachability.brief(pair.get("reachability"))
@@ -593,9 +654,16 @@ def write_csv(result: dict[str, Any], stored: list[dict[str, Any]], out_dir: Pat
             client = r.get("client") or {}
             writer.writerow([r["id"], r["time"], r["vuln_id"], kind, entry.get("severity", ""), r["component"], says,
                              r["aspect"], r["verdict"], "yes" if last[question(r)] == r["id"] else "",
+                             *(text or "" for text in now),
+                             _missing_words(r), r.get("assumes_resolved") or r.get("assumes") or "",
                              r.get("reason_resolved") or r["reason"], "; ".join(map(_evidence_text, r["evidence"])),
                              r.get("caution") or "", " ".join(filter(None, (client.get("name"), client.get("version"))))])
     return path
+
+
+def _missing_words(r: dict[str, Any]) -> str:
+    said = r.get("missing")
+    return MISSING.get(said, said) if isinstance(said, str) else ""
 
 
 def _judged_pair(result: dict[str, Any], r: dict[str, Any]) -> tuple[dict, dict | None]:
@@ -634,7 +702,8 @@ def _evidence_words(item: dict[str, Any]) -> str:
     return f"fact {item.get('fact')}"
 
 
-def render(result: dict[str, Any], stored: list[dict[str, Any]]) -> str:
+def render(result: dict[str, Any], stored: list[dict[str, Any]],
+           compared: list[tuple[str, str | None]] | None = None) -> str:
     if not stored:
         return "no reviews are recorded for this scan (record_review of the MCP server records them)"
     asked = Counter(question(r) for r in stored)
@@ -646,12 +715,19 @@ def render(result: dict[str, Any], stored: list[dict[str, Any]]) -> str:
         found = Counter(r["verdict"] for key, r in last.items() if key[2] == aspect)
         if found:
             lines.append(f"  {aspect:<14}" + ", ".join(f"{v} {found[v]}" for v in VERDICTS if found[v]))
+    if lacks := Counter(filter(None, (_missing_words(r) for r in last.values() if r["verdict"] == "unsure"))):
+        lines.append("unsure for want of: " + ", ".join(f"{n} {what}" for what, n in lacks.most_common()))
     if again:
         lines.append(f"{_count(again, 'question')} {'was' if again == 1 else 'were'} answered more than once; the latest "
                      f"answer counts here, and the table keeps them all")
     if gone := sum(1 for r in stored if _judged_pair(result, r)[1] is None):
         lines.append(f"{gone} of these reviews {'is' if gone == 1 else 'are'} of pairs that this result does not have (a later "
                      f"scan was written over the one they judged)")
+    if compared:
+        states = Counter({question(r): state for r, (state, _) in zip(stored, compared)}.values())
+        lines.append("what the latest answers cite: " + ", ".join(f"{states[state]} {state.replace('_', ' ')}" for state in (
+            basis.CHANGED, basis.NOT_CHECKABLE, basis.UNCHANGED) if states[state]))
+        lines.append(basis.ONLY_CITED)
     lines.append("These are the judgements of whoever recorded them, not binwitness's: its findings, counts and "
                  "reachability stay as they are.")
     return "\n".join(lines)
