@@ -100,6 +100,9 @@ CODE_RESOURCES = (".xml", ".properties", ".yml", ".yaml", ".factories", ".import
                   ".cfg", ".handlers", ".schemas", ".mf")
 CODE_FOLDERS = {"WEB-INF", "META-INF", "BOOT-INF", "classes"}
 CODE_MAX_SIZE = 1 << 20
+# What a browser gets, or what makes it on the server, for the code store (Walker.pages).
+PAGES = (".js", ".mjs", ".cjs", ".html", ".htm", ".xhtml", ".jsp", ".jspx", ".jspf", ".tag", ".tagx", ".ftl", ".ftlh", ".vm", ".vue")
+PAGE_MAX_SIZE = 8 << 20
 # Where a program that comes with its start scripts keeps its configuration, and what a Spring Boot jar reads beside it.
 CONFIG_FOLDERS = {"conf", "config", "configuration", "etc"}
 _CONFIG_FILES = (".xml", ".properties", ".yml", ".yaml", ".json", ".conf", ".cfg", ".cnf", ".config", ".ini", ".toml", ".env")
@@ -172,7 +175,7 @@ class Item:
     # "jar" | "runtime-jar" (in a JDK or JRE, though not known to be its own) | "lockfile" | "npm-package" | "npm-project" |
     # "npm-workspaces" | "python-lock" | "python-package" | "python-note" | "js" | "npm-script" (of an
     # installed package that its package.json tells of) | "class" | "resource" (see Walker.code) | "config" (see
-    # Walker.config_files)
+    # Walker.config_files) | "page" (see Walker.pages)
     kind: str
     location: str
     # The content, or for jars the path of a file holding it: a file on disk, or an entry too large to keep
@@ -209,6 +212,11 @@ class _Unsupported(Exception):
     pass
 
 
+# What reading a member of an archive may raise.
+_UNREADABLE = (zipfile.BadZipFile, tarfile.TarError, OSError, EOFError, ValueError, RuntimeError, NotImplementedError, zlib.error,
+               lzma.LZMAError, _Unsupported)
+
+
 @dataclass
 class Walker:
     scan_js: bool = True
@@ -223,6 +231,9 @@ class Walker:
     # Also yield the configuration files outside any jar ("config": see _is_config), and tell of every file by its location.
     config_files: bool = False
     told_of: Callable[[str], None] | None = None
+    # Also yield the scripts and pages, those in jars too, of which this says by the location that they are wanted.
+    pages: Callable[[str], bool] | None = None
+    resource_max: int = CODE_MAX_SIZE
     warnings: list[str] = field(default_factory=list)
     # Where something is that could not be opened or read whole: what it holds is not in the result.
     not_read: list[str] = field(default_factory=list)
@@ -234,10 +245,15 @@ class Walker:
     # The package.json files that a link puts among the installed packages: the folder it is in by its own name, and whether
     # that looks like a project. It may be one of the repository's own, which the package.json files above it tell.
     linked: dict[str, tuple[str, bool]] = field(default_factory=dict)
+    # Where Yarn keeps an installed package (see _STORED) -> the folder of the name that it is installed by.
+    stored: dict[str, str] = field(default_factory=dict)
     # (location, why) of the class files outside any jar that were not read (see code), and of the files beside them
     # that may name classes
     skipped_classes: list[tuple[str, str]] = field(default_factory=list)
     skipped_resources: list[tuple[str, str]] = field(default_factory=list)
+    skipped_pages: list[tuple[str, str]] = field(default_factory=list)
+    skipped_runtime_pages: int = 0
+    _runtime_jars: set[str] = field(default_factory=set)
 
     def walk(self, path: Path, label: str | None = None) -> Iterator[Item]:
         path = Path(path)
@@ -359,6 +375,7 @@ class Walker:
                             self._unread(prefix + rel, why)
                         else:
                             self.warnings.append(f"{prefix}{rel}: {why}")
+                        self._page_not_there(prefix + rel, rel)
                         continue
                 if not full.is_file():
                     continue
@@ -385,7 +402,9 @@ class Walker:
             kind = self._kind(renamed, posixpath.basename(renamed).lower())
             if kind in _INSTALLED_KINDS and kind != self._kind(name, posixpath.basename(name).lower()):
                 package = posixpath.dirname(name)
-                if not of_packages and not _STORED.search(package):
+                if _STORED.search(package):
+                    self.stored.setdefault(prefix + package, prefix + posixpath.dirname(renamed))
+                elif not of_packages:
                     self.linked[prefix + renamed] = (prefix + package, any(is_there(posixpath.join(package, own)) for own in _OF_A_PROJECT))
                 yield renamed, name
 
@@ -410,6 +429,7 @@ class Walker:
             if held is None or not is_there(held):
                 held = next((path for path in _as_installed(name, target) if is_there(path)), None)
             if held is None:
+                self._page_not_there(prefix + name, name)
                 if self._stands_for_a_component(name, target):
                     self._unread(prefix + name, f"a symbolic link to {target}, which the archive does not hold")
                 elif kind is not None and not whole_system:
@@ -419,7 +439,8 @@ class Walker:
                     if posixpath.basename(place) in _PACKAGE_FOLDERS or folder and not place.startswith(folder + "/") and (
                             "node_modules" not in folder.split("/") or _STORED.search(folder)):
                         yield from self._made_packages(place, folder, under, is_there, prefix)
-            elif kind not in (None, "sniff") and (kind in _READ_AS_TEXT or kind != self._kind(held, posixpath.basename(held).lower())):
+            elif (kind not in (None, "sniff") and (kind in _READ_AS_TEXT or kind != self._kind(held, posixpath.basename(held).lower()))
+                    or self._is_page(name)):
                 yield name, held
         if astray:
             self.warnings.append(f"{prefix.removesuffix('!/')}: {len(astray)} symbolic link{'s lead' if len(astray) > 1 else ' leads'} to "
@@ -439,8 +460,9 @@ class Walker:
         return parts[-2:-1] == ["node_modules"] and parts[-1] != ".bin" or parts[-3:-2] == ["node_modules"] and parts[-2][:1] == "@"
 
     def _file(self, location: str, inner_name: str, entry: _Entry, depth: int,
-              homes: tuple[str, ...] = (), told: Collection[str] | None = None) -> Iterator[Item]:
-        """``homes``: see _java_homes. ``told``: see _told_packages; None where nobody looked."""
+              homes: tuple[str, ...] = (), told: Collection[str] | None = None, only_page: bool = False) -> Iterator[Item]:
+        """``homes``: see _java_homes. ``told``: see _told_packages; None where nobody looked. ``only_page``: a page in a jar,
+        which nothing else is asked about."""
         if any(fnmatch(location, pattern) for pattern in self.exclude):
             return
         # macOS archivers add __MACOSX/ and ._name AppleDouble entries: metadata, never content.
@@ -448,10 +470,13 @@ class Walker:
         *folders, name = inner_name.split("/")
         if SKIP_DIRS & set(folders) or name.startswith(("._", ".wh.")) or _is_cache(folders):
             return
-        if self.told_of:
+        if self.told_of and not only_page:
             self.told_of(location)
-        kind = self._kind(inner_name, posixpath.basename(inner_name).lower(), homes, told)
+        is_page = self._is_page(inner_name)
+        kind = None if only_page else self._kind(inner_name, posixpath.basename(inner_name).lower(), homes, told)
         if kind is None:
+            if is_page:
+                yield from self._page(location, inner_name, entry, homes)
             return
         if kind == "runtime-jar" and posixpath.basename(inner_name).lower() in RUNTIME_JARS:
             self.skipped_runtime_jars += 1
@@ -475,6 +500,8 @@ class Walker:
                 # A file under a name a resource may have (spring.factories) is one unless it is an archive.
                 kind = "resource" if sniffed is None and kind == "sniff-resource" else sniffed
                 if kind is None:
+                    if is_page:
+                        yield from self._page(location, inner_name, entry, homes)
                     return
             if kind == "package":
                 # Not a text that is named for one: Dockerfile.deb.
@@ -491,8 +518,7 @@ class Walker:
                     # (without the analysis it would not have been read at all).
                     try:
                         data = entry.read()
-                    except (zipfile.BadZipFile, tarfile.TarError, OSError, EOFError, ValueError, RuntimeError,
-                            NotImplementedError, zlib.error, lzma.LZMAError) as error:
+                    except _UNREADABLE as error:
                         self.skipped_classes.append((location, f"cannot be read ({error.__class__.__name__}: "
                                                                f"{error})"))
                         return
@@ -500,15 +526,14 @@ class Walker:
                 return
             if kind in ("resource", "config"):
                 # Read only for reachability, as a class is: one not read is listed there, and is no warning.
-                if entry.size is not None and entry.size > CODE_MAX_SIZE:
-                    self.skipped_resources.append((location, f"larger than {CODE_MAX_SIZE} bytes, not read"))
+                if entry.size is not None and entry.size > self.resource_max:
+                    self.skipped_resources.append((location, f"larger than {self.resource_max} bytes, not read"))
                 elif self._bomb(entry, location, warn=False):
                     self.skipped_resources.append((location, "a likely decompression bomb, not read"))
                 else:
                     try:
                         data = entry.read()
-                    except (zipfile.BadZipFile, tarfile.TarError, OSError, EOFError, ValueError, RuntimeError,
-                            NotImplementedError, zlib.error, lzma.LZMAError) as error:
+                    except _UNREADABLE as error:
                         self.skipped_resources.append((location, f"cannot be read ({error.__class__.__name__}: "
                                                                  f"{error})"))
                         return
@@ -545,6 +570,8 @@ class Walker:
                 if kind == "zip-or-jar":
                     kind = "jar" if _holds_classes(source) else "zip"
                 if kind in ("jar", "runtime-jar"):
+                    if kind == "runtime-jar":
+                        self._runtime_jars.add(location)
                     yield Item(kind, location, source)
                     yield from self._zip(source, location, depth + 1, inside_jar=True)
                 elif kind == "zip":
@@ -555,12 +582,37 @@ class Walker:
                     yield from self._asar(source, location, depth + 1)
                 elif kind == "external":
                     yield from self._external(source, location, depth + 1)
-        except (zipfile.BadZipFile, tarfile.TarError, OSError, EOFError, ValueError, RuntimeError,
-                NotImplementedError, zlib.error, lzma.LZMAError, _Unsupported) as error:
+        except _UNREADABLE as error:
             if kind == "sniff-resource":
                 self.skipped_resources.append((location, f"cannot be read ({error.__class__.__name__}: {error})"))
                 return
             self._unread(location, f"cannot open ({error.__class__.__name__}: {error})")
+
+    def _is_page(self, name: str) -> bool:
+        return self.pages is not None and name.lower().endswith(PAGES)
+
+    def _page_not_there(self, location: str, inner_name: str):
+        folders = inner_name.split("/")[:-1]
+        if self._is_page(inner_name) and not (SKIP_DIRS & set(folders) or _is_cache(folders)) and self.pages(location):
+            self.skipped_pages.append((location, "a symbolic link to what the delivery does not hold"))
+
+    def _page(self, location: str, inner_name: str, entry: _Entry, homes: tuple[str, ...]) -> Iterator[Item]:
+        if _is_java_runtime(inner_name) or inner_name.startswith(homes) or location.rpartition("!/")[0] in self._runtime_jars:
+            self.skipped_runtime_pages += 1
+        elif not self.pages(location):
+            return
+        elif entry.size is not None and entry.size > PAGE_MAX_SIZE:
+            self.skipped_pages.append((location, f"larger than {PAGE_MAX_SIZE >> 20} MiB"))
+        elif self._bomb(entry, location, warn=False):
+            self.skipped_pages.append((location, "a likely decompression bomb, not read"))
+        else:
+            # The scan has told of what it could not read, and a page that it did not read at all is no warning.
+            try:
+                data = entry.read()
+            except _UNREADABLE as error:
+                self.skipped_pages.append((location, f"cannot be read ({error.__class__.__name__})"))
+                return
+            yield Item("page", location, data)
 
     def _kind(self, inner_name: str, lower: str, homes: tuple[str, ...] = (), told: Collection[str] | None = None) -> str | None:
         parts = inner_name.split("/")
@@ -690,8 +742,7 @@ class Walker:
         """Whether a file is only called what a list of required Python packages is; what cannot be read is one."""
         try:
             return (entry.size or 0) <= CODE_MAX_SIZE and pypi.is_prose(location, entry.head(CODE_MAX_SIZE))
-        except (zipfile.BadZipFile, tarfile.TarError, OSError, EOFError, ValueError, RuntimeError, NotImplementedError,
-                zlib.error, lzma.LZMAError):
+        except _UNREADABLE:
             return False
 
     def _bomb(self, entry: _Entry, location: str, warn: bool = True) -> bool:
@@ -712,10 +763,11 @@ class Walker:
     def _zip(self, source: bytes | Path, location: str, depth: int, inside_jar: bool = False) -> Iterator[Item]:
         with open_zip(source) as archive:
             infos = [(name, info) for name, info in listed_once(archive) if not name.endswith("/")]
+            pages = {name for name, _ in infos if name.lower().endswith(PAGES)} if self.pages and inside_jar else set()
             # A jar's own lockfiles or package.json (webjars) describe the jar, which is identified itself. What npm
             # installed among the static files of a Spring Boot application is no part of it.
             if inside_jar:
-                infos = [(name, info) for name, info in infos if name.lower().endswith(IN_A_JAR)
+                infos = [(name, info) for name, info in infos if name.lower().endswith(IN_A_JAR) or name in pages
                          or name.endswith("/package.json") and _is_node_module_manifest(name.split("/"))]
             homes = () if inside_jar else _java_homes(name for name, _ in infos)
             # A wheel is what pip unpacks into site-packages, and an egg lies there: a requirements file in it is no
@@ -728,7 +780,8 @@ class Walker:
             entries = [(name, _Entry(info.file_size, lambda info=info: archive.open(info), compressed=info.compress_size))
                        for name, info in infos if name not in links]
             for name, entry in entries:
-                yield from self._file(f"{location}!/{name}", folder + name, entry, depth, homes, told)
+                yield from self._file(f"{location}!/{name}", folder + name, entry, depth, homes, told,
+                                      only_page=name in pages and not name.lower().endswith(IN_A_JAR))
             files = dict(entries) if links else {}
             held = _with_folders(files)
             for name, target in self._linked(links, held.__contains__, _under(files), f"{location}!/"):
@@ -961,7 +1014,7 @@ class Walker:
             named_by_links.setdefault(target, []).append(name)
         for index, layer in enumerate(layers):
             wanted = {p for p, i in final.items() if i == index and (
-                p in named_by_links or self._kind(p, posixpath.basename(p).lower(), homes, told) is not None)}
+                p in named_by_links or self._is_page(p) or self._kind(p, posixpath.basename(p).lower(), homes, told) is not None)}
             if not wanted:
                 continue
             with open_layer(layer, False) as layer_tar:

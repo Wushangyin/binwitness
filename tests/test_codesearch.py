@@ -510,6 +510,8 @@ GUESSES = [
     ("org.vulnlib.Parser.sweepLedger", "org.vulnlib.Parser.sweepLodger"),
     # Below a package of the application and below none, and no class in either.
     ("com.acme.web.Nope", "com.acne.web.Nope"), ("com.acme.web", "com.acne.web"), ("com/acme/web/Nope.class", "com/acne/web/Nope.class"),
+    # As long as a query may be: what stands for a word of it is longer.
+    ("com.acme.web" + ".a" * 144, "com.acne.web" + ".a" * 144),
     # Folders of the delivery.
     ("shop/lib", "shap/lib"), ("shop-1.0.zip!/shop/conf", "shop-1.0.zip!/shap/conf"),
     ("java.util.ArrayList.add(com.acme.web.Entry)", "java.util.ArrayList.add(com.acme.web.Entri)"),
@@ -736,7 +738,7 @@ def test_a_class_that_is_missing_without_a_record_of_it_still_leaves_the_answer_
 
 
 def test_of_a_store_that_does_not_say_what_it_lacks_it_is_not_known_that_only_the_launcher_is_missing(packed_shop, tmp_path):
-    out = _of_an_older_version(packed_shop, tmp_path, lambda index: index.update(format=codestore.STORE_FORMAT - 1))
+    out = _of_an_older_version(packed_shop, tmp_path, lambda index: index.update(format=2))
     store = codestore.CodeStore.open(out)
     assert not any(codesearch.lacks_launcher(store, unit) for unit in store.units)
     store = codestore.CodeStore.open(_of_an_older_version(packed_shop, tmp_path / "next"))
@@ -808,6 +810,13 @@ def test_a_class_too_large_and_one_that_does_not_parse_are_named(tmp_path, monke
     answer = service.search_code(scan_id, "string", "never there")
     assert not answer["found"] and not answer["complete"]
     assert answer["not_searched"][0]["unit"] == "shop-app-1.0.jar"
+
+
+def test_a_search_for_nothing_is_refused_whoever_asks(shop):
+    """mcp_server looks at what a client typed. What is in a reviews.json that was edited by hand comes past it."""
+    for query in ("", "  "):
+        with pytest.raises(codesearch.SearchRefused):
+            codesearch.search(codestore.CodeStore.open(shop), "string", query)
 
 
 def test_a_search_that_runs_out_of_time_says_so(shop):
@@ -1089,7 +1098,7 @@ def test_what_the_limits_left_out_is_named_in_every_search_it_bears_on(tmp_path,
     monkeypatch.setattr(codestore, "JARS_MAX", 1)
     monkeypatch.setattr(codestore, "FILE_NAMES_MAX", 1)
     service, scan_id = _application(tmp_path, {"private.txt": "sample"}, **{
-        "shop/conf/logback.xml": "<configuration>" + " " * (1 << 20) + "</configuration>"})
+        "shop/conf/logback.xml": "<configuration>" + " " * codestore.RESOURCE_MAX + "</configuration>"})
     for kind, query, unit in (("class", "NoSuchSource", None), ("class", "NoSuchSource", "libraries"), ("config", "configuration", None),
                               ("file", "nowhere.txt", "shop-app-1.0.jar"), ("file", "nowhere.txt", None)):
         answer = service.search_code(scan_id, kind, query, unit)
@@ -1105,7 +1114,7 @@ def test_the_stand_in_of_a_setting_is_not_found_in_a_longer_one(tmp_path):
 
 
 def test_a_file_too_large_to_be_read_is_still_found_by_its_name(tmp_path):
-    service, scan_id = _application(tmp_path, {}, **{"shop/conf/logback.xml": "<configuration>" + " " * (1 << 20) + "</configuration>"})
+    service, scan_id = _application(tmp_path, {}, **{"shop/conf/logback.xml": "<configuration>" + " " * codestore.RESOURCE_MAX + "</configuration>"})
     assert service.search_code(scan_id, "file", "logback.xml")["found"]
     left, = service.search_code(scan_id, "config", "configuration")["not_searched"]
     assert left["unit"] == "conf" and "larger" in left["why"]

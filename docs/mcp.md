@@ -54,7 +54,7 @@ Claude Desktop, Cursor and other clients configured with an `mcpServers` JSON fi
 | `list_components` | one line per component, filtered by text, severity, ecosystem, license family or verdict; 20 per page, at most 100 | nothing |
 | `list_unidentified` | unidentified jars with the reason, manifest `hint` (also in `declared`), `embedded_coordinates` and any `same_content_as` matches; `scripts_that_tell_of_themselves`: what scripts without a match say of themselves in their opening comment | nothing |
 | `get_component` | one component by purl or by its full name: evidence, files, findings with fixed versions and advice, upgrade advice, what brings an npm or Python package in; locations on request. A part of a name gets the names that contain it, never one of them as the answer | nothing |
-| `get_vulnerability` | one finding with its OSV record: details, ranges, references, plus any recorded `reviews`; or a CVE of a product that the user named, with NVD's record | the advisory id to OSV, when the local datasets lack the record and lookups are allowed |
+| `get_vulnerability` | one finding with its OSV record: details, ranges, references, plus any recorded `reviews`; or a CVE of a product that the user named, with NVD's record. At `full`, `scripts` says where a library found as a script file is and [which pages refer to it](#scripts-and-pages) | the advisory id to OSV, when the local datasets lack the record and lookups are allowed |
 | `upgrade_plan` | steps, worst first: remove, upgrade, replace, or change the host of bundled components; each says what it clears, what remains, its caveats and, for an npm or Python package, what brings it in. A release family is one step; its `per_member` lists the members with a target of their own or findings left | nothing |
 | `list_candidates` | the scan's [NVD candidates](candidates.md), those with an unflagged component first, then worst first, filtered by text (component, CPE or the product a CNA's record names), severity, or without the disputed ones | nothing |
 | `get_candidate` | one candidate: the NVD record as of the last sync, or the CNA's where NVD has given no CPE (status, description, CVSS, CWE, references, the CNA and its dates), the components it reaches with the version range and whose it is, each one's flags, how each CPE was learned, and what to check before taking it as a finding | nothing |
@@ -62,13 +62,13 @@ Claude Desktop, Cursor and other clients configured with an `mcpServers` JSON fi
 | `get_chain` | the reachability chain for one finding and component, with class metadata and edge reasons (scrubbed at `masked`) | nothing |
 | `get_class` | disassembled class outline (fields, annotations and method signatures, no method bodies). When several jars have the class, `other_copies` names them and `unit` picks one; obeys `--code-access` | nothing |
 | `get_method` | disassembled bytecode of one method, a page at a time (`from_at` reads on at an instruction offset); obeys `--code-access` | nothing |
-| `search_code` | [searches](#searching-the-code) the code and the configuration: calls of a method, references to a class, strings, class names, settings, file names; obeys `--code-access` | nothing |
-| `list_resources` | application configuration files captured in the code store (`masked` and `full` only; non-well-known paths are masked at `masked`) | nothing |
-| `read_resource` | read one configuration file from the code store, each line with its number in the file, long files a page at a time (structure and allowlisted values at `masked`, raw at `full`) | nothing |
+| `search_code` | [searches](#searching-the-code) the code and the configuration: calls of a method, references to a class, strings, class names, settings, file names, and at `full` texts in [scripts and pages](#scripts-and-pages); obeys `--code-access` | nothing |
+| `list_resources` | application configuration files captured in the code store (`masked` and `full` only; non-well-known paths are masked at `masked`). With `kind: "script"` the scripts and pages, at `full` only | nothing |
+| `read_resource` | read one configuration file from the code store, each line with its number in the file, long files a page at a time (structure and allowlisted values at `masked`, raw at `full`), or at `full` a script or page, from a `line` and a `character` on | nothing |
 | `get_facts` | run fixed local predicates over the code store and return boolean verdicts with stable ids (`F1`, `F2`, …) — never raw keys or accepted prefixes | nothing |
-| `review_queue` | what the rules leave open and no review has judged yet, one entry per component: findings with a potential path, findings whose reachability is not analysed, candidates; filtered by kind, text or severity | nothing |
-| `record_review` | append a model-authored [review](#reviews) of a finding or a candidate, or of several of one component at once (`call`, `input`, `configuration` or `applies`; `yes`, `no` or `unsure`), with verified evidence, to `<scan dir>/reviews.json`; `unsure` can say what is missing | the advisory id to OSV, when evidence quotes a record that the local datasets lack and lookups are allowed |
-| `list_reviews` | list recorded reviews for a scan, filtered by finding, component, aspect, verdict, what is missing or the state of the evidence; each says whether [what it cites is still the same](#after-a-later-scan) | nothing |
+| `review_queue` | what the rules leave open and no review has judged yet, one entry per component: findings with a potential path, findings whose reachability is not analysed, candidates; filtered by kind, text or severity. Once nothing is left it says how many `unsure` answers can be [looked at again](#a-second-look-at-an-unsure) | nothing |
+| `record_review` | append a model-authored [review](#reviews) of a finding or a candidate, or of several of one component at once (`call`, `input`, `configuration` or `applies`; `yes`, `no` or `unsure`), with verified evidence, to `<scan dir>/reviews.json`; `unsure` can say what is missing; `recheck` answers an `unsure` a second time | the advisory id to OSV, when evidence quotes a record that the local datasets lack and lookups are allowed |
+| `list_reviews` | list recorded reviews for a scan, filtered by finding, component, aspect, verdict, what is missing or the state of the evidence, or with `to_recheck` those to look at again; each says whether [what it cites is still the same](#after-a-later-scan) | nothing |
 
 ## What every answer states
 
@@ -110,7 +110,7 @@ whether a finding's flawed method is actually called or configured:
 | `none` | default — metadata, findings, candidates and reachability summaries only; no code, resources or local facts |
 | `library` | every class of the third-party libraries verified as published on Maven Central (public code only) plus library-level facts (`get_facts` omits application method names) |
 | `masked` | `library` plus application classes **on a reachability chain**, application configuration files and `get_facts`, with application names, first-party coordinates, unidentified jar names, folder and file names of the delivery, strings, large numbers and byte-array initialisers replaced by deterministic tokens |
-| `full` | raw disassembly of every class and every configuration resource in the code store, plus raw fact locations |
+| `full` | raw disassembly of every class, every configuration resource and the scripts and pages in the code store, plus raw fact locations |
 
 The tokens of `masked` are `C<n>`, `m<n>`, `f<n>`, `P<n>`, `J<n>.ext`, `R<n>.ext`, `K<n>`, `<folder<n>>`, `<file<n>>.ext`,
 `<string:KIND>`, `<number>` and `<bytes:N>`. Every existing tool's output is scrubbed with the same map, and a token can be
@@ -140,9 +140,10 @@ found. Two things are shown all the same:
 Code inspection reads `<scan dir>/code/` created by `binwitness scan --keep-code` (enabled automatically by
 `start_scan` when the server runs with `--code-access` other than `none`). It holds the application's classes and
 configuration files, those in the folders `conf`, `config` and `etc` beside the program included, and the published
-libraries whole, as far as they are 512 MiB of jars or less; what was left out is recorded, and a search says so. A
-code store of an older version can still be opened. It has only the library classes that findings are about, so no
-search in it is complete.
+libraries whole, as far as they are 512 MiB of jars or less, and the [scripts and pages](#scripts-and-pages). A configuration
+file is kept up to 8 MiB. What was left out is recorded, and a search says so. A code store of an older version can still be
+opened. One from before 1.16.0 has no scripts and pages, and one from before 1.12.0 only the library classes that findings are
+about, so that no search in it is complete.
 
 Code access treats a jar as public library code only when its bytes match a published artifact (`identical`,
 `repackaged`, or `same-artifact`); a scan that could not check (`--offline`, `--lookup=local` without synced
@@ -172,6 +173,7 @@ A client at `masked` that guesses a name learns nothing from the answer: a right
 | `class` | classes by name, those of the libraries too | a part of the name |
 | `config` | lines of the application's configuration files; `max-http-size` and `maxHttpSize` are one name | a part of the line |
 | `file` | files by name | a part of the name |
+| `script` | a text in the [scripts and pages](#scripts-and-pages), at `full` only | the text as it is written there |
 
 A query that this kind cannot take is refused, so that it is not mistaken for one that found nothing: a class without its
 package, a `*` inside a name, a text in quotes. If a method of a class that is not in the delivery, such as one of the Java
@@ -186,7 +188,8 @@ file name, purl or `group:artifact` that one.
 Every answer says how far it goes:
 
 - `searched`: how many classes and files were read
-- `not_searched`: what was not and why (too large, damaged, not in the code store, out of time after 60 seconds)
+- `not_searched`: what was not and why (too large, damaged, not in the code store, out of time after 60 seconds).
+  Searches of kind `call`, `type` and `string` that name a `unit` are made one at a time, and waiting does not count
 - `complete`: whether all of the scope was read. For `call`, what the classes extend must be known too: a method of
   the same name called on a class whose parents are not in the delivery is under `may_be_related`
 - `cannot_see`: what no reading of the code shows, such as calls by reflection
@@ -204,6 +207,32 @@ Below `full`, `call` and `type` take classes of the published libraries and of t
 text that `read_resource` shows, `file` takes the names that frameworks define (`web.xml`, `logback.xml`), `class` finds
 published libraries' classes, and `string` is for libraries only. A hit in application code outside a finding's chain counts
 as found, and `hits_not_shown` gives the jar it is in, without the place. At `library` only libraries are searched.
+
+### Scripts and pages
+
+Whether a flaw in a library such as jQuery matters is decided by the pages and scripts that call it. At `--code-access full`
+an assistant can search and read them: files that end in `.js`, `.mjs`, `.cjs`, `.html`, `.htm`, `.xhtml`, `.jsp`, `.jspx`,
+`.jspf`, `.tag`, `.tagx`, `.ftl`, `.ftlh`, `.vm` or `.vue`, wherever they lie in the delivery, with or without Java in it. At
+the other levels nothing is told of them, not even whether there are any. The reachability analysis does not read them.
+
+- `get_vulnerability` and `review_queue` give under `scripts` where the file of a vulnerable library is, and under
+  `static_references` the pages that name it with `src=`. If none is found, that does not mean that it is not used: a tag
+  library, a template or a loader can put it into a page.
+- `search_code` with `kind: "script"` finds a text, not a pattern. Each hit has the `line` (from 1), the `character` in it
+  (from 0), and up to 200 characters of that line before and after it, so that one in a file packed into a single line can be
+  read. If nothing is written exactly so, what differs only in capital letters, spaces and quotes is found, and `notes` says so.
+  Without a `unit` the application's own files are searched, with `"libraries"` those of recognised public ones. A file, a
+  folder or an archive, named as the hits name it, can be a `unit` too.
+- `read_resource` with `line` and `character` reads on from there.
+
+A file is known by its whole place in the delivery: `shop.war!/js/a.js` and `shop.war!/WEB-INF/classes/js/a.js` are two. An end
+of it that only one file has, such as `js/a.js`, is enough in a question.
+
+One file is kept up to 8 MiB. Beside Java code all of them together may take a twentieth of the rest of the code store, or
+8 MiB where that is more, and never more than the delivery itself; without Java it is 64 MiB. If that is not enough, the files
+of vulnerable libraries are kept first, then the application's own, then what lies beside a vulnerable library, and the other
+public libraries last. Installed npm packages without a known vulnerability that do not require one with it are not kept at all.
+What is missing is under `not_searched`, and a search that may have missed something is not `complete`.
 
 ## Local facts
 
@@ -242,8 +271,9 @@ Every `yes` or `no` must cite evidence, and binwitness checks each item before i
 | Evidence | What is checked |
 |---|---|
 | `{class, method[, descriptor, at, unit]}`, `{fact}`, `{resource, line}` | it is in the scan's code store and permitted at the call's access level; a line that this level does not show cannot be cited. When jars hold differing copies of the class, `unit` has to name one |
+| `{resource, line, text}` | `text` is a part of that line of a [script or page](#scripts-and-pages) in the code store, exactly as it is written there: 16 to 1000 characters. If the file has it several times, a longer part is asked for, up to the whole line. At `full` only |
 | `{search: {kind, query[, unit]}, found}` | `search_code` is run again and has to give the same answer. `found: false` is accepted only where the search is complete. The review keeps the scope and how much was read |
-| `{file, line, text}` | `text` is the whole of that line of a file of the scanned directory, spacing aside, and the file is [as it was scanned](#files-that-are-as-they-were-scanned). `file` starts at that directory's name (`app/src/find.js`) or is a full path. Files under `node_modules` or `site-packages` can be cited too |
+| `{file, line, text}` | `text` is the whole of that line of a file of the scanned directory, spacing aside, or an exact part of one longer than 1000 characters, and the file is [as it was scanned](#files-that-are-as-they-were-scanned). `file` starts at that directory's name (`app/src/find.js`) or is a full path. Files under `node_modules` or `site-packages` can be cited too |
 | `{absent[, in]}` | no file has the name as a whole word; one in a comment or a built file counts. Not searched: dependency folders, lock files, the dependency tables of `package.json`, files such as `pyproject.toml`, `setup.cfg` and `pom.xml` as a whole, binary files and files over 20 MB. The review keeps how many there were. `in` narrows the search to a directory. All files there that the scan read have to be [as they were](#files-that-are-as-they-were-scanned) |
 | `{record, text}` | the advisory or CVE record says so, word for word |
 | `{flag}` | the scan gave the candidate this flag (or `corroborated`), or the component is for development alone (`dev_only`) |
@@ -258,6 +288,10 @@ A search that finds nothing shows that a thing is not there, not that the flaw n
 searches alone is refused: it takes the advisory's words (`{record, text}`) or another item with it. It is stored with a
 `caution` that names what a search of that kind does not see. When several vulnerabilities are reviewed at once, this
 holds for each of them, and nothing is stored if one lacks its evidence.
+
+Where a component is known by a script file, a `no` on `call`, `input` or `configuration` needs at least one item that shows
+what is there: a line of a script, a page or a configuration file, code, or a fact. The advisory, a text about the project such
+as a README, a flag, a name that is absent and a search, whether it found something or not, are not enough, alone or together.
 
 A finding is there because its package and version match what the advisory lists as affected. The advisory's text may name a
 narrower product or platform, such as the one the flaw was reported for. That can be a condition of the flaw or only an
@@ -310,6 +344,19 @@ An `unsure` can say what would settle it, so that a question for whoever runs th
 Neither is required. An `unsure` without both is stored, with a hint in the answer. Both are columns of `reviews.csv`, and
 `list_reviews` can be filtered by `missing`.
 
+### A second look at an `unsure`
+
+Some answers are `unsure` because something was overlooked. When nothing is left in the queue, `review_queue` says under
+`unsure_to_look_at_again` how many there are and what each lacks. `list_reviews` with `to_recheck` gives them: the latest answer
+to each question, without those that lack the `deployment`, that were looked at again before, or whose evidence has
+[changed](#after-a-later-scan), which are in the queue itself. `record_review` with `recheck` answers one, and the review then names
+the earlier one in `recheck_of`.
+
+- Do it in another session, a dozen at a time. A session that gave an answer tends to give it again.
+- The reason given before is a lead, not evidence. Read the advisory and the code anew.
+- For a `yes` or a `no` the reason says which evidence is new, or what was overlooked before.
+- Without new grounds `unsure` stays the right answer. What is only guessed of the deployment stays `unsure`.
+
 ### After a later scan
 
 A review keeps digests of what it cites. When a later scan was written into the same directory, or the project's
@@ -325,7 +372,8 @@ files were changed, `evidence_now` says what has become of that:
 A method is compared with its bytecode, its exception handlers, its annotations and the lambdas in it, not with line numbers.
 A cited line may move in its file, but not to another key, block or element. Where binwitness does not know a format well enough
 to tell that, such as shell scripts, templates, HOCON, SQL, Dockerfiles, PHP or C, a line counts as the same only in a file that
-did not change at all, as `changed` if it is gone, and as `not_checkable` otherwise. A search is made again, and so is one for a name that was absent.
+did not change at all, as `changed` if it is gone, and as `not_checkable` otherwise. Text quoted from a script or a page is looked for in the same
+file: `unchanged` if it is there, in whatever line, and `changed` if not. A search is made again, and so is one for a name that was absent.
 Lines and names of project files are looked up again each time, scan or no scan, as is the text of the advisory. Nothing is
 fetched for it: an advisory that is not in the local datasets or the cache is `not_checkable`. So are a review that 1.12.0 or
 older recorded, one that cites nothing, and one that cites code when the scan that is there now has no code store.
@@ -354,8 +402,8 @@ A scan started over MCP always gets a directory of its own, so this is for resul
 Reviews are appended atomically to `<scan dir>/reviews.json` (`format: 2`), locally and with real names. A server
 with a lower access than the review was written at shows its verdict, but not the reason, nor the evidence that this
 access does not read. Reviews never modify binwitness's reachability labels or finding
-counts; `get_vulnerability` and `get_candidate` show them alongside. The text of a cited line and the digests are kept in that
-file and not returned to the client. A file of `format: 1` is read as before and becomes `format: 2` with the next review;
+counts; `get_vulnerability` and `get_candidate` show them alongside. The text of a cited line of a project file and the digests are kept in that
+file and not returned to the client; what was quoted of a script or page, and its place, are returned at `full` only. A file of `format: 1` is read as before and becomes `format: 2` with the next review;
 binwitness 1.12.0 and older refuse it then.
 
 A `masked` server shows the reason, `assumes` and `caution` of a review only if it was written at `masked`, since their text may

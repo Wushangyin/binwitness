@@ -28,6 +28,8 @@ FORMAT = 1
 FILE_MAX_BYTES = 20_000_000
 HEAD_BYTES = 8192       # a NUL in here tells a binary file
 FILES_AHEAD, BYTES_AHEAD = 64, 256 * 1024
+CLOCKS_APART = 2_000_000_000        # ns: what the time of a file can be ahead of the clock's, as some keep it in steps of two seconds
+CLOCK_STEP = 20_000_000             # ns: what it can be behind, as systems take it from a clock that moves on every 4 to 16 ms
 UTF16 = (codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)
 
 # What a package manager or a version control system wrote: a name in there is not the project using it.
@@ -244,15 +246,30 @@ class Files:
         return self.folders.get(self._key(parts))
 
 
+def _time_before() -> int:
+    """What time it was a moment ago. A file that was finished by then has this time or an earlier one, and one that is written
+    from now on a later one, though the times of files lag behind the clock."""
+    then, until = time.time_ns(), time.monotonic() + 0.2
+    while time.time_ns() <= then + CLOCK_STEP and time.monotonic() < until:     # a clock can be set back
+        time.sleep(0.002)
+    return then
+
+
 class Recorder:
     def __init__(self, inputs: Iterable[Path], labels: Iterable[str]):
         """Reads the directories: what comes into them while the scan runs is not what was scanned."""
         self.salt = secrets.token_bytes(16)
-        self.began = time.time_ns()
+        self.began = _time_before()
         self.directories = [(label, Path(path), Files(self.salt)) for path, label in zip(inputs, labels) if Path(path).is_dir()]
         self._read = [(files, key, path, stamp(status)) for _, base, files in self.directories
                       for key, path, status in files.add(base, base)]
         self._read_later: list[tuple[Files, str, Path, tuple[int, ...]]] = []
+
+    def _written_meanwhile(self, status: os.stat_result) -> bool:
+        """Whether a file read just now was written to since the scan began. When it was last changed can be set to anything, the
+        future included, as unpacking an archive does. What nobody can set is st_ctime, which on Windows is something else."""
+        times = (status.st_ctime_ns, status.st_mtime_ns) if os.name == "nt" else (status.st_ctime_ns,)
+        return any(self.began < at <= time.time_ns() + CLOCKS_APART for at in times)
 
     def add_packages(self, result: dict):
         """The installed packages that a review may have to cite: those with findings or candidates, and those that bring them
@@ -270,7 +287,7 @@ class Recorder:
                         if location.startswith(label + "/") and "!/" not in location and of_a_dependency(inside):
                             for folder in _installed_in(base, inside):
                                 for key, path, status in files.add(base, folder):
-                                    if max(status.st_mtime_ns, status.st_ctime_ns) >= self.began:
+                                    if self._written_meanwhile(status):
                                         files.files[key] = None
                                     self._read_later.append((files, key, path, stamp(status)))
 

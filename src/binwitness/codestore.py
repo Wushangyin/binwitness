@@ -7,6 +7,7 @@ Code tools read only from this store and never re-read the scanned inputs. The s
   the program.
 - ``jars/<sha1>.jar``: jars whole, as they were delivered: those verified as published, and those of the application
   that classes of libraries are merged into.
+- ``scripts.zip``: scripts and pages by the hash of their content; index.json says where in the delivery each lies.
 - ``files.json``: the names of the other files in the application's jars and wars.
 - ``index.json``: format version, unit inventory, application class decisions, chain steps, targets, library packages
   needed by masking, and what was left out with the reason.
@@ -14,9 +15,11 @@ Code tools read only from this store and never re-read the scanned inputs. The s
 """
 from __future__ import annotations
 
+import bisect
 import codecs
 import contextlib
 import hashlib
+import itertools
 import json
 import os
 import posixpath
@@ -32,23 +35,26 @@ from contextlib import closing
 from pathlib import Path
 from typing import Any, BinaryIO
 
-from binwitness import classfile, disassembly, masking, reachability
+from binwitness import classfile, disassembly, masking, pages, reachability
 from binwitness.archive import CONFIG_FOLDERS, SYSTEM_ACCOUNTS, Walker, open_zip, printable
 from binwitness.jar import file_digests
 
 # 1: what is merged into an application's own jar counted as public. 2: held no whole jars, no configuration files and no
-# account of what was left out; it can still be read.
-STORE_FORMAT = 3
+# account of what was left out. 3: no scripts and pages. Each can still be read.
+STORE_FORMAT = 4
+_ACCOUNTS_FOR_GAPS = (3, STORE_FORMAT)
 JARS_MAX = 512 << 20            # bytes of whole jars in one store
 JARS_UNPACKED_MAX = 4 << 30     # and of what is in them, which is what a search reads
 CONFIG_MAX = 16 << 20           # bytes of configuration files in one store
+RESOURCE_MAX = 8 << 20          # bytes of one configuration file, though the scan itself reads none above 1 MiB
+LARGE_MAX = 32 << 20            # bytes of those above that in one store
 FILE_NAMES_MAX = 200_000
+PAGES_IN_MEMORY = 48 << 20      # characters of scripts and pages that are held decoded
 _LAUNCHER = "org/springframework/boot/loader/"
 BESIDE_THE_PROGRAM = "beside the program"
 CODE_DIR_NAME = "code"
 JARS_DIR_NAME = "jars"
 CLASS_MAX = reachability.CLASS_MAX
-RESOURCE_MAX = reachability.RESOURCE_MAX
 RESOURCE_EXTENSIONS = (
     ".xml", ".properties", ".yml", ".yaml", ".json", ".conf", ".cfg", ".ini", ".factories", ".imports",
 )
@@ -59,6 +65,9 @@ _MR_SERVICES = re.compile(r"^META-INF/versions/[0-9]+/(?=META-INF/services/)")
 _FOR_JAVA = re.compile(r"META-INF/versions/([0-9]+)/")
 _ONE_ARGUMENT = re.compile(r"\(\[*(?:[BCDFIJSZ]|L[^;]+;)\)V")
 _XML_ENCODING = re.compile(rb"""<\?xml[^>]{0,100}?\sencoding\s*=\s*["']([A-Za-z0-9._\-]{1,40})["']""")
+# As a page or a script says it at its beginning: a meta tag, the directives of JSP and FreeMarker, a declaration of XML.
+_CHARSET = re.compile(rb"""(?:charset|pageEncoding|<(?:\?xml|#ftl)[^>]{0,200}?\sencoding)\s*=\s*["']?\s*([A-Za-z0-9._\-]{2,40})""", re.IGNORECASE)
+_AS_IN_ASCII = bytes(range(0x20, 0x5c)) + rb"\x41" + bytes(range(0x5d, 0x7f))
 _BYTE_ORDER_MARKS = ((codecs.BOM_UTF8, "utf-8"), (codecs.BOM_UTF32_LE, "utf-32-le"), (codecs.BOM_UTF32_BE, "utf-32-be"),
                      (codecs.BOM_UTF16_LE, "utf-16-le"), (codecs.BOM_UTF16_BE, "utf-16-be"))
 
@@ -116,7 +125,8 @@ def decoded(data: bytes, path: str) -> tuple[str, str]:
         # Two bytes for a letter, and no mark that says so.
         for encoding, high in (("utf-16-le", head[1::2]), ("utf-16-be", head[::2])):
             if high.count(0) * 10 >= len(high) * 7:
-                return _decoded(data, encoding, "all")
+                text, doubt = _decoded(data, encoding, "all")
+                return text, "all" if "\0" in text else doubt
         return data.decode("utf-8", "replace"), "all"
     if path.lower().endswith(".xml"):
         if declared := _XML_ENCODING.match(data.lstrip()[:200]):
@@ -127,6 +137,19 @@ def decoded(data: bytes, path: str) -> tuple[str, str]:
         text, doubt = _decoded(data, "utf-8", "letters")
         return text, doubt if "<" in text or not text.strip() else "all"
     return _decoded(data, "utf-8", "letters")
+
+
+def page_decoded(data: bytes) -> tuple[str, str]:
+    """As ``decoded``, of a script or a page: what it says of its own encoding counts where it is not UTF-8."""
+    text, doubt = decoded(data, "")
+    if doubt == "letters" and (stated := _CHARSET.search(data[:1024])):
+        name = stated[1].decode("ascii").lower()
+        # What browsers take these two for: files that say so have letters of the larger one.
+        name = "gb18030" if name in ("gb2312", "gbk") else name
+        with contextlib.suppress(LookupError, UnicodeError):
+            if _AS_IN_ASCII.decode(name) == _AS_IN_ASCII.decode("ascii"):       # it was read as such to find the name
+                return data.decode(name), ""
+    return text, doubt
 
 
 def _decoded(data: bytes, encoding: str, doubt: str) -> tuple[str, str]:
@@ -246,9 +269,12 @@ def write_store(
     loose: dict[str | None, reachability.Unit],
     items: list[dict],
     result: dict,
+    requires: dict[str, list[str]],
+    stored: dict[str, str],
     log=None,
 ) -> Path:
-    """Write ``<out>/code/`` atomically from a second walk of ``inputs`` without holding all bytecode in memory."""
+    """Write ``<out>/code/`` atomically from a second walk of ``inputs`` without holding all bytecode in memory.
+    ``requires`` and ``stored``: see pages.Places."""
     log = log or (lambda message: None)
 
     # Map jar SHA-1 -> component purl, and record which jar files have positive evidence of matching a published artifact.
@@ -494,11 +520,12 @@ def write_store(
                 if name != main_path(unit, internal) and (uid not in whole_jars or is_app_in_unit(uid, internal)):
                     leave_out(uid, "class", name, "another version of a class that was kept, for other Java versions or shadowed")
 
+    first_gaps = len(left_out)
     beside = [place for meta in unit_meta.values() for place in (meta["locations"] if meta["kind"] == "jar" else [meta["scope"] or ""])]
     program_folders, around = _program_folders(place for place in beside if place)
     config_files: dict[str, tuple[str, str, bytes]] = {}
     system_folders: set[str] = set()
-    config_size = jars_size = jars_unpacked = 0
+    config_size = large_size = jars_size = jars_unpacked = 0
     config_left: list[tuple[str, str, str]] = []            # folder, name, why
     file_names: dict[str, list[str]] = {}
     named: Counter[str] = Counter()
@@ -513,6 +540,17 @@ def write_store(
         if names_kept < FILE_NAMES_MAX:
             names_kept += 1
             file_names.setdefault(uid, []).append(name)
+
+    def not_kept(size: int) -> str | None:
+        """Why a configuration file of this size is not, if so."""
+        nonlocal large_size
+        if size > RESOURCE_MAX:
+            return f"larger than {RESOURCE_MAX >> 20} MiB"
+        if size > reachability.RESOURCE_MAX:
+            if large_size + size > LARGE_MAX:
+                return f"the configuration files above {reachability.RESOURCE_MAX >> 20} MiB reached {LARGE_MAX >> 20} MiB"
+            large_size += size
+        return None
 
     def config_unit(folder: str, name: str) -> str:
         uid = _config_unit_id(folder)
@@ -552,6 +590,8 @@ def write_store(
                 leave_out(uid, kind, name, "a second file of the same path, which says something else")
             return True
 
+        published = {printable(place): sha1_to_purl[sha1] for sha1 in verified_public_sha1s & jars.keys() for place in jars[sha1].locations}
+        keeper = pages.Keeper(pages.Places(result, published, requires, stored), tmp_dir / "scripts.zip")
         walker = Walker(
             scan_js=False,
             exclude=options.exclude,
@@ -560,6 +600,8 @@ def write_store(
             json_resources=True,
             config_files=True,
             told_of=told_of,
+            pages=keeper.wants,
+            resource_max=RESOURCE_MAX,
         )
         (tmp_dir / JARS_DIR_NAME).mkdir()
 
@@ -613,7 +655,10 @@ def write_store(
                                 name_file,
                                 leave_out,
                                 is_second,
+                                not_kept,
                             )
+                        elif item.kind == "page":
+                            keeper.add(item.location, item.read())
                         elif item.kind == "config":
                             if (found := _config_folder(item.location, program_folders, around)) is None:
                                 continue
@@ -622,10 +667,14 @@ def write_store(
                                 system_folders.add(folder)
                                 continue
                             data = item.read()
-                            if config_size + len(data) > CONFIG_MAX:
-                                config_left.append((folder, name, f"the configuration files reached {CONFIG_MAX >> 20} MiB"))
+                            if why := not_kept(len(data)):
+                                config_left.append((folder, name, why))
                                 continue
-                            config_size += len(data)
+                            if len(data) <= reachability.RESOURCE_MAX:
+                                if config_size + len(data) > CONFIG_MAX:
+                                    config_left.append((folder, name, f"the configuration files reached {CONFIG_MAX >> 20} MiB"))
+                                    continue
+                                config_size += len(data)
                             config_files[item.location] = (folder, printable(name), data)
                         elif item.kind == "class":
                             scope = reachability.scope_of(item.location)[0]
@@ -661,8 +710,8 @@ def write_store(
                                 continue
                             res_key = f"{uid}/{logical}"
                             data = item.read()
-                            if len(data) > RESOURCE_MAX:
-                                leave_out(uid, "resource", logical, f"larger than {RESOURCE_MAX >> 20} MiB")
+                            if why := not_kept(len(data)):
+                                leave_out(uid, "resource", logical, why)
                                 continue
                             if is_second(res_key, "resource", uid, logical, data):
                                 continue
@@ -682,9 +731,25 @@ def write_store(
                     resources_zf.writestr(res_key, data)
                     written_resources[res_key] = {"unit": uid, "path": name, "size": len(data)}
 
+        # The scan reads no such file above 1 MiB. One that is in the store all the same is no gap of the store's, and one
+        # that it did not keep either is on record once.
+        accounted = {(left["unit"], logical_resource_path(left["name"])) for left in left_out[first_gaps:] if left["kind"] == "resource"}
+        left_out[:first_gaps] = [left for left in left_out[:first_gaps] if left["kind"] != "resource" or not (
+            (about := (left["unit"], logical_resource_path(left["name"]))) in accounted or "/".join(about) in written_resources)]
+        now_because = {printable(where): why for where, why in walker.skipped_resources}
+        for left in left_out[:first_gaps]:
+            if left["kind"] == "resource":
+                left["why"] = now_because.get(printable(left["name"]), left["why"])
+
+        told_of = {(left["unit"], logical_resource_path(left["name"])) for left in left_out if left["kind"] == "resource"}
         for where, why in walker.skipped_resources:
             if found := _config_folder(where, program_folders, around):
                 config_left.append((*found, why))
+            elif (uid := loose_scope_to_id.get(reachability.scope_of(where)[0])) and is_store_resource(where):
+                # The scan reads no .json, so that it has none on record.
+                if (about := (uid, logical_resource_path(where))) not in told_of:
+                    told_of.add(about)
+                    leave_out(uid, "resource", about[1], why)
         for folder, name, why in config_left:
             if folder not in system_folders:
                 leave_out(config_unit(folder, name), "resource", name, why)
@@ -697,6 +762,8 @@ def write_store(
         for uid, number in sorted(named.items()):
             if more := number - len(file_names.get(uid, ())):
                 leave_out(uid, "file", "", f"{more} of its file names, over the {FILE_NAMES_MAX} kept in all")
+
+        keeper.close(_room_for_pages(inputs, tmp_dir, bool(unit_obj)), walker)
 
         # Collect application archive names so names.json scrubs war/jar/first-party/unidentified filenames too.
         application_jars: set[str] = set()
@@ -775,6 +842,8 @@ def write_store(
             "targets": [list(pair) for pair in sorted(targets)],
             "library_packages": sorted(library_packages),
             "application_classes": sorted(application_classes),
+            "scripts": {at: keeper.kept[at] for at in sorted(keeper.kept)},
+            "scripts_left_out": keeper.left_out,
         }
         (tmp_dir / "index.json").write_text(json.dumps(printable(index), ensure_ascii=False), "utf-8")
         (tmp_dir / "files.json").write_text(json.dumps(printable({uid: sorted(set(names)) for uid, names in sorted(file_names.items())}),
@@ -783,11 +852,43 @@ def write_store(
 
         _atomic_swap_dir(tmp_dir, code_dir)
         log(f"code store: {len(written_classes)} class(es), {len(written_resources)} resource(s), "
-            f"{len(kept_whole)} whole jar(s) written to {code_dir}")
+            f"{len(kept_whole)} whole jar(s), {len(keeper.kept)} script(s) and page(s) written to {code_dir}")
+        if missing := sum(left.get("number", 1) for left in keeper.left_out):
+            log(f"code store: {missing} script(s) and page(s) of the delivery not kept, which a search of them says")
         return code_dir
     except Exception:
         shutil.rmtree(tmp_dir, ignore_errors=True)
         raise
+
+
+def _room_for_pages(inputs: list[Path], store: Path, has_code: bool) -> int:
+    """The bytes that scripts and pages may take in a store of which the rest is written."""
+    room = pages.ALL_MAX
+    if has_code:
+        rest = sum(path.stat().st_size for path in store.rglob("*") if path.is_file() and path.name != "scripts.zip")
+        room = max(pages.BESIDE_CODE_MAX, rest // pages.OF_THE_STORE)
+    delivered = 0
+    for given in inputs:
+        for path in (given,) if given.is_file() else _files_below(given):
+            with contextlib.suppress(OSError):
+                delivered += path.stat().st_size if path.is_file() else 0
+            if delivered >= room:
+                return room
+    return delivered
+
+
+def _files_below(folder: Path) -> Iterator[Path]:
+    """Those behind links to folders too, as the scan reads them, and each folder once."""
+    visited: set[tuple[int, int] | Path] = set()
+    for current, folders, names in os.walk(folder, followlinks=True):
+        here = Path(current)
+        status = here.stat()
+        identity = (status.st_dev, status.st_ino) if status.st_ino else here.resolve()
+        if identity in visited:
+            folders.clear()
+            continue
+        visited.add(identity)
+        yield from (here / name for name in names)
 
 
 def _extract_from_jar(
@@ -805,6 +906,7 @@ def _extract_from_jar(
     name_file,
     leave_out,
     is_second,
+    not_kept,
 ):
     try:
         with open_zip(source) as zf:
@@ -844,8 +946,8 @@ def _extract_from_jar(
                     # and skip anything inside nested lib/ directories.
                     if packed and (name.startswith("WEB-INF/lib/") or name.startswith("BOOT-INF/lib/")):
                         continue
-                    if info.file_size > RESOURCE_MAX:
-                        leave_out(sha1, "resource", name, f"larger than {RESOURCE_MAX} bytes, not kept")
+                    if why := not_kept(info.file_size):
+                        leave_out(sha1, "resource", name, why)
                         continue
                     logical = logical_resource_path(name)
                     if not logical:
@@ -856,9 +958,6 @@ def _extract_from_jar(
                             data = handle.read(RESOURCE_MAX + 1)
                     except (zipfile.BadZipFile, RuntimeError, OSError, EOFError, zlib.error) as error:
                         leave_out(sha1, "resource", name, f"cannot be read ({error.__class__.__name__})")
-                        continue
-                    if len(data) > RESOURCE_MAX:
-                        leave_out(sha1, "resource", name, f"larger than {RESOURCE_MAX} bytes, not kept")
                         continue
                     if is_second(res_key, "resource", sha1, logical, data):
                         continue
@@ -899,13 +998,23 @@ def _check_whole(code_dir: Path, index: dict[str, Any]):
     for table, kind in _TABLES.items():
         if not isinstance(index.get(table), kind):
             raise StoreError(f"the code store at {code_dir} is damaged: index.json has no {table}")
-    for archive_name, table in (("classes.zip", "classes"), ("resources.zip", "resources")):
+    holding = {"classes.zip": index["classes"].keys(), "resources.zip": index["resources"].keys()}
+    if index["format"] == STORE_FORMAT:
+        scripts, missing = index.get("scripts"), index.get("scripts_left_out")
+        if not isinstance(scripts, dict) or not isinstance(missing, list) or not all(
+                isinstance(entry, dict) and isinstance(entry.get("content"), str) and isinstance(entry.get("size"), int)
+                and isinstance(entry.get("of", ""), str) for entry in scripts.values()) or not all(
+                isinstance(left, dict) and isinstance(left.get("name"), str) and isinstance(left.get("why"), str)
+                and isinstance(left.get("number", 1), int) and isinstance(left.get("of", ""), str) for left in missing):
+            raise StoreError(f"the code store at {code_dir} is damaged: what index.json says of a file is not a scan's")
+        holding["scripts.zip"] = {entry["content"] for entry in scripts.values()}
+    for archive_name, held in holding.items():
         try:
             with open_zip(code_dir / archive_name) as archive:
                 names = set(archive.namelist())
         except (zipfile.BadZipFile, OSError) as error:
             raise StoreError(f"cannot read {archive_name} of the code store: {error}") from error
-        if names != index[table].keys():
+        if names != held:
             raise StoreError(f"the code store at {code_dir} is damaged: {archive_name} does not hold what index.json says")
     units = index["units"]
     for table, told in _TOLD.items():
@@ -1063,8 +1172,11 @@ class CodeStore:
             self.resources_by_path.setdefault(meta["path"], []).append(res_key)
 
         # Of a store written by an older version it is not known what it lacks.
-        self.accounts_for_gaps: bool = index.get("format") == STORE_FORMAT
+        self.accounts_for_gaps: bool = index.get("format") in _ACCOUNTS_FOR_GAPS
         self.left_out: list[dict[str, str]] = index.get("left_out") or []
+        # By their place in the delivery. None in a store that an older version wrote.
+        self.scripts: dict[str, dict[str, Any]] | None = index.get("scripts")
+        self.scripts_left_out: list[dict[str, Any]] = index.get("scripts_left_out") or []
         self.whole_jars: dict[str, dict[str, str]] = dict(index.get("jars") or {})
         # A jar's classes for later Javas are units of their own beside it: what they do is not what its others do.
         self.for_java: dict[str, tuple[str, ...]] = {}
@@ -1080,6 +1192,13 @@ class CodeStore:
         self._names_beside: dict[str, frozenset[str]] = {}
         self._disassembly_cache: dict[tuple[str, str], disassembly.DisassembledClass] = {}
         self._resource_cache: dict[str, str] = {}
+        self._sorted_scripts: list[str] | None = None
+        self._references: pages.References | None = None
+        self._with_classes: frozenset[str] | None = None
+        self._stored_packages: dict[str, list[str]] | None = None
+        self._last_masked: tuple[str, list[tuple[int, str]]] | None = None
+        self._pages: dict[str, tuple[str, str]] = {}        # the content of a script or a page -> its text, what is doubtful of it
+        self._pages_size = 0
         self.searches: dict[tuple, Any] = {}        # of codesearch: a page after the first is of the same answer
 
     @classmethod
@@ -1112,12 +1231,12 @@ class CodeStore:
                 raise StoreMissing("this scan has no code store that can be used: binwitness 1.10.0 or older wrote it, "
                                    "which could take the application's own modules merged into its jar for public "
                                    "libraries; scan again with --keep-code")
-        elif not isinstance(index, dict) or index.get("format") not in (2, STORE_FORMAT):
+        elif not isinstance(index, dict) or index.get("format") not in (2, *_ACCOUNTS_FOR_GAPS):
             raise StoreError(
                 f"unsupported code store format {index.get('format') if isinstance(index, dict) else type(index).__name__!r}; "
                 f"expected {STORE_FORMAT}"
             )
-        if index.get("format") == STORE_FORMAT:
+        if index.get("format") in _ACCOUNTS_FOR_GAPS:
             _check_whole(code_dir, index)
         try:
             names_data = json.loads(names_path.read_text("utf-8"))
@@ -1361,6 +1480,74 @@ class CodeStore:
             self.undecoded[resource_key] = doubt
         self._resource_cache[resource_key] = text
         return text
+
+    def masked_lines(self, resource_key: str) -> list[tuple[int, str]]:
+        """A configuration file as it is masked. The last one is held: of a large one that takes seconds, for each page of it."""
+        if (last := self._last_masked) is None or last[0] != resource_key:
+            last = resource_key, self.masker.mask_resource_lines(self.resources[resource_key]["path"], self.read_resource_text(resource_key))
+            self._last_masked = last
+        return last[1]
+
+    def page_text(self, location: str, reader: ClassReader | None = None) -> tuple[str, str]:
+        """The text of a script or a page, and what of it cannot be relied on, as ``page_decoded`` has it."""
+        content = self.scripts[location]["content"]
+        if (known := self._pages.get(content)) is None:
+            with contextlib.nullcontext(reader) if reader else self.reader() as opened:
+                known = page_decoded(opened.entry_bytes(self.code_dir / "scripts.zip", content))
+            if self._pages_size + len(known[0]) > PAGES_IN_MEMORY:
+                self._pages.clear()
+                self._pages_size = 0
+            self._pages[content] = known
+            self._pages_size += len(known[0])
+        return known
+
+    def scripts_in(self, place: str) -> list[str]:
+        """The scripts and pages that are kept of a folder or an archive, or the one at that place."""
+        if self._sorted_scripts is None:
+            self._sorted_scripts = sorted(self.scripts or ())
+        found = [place] if place in (self.scripts or ()) else []
+        for front in (f"{place}/", f"{place}!/"):
+            first = bisect.bisect_left(self._sorted_scripts, front)
+            found.extend(itertools.takewhile(lambda at: at.startswith(front), itertools.islice(self._sorted_scripts, first, None)))
+        return found
+
+    def stored_packages(self) -> dict[str, list[str]]:
+        """The purl of an installed npm package -> the folders that Yarn keeps it in, which are not the one of its name."""
+        if self._stored_packages is None:
+            found: dict[str, set[str]] = {}
+            for at, entry in (self.scripts or {}).items():
+                if "of" in entry and (folder := pages.stored_folder(at)):
+                    found.setdefault(entry["of"], set()).add(folder)
+            self._stored_packages = {purl: sorted(folders) for purl, folders in found.items()}
+        return self._stored_packages
+
+    def jars_with_classes(self) -> frozenset[str]:
+        """The places of the units that hold classes."""
+        if self._with_classes is None:
+            self._with_classes = frozenset(at for meta in self.units.values() if meta.get("class_files") for at in meta.get("locations") or ())
+        return self._with_classes
+
+    def script_references(self) -> pages.References:
+        """What the pages that are kept name with src=, read once."""
+        if self._references is None:
+            with self.reader() as reader:
+                self._references = pages.References(self.scripts or (), lambda at: self._page_or_nothing(at, reader),
+                                                    [left["name"] for left in self.scripts_left_out if left["name"]])
+        return self._references
+
+    def _page_or_nothing(self, location: str, reader: ClassReader) -> str:
+        try:
+            return self.page_text(location, reader)[0]
+        except StoreError:
+            return ""
+
+    def pages_named(self, name: str) -> list[str]:
+        """The scripts and pages that ``name`` can mean: one if it is a whole place, or the end of one that no other has."""
+        clean = name.strip()
+        if clean in (self.scripts or ()):
+            return [clean]
+        ending = "/" + clean.lstrip("/")
+        return sorted(at for at in self.scripts or () if at.endswith(ending))
 
     def resource_name(self, resource_key: str) -> str:
         """What a client calls a resource: its path, and before it the jar where more than one holds a file of that path."""

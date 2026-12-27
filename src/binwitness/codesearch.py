@@ -1,5 +1,5 @@
-"""Searches of a scan's code store: what calls a method, refers to a type or holds a string, and which classes, files
-and lines of configuration there are.
+"""Searches of a scan's code store: what calls a method, refers to a type or holds a string, which classes, files and
+lines of configuration there are, and where a script or a page has a text.
 
 An answer says what was read and what was not. ``complete`` means that all of the scope was read, and no more: CANNOT_SEE
 names what no reading of it shows. Below ``full`` access an answer is of what that level may see: it holds nothing that
@@ -8,27 +8,32 @@ get_class, get_method and read_resource would refuse, except that a jar holds a 
 from __future__ import annotations
 
 import re
+import threading
 import time
 from collections import Counter
-from collections.abc import Container, Iterator
+from collections.abc import Callable, Container, Iterable, Iterator
 from dataclasses import dataclass, field
 
-from binwitness import classfile, codestore, disassembly, masking
+from binwitness import classfile, codestore, disassembly, masking, pages
 from binwitness.context import digest
 
 # Raised when a query that was understood can get another answer: a stored review says by which it was made. One that was
 # misread and is understood now is not such a query: made again, it shows that the review's answer was wrong.
 VERSION = 2
 LEVELS = ("library", "masked", "full")
-KINDS = ("call", "type", "string", "class", "config", "file")
+KINDS = ("call", "type", "string", "class", "config", "file", "script")
 SECONDS = 60
 SEARCHES_KEPT = 64      # a review can cite 50
 QUERY_MAX = 300
+LENGTH = f"query is a text of 1 to {QUERY_MAX} characters"
 TEXT_SHOWN = 300
+HITS_LISTED = 5000            # of a search in scripts, where a query of one letter has millions
 NAMES_SHOWN = 20
 LIBRARIES = "libraries"         # as a unit: all of them
 MASKED_VIEW = "the masked view was searched, which leaves out names and values"
 NOT_DECODED = "configuration files in an encoding that is not known"
+NO_SCRIPTS = ("this code store has no scripts: an older version of binwitness wrote it, and a new scan with --keep-code "
+              "keeps them")
 _NO_LAUNCHER = ("the classes that start a Spring Boot jar (org.springframework.boot.loader) were not searched: the version of "
                 "binwitness that wrote this code store did not keep them")
 NOT_HELD = "is not in the code store, so what it extends is not known"
@@ -45,6 +50,8 @@ CANNOT_SEE = {
     "config": "values from the environment, the command line or a configuration service, defaults in a library's code, and "
               "what a placeholder (${...}) stands for",
     "file": "files outside the delivery",
+    "script": "the same thing written in another way: a name put together at run time or read from an array, a method called "
+              "through another name for its object, names that a packer made short; and scripts loaded from elsewhere",
 }
 _PLATFORM_ONLY = ("java/", "jdk/", "sun/", "com/sun/", "javax/crypto/", "javax/management/", "javax/naming/", "javax/net/",
                   "javax/script/", "javax/security/auth/", "javax/sql/", "javax/xml/parsers/", "javax/xml/transform/",
@@ -66,6 +73,7 @@ _PRIMITIVES = {"byte": "B", "char": "C", "double": "D", "float": "F", "int": "I"
 _PLACE_OF_CLASSES = re.compile(r"(?:(?:^|(?<=/))(?:(?:WEB|BOOT)-INF/)?(?:classes|java|kotlin|groovy|scala)|!|(?<=/)versions/\d+)/")
 # ... and these are not.
 _NO_PACKAGE = re.compile(r".*(?:(?:^|/)(?:(?:WEB|BOOT)-INF/classes|src/\w+/(?:java|kotlin|groovy|scala))|!|/versions/\d+)/(?=.*/)")
+_WORD_OR_MARK = re.compile(r"\w+|[^\w\s]")
 _NOT_PUBLIC = ("this query is not offered at this access level: it takes a class of a library that is verified as published, "
                "or of the Java platform; anything else needs 'full'")
 
@@ -83,6 +91,10 @@ class NotPublic(SearchRefused):
     """The query is not of what this access level may be told of."""
 
 
+class RefusedAtFull(SearchRefused):
+    """Raised only where nothing is masked: its words need not be among those that a masked answer may have."""
+
+
 @dataclass
 class Answer:
     kind: str
@@ -90,6 +102,7 @@ class Answer:
     scope: str
     units: tuple[str, ...]
     hits: list[dict] = field(default_factory=list)      # with the real names, whatever the level
+    place: str = ""                                     # of a search in scripts: the file, folder or archive searched
     classes: int = 0
     files: int = 0
     gaps: Counter = field(default_factory=Counter)      # (unit, why) -> how many
@@ -106,28 +119,54 @@ class Answer:
         return not self.gaps and not self.unresolved
 
 
+# Of the kinds that take the classes of the libraries apart, one search at a time: together none is done before the last, and each
+# meets its time limit.
+_ONE_AT_A_TIME = threading.Lock()
+
+
+def is_of_a_length(query: str) -> bool:
+    return 0 < len(query.strip()) <= QUERY_MAX
+
+
 def search(store: codestore.CodeStore, kind: str, query: str, unit: str | None = None, level: str = "full",
-           seconds: float = SECONDS) -> Answer:
+           seconds: float = SECONDS, waited: Callable[[float], None] | None = None) -> Answer:
+    """``seconds`` counts from when the search begins, and ``waited`` is told how long that took where others were before it."""
     if kind not in KINDS:
         raise SearchRefused(f"kind is one of {', '.join(KINDS)}")
-    query = query.strip()
-    if not query or len(query) > QUERY_MAX:
-        raise SearchRefused(f"query is a text of 1 to {QUERY_MAX} characters")
+    # How long it is mcp_server checks as it was typed: below full the names in it were replaced since, by longer ones.
+    if not query.strip():
+        raise SearchRefused(LENGTH)
+    if kind != "script":
+        query = query.strip()       # in a line of a script what stands before a word may be meant
     key = (kind, query, unit, level)
-    if key not in store.searches:
-        answer = _Search(store, kind, query, unit, level, time.monotonic() + seconds).run()
-        if answer.late:
-            return answer       # with more time it finds more
+    if (answer := store.searches.get(key)) is not None:
+        return answer
+    if kind not in ("call", "type", "string") or not (unit or "").strip():
+        return _searched(store, key, seconds)
+    came = time.monotonic()
+    with _ONE_AT_A_TIME:
+        if waited is not None:
+            waited(time.monotonic() - came)
+        return store.searches.get(key) or _searched(store, key, seconds)
+
+
+def _searched(store: codestore.CodeStore, key: tuple[str, str, str | None, str], seconds: float) -> Answer:
+    answer = _Search(store, *key, time.monotonic() + seconds).run()
+    if not answer.late:         # with more time it finds more
         if len(store.searches) >= SEARCHES_KEPT:
             store.searches.clear()
         store.searches[key] = answer
-    return store.searches[key]
+    return answer
 
 
 class _Search:
     def __init__(self, store, kind: str, query: str, unit: str | None, level: str, until: float):
         self.store, self.kind, self.query, self.level, self.until = store, kind, query, level, until
         self.public_only = level != "full"
+        if kind == "script":
+            self.units, self.reader = None, store.reader()
+            self._among_scripts((unit or "").strip())
+            return
         self.units = resolve_units(store, unit, level) if unit is not None and unit.strip() else None
         self.all_libraries = self.units is not None and unit.strip() == LIBRARIES
         self.library = self.all_libraries or self.units is not None and all(
@@ -161,8 +200,8 @@ class _Search:
         if not self.answer.hits and not self.answer.late:
             self._found_nothing()
         self.answer.hits.sort(key=lambda hit: (hit.get("rank", 0), not hit.get("application", True), *(
-            str(hit.get(k) or "") for k in ("class", "resource", "file", "unit", "method", "descriptor")),
-            hit.get("at") or 0, hit.get("line") or 0))
+            str(hit.get(k) or "") for k in ("class", "resource", "file", "script", "unit", "method", "descriptor")),
+            hit.get("at") or 0, hit.get("line") or 0, hit.get("character") or 0))
         return self.answer
 
     def _found_nothing(self):
@@ -175,7 +214,7 @@ class _Search:
             raise SearchRefused("a query of kind class is a part of a class's name and nothing else")
         if self.kind == "file" and re.search(r"[*?]", self.query.strip("*")):
             raise SearchRefused("a query of kind file is a part of a file's name, written without * and ?")
-        if self.kind in ("string", "config") and re.search(r"[*|\\]", self.query):
+        if self.kind in ("string", "config", "script") and re.search(r"[*|\\]", self.query):
             self.answer.notes.append("the query was looked for as it is written, not as a pattern")
 
     # ---- what is read
@@ -791,6 +830,119 @@ class _Search:
                 self.answer.hits.append({"unit": meta["unit"], "hidden": True})
         if not self.answer.hits:
             self.answer.hits.extend(otherwise)
+
+    # ---- script
+
+    def _among_scripts(self, unit: str):
+        """The scripts and pages that are searched, and what there are of them that the store does not have."""
+        if self.level != "full":
+            raise SearchRefused("a search of this kind needs 'full' access")
+        store = self.store
+        if store.scripts is None:
+            raise RefusedAtFull(NO_SCRIPTS)
+        if re.search(r"[\r\n]", self.query):
+            raise RefusedAtFull("a query of kind script is a text within one line")
+        place = place_of_scripts(store, unit) if unit and unit != LIBRARIES else ""
+        if place:
+            self.scripts = [at for at in store.scripts if pages.within(at, place)]
+            left_out = [left for left in store.scripts_left_out
+                        if not left["name"] or pages.within(left["name"], place) or pages.within(place, left["name"])]
+            scope = f"the scripts and pages in {place}"
+        else:
+            of_libraries = unit == LIBRARIES
+            self.scripts = [at for at, entry in store.scripts.items() if ("of" in entry) == of_libraries]
+            left_out = [left for left in store.scripts_left_out if ("of" in left) == of_libraries or left["why"] == pages.NOT_OPENED]
+            scope = "the scripts and pages of public libraries" if of_libraries else "the application's own scripts and pages"
+        self.answer = Answer(self.kind, self.query, scope, (), place=place)
+        for left in left_out:
+            self._gap(left["name"], left["why"], left.get("number", 1))
+        if not unit and any("of" in entry for entry in (*store.scripts.values(), *store.scripts_left_out)):
+            self.answer.notes.append(f"scripts of public libraries were not searched, which can do the same: unit {LIBRARIES!r} "
+                                     f"searches them, and the place of a file, a folder or an archive only what is there")
+
+    def _script(self):
+        """The texts as they are. Where none has the query so, what differs from it in capital letters, spaces and quotes only."""
+        places: dict[str, list[str]] = {}
+        for at in self.scripts:
+            places.setdefault(self.store.scripts[at]["content"], []).append(at)
+        read = self._in_scripts(places, lambda text: _occurrences(text, self.query))
+        if self.answer.hits or self.answer.late:
+            return
+        longest, alike = _written_otherwise(self.query)
+        self._in_scripts(read, lambda text: (found.start() for found in alike.finditer(text)) if longest in text.lower() else (),
+                         again=True)
+        if self.answer.hits:
+            self.answer.notes.append("nothing has the query exactly as it is written: the hits differ from it in capital letters, "
+                                     "spaces or quotes")
+
+    def _in_scripts(self, places: dict[str, list[str]], occurrences: Callable[[str], Iterable[int]],
+                    again: bool = False) -> dict[str, list[str]]:
+        """Those that could be read. ``again``: they were read before, and what is doubtful of them is told."""
+        read = {}
+        for content, alike in places.items():
+            if self._late(""):
+                break
+            try:
+                text, doubt = self.store.page_text(alike[0], self.reader)
+            except codestore.StoreError:
+                for at in alike:
+                    self._gap(at, "scripts and pages that cannot be read")
+                continue
+            read[content] = alike
+            if not again:
+                self.answer.files += len(alike)
+                if doubt == "all" or doubt and not self.query.isascii():
+                    for at in alike:
+                        self._gap(at, "scripts and pages in an encoding that is not known")
+            lines = None
+            for start in occurrences(text):
+                lines = lines or pages.LineStarts(text)
+                room = HITS_LISTED - len(self.answer.hits)
+                self.answer.hits.extend({"script": at, **lines.place(start), "application": "of" not in self.store.scripts[at]}
+                                        for at in alike[:room])
+                if len(alike) > room:
+                    self._gap("", f"the search was stopped after {HITS_LISTED} hits: a longer query has fewer, and so has a place as unit")
+                    return read
+        return read
+
+
+def _written_otherwise(query: str) -> tuple[str, re.Pattern]:
+    """The longest part of a query in small letters, and what else in a line of a script says the same."""
+    parts = _WORD_OR_MARK.findall(query)
+    pattern, before = "", ""
+    for part in parts:
+        if before:
+            pattern += r"[^\S\r\n]" + ("+" if re.match(r"\w", part) and re.match(r"\w", before) else "*")
+        pattern += "[\"'`]" if part in "\"'`" else re.escape(part)
+        before = part
+    return max((part for part in parts if part not in "\"'`"), key=len, default="").lower(), re.compile(pattern, re.IGNORECASE)
+
+
+def _occurrences(text: str, query: str) -> Iterator[int]:
+    at = text.find(query)
+    while at >= 0:
+        yield at
+        at = text.find(query, at + len(query))
+
+
+def places_of_scripts(names: Iterable[str]) -> set[str]:
+    """The files, folders and archives that these places name."""
+    return {at[:end.start()] for at in names for end in re.finditer(r"(?<!!)/|!/|$", at) if end.start()}
+
+
+def place_of_scripts(store: codestore.CodeStore, text: str) -> str:
+    """The file, folder or archive that a client names: by its whole place, or by the end of it that no other has."""
+    clean = re.sub(r"!?/$", "", text.replace("\\", "/"))
+    there = places_of_scripts([*store.scripts, *(left["name"] for left in store.scripts_left_out if left["name"])])
+    if clean in there:
+        return clean
+    found = sorted(at for at in there if at.endswith(f"/{clean.lstrip('/')}"))
+    if not found:
+        raise RefusedAtFull("unit is not a place that has scripts or pages: give a file, a folder or an archive as the hits of a "
+                            f"search without unit name them, or {LIBRARIES!r}")
+    if len(found) > 1:
+        raise RefusedAtFull(f"unit is the name of {len(found)}; give one of: {some(found)}")
+    return found[0]
 
 
 class _Parameters:

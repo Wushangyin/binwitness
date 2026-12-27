@@ -22,6 +22,7 @@ from binwitness.nvd import flags_of
 from binwitness.scanned_files import BINARY, CHANGED, FILE_MAX_BYTES, NEW, SAME, SOURCES, UNREAD, UTF16, exists, of_a_dependency
 
 LINE_MAX_CHARS = 1000
+PART_MIN_CHARS = 16             # of a part of a line, without the spaces around it
 QUOTE_MIN_CHARS = 4
 SHOWN = 5
 _BETWEEN_WORDS = bytes(byte if re.match(rb"\w", bytes([byte])) else 32 for byte in range(256))
@@ -177,15 +178,17 @@ class Project:
 
     def line(self, item: dict, show_files: bool = False) -> dict:
         _only(item, "file", "line", "text")
-        text, number = quoted(item.get("text")), item.get("line")
+        text, number = item.get("text"), item.get("line")
         if not isinstance(item.get("file"), str) or not item["file"].strip():
             raise EvidenceError("file must be the path of a file of the project")
         if isinstance(number, bool) or not isinstance(number, int) or number < 1:
             raise EvidenceError("line must be a positive integer")
-        if not re.search(r"\w", text) or len(text) > LINE_MAX_CHARS:
+        if not re.search(r"\w", quoted(text)) or len(quoted(text)) > LINE_MAX_CHARS:
             raise EvidenceError(f"text must be the whole of that line, with a letter or digit in it and at most "
-                                f"{LINE_MAX_CHARS} characters")
-        place, _, is_confirmed = self._find(item["file"], number, text, show_files)
+                                f"{LINE_MAX_CHARS} characters; of a line that has more, a part of it")
+        place, data, is_confirmed = self._find(item["file"], number, text, show_files)
+        if not is_part(_lines(_decoded(data))[number - 1]):
+            text = quoted(text)
         self._cited.setdefault((place.shown, number, text), []).append(item["file"])
         return {"file": place.shown, "line": number, "text": text, **({} if is_confirmed else UNCONFIRMED)}
 
@@ -201,9 +204,9 @@ class Project:
             return place, data, is_confirmed
         raise min(refused, key=lambda error: isinstance(error, (NotThere, NotAsScanned)))
 
-    def line_again(self, item: dict) -> tuple[list[str], bool, list[dict | None]]:
+    def line_again(self, item: dict) -> tuple[list[str], bool, list[dict | None], bool]:
         """All that ``line`` did, once more: the lines of the file, which must still have what it found, whether they are what
-        the scan read, and which directories were meant."""
+        the scan read, which directories were meant, and whether the quote is a part of its line."""
         self._differing.clear()
         found = []
         for given in self._cited[item["file"], item["line"], item["text"]]:
@@ -211,7 +214,8 @@ class Project:
             if place.shown != item["file"]:
                 raise EvidenceError("a link leads to another file now")
             found.append((data, is_confirmed, self._at(place, given)))
-        return _exact_lines(found[0][0]), all(is_confirmed for _, is_confirmed, _ in found), [at for _, _, at in found]
+        return (_exact_lines(found[0][0]), all(is_confirmed for _, is_confirmed, _ in found), [at for _, _, at in found],
+                is_part(_lines(_decoded(found[0][0]))[item["line"] - 1]))
 
     def copies(self, given: str, at: tuple[str, str] | None = None) -> tuple[list[list[str]], bool]:
         """The lines of a file, and whether they are what the scan read. Where that is not known, those of each file that may
@@ -751,10 +755,36 @@ def _word(name: str, packages: Collection[str]) -> Word:
 def _check_quote(shown: str, lines: list[str], number: int, text: str):
     if number > len(lines):
         raise EvidenceError(f"{shown} has {len(lines)} lines")
+    if is_part(lines[number - 1]):
+        return check_part(shown, lines, number, text)
+    text = quoted(text)
     if quoted(lines[number - 1]) != text:
         at = next((i for i, line in enumerate(lines, 1) if quoted(line) == text), None)
         raise EvidenceError(f"the text is not the whole of line {number} of {shown}; "
                             + (f"it is line {at}" if at else "quote the line in full, as the file has it"))
+
+
+def is_part(line: str) -> bool:
+    """Whether a line of a project's file is too long to be quoted as a whole, as those of a minified script are."""
+    return len(quoted(line)) > LINE_MAX_CHARS
+
+
+def check_part(shown: str, lines: list[str], number: int, text):
+    """A part of a line, as it is written there: which has to be the only one in the file, unless it is all of its line."""
+    if not isinstance(text, str) or not re.search(r"\w", text) or re.search(r"[\r\n]", text) \
+            or not PART_MIN_CHARS <= len(text.strip()) <= len(text) <= LINE_MAX_CHARS:
+        raise EvidenceError(f"text must be a part of that one line as the file has it, with a letter or digit in it and "
+                            f"{PART_MIN_CHARS} to {LINE_MAX_CHARS} characters")
+    if "\ufffd" in text:
+        raise EvidenceError("text has characters that cannot be read: quote a part of the line without them")
+    if number > len(lines):
+        raise EvidenceError(f"{shown} has {len(lines)} lines")
+    if text not in lines[number - 1]:
+        at = next((i for i, line in enumerate(lines, 1) if text in line), None)
+        raise EvidenceError(f"the text is not in line {number} of {shown}; "
+                            + (f"it is in line {at}" if at else "quote it exactly as the file has it"))
+    if text.strip() != lines[number - 1].strip() and (times := sum(line.count(text) for line in lines)) > 1:
+        raise EvidenceError(f"{shown} has the text in {times} places: quote more of the line, so that only one has it")
 
 
 def _exact_lines(data: bytes) -> list[str]:

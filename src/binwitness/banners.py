@@ -34,7 +34,8 @@ _NUMBER = r"\d{1,4}\.\d{1,4}(?:\.\d{1,8})?(?:[-+.]?[0-9A-Za-z][0-9A-Za-z.+-]{0,4
 # "either version 2.1 of the License, or (at your option) any later version"
 _OF_A_LICENSE = r"(?![0-9A-Za-z]|\s+(?:of|or)\b)"
 _BEFORE = r"(?:version|ver\.?|v\.?|release|rev\.?)"
-_VERSION = rf"(?:{_BEFORE}\s*[:=]?\s*)?(?P<version>(?<![\w.]){_NUMBER}|(?<=[vV]){_NUMBER})"
+# "jQuery v@1.8.0" is over the minified release of that number.
+_VERSION = rf"(?:v@|{_BEFORE}\s*[:=]?\s*)?(?P<version>(?<![\w.]){_NUMBER}|(?<=[vV]){_NUMBER})"
 # "@license AngularJS v1.6.9", "@name Foo": the tag is no part of the name.
 _TAG = re.compile(r"^@(?P<tag>\w+)\b[:：\s]*")
 _NAMING_TAGS = {"license", "preserve", "name", "overview", "fileoverview", "file", "module", "project", "package", "title", "summary",

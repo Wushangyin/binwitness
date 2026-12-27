@@ -28,14 +28,14 @@ except ImportError:  # pragma: no cover (non-POSIX)
     fcntl = None  # type: ignore[assignment]
     import msvcrt
 
-from . import basis, codesearch, codestore, evidence as checks, facts, masking, reachability
+from . import basis, codesearch, codestore, evidence as checks, facts, masking, pages, reachability
 from .nvd import flags_of
 from .output import _Sheet, brought_in
 
 REVIEWS_FORMAT = 2                  # 1, of binwitness 1.12.0 and before, has no "basis"
 WRITTEN = ("id", "time", "vuln_id", "component", "aspect", "verdict", "reason")  # in every review, as text
 # in some, as text, and what else there is: nothing but these is shown of what the file has
-ALSO_WRITTEN = ("kind", "missing", "reason_resolved", "assumes", "assumes_resolved", "access", "server_access", "caution")
+ALSO_WRITTEN = ("kind", "recheck_of", "missing", "reason_resolved", "assumes", "assumes_resolved", "access", "server_access", "caution")
 SHOWN = (*WRITTEN, *ALSO_WRITTEN, "evidence", "client")
 REVIEWS_FILENAME = "reviews.json"
 ONLY_QUOTED = ("only advisory quotes or flags were cited: a product or platform name alone does not justify a no, check whether "
@@ -55,7 +55,7 @@ HINT = ("say with missing what would settle it (deployment, unreadable, advisory
         "deployment that it hangs on: answer again with them")
 EVIDENCE_MAX_ITEMS = 50
 LOCK_SECONDS = 60
-EVIDENCE_KINDS = ("{class, method[, descriptor, at, unit]}, {fact}, {resource, line}, {search, found}, {file, line, text}, "
+EVIDENCE_KINDS = ("{class, method[, descriptor, at, unit]}, {fact}, {resource, line[, text]}, {search, found}, {file, line, text}, "
                   "{absent[, in]}, {record, text}, or {flag}")
 
 _LOCKS_GUARD = threading.Lock()
@@ -69,6 +69,10 @@ _TOKEN_SIMPLE = re.compile(r"\b[CPK][1-9][0-9]*\b")
 
 class ReviewError(ValueError):
     """Raised when a review fails validation or cannot be persisted."""
+
+
+class RefusedAtFull(ReviewError):
+    """Raised only where nothing is masked: its words need not be among those that a masked answer may have."""
 
 
 def _utc_now() -> str:
@@ -254,7 +258,11 @@ def validate_and_resolve_evidence(
             resolved.append({"fact": fid})
             continue
 
-        # 2. Resource evidence: {"resource": "...", "line": N}
+        # 2. Resource evidence: {"resource": "...", "line": N}, with "text" of a script or a page
+        if keys == {"resource", "line", "text"} or keys == {"resource", "line"} and effective_access == "full" \
+                and _is_script(store, item["resource"]):
+            resolved.append(_quoted_script(store, item, effective_access, idx))
+            continue
         if "resource" in keys:
             allowed = {"resource", "line"}
             if not keys.issubset(allowed) or "line" not in keys:
@@ -405,7 +413,50 @@ def validate_and_resolve_evidence(
     return resolved
 
 
-def evidence_for(resolved: list[dict[str, Any]], vuln_id: str, verdict: str) -> list[dict[str, Any]]:
+def _is_script(store: codestore.CodeStore, name: Any) -> bool:
+    return isinstance(name, str) and not store.resource_keys(name) and bool(store.pages_named(name))
+
+
+def _quoted_script(store: codestore.CodeStore, item: dict[str, Any], effective: str, idx: int) -> dict[str, Any]:
+    """A part of a line of a script or a page of the code store, by the file's whole place."""
+    if effective != "full":
+        # Before anything is looked up: whether there is such a file is not told.
+        raise ReviewError(f"evidence[{idx}] item with 'resource' and 'text' requires code access 'full' (effective is {effective!r}; "
+                          f"enable with --code-access)")
+    name, line = item["resource"], item["line"]
+    if not isinstance(name, str) or not name.strip():
+        raise ReviewError(f"evidence[{idx}].resource must be a non-empty string")
+    if isinstance(line, bool) or not isinstance(line, int) or line < 1:
+        raise ReviewError(f"evidence[{idx}].line must be a positive integer")
+    if store.resource_keys(name):
+        raise RefusedAtFull(f"evidence[{idx}] resource {name!r} is a configuration file, whose lines are cited without text")
+    if store.scripts is None:
+        raise RefusedAtFull(f"evidence[{idx}]: {codesearch.NO_SCRIPTS}")
+    places = store.pages_named(name)
+    if not places:
+        raise ReviewError(f"evidence[{idx}] resource {name!r} is not in this scan's code store")
+    if len(places) > 1:
+        raise RefusedAtFull(f"evidence[{idx}] resource {name!r} is in {len(places)} places; cite one of: {codesearch.some(places)}")
+    if "text" not in item:
+        raise RefusedAtFull(f"evidence[{idx}] resource {name!r} is a script or a page: quote with text a part of the line")
+    try:
+        checks.check_part(places[0], masking.lines_of(store.page_text(places[0])[0]), line, item["text"])
+    except (checks.EvidenceError, codestore.StoreError) as error:
+        raise ReviewError(f"evidence[{idx}]: {error}") from None
+    return {"resource": places[0], "line": line, "text": item["text"]}
+
+
+# What a file of the project says in words is no more than what an advisory says.
+_PROSE = re.compile(r"\.(?:md|markdown|mdx|rst|adoc|asciidoc|txt|text|log)$"
+                    r"|(?:^|/)(?:readme|licen[cs]e|copying|notice|changelog|changes|history|authors|contributing)$", re.I)
+
+
+def is_from_script(component: dict[str, Any]) -> bool:
+    """Whether a component was recognised by a script file, and not by a list of packages."""
+    return component["ecosystem"] == "npm" and any(at.lower().endswith(pages.SCRIPTS) for at in component.get("locations") or ())
+
+
+def evidence_for(resolved: list[dict[str, Any]], vuln_id: str, verdict: str, judged: Judged) -> list[dict[str, Any]]:
     """The items that speak of one of the findings judged together: a record is evidence on its own finding only."""
     mine = [item for item in resolved if item.get("record", vuln_id) == vuln_id]
     if verdict in ("yes", "no") and not mine:
@@ -413,6 +464,11 @@ def evidence_for(resolved: list[dict[str, Any]], vuln_id: str, verdict: str) -> 
     if verdict == "no" and all(item.get("found") is False for item in mine):
         raise ReviewError(f"{vuln_id}: a search that found nothing shows that a thing is not there, not that it is what the flaw "
                           "needs: cite that as well, such as the advisory's sentence ({record, text}) or the library's code")
+    if verdict == "no" and judged.aspect != "applies" and is_from_script(judged.component) \
+            and not any(item.keys() & {"class", "fact", "resource"} or "file" in item and not _PROSE.search(item["file"]) for item in mine):
+        raise ReviewError(f"{vuln_id}: a no about a component that is a file of its own needs at least one line of what is there: "
+                          "{resource, line, text}, {resource, line} or {file, line, text}, such as what a search found. The advisory, "
+                          "another text about it, a flag, a name that is absent and a search do not show it: answer unsure when none can be cited")
     return mine
 
 
@@ -510,6 +566,9 @@ def append_reviews(scan_dir: Path, records: list[dict[str, Any]]) -> list[dict[s
     lock_path = scan_dir / ".reviews.lock"
     with _locked_file(lock_path):
         existing = _read_reviews_unlocked(path)
+        latest = latest_answers(existing)
+        if any("recheck_of" in fields and latest.get(question(fields)) != fields["recheck_of"] for fields in records):
+            raise ReviewError("another answer was written meanwhile: read it, and look again if it is still unsure")
         stored = [{"id": f"R{number}", "time": _utc_now(), **fields}
                   for number, fields in enumerate(records, len(existing) + 1)]
         existing += stored
@@ -531,7 +590,7 @@ def format_review_for_output(record: dict[str, Any], *, store: codestore.CodeSto
     out = {key: record[key] for key in SHOWN if key in record}
     marks = [checks.UNCONFIRMED if is_unconfirmed else {} for is_unconfirmed in basis.unconfirmed(record)]
     if level == "full":
-        # The text of a line stays in the local file.
+        # The text of a line stays in the local file: of a script that the code store has, it is shown.
         return {**out, "evidence": [{**_without_line_text(item), **mark} for item, mark in zip(record["evidence"], marks)]}
     masker = store.masker if store is not None and level == "masked" else None
     for key in ("reason_resolved", "assumes_resolved"):     # the names behind tokens are what the level keeps from a client
@@ -568,6 +627,10 @@ def _without_line_text(item: dict[str, Any]) -> dict[str, Any]:
     return {key: value for key, value in item.items() if key != "text"} if "file" in item else item
 
 
+def _is_of_script(item: dict[str, Any]) -> bool:
+    return "resource" in item and "text" in item
+
+
 def _evidence_shown(item: dict[str, Any], store: codestore.CodeStore | None, level: str) -> dict[str, Any]:
     """An item of evidence with what ``level`` reads itself of the code, or that it is withheld."""
     if item.keys() & {"fact", "record", "flag"}:
@@ -585,6 +648,8 @@ def _evidence_shown(item: dict[str, Any], store: codestore.CodeStore | None, lev
         # search in one jar is the jar's name.
         of_one = item["search"].get("unit", codesearch.LIBRARIES) != codesearch.LIBRARIES
         return {**item, "scope": _unit_shown(item["scope"], store) if of_one else item["scope"]} if level == "masked" else item
+    if _is_of_script(item):
+        return {"withheld": "needs 'full' access"}
     if store is None:
         return {"withheld": "no code store"}
     if "resource" in item:
@@ -694,7 +759,7 @@ def _evidence_words(item: dict[str, Any]) -> str:
     if "flag" in item:
         return f"flagged {item['flag'].replace('_', ' ')}"
     if "resource" in item:
-        return f"{item['resource']}:{item['line']}"
+        return f"{item['resource']}:{item['line']}" + (f" {item['text']}" if "text" in item else "")
     if "class" in item:
         return (f"{item['class']}.{item['method']}{item.get('descriptor', '')}" + (f" at {item['at']}" if "at" in item else "")
                 + (f" in {item['unit']}" if "unit" in item else ""))

@@ -14,7 +14,7 @@ from collections import Counter
 from collections.abc import Callable, Iterable, Iterator
 from typing import Any
 
-from . import codesearch, codestore, disassembly, evidence as checks, facts, masking, upgrades, vulns
+from . import codesearch, codestore, disassembly, evidence as checks, facts, masking, pages, upgrades, vulns
 from .context import Layout, digest
 from .localdb import LocalDb
 from .net import Net, NetError
@@ -34,6 +34,9 @@ NOT_READABLE = "some of the project's files at hand cannot be read"
 NO_RECORD = "the advisory's text is not on this machine"
 WHICH_ONE = "which of several jars or folders is the one of the review is not certain any more"
 FILE_GONE, FILE_UNREAD = "the file is no longer there", "the file cannot be read"
+QUOTE_GONE = "the file no longer has the text"
+NOT_KEPT = "it is not in the code store, which lacks some of what was scanned"
+NO_SCRIPTS = "the code store does not have the scripts and pages of what was scanned"
 NOT_ALL_READ = "the search could not read everything it is of"
 SECONDS = 8
 HITS_KEPT = 200
@@ -227,6 +230,7 @@ def compare(seen: Seen, record: dict) -> tuple[str, str | None]:
         try:
             if kind in _OF_THE_FILES:
                 was = {**was, "at": _meant(seen, kept, was)}
+            was = was.get("script", was)
             if "not_taken" in was:
                 raise CannotTell("it could not be kept when the review was recorded")
             if kind in _OF_THE_STORE and seen.store is not None and not seen.result.get("identity"):
@@ -383,11 +387,14 @@ def _plain(name: str) -> str:
 
 def _places(seen: Seen, unit: str) -> list[str]:
     """Where a jar or folder lies, from the scanned directory or archive down where there is but one."""
-    places = seen.store.units.get(unit, {}).get("locations") or []
+    return sorted(_inside(seen, at) for at in seen.store.units.get(unit, {}).get("locations") or ())
+
+
+def _inside(seen: Seen, location: str) -> str:
     if len(inputs := seen.result["inputs"]) != 1:
-        return sorted(places)
+        return location
     name = inputs[0]["name"]
-    return sorted(at[len(name):].lstrip("!/") if f"{at}/".startswith((f"{name}/", f"{name}!/")) else at for at in places)
+    return location[len(name):].lstrip("!/") if f"{location}/".startswith((f"{name}/", f"{name}!/")) else location
 
 
 def _of_plain_name(seen: Seen, label: str) -> list[str]:
@@ -588,6 +595,10 @@ def _steps(method: disassembly.MethodInfo) -> Callable[[int], int]:
 
 def _take_resource(seen: Seen, item: dict, _record: dict) -> dict:
     store = seen.code()
+    if "text" in item:
+        if item["resource"] not in (store.scripts or ()):
+            raise CannotTell(FILE_UNREAD)
+        return _of_a_script(_tree(seen).identity(item["resource"]))
     keys = store.resource_keys(item["resource"])
     if len(keys) != 1:
         raise CannotTell(FILE_UNREAD)
@@ -596,8 +607,22 @@ def _take_resource(seen: Seen, item: dict, _record: dict) -> dict:
             **({"bytes": _whole(store, keys[0])} if layout is None else layout.kept(item["line"] - 1))}
 
 
-def _compare_resource(seen: Seen, _item: dict, was: dict, _record: dict):
+def _of_a_script(kept: dict) -> dict:
+    """To a version of before 1.16.0, which cannot compare it, nothing that could be."""
+    return {"not_taken": "it is of a script or a page", "script": kept}
+
+
+def _compare_resource(seen: Seen, item: dict, was: dict, _record: dict):
     store = seen.code()
+    if "text" in item:
+        def has_the_text(location):
+            try:
+                text, doubt = store.page_text(location)
+            except codestore.StoreError:
+                raise CannotTell(FILE_UNREAD) from None
+            if item["text"] not in text:
+                raise CannotTell(FILE_UNREAD) if doubt == "all" or doubt and not item["text"].isascii() else Differs(QUOTE_GONE)
+        return _in_each_place(seen, was, FILE_GONE, has_the_text)
     there = {store.resources[key]["unit"]: key for key in store.resources_by_path.get(was["path"]) or ()}
     units, certain = _now(seen, was["unit"])
     if not units and was["files"] == len(there) == 1:
@@ -615,6 +640,109 @@ def _compare_resource(seen: Seen, _item: dict, was: dict, _record: dict):
     if not units:
         _file_gone(store, was["path"])
     _in_each(units, certain, check)
+
+
+class _Tree:
+    """Where the scripts and pages are, and the folders and archives of the scan: from the scanned directory or archive down where
+    there is but one."""
+
+    def __init__(self, seen: Seen):
+        self.seen, store = seen, seen.store
+        self.named = {"": seen.result["inputs"][0]["name"]}     # a place -> how the scan names it
+        self.alike: dict[tuple[str, str], list[str]] = {}       # (folder, a name without its versions) -> the names in it that are so
+        self.not_kept = {self._put(left["name"]) for left in store.scripts_left_out if left["name"]}
+        self.files = {self._put(at) for at in store.scripts} | self.not_kept
+        self.not_opened = {self._put(f"{left['name']}!") for left in store.scripts_left_out if left["why"] == pages.NOT_OPENED and left["name"]}
+        for meta in store.units.values():
+            for at in meta.get("locations") or ():
+                self._put(f"{at}!" if meta["kind"] == "jar" else at)
+
+    def _put(self, location: str) -> str:
+        place = _inside(self.seen, location)
+        before, end = len(location) - len(place), len(place)
+        while (above := place[:end]) not in self.named:
+            for one in {above, above.removesuffix("!")} - self.named.keys():
+                self.named[one] = location[:before + len(one)]
+                folder, _, name = one.rpartition("/")
+                self.alike.setdefault((folder, _plain(name)), []).append(name)
+            end = max(above.rfind("/"), 0)
+        return place
+
+    def identity(self, location: str) -> dict:
+        """By what it is found again: where it is, and of each part of that the others that differ from it in versions only."""
+        place, store = _inside(self.seen, location), self.seen.store
+        entries = [store.scripts[at] for at in store.scripts_in(location)] or [
+            left for left in store.scripts_left_out if pages.within(left["name"], location)]
+        return {"at": place, "file": place in self.files, "public": all("of" in entry for entry in entries),
+                "others": sorted(digest(_in(folder, other))[:16] for folder, name in _parts(place)
+                                 for other in self.alike.get((folder, _plain(name)), ()) if other != name)}
+
+    def now(self, was: dict, gone: str) -> list[str | Exception]:
+        """Where it may be now, as the scan names that, or what else is to be said of it. A part that is there no more is what has
+        its name in another version, unless that was beside it before."""
+        parts = list(_parts(was["at"]))
+        ahead, told = [""], []
+        for number, (folder_then, name) in enumerate(parts, 1):
+            there = self.files if was["file"] and number == len(parts) else self.named
+            further = []
+            for folder in ahead:
+                found = [same] if (same := _in(folder, name)) in there else [
+                    place for other in self.alike.get((folder, _plain(name)), ()) if (place := _in(folder, other)) in there
+                    and digest(_in(folder_then, other))[:16] not in was["others"]]
+                if not found:
+                    told.append(CannotTell(NOT_KEPT) if folder in self.not_opened else Differs(gone))
+                further += found
+            ahead = further
+        if ahead != [was["at"]] and any(self._may_be_of(left, was) for left in self.seen.store.scripts_left_out):
+            told.append(CannotTell(NOT_KEPT))
+        return [*(CannotTell(NOT_KEPT) if place in self.not_kept else self.named[place] for place in ahead), *told]
+
+    def _may_be_of(self, left: dict, was: dict) -> bool:
+        """Whether it may be among those of which the store has only the number."""
+        if left["name"] or ("of" in left) != was["public"] or left["why"] == pages.OF_JAVA:
+            return False
+        package = pages.package_folders(was["at"])[-1:]
+        return left["why"] != pages.INSTALLED or bool(package) and package[0] not in self.named
+
+    def without_versions(self, place: str, after: str) -> tuple[str, list]:
+        """A place beneath another one, with the versions only in those names that others differ from in nothing else; and those."""
+        told, others = [], []
+        for folder, name in _parts(place):
+            if after and not pages.within(f"{folder}/", after):
+                continue
+            alike = self.alike.get((folder, _plain(name)), ())
+            told.append(name if len(alike) > 1 else _plain(name))
+            if len(alike) > 1:
+                others.append([_plain(folder), sorted(alike)])
+        return "/".join(told), others
+
+
+def _in(folder: str, name: str) -> str:
+    return f"{folder}/{name}" if folder else name
+
+
+def _parts(place: str) -> Iterator[tuple[str, str]]:
+    """Each folder or archive on the way to a place, and the name in it, from the top."""
+    folder = ""
+    for name in place.split("/") if place else ():
+        yield folder, name
+        folder = _in(folder, name)
+
+
+def _tree(seen: Seen) -> _Tree:
+    return seen.once("tree", lambda: _Tree(seen))
+
+
+def _in_each_place(seen: Seen, was: dict, gone: str, check: Callable[[str], None]):
+    """Check a script, or a folder or an archive that has some, wherever it may be now."""
+    if seen.store.scripts is None:
+        raise CannotTell(NO_SCRIPTS)
+
+    def check_or_say(place):
+        if isinstance(place, Exception):
+            raise place
+        check(place)
+    _in_each(_tree(seen).now(was, gone), False, check_or_say)
 
 
 def _file_gone(store: codestore.CodeStore, path: str):
@@ -657,10 +785,11 @@ def _whole(store: codestore.CodeStore, key: str) -> str:
 def _take_file(seen: Seen, item: dict, _record: dict) -> dict:
     # The line that was checked and what is kept of its file are of one reading, or of two that agree.
     try:
-        lines, is_confirmed, at = seen.project.line_again(item)
+        lines, is_confirmed, at, is_part = seen.project.line_again(item)
     except checks.EvidenceError:
         raise Meanwhile from None
-    return {**Layout(item["file"], lines).kept(item["line"] - 1), "as_scanned": is_confirmed, **_kept_at(at)}
+    return {**Layout(item["file"], lines).kept(item["line"] - 1), **({"part": True} if is_part else {}), "as_scanned": is_confirmed,
+            **_kept_at(at)}
 
 
 def _kept_at(at: list[dict | None]) -> dict:
@@ -680,14 +809,20 @@ def _in_all(was: dict, check: Callable[[str | None], None]):
 
 
 def _compare_file(seen: Seen, item: dict, was: dict, _record: dict):
-    _in_all(was, lambda at: _compare_copy(_cited_file(seen, item["file"], at), was))
+    _in_all(was, lambda at: _compare_copy(_cited_file(seen, item["file"], at), was, item["text"]))
 
 
-def _compare_copy(found: tuple[list[Layout], bool] | Exception, was: dict):
+def _compare_copy(found: tuple[list[Layout], bool] | Exception, was: dict, text: str):
     if isinstance(found, Exception):
         raise found
     copies, is_confirmed = found
-    states = {layout.holds(was) for layout in copies}
+    if was.get("part"):
+        # What surrounds it in a line that long is most of a minified script.
+        if not any(text in line for layout in copies for line in layout.lines):
+            raise Differs(QUOTE_GONE)
+        states = {"same"}
+    else:
+        states = {layout.holds(was) for layout in copies}
     _tell_line(next(state for state in ("same", "unknown", "elsewhere", "gone") if state in states))
     if not is_confirmed or not was.get("as_scanned"):
         raise CannotTell(NOT_CONFIRMED)
@@ -861,6 +996,9 @@ def _take_search(seen: Seen, item: dict, _record: dict) -> dict:
     unit = asked.get("unit")
     answer = _searched(seen, asked["kind"], asked["query"], unit, level)
     of_one = bool(unit) and unit != codesearch.LIBRARIES
+    if answer.kind == "script":
+        return _of_a_script({**_found_in_scripts(seen, answer), "gaps": _gaps(store, answer),
+                             **({"place": _tree(seen).identity(answer.place)} if of_one else {})})
     pieces = _in_pieces(store, asked["query"]) if level == "masked" else None
     found = {key: value for key, value in _found(seen, answer, of_one).items() if key != "of"}
     return {**found, "gaps": _gaps(store, answer), **({"query": pieces} if pieces else {}),
@@ -872,6 +1010,11 @@ def _compare_search(seen: Seen, item: dict, was: dict, _record: dict):
     if item.get("version") != codesearch.VERSION:
         raise CannotTell("another version of binwitness made the search, which searches in another way")
     asked, level = item["search"], item["access"]
+    if asked["kind"] == "script" and store.scripts is None:
+        raise CannotTell(NO_SCRIPTS)
+    if "place" in was:
+        return _in_each_place(seen, was["place"], "the file or folder that was searched is no longer there",
+                              lambda place: _same_answer(seen, item, was, asked["query"], place))
     query = _as_masked(store, was["query"]) if "query" in was else asked["query"]
     if "unit" not in was:
         return _same_answer(seen, item, was, query, asked.get("unit"))
@@ -897,12 +1040,17 @@ def _same_answer(seen: Seen, item: dict, was: dict, query: str, unit: str | None
         raise Differs("what was searched for is no longer there") from None
     if answer.found and not item["found"]:
         raise Differs("the search now finds something")
-    now, gaps = _found(seen, answer, "unit" in was), _gaps(store, answer)
+    now = _found_in_scripts(seen, answer) if answer.kind == "script" else _found(seen, answer, "unit" in was)
+    gaps = _gaps(store, answer)
     more, less = _more_and_less(now, was)
     same_read = gaps == was["gaps"] or not gaps and not was["gaps"]
     try:
         if more or less:
             raise Differs("the search finds something else" if answer.found else "the search no longer finds anything")
+        if "where" in was and not set(now["where"]) & set(was["where"]):
+            if now["beside"] is None or now["beside"] != was["beside"]:
+                raise CannotTell(WHICH_ONE)
+            raise Differs("the search finds the same in another file")
         for identity, hits in was["apart"]:
             units, certain = _now(seen, identity)
 
@@ -925,8 +1073,13 @@ def _searched(seen: Seen, kind: str, query: str, unit: str | None, level: str) -
     if seen.until - time.monotonic() < seen.slowest:
         raise NoTime        # one that is stopped half-way would have to begin again; the first of a call is always made
     began = time.monotonic()
+
+    def waited(seconds: float):     # for the searches of other calls, which is not time that this one has had
+        nonlocal began
+        began += seconds
+        seen.until += seconds
     try:
-        answer = codesearch.search(seen.store, kind, query, unit, level)
+        answer = codesearch.search(seen.store, kind, query, unit, level, waited=waited)
     except codestore.StoreError:
         raise CannotTell("the code store cannot be read") from None
     seen.slowest = max(seen.slowest, time.monotonic() - began)
@@ -1013,6 +1166,26 @@ def _found(seen: Seen, answer: codesearch.Answer, of_one: bool) -> dict:
     every = sorted([*(told for _, told in hits), *(digest("may be related", name)[:16] for name in answer.unresolved)])
     return {"count": len(every), "all": digest(every, sorted(told_of.values())), "each": every if len(every) <= HITS_KEPT else None,
             "apart": sorted(([_identity(seen, unit), told] for unit, told in apart.items()), key=json.dumps), "of": told_of}
+
+
+def _found_in_scripts(seen: Seen, answer: codesearch.Answer) -> dict:
+    """What a search of the scripts and pages found: each hit with what its line has around it, and the file that has it."""
+    every, starts, tree = [], {}, _tree(seen)
+    for hit in answer.hits:
+        content = seen.store.scripts[hit["script"]]["content"]
+        if content not in starts:
+            starts[content] = pages.LineStarts(seen.store.page_text(hit["script"])[0])
+        every.append(digest(_plain(_inside(seen, hit["script"])),
+                            starts[content].around(hit["line"], hit["character"], len(answer.query)))[:16])
+    every.sort()
+    after = _inside(seen, answer.place)
+    places = sorted({_inside(seen, hit["script"]) for hit in answer.hits})
+    told = [tree.without_versions(place, after) for place in places]
+    places = [place[len(after):] for place in places]
+    beside = sorted(json.dumps(one) for _, others in told for one in others)
+    return {"count": len(every), "all": digest(every), "each": every if len(every) <= HITS_KEPT else None, "apart": [], "of": {},
+            # The same as they were, or but for versions that make no two of them one: then it is the same files that have the hits.
+            "where": [digest(places), digest(sorted(place for place, _ in told))], "beside": digest(beside) if beside else None}
 
 
 def _more_and_less(now: dict, was: dict) -> tuple[bool, bool]:

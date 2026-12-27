@@ -857,7 +857,7 @@ def test_a_search_that_did_not_end_in_time(delivery, monkeypatch):
     """It is tried once more in the next call, and then it is known that it takes too long."""
     delivery.review([searched("string", "first", True)])
     service, scan_id = delivery.scan().server()
-    monkeypatch.setattr(codesearch, "search", lambda *_: codesearch.Answer("string", "first", "", (), late=True))
+    monkeypatch.setattr(codesearch, "search", lambda *_, **__: codesearch.Answer("string", "first", "", (), late=True))
     states = [service.list_reviews(scan_id)["reviews"][0] for _ in range(3)]
     assert [review["evidence_now"] for review in states] == ["not_compared_yet", "not_checkable", "not_checkable"]
     assert "takes longer" in states[-1]["evidence_now_because"]

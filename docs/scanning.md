@@ -25,7 +25,7 @@ binwitness identifies is named in a warning.
 | `--no-js` / `--no-licenses` / `--no-vulns` | do not look up vendored JavaScript files / licenses / vulnerabilities |
 | `--no-upgrades` | do not work out [upgrade advice](upgrades.md) (saves the advisory and version-list lookups of each vulnerable package) |
 | `--no-reachability` | do not search the findings' [reachability](reachability.md): every Java pair is annotated `not_analysed` (`turned_off`), class files are not parsed and no fix commit is fetched |
-| `--keep-code` | keep a local code store (`<out>/code/`) alongside the scan result for MCP code inspection (the application's classes and configuration files, the published libraries' jars up to 512 MiB, index and deterministic masking map, so it can be as large as the delivery; cannot be combined with `--no-reachability`). See [Code access](mcp.md#code-access) |
+| `--keep-code` | keep a local code store (`<out>/code/`) alongside the scan result for MCP code inspection (the application's classes and configuration files, its [scripts and pages](mcp.md#scripts-and-pages), the published libraries' jars up to 512 MiB, index and deterministic masking map, so it can be as large as the delivery; cannot be combined with `--no-reachability`). See [Code access](mcp.md#code-access) |
 | `--fail-on high` | exit with status 3 if anything at or above that severity is found, and with 4 if nothing is but the scan could not check everything or found nothing to check (for CI); see [below](#the-exit-status-of---fail-on) |
 | `--fail-on-ignore-dev` | with `--fail-on`: do not count findings that affect development dependencies alone. They stay in every output, marked. A malicious package counts wherever it is: it runs when it is installed. A dependency whose scope is not known counts |
 | `--unpacker PROGRAM` | the rar/7z extractor to use (`unrar`, `7z` or `bsdtar`); by default the first one on `PATH` |
@@ -372,7 +372,8 @@ of those is listed with the earlier number.
 
 A file that no release has is identified by its opening comment, as `declared`, if npm has that name and version and the release has a
 file of the same name; for a script that several libraries were merged into, the first comment with a version is that of one of
-them, and the release need only exist. Where the comment states only a version, the file's own name is tried, unless the version is one that any file
+them, and the release need only exist. A release that npm never had, such as jQuery 1.8.0, is `declared` where the comment and the
+[version number](#version-numbers-left-behind) in the library's own code say the same. Where the comment states only a version, the file's own name is tried, unless the version is one that any file
 may have (`1.0`, `2.0.0`). `0.0.0` is no version: something was to fill it in. Otherwise it stays unmatched, and `script_hints` says what it calls itself (`says`) or which package has the
 same file (`same_as`). The summary names the first few.
 

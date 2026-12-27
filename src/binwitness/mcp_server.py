@@ -24,8 +24,9 @@ from pathlib import Path
 from urllib.parse import unquote
 from typing import Any
 
-from binwitness import (__version__, basis, codesearch, codestore, disassembly, evidence as checks, facts, licenses, masking, products, reachability, reviews,
-                        uncovered, upgrades, vulns)
+from binwitness import (__version__, basis, codesearch, codestore, disassembly, evidence as checks, facts, licenses, masking, pages, products, reachability,
+                        reviews, uncovered, upgrades, vulns)
+from binwitness.archive import PAGES
 from binwitness.crosscheck import CLASSES, crosscheck, load_other
 from binwitness.localdb import LocalDb
 from binwitness.maven import CENTRAL
@@ -46,13 +47,16 @@ CODE_ACCESS_LEVELS = {
     "library": "the classes of the libraries verified as published, and local facts",
     "masked": "library + finding chain application classes (and nested classes) and application resources, masked; "
               "all tool outputs are scrubbed of application names and literals",
-    "full": "everything in the code store, raw: classes of the application and the libraries, resources, local facts",
+    "full": "everything in the code store, raw: classes of the application and the libraries, resources, scripts and pages, local "
+            "facts",
 }
 PAGE = 20
 MAX_PAGE = 100
 LOCATIONS_SHOWN = 200
 DETAILS_SHOWN = 4000
 REFERENCES_SHOWN = 20
+SCRIPTS_SHOWN = 20
+SCRIPTS_IN_QUEUE = 5
 DESCRIPTION_BRIEF = 300
 IDS_SHOWN = 300
 CHAIN_STEPS_SHOWN = 40
@@ -179,6 +183,14 @@ def candidate_judging(answer: dict) -> list[str]:
             if terms is None or not held.isdisjoint((terms,) if isinstance(terms, str) else terms)]
 
 
+STATIC_REFERENCES = ("static_references are the src= found in the scripts and pages of the code store. That none is found does not "
+                     "mean that a script is not used: a tag library, a template or a loader can put it into a page. read_resource "
+                     "reads these files, and search_code with kind script searches them")
+OF_SCRIPTS = """
+- A library found as a script file (jquery.min.js) is judged from the scripts and pages: scripts in get_vulnerability says where it \
+is and which pages refer to it, search_code with kind script finds a text in them, list_resources with kind script lists them, and \
+read_resource reads one from a line and a character on. Look for the function that the advisory names as pages call it, and for \
+what they pass to it. Other libraries there may call it too. A no needs a line that shows it, quoted as {resource, line, text}."""
 QUEUE_KINDS = ("potential_path", "not_analysed", "no_path_found", "candidate")
 MEANWHILE = "the scan, or a file that is cited, was changed while the review was checked; look again and record it anew"
 NOT_CONFIRMED_MEANS = ("answers without evidence, or whose evidence could not be compared with this scan, or cites files that are not "
@@ -189,8 +201,10 @@ QUEUE_JUDGING = [
     "say so first.",
     "Judge a component's findings together when one reason answers them all (record_review takes a list of ids), and "
     "apart when the advisories name different functions: get_vulnerability has what each says.",
-    "call: is the flawed code called, in the way the advisory describes? For Java: get_chain, then get_method. For npm "
-    "and Python: read the project's own files with your own tools, find what imports the package, and compare with what "
+    "call: is the flawed code called, in the way the advisory describes? For Java: get_chain, then get_method. For a "
+    "library found as a script file (scripts in its entry, at full code access): search_code with kind script and "
+    "read_resource show the application's pages and scripts that call it, and with what. For npm "
+    "and Python projects: read the project's own files with your own tools, find what imports the package, and compare with what "
     "the advisory names. A package that others bring in (brought_in_by) is called by them: that the project does not name "
     "it settles nothing.",
     "applies: is the record about this component at this version? The question for a candidate (get_candidate has "
@@ -235,6 +249,10 @@ class Refused(Exception):
     def __init__(self, message: str, *settled: str):
         super().__init__(message)
         self.settled = settled
+
+
+class RefusedAtFull(Refused):
+    """Raised only where nothing is masked: its words need not be among those that a masked answer may have."""
 
 
 def _scrubbed(error: Exception) -> Exception:
@@ -340,8 +358,54 @@ def _numbered(lines: list[tuple[int, str]], line: int, character: int) -> tuple[
     return "\n".join(shown), {}
 
 
+def _of_library(store: codestore.CodeStore, script: str) -> dict:
+    return {"of": of} if (of := store.scripts[script].get("of")) else {}
+
+
+def _scripts_of(store: codestore.CodeStore, component: dict, shown: int, explained: bool = True) -> dict:
+    """Where the scripts of a component are in the code store, and which pages name them."""
+    places = pages.of_component(component, store)
+    missing = {at: left["why"] for left in store.scripts_left_out for at in component.get("locations") or () if left["name"] == at}
+    if not places and not missing:
+        return {}
+    told: dict = {"in_the_code_store": places[:shown]}
+    if len(places) > shown:
+        told["places_not_shown"] = len(places) - shown
+    if missing:
+        told["not_in_the_code_store"] = [{"resource": at, "why": why} for at, why in sorted(missing.items())[:shown]]
+    if places:
+        found = [(script, *where) for place in places for script in store.scripts_in(place)
+                 for where in store.script_references().to(script)]
+        told["static_references"] = [{"script": script, "resource": page, "line": line} for script, page, line in found[:shown]]
+        if len(found) > shown:
+            told["static_references_not_shown"] = len(found) - shown
+        if explained:
+            told["meaning"] = STATIC_REFERENCES
+    return {"scripts": told}
+
+
+def _script_hits_shown(store: codestore.CodeStore, hits: list[dict], length: int) -> list[dict]:
+    """Each with what its line has around it: taken here, as only some of the hits are shown."""
+    read: dict[str, pages.LineStarts] = {}
+    shown = []
+    for hit in hits:
+        at = hit["script"]
+        if (content := store.scripts[at]["content"]) not in read:
+            read[content] = pages.LineStarts(store.page_text(at)[0])
+        shown.append({"resource": at, "line": hit["line"], "character": hit["character"],
+                      "text": read[content].around(hit["line"], hit["character"], length), **_of_library(store, at)})
+    return shown
+
+
 def _rank(severity: str | None) -> int:
     return SEVERITIES.index(severity) if severity in SEVERITIES else len(SEVERITIES)
+
+
+def _existing(path: str | Path) -> Path | None:
+    try:
+        return Path(path).expanduser().resolve(strict=True)
+    except (OSError, ValueError, RuntimeError):     # also a name that is too long, a null character in it, the home of nobody
+        return None
 
 
 def _threshold(min_severity: str | None) -> int:
@@ -401,6 +465,7 @@ class Service:
         self._loaded: dict[Path, tuple[tuple, dict]] = {}
         self._maskers: dict[Path, tuple[dict, masking.Masker]] = {}
         self._stores: dict[Path, tuple[tuple, codestore.CodeStore]] = {}
+        self._opening: dict[Path, threading.Lock] = {}
         self._compared: dict[Path, tuple[codestore.CodeStore | None, dict]] = {}
         self._lock = threading.Lock()
 
@@ -485,13 +550,11 @@ class Service:
         return masker.scrub_value(answer) if masker else answer
 
     def open_result(self, path: str) -> dict:
-        target = Path(path).expanduser()
-        if target.is_dir():
-            target = target / "binwitness.json"
-        try:
-            target = target.resolve(strict=True)
-        except OSError:
-            raise Refused(f"no binwitness.json at {path}") from None
+        target = _existing(path)
+        if target is not None and target.is_dir():
+            target = _existing(target / "binwitness.json")
+        if target is None:
+            raise Refused(f"no binwitness.json at {path}")
         self._load(target)
         scan_id = f"opened-{secrets.token_hex(4)}"
         with self._lock:
@@ -782,12 +845,14 @@ class Service:
         entry = table[key]
         named = {c["purl"]: c for c in result["components"]}
         families = families_of(result)
+        store = self._store_of_scripts(scan_id)
         affects = [{"component": ref, "scope": (named.get(ref) or {}).get("scope"),
                     "confidence": (named.get(ref) or {}).get("confidence"), "fixed": x["fixed"],
                     "via": x.get("via"),
                     "advice": finding_advice(named[ref], key, x, families.get(named[ref].get("upgrade_family")))
                     .removeprefix(", ") if ref in named else "",
-                    "reachability": _prepare_reachability(x.get("reachability"), masker=masker, withhold=withhold)}
+                    "reachability": _prepare_reachability(x.get("reachability"), masker=masker, withhold=withhold),
+                    **(_scripts_of(store, named[ref], SCRIPTS_SHOWN) if store and ref in named else {})}
                    for ref, x in entry["affects"].items()]
         packages = {(named[ref]["ecosystem"], named[ref]["name"]) for ref in entry["affects"] if ref in named}
         record = {k: v for k, v in entry.items() if k != "affects"}
@@ -1305,11 +1370,18 @@ class Service:
         self._log_disclosure(path.parent, tool="get_method", access=effective, items=disclosed_methods, response=payload)
         return payload
 
-    def list_resources(self, scan_id: str, offset: int = 0, limit: int = PAGE, access: str | None = None) -> dict:
+    def list_resources(self, scan_id: str, offset: int = 0, limit: int = PAGE, access: str | None = None,
+                       kind: str | None = None) -> dict:
         effective = self._access(access, minimum="masked")
+        if kind is not None and effective != "full":
+            raise Refused("this kind needs 'full' access")
+        if kind not in (None, "script"):
+            raise RefusedAtFull("kind is 'script', or left out for the files that are not scripts or pages")
         scrub = self._scrub_needed(effective)
         path, _ = self._result(scan_id)
         store = self._store(scan_id)
+        if kind:
+            return self._scripts_listed(scan_id, path, store, offset, limit)
         masker = store.masker if scrub else None
 
         entries = []
@@ -1337,8 +1409,29 @@ class Service:
             "masked": scrub,
             **paging,
             "resources": shown,
+            **({"scripts_and_pages": f"{len(store.scripts)}, listed with kind 'script'"} if effective == "full" and store.scripts else {}),
         }
         self._log_disclosure(path.parent, tool="list_resources", access=effective, items=disclosed, response=payload)
+        return payload
+
+    def _scripts_listed(self, scan_id: str, path: Path, store: codestore.CodeStore, offset: int, limit: int) -> dict:
+        if store.scripts is None:
+            raise RefusedAtFull(codesearch.NO_SCRIPTS)
+        shown, paging = _page(sorted(store.scripts, key=lambda at: ("of" in store.scripts[at], at)), offset, limit)
+        payload = {
+            "scan_id": scan_id,
+            "access": "full",
+            "server_access": self.config.code_access,
+            "masked": False,
+            **paging,
+            "resources": [{"resource": at, "size": store.scripts[at]["size"], **_of_library(store, at)} for at in shown],
+        }
+        if store.scripts_left_out:
+            why = Counter()
+            for left in store.scripts_left_out:
+                why[left["why"]] += left.get("number", 1)
+            payload["not_in_the_code_store"] = dict(why)
+        self._log_disclosure(path.parent, tool="list_resources", access="full", items=[{"resource": at} for at in shown], response=payload)
         return payload
 
     def read_resource(self, scan_id: str, resource: str, access: str | None = None, line: int = 1, character: int = 0) -> dict:
@@ -1360,6 +1453,10 @@ class Service:
             real_path = cleaned
 
         res_keys = store.resource_keys(real_path)
+        if not res_keys and effective == "full" and (pages_named := store.pages_named(real_path)):
+            return self._page_read(scan_id, path, store, resource, pages_named, line, character)
+        if not res_keys and effective == "full" and store.scripts is None and real_path.lower().endswith(PAGES):
+            raise RefusedAtFull(codesearch.NO_SCRIPTS)
         if not res_keys:
             raise Refused(f"resource {resource!r} is not in this scan's code store; list_resources shows what is, and a "
                           f"search of kind file the names of the others")
@@ -1373,12 +1470,11 @@ class Service:
         meta = store.resources[res_key]
         logical = store.resource_name(res_key)
         try:
-            raw_text = store.read_resource_text(res_key)
+            source = masking.lines_of(store.read_resource_text(res_key))
+            lines = store.masked_lines(res_key) if masker else list(enumerate(source, 1))
         except codestore.StoreError as error:
             raise Refused(str(error)) from None
 
-        source = masking.lines_of(raw_text)
-        lines = masker.mask_resource_lines(meta["path"], raw_text) if masker else list(enumerate(source, 1))
         shown_text, following = _numbered(lines, line, character)
         payload = {
             "scan_id": scan_id,
@@ -1398,6 +1494,35 @@ class Service:
             items=[{"resource": logical, "unit": store.unit_name(meta["unit"]), "line": line}],
             response=payload,
         )
+        return payload
+
+    def _page_read(self, scan_id: str, path: Path, store: codestore.CodeStore, resource: str, places: list[str], line: int,
+                   character: int) -> dict:
+        if len(places) > 1:
+            raise Refused(f"resource {resource!r} is in {len(places)} places; read one of: {codesearch.some(places)}")
+        if line < 1 or character < 0:
+            raise Refused("line must be 1 or more and character 0 or more")
+        at = places[0]
+        try:
+            text, doubt = store.page_text(at)
+        except codestore.StoreError as error:
+            raise Refused(str(error)) from None
+        lines = masking.lines_of(text)
+        shown, following = _numbered(list(enumerate(lines, 1)), line, character)
+        payload = {
+            "scan_id": scan_id,
+            "access": "full",
+            "server_access": self.config.code_access,
+            "resource": at,
+            **_of_library(store, at),
+            "masked": False,
+            "total_lines": len(lines),
+            "content": shown,
+            **following,
+            **({"encoding": "not known: letters that are not ASCII may be read wrong"} if doubt else {}),
+        }
+        self._log_disclosure(path.parent, tool="read_resource", access="full",
+                             items=[{"resource": at, "line": line, **({"character": character} if character else {})}], response=payload)
         return payload
 
     def search_code(self, scan_id: str, kind: str, query: str, unit: str | None = None, offset: int = 0, limit: int = PAGE,
@@ -1435,7 +1560,8 @@ class Service:
             "scope": masker.scrub_text(answer.scope) if masker and answer.units else answer.scope,
             "searched": {key: number for key, number in (("classes", answer.classes), ("files", answer.files)) if number},
             **paging,
-            "hits": [self._hit_shown(store, hit, masker) for hit in shown],
+            "hits": _script_hits_shown(store, shown, len(answer.query)) if kind == "script" else
+                    [self._hit_shown(store, hit, masker) for hit in shown],
         }
         if answer.gaps:
             def unit_shown(uid: str) -> str:
@@ -1446,10 +1572,13 @@ class Service:
                 return masker.places.sentence(why) if masker and not why.endswith(codesearch.NOT_HELD) else why
 
             payload["not_searched"] = [
-                {**({"unit": unit_shown(uid)} if uid else {}), "why": why_shown(why), **({"number": number} if number > 1 else {})}
+                {**({"place" if kind == "script" else "unit": unit_shown(uid)} if uid else {}), "why": why_shown(why),
+                 **({"number": number} if number > 1 else {})}
                 for (uid, why), number in sorted(answer.gaps.items())[:codesearch.NAMES_SHOWN]]
             if len(answer.gaps) > codesearch.NAMES_SHOWN:
                 payload["not_searched_not_shown"] = len(answer.gaps) - codesearch.NAMES_SHOWN
+            if kind == "script":
+                payload["not_searched_total"] = sum(answer.gaps.values())
         if answer.unresolved:
             known = [name for name in sorted(answer.unresolved) if masker is None or masker.is_kept_class(name)]
             some = codesearch.some([name.replace("/", ".") for name in known])
@@ -1462,6 +1591,9 @@ class Service:
         payload["cannot_see"] = codesearch.CANNOT_SEE[kind]
         disclosed = [{"search": kind, "query": query, **({"unit": unit} if unit else {})}]
         for hit in shown:
+            if "script" in hit:
+                disclosed.append({"resource": hit["script"], "line": hit["line"], "character": hit["character"]})
+                continue
             place = {"class": hit["class"].replace("/", ".")} if "class" in hit else \
                 {"resource": store.resource_name(hit["resource"])} if "resource" in hit else {"file": hit["file"]}
             disclosed.append({**place, **{key: hit[key] for key in ("method", "at", "line") if hit.get(key) is not None},
@@ -1546,6 +1678,7 @@ class Service:
         client: dict | None = None,
         missing: str | None = None,
         assumes: str | None = None,
+        recheck: bool = False,
     ) -> dict:
         ceiling = self.config.code_access
         if access is None:
@@ -1613,15 +1746,17 @@ class Service:
                 result=result,
                 judged=judged,
             )
+            before = self._answered_unsure(path.parent, comp_purl, aspect, kinds) if recheck else {}
             records = []
             for key in table:
-                mine = reviews.evidence_for(resolved_evidence, key, verdict)
+                mine = reviews.evidence_for(resolved_evidence, key, verdict, judged)
                 record_fields: dict = {
                     "vuln_id": key,
                     **({"kind": kinds[key]} if kinds[key] != "finding" else {}),
                     "component": comp_purl,
                     "aspect": aspect,
                     "verdict": verdict,
+                    **({"recheck_of": before[key]} if recheck else {}),
                     **({"missing": missing} if missing else {}),
                     "reason": reason,
                     "reason_resolved": reviews.resolve_reason_tokens(reason, store.masker if store is not None else None),
@@ -1655,7 +1790,7 @@ class Service:
 
     def list_reviews(self, scan_id: str, vuln_id: str | None = None, offset: int = 0, limit: int = PAGE,
                      component: str | None = None, aspect: str | None = None, verdict: str | None = None,
-                     missing: str | None = None, evidence_now: str | None = None) -> dict:
+                     missing: str | None = None, evidence_now: str | None = None, to_recheck: bool = False) -> dict:
         path, result = self._result(scan_id)
         masker, _ = self._masked_context(scan_id)
         vuln_arg = self._unscrub_text(vuln_id, masker)
@@ -1664,7 +1799,7 @@ class Service:
             all_reviews = reviews.load_reviews(path.parent)
         except reviews.ReviewError as error:
             raise Refused(str(error)) from None
-        latest = reviews.latest_answers(all_reviews)
+        reviews_there, latest = all_reviews, reviews.latest_answers(all_reviews)
 
         if vuln_arg is not None and vuln_arg.strip():
             wanted = vuln_arg.strip().upper()
@@ -1684,6 +1819,9 @@ class Service:
             all_reviews = [r for r in all_reviews if r.get("component") == purl]
 
         seen = self._seen(scan_id, basis.SECONDS)
+        if to_recheck:
+            wanted = {r["id"] for r in self._to_recheck(self._judged_on_other_evidence(seen, reviews_there)[3])}
+            all_reviews = [r for r in all_reviews if r["id"] in wanted]
         if evidence_now is None:
             shown, paging = _page(all_reviews, offset, limit)
             return {"scan_id": scan_id, **paging, **self._reviews_shown(seen, shown, basis.compare_all(seen, shown), latest)}
@@ -1711,11 +1849,12 @@ class Service:
         except reviews.ReviewError as error:
             raise Refused(str(error)) from None
         judged = {_pair_of(r) for r in stored}
-        again, not_confirmed, earlier = self._judged_on_other_evidence(scan_id, stored)
+        again, not_confirmed, earlier, unsure = self._judged_on_other_evidence(self._seen(scan_id, basis.SECONDS), stored)
         named = {c["purl"]: c for c in result["components"]}
         families = families_of(result)
         counts = {k: {"pairs": 0, "reviewed": 0} for k in QUEUE_KINDS}
         groups: dict[tuple[str, str], list[tuple[dict, dict]]] = {}
+        nothing_left = True
         for candidate, table in ((False, result["vulnerabilities"]), (True, result.get("candidates") or {})):
             for key, entry in table.items():
                 for ref, pair in (entry.get("affects") or {}).items():
@@ -1725,10 +1864,14 @@ class Service:
                         counts[of]["reviewed"] += 1
                         if pair_id in not_confirmed:
                             counts[of]["of_these_not_confirmed"] = counts[of].get("of_these_not_confirmed", 0) + 1
-                    elif ((of == kind if kind else of != "no_path_found" or pair_id in again) and ref in named
-                          and (_is_called(named[ref], text, masker) or any(text in name.lower() for name in
-                               (key, *(entry.get("aliases") or []), *(entry.get("osv_ids") or []))))
-                          and (min_severity is None or _rank(entry["severity"]) <= threshold)):
+                        continue
+                    if ref not in named:
+                        continue
+                    asked_for = of != "no_path_found" or pair_id in again
+                    nothing_left = nothing_left and not asked_for
+                    if (of == kind if kind else asked_for) and (min_severity is None or _rank(entry["severity"]) <= threshold) \
+                            and (_is_called(named[ref], text, masker) or any(text in name.lower() for name in
+                                 (key, *(entry.get("aliases") or []), *(entry.get("osv_ids") or [])))):
                         groups.setdefault((ref, of), []).append((entry, pair))
 
         def order(group):
@@ -1738,7 +1881,7 @@ class Service:
             return (of == "candidate", flagged, named[ref]["scope"] == "dev", not urgent,
                     min(_rank(e["severity"]) for e, _ in found), named[ref]["confidence"] == "trace", QUEUE_KINDS.index(of), ref)
         shown, paging = _page(sorted(groups.items(), key=order), offset, limit)
-        queue = []
+        queue, store = [], self._store_of_scripts(scan_id)
         for (ref, of), found in shown:
             component = named[ref]
             what = "candidate" if of == "candidate" else "finding"
@@ -1769,6 +1912,7 @@ class Service:
             if of != "candidate" and component.get("upgrade"):
                 family = families.get(component.get("upgrade_family"))
                 entry_out["upgrade"] = family_text(family) if family else upgrade_text(component["upgrade"])
+            entry_out |= _scripts_of(store, component, SCRIPTS_IN_QUEUE, explained=False) if store else {}
             ways = brought_in(component)
             if ways["direct"] or ways["paths"]:
                 others = [way for way in ways["paths"] if len(way) > 1]  # a path of one is what "direct" says
@@ -1778,8 +1922,10 @@ class Service:
         payload = {"coverage": self._coverage(result, path, masker), "scan_id": scan_id, "counts": counts,
                    **({"reviews_of_an_earlier_scan": earlier, "evidence_now_means": basis.ONLY_CITED} if earlier else {}),
                    **({"not_confirmed": dict(Counter(not_confirmed.values())), "not_confirmed_means": NOT_CONFIRMED_MEANS}
-                      if not_confirmed else {}), **paging,
-                   "queue": queue, "judging": QUEUE_JUDGING,
+                      if not_confirmed else {}),
+                   **(self._second_look(self._to_recheck(unsure)) if nothing_left else {}), **paging,
+                   "queue": queue, **({"static_references_mean": STATIC_REFERENCES} if any("scripts" in entry for entry in queue) else {}),
+                   "judging": QUEUE_JUDGING,
                    "statement": "What the rules leave open, not a list of false alarms: every finding here is of a "
                                 "version that an advisory names as affected. no_path_found is left out unless asked for "
                                 "by kind, or answered on evidence that has changed; it is not proof that the flaw cannot be "
@@ -1789,11 +1935,37 @@ class Service:
 
     # ---- internals ----------------------------------------------------------------------------------
 
-    def _judged_on_other_evidence(self, scan_id: str, stored: list[dict]) \
-            -> tuple[dict[tuple, list[str]], dict[tuple, str], dict[str, int]]:
+    @staticmethod
+    def _answered_unsure(directory: Path, component: str, aspect: str, kinds: dict[str, str]) -> dict[str, str]:
+        """By vulnerability, the review that was unsure of the question last. ``kinds``: what each of them is now, a finding or a candidate."""
+        latest = {reviews.question(r): r for r in reviews.load_reviews(directory)}
+        found = {}
+        for key, kind in kinds.items():
+            answer = latest.get((key, component, aspect))
+            if answer is None or answer["verdict"] != "unsure" or _pair_of(answer) != (key, component, kind):
+                raise Refused(f"{key}: the answer to {aspect} is not unsure, or there is none: nothing to look at again")
+            found[key] = answer["id"]
+        return found
+
+    @staticmethod
+    def _to_recheck(unsure: list[dict]) -> list[dict]:
+        """Of the latest answers that are unsure, those to look at a second time: not again those that were, nor what only
+        who runs the application knows."""
+        return [r for r in unsure if "recheck_of" not in r and r.get("missing") != "deployment"]
+
+    @staticmethod
+    def _second_look(answers: list[dict]) -> dict:
+        if not answers:
+            return {}
+        missing = Counter(r.get("missing") or "not said" for r in answers)
+        return {"unsure_to_look_at_again": {"answers": len(answers), "missing": dict(missing.most_common()), "how": SECOND_LOOK}}
+
+    @staticmethod
+    def _judged_on_other_evidence(seen: basis.Seen, stored: list[dict]) \
+            -> tuple[dict[tuple, list[str]], dict[tuple, str], dict[str, int], list[dict]]:
         """The pairs with an answer whose evidence is another now, each with its questions; those with one of which that is not
-        known, each with the state of it; and how many of the answers from before this scan are in which state."""
-        seen = self._seen(scan_id, basis.SECONDS)
+        known, each with the state of it; how many of the answers from before this scan are in which state; and the latest answers
+        that are unsure on evidence that is not another now."""
         answers: dict[tuple, list[dict]] = {}       # to each question, the latest first
         for r in reversed(stored):
             told = answers.setdefault(reviews.question(r), [])
@@ -1807,15 +1979,19 @@ class Service:
         again: dict[tuple, list[str]] = {}
         not_confirmed: dict[tuple, str] = {}
         earlier: Counter = Counter()
+        unsure = []
         for told in answers.values():
             latest, state = told[0], states.get(told[0]["id"])
             if any(states.get(r["id"]) == basis.CHANGED for r in told):
                 again.setdefault(_pair_of(latest), []).append(latest["aspect"])
-            elif state in (basis.NOT_CHECKABLE, basis.NOT_COMPARED):
-                not_confirmed[_pair_of(latest)] = state
+            else:
+                if state in (basis.NOT_CHECKABLE, basis.NOT_COMPARED):
+                    not_confirmed[_pair_of(latest)] = state
+                if latest["verdict"] == "unsure":
+                    unsure.append(latest)
             if basis.recorded_in(latest) != seen.scan:
                 earlier[state] += 1
-        return again, {pair: state for pair, state in not_confirmed.items() if pair not in again}, dict(earlier)
+        return again, {pair: state for pair, state in not_confirmed.items() if pair not in again}, dict(earlier), unsure
 
     @staticmethod
     def _findings_and_candidates(result: dict, wanted: str, given: str) -> list[tuple[str, str, dict]]:
@@ -1942,24 +2118,29 @@ class Service:
             result = self._result(scan_id)[1]
         except Refused:
             result = None       # without its result nothing names a folder of the scan
+
+        def held() -> codestore.CodeStore | None:
+            with self._lock:
+                of, store = self._stores.get(directory, (None, None))
+            return store if signature and of == signature and (result is None or store.is_of(result)) else None
+        if store := held():
+            return store
         with self._lock:
-            cached = self._stores.get(directory)
-        if cached and signature and cached[0] == signature and (result is None or cached[1].is_of(result)):
-            return cached[1]
-        try:
-            if result is not None:
-                store = codestore.CodeStore.of_scan(directory, result)
-            else:
-                store = codestore.CodeStore.open(directory)
-                store.number_names()
-        except codestore.StoreError as error:
-            raise Refused(str(error)) from None
-        with self._lock:
-            held = self._stores.get(directory)
-            if held and held[0] == signature and (result is None or held[1].is_of(result)):
-                return held[1]      # another call opened it meanwhile, and what is cited there is of that one
-            self._stores[directory] = (signature, store)
-        return store
+            opening = self._opening.setdefault(directory, threading.Lock())
+        with opening:       # a large one takes seconds and memory to open, which calls that come together need once
+            if store := held():
+                return store
+            try:
+                if result is not None:
+                    store = codestore.CodeStore.of_scan(directory, result)
+                else:
+                    store = codestore.CodeStore.open(directory)
+                    store.number_names()
+            except codestore.StoreError as error:
+                raise Refused(str(error)) from None
+            with self._lock:
+                self._stores[directory] = (signature, store)
+            return store
 
     def _try_store(self, scan_id: str) -> codestore.CodeStore | None:
         try:
@@ -1968,6 +2149,11 @@ class Service:
             if "no code store" in str(refusal):
                 return None
             raise
+
+    def _store_of_scripts(self, scan_id: str) -> codestore.CodeStore | None:
+        """The code store where a tool without an access of its own may say what scripts are in it."""
+        store = self._try_store(scan_id) if self.config.code_access == "full" else None
+        return store if store and store.scripts else None
 
     def _masked_context(self, scan_id: str) -> tuple[masking.Masker | None, bool]:
         """Return ``(masker, withhold_reachability)`` for existing tools on a ``masked`` server."""
@@ -2081,10 +2267,9 @@ class Service:
         if not self.roots:
             raise Refused(f"the server was started without --root, so it does not {purpose} files; start it with "
                           f"--root DIR to allow files under DIR")
-        try:
-            resolved = Path(path).expanduser().resolve(strict=True)
-        except OSError:
-            raise Refused(f"not found: {path}") from None
+        resolved = _existing(path)
+        if resolved is None:
+            raise Refused(f"not found: {path}")
         if not any(resolved == root or resolved.is_relative_to(root) for root in self.roots):
             raise Refused(f"{path} is outside the directories this server may {purpose} "
                           f"({', '.join(map(str, self.roots))})")
@@ -2537,15 +2722,26 @@ def _scrub_withheld_error(message: str, result: dict) -> str:
     return out
 
 
+SECOND_LOOK = (
+    "The queue is empty. These answers of unsure can be looked at a second time, best in another session and a dozen at a time: "
+    "list_reviews with to_recheck gives them, record_review with recheck answers one. The reason given before is a lead, not "
+    "evidence: read the advisory and the code anew. For a yes or a no the reason says which evidence is new, or what was overlooked "
+    "before. Without new grounds unsure stays the right answer, and what is only guessed of the deployment stays unsure")
 EVIDENCE_HELP = (
-    "evidence items. From the code store: {class, method[, descriptor, at, unit]}, {fact}, {resource, line}, and "
+    "evidence items. From the code store: {class, method[, descriptor, at, unit]}, {fact}, {resource, line} of a configuration "
+    "file, {resource, line, text} of a script or a page, text being a part of that line exactly as it is written there, of 16 "
+    "characters or more, and "
     "{search: {kind, query[, unit]}, found}, a search_code that is made again: found false only where it is complete, and "
     "not as the only evidence for a no. From the "
     "project's files under --root (not on a masked server), paths starting at the scanned directory's name (app/src/x.js) "
-    "or absolute, each file as it was scanned: {file, line, text}, text being the whole line, of an installed dependency's file as well; {absent[, in]}, one name as code writes it (the module's: "
+    "or absolute, each file as it was scanned: {file, line, text}, text being the whole line, or an exact part of one that is "
+    f"longer than {checks.LINE_MAX_CHARS} characters, of an installed dependency's file as well; {{absent[, in]}}, one name as "
+    "code writes it (the module's: "
     "yaml, not PyYAML) that no file has as a whole word, comments and built files included, dependency folders, lock files "
     "and dependency tables aside, in being a directory. From the scan: {record, text}, a quote of the "
-    "advisory or CVE record word for word; {flag}, one of a candidate's flags, corroborated or dev_only")
+    "advisory or CVE record word for word; {flag}, one of a candidate's flags, corroborated or dev_only. A no to call, input or "
+    "configuration about a component that was found as a script file needs at least one line of what is there, of a script, a page, "
+    "a configuration file or the code: quotes of the advisory, flags, absent names and searches do not show it")
 
 
 # Not looked up among the names of a scan: what a client says of itself, texts that are stored, paths of this machine, and what
@@ -2553,6 +2749,15 @@ EVIDENCE_HELP = (
 NOT_GUESSED = frozenset({"scan_id", "access", "client", "reason", "path", "paths", "other_path", "kind", "aspect", "verdict",
                          "min_severity", "ecosystem", "license_family"})
 ECHOED = frozenset({"scan_id", "access", "path", "paths", "other_path"})
+
+
+def _queries(given: dict) -> list[str]:
+    """What a client wrote to be searched for. A name that it guesses right is replaced by a longer one, and must not be refused
+    for that."""
+    evidence = given.get("evidence")
+    cited = [item.get("search") for item in evidence if isinstance(item, dict)] if isinstance(evidence, list) else []
+    return [query for query in (given.get("query"), *(search.get("query") for search in cited if isinstance(search, dict)))
+            if isinstance(query, str)]
 
 
 def _wrap_service_tools(cls):
@@ -2567,11 +2772,12 @@ def _wrap_service_tools(cls):
             def wrapped(self, *args, **kwargs):
                 scan_id, access = _extract_call_context(fn, (self, *args), kwargs)
                 typed = self._typed(scan_id, access)
+                try:
+                    given = signature.bind(self, *args, **kwargs).arguments
+                except TypeError:
+                    given = {}
+                queries = _queries(given)
                 if typed is not None:
-                    try:
-                        given = signature.bind(self, *args, **kwargs).arguments
-                    except TypeError:
-                        given = {}
                     for key in given.keys() - {"self", *NOT_GUESSED}:
                         given[key] = typed.taken(given[key])
                     for key in given.keys() & ECHOED:
@@ -2579,6 +2785,8 @@ def _wrap_service_tools(cls):
                     if given:
                         args, kwargs = (), {key: value for key, value in given.items() if key != "self"}
                 try:
+                    if not all(map(codesearch.is_of_a_length, queries)):
+                        raise Refused(codesearch.LENGTH)
                     answer = fn(self, *args, **kwargs)
                     return typed.restored(answer) if typed is not None else answer
                 except Refused as refusal:
@@ -2668,7 +2876,8 @@ def build_server(service: Service):
                                                    "other_copies in an answer, a jar's file name, purl or group:artifact")]
     SearchUnit = Annotated[str | None, Field(description="where to search instead of the application's own code: "
                                                          "'libraries' for all of them, or one jar by its file name, purl or "
-                                                         "group:artifact")]
+                                                         "group:artifact; for kind script a file, a folder or an archive by its "
+                                                         "place")]
     lookup_note = {"local": "this server sends nothing", "auto": "local, or auto (the default)",
                    "online": "local, auto or online (the default)"}[service.config.lookup]
     access_note = f"Server code_access is {service.config.code_access!r}: {CODE_ACCESS_LEVELS[service.config.code_access]}."
@@ -2789,7 +2998,8 @@ def build_server(service: Service):
                  annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=True,
                                              openWorldHint=service.config.lookup != "local"),
                  description="One finding of a scan (by CVE, GHSA or OSV id): severity, affected components with "
-                             "advice, and the OSV record (details, ranges, references). The record comes from the "
+                             "advice, and the OSV record (details, ranges, references); at full code access also where the "
+                             "code store has the script that a component was found as, and the pages that refer to it. The record comes from the "
                              "local datasets; when they lack it and the server allows lookups, the advisory id is "
                              "sent to api.osv.dev.")
     async def get_vulnerability(scan_id: ScanId,
@@ -2894,27 +3104,33 @@ def build_server(service: Service):
     @server.tool(title="List application resources", structured_output=True, annotations=reading,
                  description="List the application's configuration and other text files in the scan's code store: those "
                              "in its jars, and those in the folders conf, config and etc beside the program. Paths are "
-                             f"masked at masked access. Needs masked or full code access. {access_note} Sends nothing.")
+                             "masked at masked access. With kind script, at full access only: the scripts and pages (.js, "
+                             ".html, .jsp and others) by their place in the delivery, the application's own first; of names the "
+                             "public package that one is from. Needs masked or full code access. "
+                             f"{access_note} Sends nothing.")
     async def list_resources(
             scan_id: ScanId,
             offset: Annotated[int, Field(description="start at this item", ge=0)] = 0,
             limit: Annotated[int, Field(description="page size, up to 100", ge=1)] = PAGE,
             access: Access = None,
+            kind: Annotated[Literal["script"] | None, Field(description="script: scripts and pages instead")] = None,
     ) -> dict[str, Any]:
-        return await call(service.list_resources, scan_id, offset, limit, access)
+        return await call(service.list_resources, scan_id, offset, limit, access, kind)
 
     @server.tool(title="Read application resource", structured_output=True, annotations=reading,
-                 description="Read an application text resource from the scan's code store, each line with its number in "
+                 description="Read an application text resource, or at full access a script or a page, from the scan's "
+                             "code store, each line with its number in "
                              f"the file, {RESOURCE_CHARS_SHOWN} characters at a time (masked, and without comments and "
                              "blank lines, at masked access). Needs masked or full code access. "
                              f"{access_note} Sends nothing.")
     async def read_resource(
             scan_id: ScanId,
-            resource: Annotated[str, Field(description="resource path from list_resources (or masking token such as R1.xml)")],
+            resource: Annotated[str, Field(description="resource path from list_resources (or masking token such as R1.xml); of a script "
+                                                   "or a page its place, or the end of it that no other has")],
             access: Access = None,
             line: Annotated[int, Field(description="start at this line, the next_line of the page before", ge=1)] = 1,
-            character: Annotated[int, Field(description="start at this character of the line, the next_character of the "
-                                                        "page before", ge=0)] = 0,
+            character: Annotated[int, Field(description="start at this character of the line: the next_character of the "
+                                                        "page before, or somewhat before the character of a hit", ge=0)] = 0,
     ) -> dict[str, Any]:
         return await call(service.read_resource, scan_id, resource, access, line, character)
 
@@ -2922,21 +3138,23 @@ def build_server(service: Service):
                  description="Search the scan's code store. Kinds: call (calls of a method, also through its subtypes "
                              "and supertypes), type (every reference to a class: created, extended, annotated with, named "
                              "in a string or a configuration file), string (string constants in code), class (class "
-                             "names), config (lines of configuration files), file (names of files). Searches the "
+                             "names), config (lines of configuration files), file (names of files), script (a text in the "
+                             "scripts and pages: .js, .html, .jsp and others; each hit with what its line has around it). Searches the "
                              "application's own code and files, or with unit the libraries; kind class searches all. "
                              "The answer says what was searched; found false with complete true means that no reading of "
                              "the scope shows one, and cannot_see what no reading shows. Below full access call and type "
                              "take classes of published libraries and of the Java platform, config searches what "
-                             "read_resource shows, file takes names that frameworks define, and string is for libraries "
-                             f"only. Needs library, masked or full code access. {access_note} Sends nothing.")
+                             "read_resource shows, file takes names that frameworks define, string is for libraries "
+                             f"only, and script is not offered. Needs library, masked or full code access. {access_note} Sends nothing.")
     async def search_code(
             scan_id: ScanId,
-            kind: Annotated[Literal["call", "type", "string", "class", "config", "file"], Field(description="what to search for")],
+            kind: Annotated[Literal["call", "type", "string", "class", "config", "file", "script"], Field(description="what to search for")],
             query: Annotated[str, Field(description="call: org.example.Foo.bar, or with its parameters "
                                                     "org.example.Foo.bar(java.lang.String, int) or its descriptor "
                                                     "org.example.Foo.bar(Ljava/lang/String;I)V; org.example.Foo.<init> for a "
-                                                    "constructor. type: org.example.Foo or org.example.Foo$Bar. Others: a "
-                                                    "part of the text, in any case")],
+                                                    "constructor. type: org.example.Foo or org.example.Foo$Bar. script: a "
+                                                    "text within one line, as it is written there. Others: a part of the "
+                                                    "text, in any case")],
             unit: SearchUnit = None,
             offset: Offset = 0,
             limit: Limit = PAGE,
@@ -2995,6 +3213,10 @@ def build_server(service: Service):
             assumes: Annotated[str | None,
                                Field(description="with any verdict, the condition of the deployment that it holds under, "
                                                  f"which nothing in the scan shows (up to {reviews.ASSUMES_MAX_CHARS} chars)")] = None,
+            recheck: Annotated[bool, Field(description="true for a second look at an answer of unsure, one that list_reviews gives "
+                                                       "with to_recheck: once looked at again it is not listed any more. The reason "
+                                                       "of a yes or a no then says which evidence is new, or what was overlooked "
+                                                       "before; without either, unsure stays the right answer")] = False,
             access: Access = None,
             ctx: Context | None = None,
     ) -> dict[str, Any]:
@@ -3011,7 +3233,7 @@ def build_server(service: Service):
             except Exception:
                 client_info = None
         return await call(service.record_review, scan_id, vuln_id, component, aspect, verdict, reason,
-                          evidence, access, client_info, missing, assumes)
+                          evidence, access, client_info, missing, assumes, recheck)
 
     @server.tool(title="List stored reviews", structured_output=True, annotations=reading,
                  description="List stored model reviews from reviews.json for a scan, filtered by vulnerability, "
@@ -3032,8 +3254,13 @@ def build_server(service: Service):
                                Field(description="only answers of unsure for want of this")] = None,
             evidence_now: Annotated[Literal["unchanged", "changed", "not_checkable", "not_compared_yet"] | None,
                                     Field(description="only the latest answers whose evidence is in this state now")] = None,
+            to_recheck: Annotated[bool, Field(description="only the answers of unsure to look at a second time, when review_queue is "
+                                                          "empty: each the latest to its question, not looked at again so far, and "
+                                                          "not for want of the deployment. The reason they give is a lead, not "
+                                                          "evidence")] = False,
     ) -> dict[str, Any]:
-        return await call(service.list_reviews, scan_id, vuln_id, offset, limit, component, aspect, verdict, missing, evidence_now)
+        return await call(service.list_reviews, scan_id, vuln_id, offset, limit, component, aspect, verdict, missing, evidence_now,
+                          to_recheck)
 
     @server.tool(title="List what is left to judge", structured_output=True, annotations=reading,
                  description="What the rules leave open and no review has judged yet, or judged on evidence that is another now "
@@ -3063,7 +3290,9 @@ def _code_access_instructions(level: str) -> str:
     levels = "; ".join(f"{name}: {desc}" for name, desc in CODE_ACCESS_LEVELS.items())
     said = (f"Code access on this server is {level!r}. Levels — {levels}. "
             "Code tools never use the network and read only from the scan's code store (--keep-code).")
-    return said if level == "none" else said + """
+    if level == "none":
+        return said
+    return said + """
 
 Judging a finding with the code tools:
 - get_chain shows one way to the library, get_method what is called with which arguments. search_code answers whether a \
@@ -3075,7 +3304,7 @@ same, so ask again with unit "libraries".
 - That a call is not there settles a finding only if the advisory says the flaw needs that call. Name both as evidence \
 in record_review: the search ({search: {kind, query}, found: false}) and the advisory's words ({record, text}).
 - What starts the program is outside the code store: JVM options, environment variables and scripts can change what a \
-configuration file says."""
+configuration file says.""" + (OF_SCRIPTS if level == "full" else "")
 
 
 def _class_of_type(name: str) -> str:

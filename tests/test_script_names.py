@@ -776,6 +776,7 @@ def test_a_later_scan_without_the_network_finds_the_same(tmp_path):
     ("/*\n *  / _// _/ __\n *  \\/  /____/     version 2.48.2\n *\n * Contains:\n * Cross-Browser Split 1.1.1\n */", "", "2.48.2"),
     ("/**\n * A grid for every page\n * @name Foo Grid\n * @version 1.2.3\n */", "Foo Grid", "1.2.3"), ("/* Foo v1.2.3-beta. All of it */", "Foo", "1.2.3-beta"),
     ("// Foo v1.2.3\r// MIT\rvar bar = 'Bar 2.0.0';", "Foo", "1.2.3"),
+    ("/*! Foo v@1.8.0 foo.example | foo.example/license */", "Foo", "1.8.0"),
     ("/*\r * Foo Grid\r * A grid for each page\r * @version 1.2.3\r */", "Foo Grid", "1.2.3"),
 ])
 def test_a_name_and_a_version_are_read_from_the_opening_comment(text, name, version):

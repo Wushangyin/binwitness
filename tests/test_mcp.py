@@ -314,6 +314,15 @@ def test_paths_outside_the_roots_and_odd_scan_ids_are_refused(tmp_path):
             served.scan_status(scan_id)
 
 
+@pytest.mark.parametrize("path", ["a" * 300, "a/" * 3000, "a\0b", "~nobody-of-that-name/app"])
+def test_what_can_be_no_path_is_not_found(tmp_path, path):
+    served = Service(Config(results=tmp_path / "results", roots=(tmp_path,)), launch=Launcher())
+    with pytest.raises(Refused, match="not found"):
+        served.start_scan([path])
+    with pytest.raises(Refused, match="no binwitness.json at"):
+        served.open_result(path)
+
+
 def test_a_failed_scan_reports_its_exit_code_and_the_end_of_its_log(tmp_path):
     served = Service(Config(results=tmp_path / "results", roots=(tmp_path,)), launch=Launcher(code=2))
     scan_id = served.start_scan([str(tmp_path)])["scan_id"]

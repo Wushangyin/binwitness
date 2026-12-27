@@ -943,6 +943,7 @@ def scan(inputs: list[Path], net: Net, options: Options, log=None, db=None, cand
         return loose[scope]
     npm_sightings = []
     npm_left_out, npm_folders = [], []
+    npm_requires: dict[str, list[str]] = {}
     npm_projects = _NpmProjects()
     java_builds: dict[str, bytes] = {}
     # By the archive or folder, what it states and where: a war is no jar, nor is a jar that was unpacked.
@@ -1005,6 +1006,8 @@ def scan(inputs: list[Path], net: Net, options: Options, log=None, db=None, cand
                     elif problem:
                         not_read.append(item.location)
                     npm_sightings += [(package, item.location) for package in packages]
+                    if options.keep_code and item.kind == "npm-package":
+                        npm_requires[printable(posixpath.dirname(item.location))] = npmtree.required_by(data)
                     if item.kind == "lockfile" and packages and not problem:
                         npm_projects.locks[item.location] = data
                     elif item.kind == "lockfile" and not problem:
@@ -1910,7 +1913,8 @@ def scan(inputs: list[Path], net: Net, options: Options, log=None, db=None, cand
             store_delivery = _delivery(jars, loose, verdicts, store_copy, is_first_party_jar, inside_third_party,
                                        is_unpublished)
         codestore.write_store(
-            code_dir, list(inputs), labels, options, store_delivery, jars, loose, items, final, log=log
+            code_dir, list(inputs), labels, options, store_delivery, jars, loose, items, final, npm_requires,
+            {printable(at): printable(name) for at, name in walker.stored.items()}, log=log
         )
     if recorder is not None and files_dir is not None:
         recorder.add_packages(final)

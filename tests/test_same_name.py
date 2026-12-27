@@ -6,6 +6,7 @@ import os
 import re
 import shutil
 import time
+import types
 from collections import Counter
 from pathlib import Path
 
@@ -416,7 +417,58 @@ def test_a_package_with_a_finding_can_be_searched(deliveries):
             record(served, cited)
 
 
-def test_what_brings_in_a_package_with_a_finding_is_known_again(deliveries):
+@pytest.mark.parametrize("hours", [8, -8])
+def test_when_a_file_of_a_package_says_it_was_changed_does_not_matter(deliveries, hours):
+    """A zip holds local times: unpacked further west, its files are of the future."""
+    package = deliveries / "first/app/node_modules/globber"
+    package.mkdir(parents=True)
+    for name, text in (("package.json", json.dumps({"name": "globber", "version": "1.0.0"})), ("index.js", "exports.glob = (p) => p\n")):
+        (package / name).write_text(text, "utf-8")
+        os.utime(package / name, (time.time() + hours * 3600,) * 2)
+    scan(deliveries)
+    served = serve(deliveries, deliveries / "first")
+    for cited, verdict in (({"absent": "bundler", "in": "app/node_modules/globber"}, "no"),
+                           ({"file": "app/node_modules/globber/index.js", "line": 1, "text": "exports.glob = (p) => p"}, "yes")):
+        told = record(served, cited, verdict)
+        assert "unconfirmed" not in told["evidence"][0] and "not those of another directory" not in told.get("caution", "")
+
+
+def test_a_file_written_just_before_the_scan_is_told_from_one_written_just_after(deliveries):
+    written = deliveries / "first/app/index.js"
+    for _ in range(12):     # the clock that files get their times from moves on every few milliseconds, at another moment each time
+        written.write_text("exports.glob = (p) => p\n", "utf-8")
+        recorder = scanned_files.Recorder([deliveries / "first/app"], ["app"])
+        assert not recorder._written_meanwhile(written.stat())
+        written.write_text("exports.glob = (p) => p\n", "utf-8")
+        assert recorder._written_meanwhile(written.stat())
+
+
+@pytest.mark.parametrize("of_the_scan, of_files", [(1, 1), (1, 16_000_000), (16_000_000, 16_000_000)])
+def test_it_is_told_whatever_steps_the_clocks_move_in(deliveries, monkeypatch, of_the_scan, of_files):
+    now = [1_800_000_000_000_000_000]
+
+    def written():
+        return types.SimpleNamespace(st_ctime_ns=now[0] // of_files * of_files, st_mtime_ns=now[0] // of_files * of_files)
+
+    def pass_by(seconds):
+        now[0] += int(seconds * 1e9)
+    monkeypatch.setattr(scanned_files, "time", types.SimpleNamespace(
+        time_ns=lambda: now[0] // of_the_scan * of_the_scan, monotonic=lambda: now[0] / 1e9, sleep=pass_by))
+    for _ in range(40):
+        pass_by(0.0013)
+        before = written()
+        recorder = scanned_files.Recorder([deliveries / "first/app"], ["app"])
+        assert (recorder._written_meanwhile(before), recorder._written_meanwhile(written())) == (False, True)
+
+
+def test_a_file_that_is_of_a_later_time_than_it_is_now_was_not_written_since(deliveries):
+    """Its times are of an archive, or of before the clock was put right."""
+    recorder = scanned_files.Recorder([deliveries / "first/app"], ["app"])
+    later = time.time_ns() + 8 * 3600 * 10 ** 9
+    assert not recorder._written_meanwhile(types.SimpleNamespace(st_ctime_ns=later, st_mtime_ns=later))
+
+
+def test_what_brings_in_a_package_with_a_finding_is_known_again(deliveries, monkeypatch):
     app = deliveries / "first/app"
     (app / "package-lock.json").write_text(json.dumps({"lockfileVersion": 3, "packages": {
         "": {"dependencies": {"wrapper": "1.0.0", "other": "1.0.0"}}, "node_modules/other": {"version": "1.0.0"},
@@ -430,9 +482,13 @@ def test_what_brings_in_a_package_with_a_finding_is_known_again(deliveries):
     for name, is_known in (("wrapper", True), ("other", False)):
         told = record(serve(deliveries, deliveries / "first"), {**INSTALLED, "file": f"app/node_modules/{name}/index.js"}, "yes")
         assert ("unconfirmed" not in told["evidence"][0]) is is_known
-    # One that was written to while the scan ran, for all that is known.
-    late = time.time() + 1000
-    os.utime(app / "node_modules/wrapper/index.js", (late, late))
+    # One that was written to while the scan ran: nobody knows which of the two the scan saw.
+    real = scanned_files.Recorder.add_packages
+
+    def meanwhile(self, result):
+        (app / "node_modules/wrapper/index.js").write_text("module.exports = 'other'\n", "utf-8")
+        real(self, result)
+    monkeypatch.setattr(scanned_files.Recorder, "add_packages", meanwhile)
     scan(deliveries)
     told = record(serve(deliveries, deliveries / "first"), {**INSTALLED, "file": "app/node_modules/wrapper/index.js"}, "yes")
     assert "unconfirmed" in told["evidence"][0]

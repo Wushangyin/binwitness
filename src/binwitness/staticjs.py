@@ -609,6 +609,9 @@ class _Search:
                 for version in banners.versions(said.version):
                     if self._has_one_of_its_name(name, version):
                         return _declared_as(name, version)
+                    # Of a release that npm never had there is nothing to compare with, and the code says the same.
+                    if (name, version) in self.script.traces and (there := self._versions(name)) and version not in there:
+                        return {**_declared_as(name, version), "method": f"{_SAYS}; {_NOT_ON_NPM}; the number in the code is the same"}
         looks = self.script.looks
         for name, version in _banners(self.script.head[:HEAD_SIZE])[:1]:
             # Without an opening comment it is one further down, which is of something in the script as often as of the script.

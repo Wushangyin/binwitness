@@ -52,7 +52,7 @@ Claude Desktop、Cursor 等用 `mcpServers` JSON 文件配置的客户端填同�
 | `list_components` | 每个组件一行，可按文本、严重度、生态、许可证分类或升级结论筛选；每页 20 条，最多 100 条 | 无 |
 | `list_unidentified` | 未能识别的 jar、原因、清单提示 `hint`（同时写入 `declared`）、`embedded_coordinates` 及已有的 `same_content_as` 匹配；`scripts_that_tell_of_themselves`：没有匹配上的脚本在开头注释里怎么说自己 | 无 |
 | `get_component` | 按 purl 或完整名称查一个组件：证据、文件、带修复版本和建议的发现、升级建议、npm 包和 Python 包由谁带入；出现位置按需给出。只给名称的一部分时，列出包含它的名称，不会把其中某个当作答案 | 无 |
-| `get_vulnerability` | 一条发现及其 OSV 记录：详情、受影响范围、参考链接；已有审阅记录时一并附带 `reviews`；也可以是用户指定的产品的一条 CVE，附 NVD 的记录 | 本地数据集没有该记录且允许联网时，向 OSV 发送公告编号 |
+| `get_vulnerability` | 一条发现及其 OSV 记录：详情、受影响范围、参考链接；已有审阅记录时一并附带 `reviews`；也可以是用户指定的产品的一条 CVE，附 NVD 的记录。`full` 级别下，`scripts` 给出以脚本文件形式存在的库在哪里、[哪些页面引用了它](#脚本和页面) | 本地数据集没有该记录且允许联网时，向 OSV 发送公告编号 |
 | `upgrade_plan` | 按严重程度排列的步骤：移除、升级、替换，或为内嵌组件更换宿主；每一步写明能消除什么、还剩什么及注意事项，npm 包和 Python 包还写明由谁带入。一个发布族是一步，`per_member` 只列有自己的目标或还剩发现的成员 | 无 |
 | `list_candidates` | 本次扫描的 [NVD 候选](candidates.md)，有未标记组件的排在前面，再按严重程度排列，可按文本（组件、CPE 或 CNA 记录写的产品名）、严重度筛选，或去掉有争议的 | 无 |
 | `get_candidate` | 一条候选：截至上次同步的 NVD 记录，NVD 还没配 CPE 时则是 CNA 的记录（状态、描述、CVSS、CWE、参考链接、CNA 及其日期）、它落到的组件及版本范围和由谁判定、每个组件的标记、每个 CPE 是怎么学到的，以及把它当作发现之前要核对什么 | 无 |
@@ -60,13 +60,13 @@ Claude Desktop、Cursor 等用 `mcpServers` JSON 文件配置的客户端填同�
 | `get_chain` | 一条发现及对应组件的可达性调用链，含类信息和每步边的原因（`masked` 时同步脱敏） | 无 |
 | `get_class` | 反汇编出的类大纲（字段、注解与方法签名，不含方法体）。几个 jar 都有这个类时，`other_copies` 列出它们，用 `unit` 指定其中一个；受 `--code-access` 限制 | 无 |
 | `get_method` | 单个方法的反汇编字节码，分页返回（`from_at` 从某个指令偏移接着读）；受 `--code-access` 限制 | 无 |
-| `search_code` | [搜索](#搜索代码)代码和配置：方法的调用、对类的引用、字符串、类名、配置项、文件名；受 `--code-access` 限制 | 无 |
-| `list_resources` | 列出代码库中收集的应用配置文件（仅 `masked` 与 `full` 可用；`masked` 时非常见路径按代号替换） | 无 |
-| `read_resource` | 读取代码库中的单个配置文件，每行带它在文件里的行号，长文件分页（`masked` 下保留结构与白名单值，`full` 下给原文） | 无 |
+| `search_code` | [搜索](#搜索代码)代码和配置：方法的调用、对类的引用、字符串、类名、配置项、文件名，`full` 级别还可以搜[脚本和页面](#脚本和页面)里的文本；受 `--code-access` 限制 | 无 |
+| `list_resources` | 列出代码库中收集的应用配置文件（仅 `masked` 与 `full` 可用；`masked` 时非常见路径按代号替换）。`kind: "script"` 列出脚本和页面，仅 `full` 可用 | 无 |
+| `read_resource` | 读取代码库中的单个配置文件，每行带它在文件里的行号，长文件分页（`masked` 下保留结构与白名单值，`full` 下给原文）；`full` 级别还可以读脚本和页面，用 `line` 和 `character` 指定从哪里读起 | 无 |
 | `get_facts` | 在本地对代码库运行固定规则检查，返回布尔判断与稳定编号（`F1`、`F2`…），绝不返回原始密钥或配置前缀 | 无 |
-| `review_queue` | 规则定不下来、又还没有审阅过的，每个组件一条：有潜在路径的发现、可达性未分析的发现、候选；可按种类、文本或严重度筛选 | 无 |
-| `record_review` | 对一条发现或候选、或同一组件的几条一起，追加由助手给出的[审阅记录](#审阅记录)（`call`、`input`、`configuration`、`applies`；`yes`、`no`、`unsure`）到 `<scan dir>/reviews.json`，并核验所引证据；`unsure` 可以注明缺什么 | 证据引用公告原文、本地数据集没有该记录且允许联网时，向 OSV 发送公告编号 |
-| `list_reviews` | 列出本次扫描已记录的审阅，可按发现编号、组件、维度、结论、缺什么或证据现在的状态筛选；每条都写明[所引内容现在是否还一样](#重新扫描之后) | 无 |
+| `review_queue` | 规则定不下来、又还没有审阅过的，每个组件一条：有潜在路径的发现、可达性未分析的发现、候选；可按种类、文本或严重度筛选。全部答完以后，会写明还有多少条 `unsure` 可以[再看一轮](#unsure-再看一轮) | 无 |
+| `record_review` | 对一条发现或候选、或同一组件的几条一起，追加由助手给出的[审阅记录](#审阅记录)（`call`、`input`、`configuration`、`applies`；`yes`、`no`、`unsure`）到 `<scan dir>/reviews.json`，并核验所引证据；`unsure` 可以注明缺什么；用 `recheck` 对一条 `unsure` 重新作答 | 证据引用公告原文、本地数据集没有该记录且允许联网时，向 OSV 发送公告编号 |
+| `list_reviews` | 列出本次扫描已记录的审阅，可按发现编号、组件、维度、结论、缺什么或证据现在的状态筛选，也可以用 `to_recheck` 只列可以再看一轮的；每条都写明[所引内容现在是否还一样](#重新扫描之后) | 无 |
 
 ## 每个回答都写明什么
 
@@ -91,7 +91,7 @@ Claude Desktop、Cursor 等用 `mcpServers` JSON 文件配置的客户端填同�
 | `none` | 默认——只有元数据、发现、候选和可达性摘要，不含任何代码、配置或本地事实 |
 | `library` | 经核对确已发布在 Maven Central 的第三方库的全部类（纯公开代码），以及库级本地事实（`get_facts` 不带应用方法名） |
 | `masked` | 在 `library` 基础上，开放**落在可达性调用链上的应用类**、应用配置文件和 `get_facts`；应用类名、方法/字段名、包名、自有坐标、未识别 jar 名、交付物里的文件夹名和文件名、字符串、大数字和字节数组初始化会被替换为确定性代号 |
-| `full` | 代码库中所有类和全部配置文件的原始反汇编与原文，以及未脱敏的事实位置 |
+| `full` | 代码库中所有类的原始反汇编，全部配置文件、脚本和页面的原文，以及未脱敏的事实位置 |
 
 `masked` 的代号有 `C<n>`、`m<n>`、`f<n>`、`P<n>`、`J<n>.ext`、`R<n>.ext`、`K<n>`、`<folder<n>>`、`<file<n>>.ext`、`<string:KIND>`、`<number>` 和 `<bytes:N>`。所有既有工具的输出也用同一张映射表清洗，代号可以直接用在下一次提问里。`<name>` 代表没有单独编号的名称，例如警告里的；`<mirror<n>>` 代表软件包镜像的主机名。
 
@@ -102,7 +102,7 @@ Claude Desktop、Cursor 等用 `mcpServers` JSON 文件配置的客户端填同�
 - 项目文件、锁文件或已安装的包写明的 npm 和 Python 包名。交付物里没有任何东西说明其中哪些来自私有仓库。自己的 npm 包请在扫描时用 `--first-party-npm`（`start_scan` 的 `first_party_npm`）指明，它们就不会出现在结果里；Python 包没有这样的选项。
 - 客户端自己说过的内容，以及 `list_scans` 和 `start_scan` 里服务的 `--results` 和 `--root` 目录，客户端要靠它们发起扫描。请不要用客户的名称给这些目录命名。
 
-代码检查读取的是 `binwitness scan --keep-code` 写出的 `<scan dir>/code/`（服务以非 `none` 级别运行时，`start_scan` 会自动开启 `--keep-code`）。其中有应用的类和配置文件（包括程序旁边 `conf`、`config`、`etc` 目录里的），以及整个保存的已发布库，jar 合计以 512 MiB 为限；没存下的会记录在案，搜索时会说明。旧版本写的代码库仍可打开，但里面只有发现所涉及的库类，所以在其中的搜索都不算完整。
+代码检查读取的是 `binwitness scan --keep-code` 写出的 `<scan dir>/code/`（服务以非 `none` 级别运行时，`start_scan` 会自动开启 `--keep-code`）。其中有应用的类和配置文件（包括程序旁边 `conf`、`config`、`etc` 目录里的），整个保存的已发布库（jar 合计以 512 MiB 为限），以及[脚本和页面](#脚本和页面)。单个配置文件最大存 8 MiB。没存下的会记录在案，搜索时会说明。旧版本写的代码库仍可打开：1.16.0 之前的没有脚本和页面；1.12.0 之前的只有发现所涉及的库类，所以在其中的搜索都不算完整。
 
 代码访问仅在 jar 的字节与已发布产物匹配（`identical`、`repackaged` 或 `same-artifact`）时，才将其视为公开库代码；未能核对的扫描（`--offline`、未同步数据集时的 `--lookup=local` 或查询失败）会在 `masked` 级别对这类 jar 脱敏并在 `library` 级别拒绝读取，而不是将其当作公开库暴露。合并进应用自己 jar 里的库也是如此：它们与应用自有模块只能靠名称区分，所以名称同样脱敏，除非交付物里某个已发布的 jar 有同一个类。1.10.0 及更早版本为这类 jar 写的代码库按没有处理，请用 `--keep-code` 重新扫描。
 
@@ -124,6 +124,7 @@ Claude Desktop、Cursor 等用 `mcpServers` JSON 文件配置的客户端填同�
 | `class` | 按名称找类，库里的也找 | 名称的一部分 |
 | `config` | 应用配置文件里的行；`max-http-size` 和 `maxHttpSize` 算同一个名称 | 一行的一部分 |
 | `file` | 按名称找文件 | 名称的一部分 |
+| `script` | [脚本和页面](#脚本和页面)里的文本，仅 `full` 可用 | 照文件里的原样写 |
 
 写法不适用于该种类的查询会被拒绝，以免被当成“没有搜到”，例如类名缺包名、名称中间带 `*`、文本带引号。查询的方法所在的类不在交付物里（例如 Java 平台的类），而代码里只有带其他参数的调用时，也会拒绝，并列出实际有的参数。只有写出带返回类型的完整描述符，才会得到“没有这样的调用”的回答。只是写法不同的名字，例如源文件路径（`src/main/java/org/example/Foo.java`）、注解写法（`@org.example.Foo`）、大小写写错，会按它指的那个类处理，或者拒绝并给出正确写法。`notes` 写明查询是按哪种读法处理的。
 
@@ -132,7 +133,7 @@ Claude Desktop、Cursor 等用 `mcpServers` JSON 文件配置的客户端填同�
 每个回答都写明搜到了什么程度：
 
 - `searched`：读了多少个类和文件
-- `not_searched`：哪些没读、为什么（太大、损坏、不在代码库里、超过 60 秒）
+- `not_searched`：哪些没读、为什么（太大、损坏、不在代码库里、超过 60 秒）。指定了 `unit` 的 `call`、`type`、`string` 搜索一次只做一个，排队的时间不计入
 - `complete`：范围内是否全部读过。对 `call` 来说，还要知道各个类继承了什么：同名方法如果是在父类不在交付物里的类上调用的，会列在 `may_be_related`
 - `cannot_see`：读代码看不出来的，例如反射调用
 
@@ -143,6 +144,18 @@ Claude Desktop、Cursor 等用 `mcpServers` JSON 文件配置的客户端填同�
 Spring Boot 的 jar 里负责启动的类（`org.springframework.boot.loader`）与库一起搜索。1.15.0 之前的版本没有把它们存入代码库，对这样的扫描结果，`notes` 会说明这一点。
 
 低于 `full` 时，`call` 和 `type` 只接受已发布库和 Java 平台的类，`config` 搜索的是 `read_resource` 所展示的内容，`file` 只接受框架规定的文件名（`web.xml`、`logback.xml`），`class` 只找已发布库的类，`string` 只用于库。命中处如果在调用链以外的应用代码里，同样算搜到，由 `hits_not_shown` 给出所在的 jar，不给位置。`library` 级别只搜索库。
+
+### 脚本和页面
+
+jQuery 这类库的缺陷要不要紧，取决于调用它的页面和脚本。`--code-access full` 时，助手可以搜索和阅读它们：交付物里任何位置、以 `.js`、`.mjs`、`.cjs`、`.html`、`.htm`、`.xhtml`、`.jsp`、`.jspx`、`.jspf`、`.tag`、`.tagx`、`.ftl`、`.ftlh`、`.vm`、`.vue` 结尾的文件，交付物里有没有 Java 都可以。其他级别下不透露任何相关内容，连有没有都不说。可达性分析不读这些文件。
+
+- `get_vulnerability` 和 `review_queue` 在 `scripts` 里写明有漏洞的库是哪个文件，在 `static_references` 里列出用 `src=` 引用它的页面。没有找到引用，不代表没有使用：标签库、模板或加载器都可能把它放进页面。
+- `search_code` 用 `kind: "script"` 搜索一段文本，不支持通配符或正则。每个命中给出行号 `line`（从 1 数起）、行内位置 `character`（从 0 数起），以及同一行里前后各至多 200 个字符，因此压成一行的文件也能看。没有完全一致的文本时，只有大小写、空格或引号不同的也会列出，并在 `notes` 里说明。不写 `unit` 时搜索应用自己的文件，写 `"libraries"` 搜索认出来的公开库的文件；也可以把某个文件、目录或压缩包写成 `unit`，写法与命中里给出的位置相同。
+- `read_resource` 用 `line` 和 `character` 从那个位置读起。
+
+文件按它在交付物里的完整位置区分：`shop.war!/js/a.js` 和 `shop.war!/WEB-INF/classes/js/a.js` 是两个文件。提问时只写结尾一段（如 `js/a.js`）也可以，前提是只有一个文件以它结尾。
+
+单个文件最大存 8 MiB。交付物里有 Java 代码时，这些文件合计不超过代码库其余部分的二十分之一，不足 8 MiB 的按 8 MiB 算，而且不超过交付物本身的大小；没有 Java 代码时以 64 MiB 为限。放不下时，先存有漏洞的库的文件，再存应用自己的，然后是与有漏洞的库放在一起的，其他公开库的最后存。已安装的 npm 包如果没有已知漏洞，也没有依赖有漏洞的包，就完全不存。没存下的列在 `not_searched` 里；搜索只要可能漏掉内容，就不会标为 `complete`。
 
 ## 本地事实
 
@@ -171,8 +184,9 @@ Spring Boot 的 jar 里负责启动的类（`org.springframework.boot.loader`）
 | 证据 | 核对什么 |
 |---|---|
 | `{class, method[, descriptor, at, unit]}`、`{fact}`、`{resource, line}` | 在本次扫描的代码库里，且在本次调用的访问级别允许范围内；该级别不显示的行不能引用。几个 jar 里的同名类内容不同时，要用 `unit` 指明是哪一个 |
+| `{resource, line, text}` | `text` 是代码库里某个[脚本或页面](#脚本和页面)这一行的一部分，与文件里一字不差，16 到 1000 个字符。同样的文本在文件里出现多次时，会要求引用更长的一段，直到整行。仅 `full` 可用 |
 | `{search: {kind, query[, unit]}, found}` | 重新执行一次 `search_code`，结果必须相同。`found: false` 只有在搜索完整时才接受。审阅里会记下搜索范围和读了多少 |
-| `{file, line, text}` | `text` 是被扫描目录中该文件这一行的全部内容（空白多少不计），而且这个文件[跟扫描时一样](#跟扫描时一样的文件)。`file` 从该目录的名字写起（`app/src/find.js`），或写完整路径。`node_modules` 和 `site-packages` 下的文件也可以引用 |
+| `{file, line, text}` | `text` 是被扫描目录中该文件这一行的全部内容（空白多少不计），超过 1000 个字符的行可以只引用其中一字不差的一段，而且这个文件[跟扫描时一样](#跟扫描时一样的文件)。`file` 从该目录的名字写起（`app/src/find.js`），或写完整路径。`node_modules` 和 `site-packages` 下的文件也可以引用 |
 | `{absent[, in]}` | 没有任何文件以完整单词的形式出现这个名字，出现在注释或构建产物里也算出现。不搜的有：依赖目录、锁文件、`package.json` 的依赖表、`pyproject.toml` / `setup.cfg` / `pom.xml` 一类文件的全部内容、二进制文件和超过 20 MB 的文件，审阅里会记下各有多少。`in` 把搜索限定在某个目录。扫描在该范围内读过的文件必须全都[跟扫描时一样](#跟扫描时一样的文件) |
 | `{record, text}` | 公告或 CVE 记录里确有这句原文 |
 | `{flag}` | 扫描给该候选打过这个标记（或 `corroborated`），或该组件仅供开发（`dev_only`） |
@@ -180,6 +194,8 @@ Spring Boot 的 jar 里负责启动的类（`org.springframework.boot.loader`）
 `file` 和 `absent` 不需要 `--keep-code`，npm 和 Python 包都能用。它们要求项目位于某个 `--root` 之下、保持扫描时的目录形式，`masked` 服务上不接受。binwitness 只回答这段文字或这个名字在不在，文件由助手用自己的工具读。它核对的是所引内容属实，不判断这些内容够不够回答问题：拼错的名字同样「不存在」。理由和证据都会保留，供人复查。
 
 搜索没有结果，只说明那样东西不在，不说明缺陷需要它。只凭这类搜索给出的 `no` 会被拒绝，还要引用公告原文（`{record, text}`）或其他证据；保存时附上 `caution`，写明这种搜索看不到什么。一次审阅几个漏洞时，每个漏洞都要满足这一条，有一个缺证据就全部不保存。
+
+组件是从脚本文件认出来的，对 `call`、`input` 或 `configuration` 给 `no` 时，至少要有一条能看到实际内容的证据：脚本、页面或配置文件里的一行，代码，或本地事实。公告、README 之类的说明文字、标记、名字不存在、搜索（不论有没有结果），单独用或合在一起都不够。
 
 一条发现之所以列出，是因为包和版本落在公告所列的受影响范围内。公告正文点名的产品或平台可能更窄，例如只写了最初报告时的那个产品。它可能是缺陷成立的条件，也可能只是举例，binwitness 不替人判断是哪一种：`get_vulnerability` 在正文旁边写明这一点；对发现给 `no` 时，如果只引用了公告原文或标记，保存时会附上 `caution`。
 
@@ -207,6 +223,15 @@ Spring Boot 的 jar 里负责启动的类（`org.springframework.boot.loader`）
 
 两项都不是必填。两项都没有的 `unsure` 照样保存，回答里会提示一句。它们在 `reviews.csv` 里各占一列，`list_reviews` 可以按 `missing` 筛选。
 
+### `unsure` 再看一轮
+
+有些 `unsure` 只是因为看漏了东西。队列里的都答完以后，`review_queue` 会在 `unsure_to_look_at_again` 里写明还有多少条可以再看、各缺什么。用 `list_reviews` 的 `to_recheck` 列出它们：每个问题只取最近一次回答，不含缺 `deployment` 的、已经再看过一次的，以及证据[变了](#重新扫描之后)的（这些本来就在队列里）。用 `record_review` 的 `recheck` 重新作答，新的审阅在 `recheck_of` 里记下原来那一条。
+
+- 换一个会话来做，每次十来条。给出原答案的会话容易照样再答一遍。
+- 原来的理由只是线索，不是证据。公告和代码都要重新看。
+- 改成 `yes` 或 `no` 时，理由里写明哪条证据是新的，或者上次漏看了什么。
+- 没有新的依据，`unsure` 仍然是正确答案。部署情况只能靠猜的，保持 `unsure`。
+
 ### 重新扫描之后
 
 审阅会存下所引内容的摘要值。后来的扫描写进同一个目录，或者项目的文件改动之后，`evidence_now` 说明这些内容现在怎样：
@@ -218,7 +243,7 @@ Spring Boot 的 jar 里负责启动的类（`org.springframework.boot.loader`）
 | `not_checkable` | 没有发现变化，但有的内容比不了；`evidence_now_because` 写明原因 |
 | `not_compared_yet` | 这一次调用的时间用完了；再问一次，会接着往下比 |
 
-方法比的是字节码、异常处理、注解和其中的 lambda，不比行号。所引的行可以在文件里挪位置，但不能换到别的键、代码块或元素下面。有些格式 binwitness 了解得不够，判断不了这一点，比如 shell 脚本、模板、HOCON、SQL、Dockerfile、PHP 和 C：整个文件一点没改，才算没变；那一行不见了，算 `changed`；其余情况是 `not_checkable`。搜索会重新执行，查「名字不存在」的也一样。项目文件里的行和名字、公告原文，不管有没有重新扫描，每次都重新核对。核对时不联网：本地数据集和缓存里都没有的公告，结果是 `not_checkable`。1.12.0 及更早版本记下的审阅、没有引用证据的审阅、引用了代码而现在这次扫描没有代码库的审阅，也是 `not_checkable`。
+方法比的是字节码、异常处理、注解和其中的 lambda，不比行号。所引的行可以在文件里挪位置，但不能换到别的键、代码块或元素下面。有些格式 binwitness 了解得不够，判断不了这一点，比如 shell 脚本、模板、HOCON、SQL、Dockerfile、PHP 和 C：整个文件一点没改，才算没变；那一行不见了，算 `changed`；其余情况是 `not_checkable`。从脚本或页面引用的文本在同一个文件里查找：还在就是 `unchanged`，在哪一行都可以；不在了就是 `changed`。搜索会重新执行，查「名字不存在」的也一样。项目文件里的行和名字、公告原文，不管有没有重新扫描，每次都重新核对。核对时不联网：本地数据集和缓存里都没有的公告，结果是 `not_checkable`。1.12.0 及更早版本记下的审阅、没有引用证据的审阅、引用了代码而现在这次扫描没有代码库的审阅，也是 `not_checkable`。
 
 项目的文件必须是现在这次扫描读过的那些，才拿来比较。没有 `--root` 指向它们，或者找到的是另一份副本时，结果是 `not_checkable`，`evidence_now_because` 写明是哪种情况。带 `unconfirmed` 证据的审阅不会是 `unchanged`：发现不同就是 `changed`，否则是 `not_checkable`。
 
@@ -230,7 +255,7 @@ Spring Boot 的 jar 里负责启动的类（`org.springframework.boot.loader`）
 
 ### 审阅存在哪里
 
-审阅以原子方式追加到本地的 `<scan dir>/reviews.json`（`format: 2`），保存真实名称。访问级别低于写入时级别的服务只显示结论，不显示理由，也不显示该级别读不到的证据。审阅不改变 binwitness 的可达性标签和发现数量；`get_vulnerability` 和 `get_candidate` 会一并展示。所引那一行的原文和摘要值只留在这个文件里，不返回给客户端。`format: 1` 的文件照常能读，追加下一条审阅时变成 `format: 2`，之后 1.12.0 及更早版本会拒绝读取它。
+审阅以原子方式追加到本地的 `<scan dir>/reviews.json`（`format: 2`），保存真实名称。访问级别低于写入时级别的服务只显示结论，不显示理由，也不显示该级别读不到的证据。审阅不改变 binwitness 的可达性标签和发现数量；`get_vulnerability` 和 `get_candidate` 会一并展示。所引项目文件那一行的原文和摘要值只留在这个文件里，不返回给客户端；从脚本或页面引用的文本和它的位置，只在 `full` 级别返回。`format: 1` 的文件照常能读，追加下一条审阅时变成 `format: 2`，之后 1.12.0 及更早版本会拒绝读取它。
 
 `masked` 级别的服务只显示在 `masked` 级别写下的理由、`assumes` 和 `caution`，因为别的级别写的文字里可能有本次扫描不认识的名称。出于同样的原因，针对先前扫描的审阅里，凡是本次扫描没有的名称都显示为 `<withheld: …>`。所引的项目文件的路径，除 `masked` 外各级别都显示。
 

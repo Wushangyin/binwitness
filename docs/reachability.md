@@ -311,7 +311,8 @@ A "no path found" holds only within what the analysis sees. It does not follow:
 - callbacks from the JDK, unless the class called back is reached otherwise
 - deserialization: a `Serializable` class can be instantiated from an attacker's stream without any call path
 - configuration files that name classes other than by their full name (XML, YAML, properties)
-- scripts, templates and expression languages that call Java code
+- scripts, templates and expression languages that call Java code. An assistant can [search and read](mcp.md#scripts-and-pages)
+  those in the code store
 - native code
 
 ## In the results

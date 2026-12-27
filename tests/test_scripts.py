@@ -370,6 +370,26 @@ def test_a_library_that_somebody_changed_is_known_by_what_it_says(tmp_path):
     assert "jquery@3.5.1?" in _sent(transport)
 
 
+@pytest.mark.parametrize("known", [False, True], ids=["changed", "as in another package"])
+def test_a_release_that_npm_never_had_is_known_by_the_script_and_asked_for_nowhere(tmp_path, known):
+    """jQuery 1.8.0, whose minified file says v@1.8.0."""
+    data = b"/*! jQuery v@1.8.0 jquery.com | jquery.org/license */\n(function(a){p.fn=p.prototype={constructor:p,selector:\"\"," \
+           b"jquery:\"1.8.0\",length:0},p.fn.init.prototype=p.fn})(window);" + b"var filler;" * 100
+    of_another = {"type": "npm", "name": "api-client", "version": "2.1.9", "file": "/lib/jquery-1.8.0.min.js"}
+    advisory = {"id": "GHSA-qzv1-qzv1-qzv1", "summary": "XSS", "affected": [{"package": {"ecosystem": "npm", "name": "jquery"},
+                "ranges": [{"type": "SEMVER", "events": [{"introduced": "0"}, {"fixed": "1.9.0"}]}]}]}
+    (tmp_path / "app").mkdir()
+    (tmp_path / "app" / "jquery-1.8.0.min.js").write_bytes(data)
+    transport = ScriptedTransport({**ROUTES, "/lookup/hash/": of_another if known else None, "/v1/vulns/": advisory,
+                                   "/v1/querybatch": {"results": [{"vulns": [{"id": advisory["id"]}]}]}})
+    result = scan([tmp_path / "app"], Net(cache_dir=tmp_path / "cache", transport=transport, sleep=lambda s: None), Options(licenses=False, upgrades=False),
+                  log=lambda m: None)
+    [library] = [item for item in result["components"] if item["name"] == "jquery"]
+    assert (library["version"], library["confidence"]) == ("1.8.0", "declared") and "npm has no such version" in library["evidence"][0]["method"]
+    assert library["purl"] in result["vulnerabilities"][advisory["id"]]["affects"] and not result["unmatched_scripts"]
+    assert not any("jquery@1.8.0" in url for _, url, _ in transport.calls)
+
+
 def test_only_names_of_published_packages_are_in_the_list():
     assert {"jquery", "jquery-ui", "bootstrap", "chalk", "@babel/core", "masonry-layout", "layui", "vue"} <= NPM_NAMES
     # Of these npm has nothing but what took the name to do harm.

@@ -206,7 +206,7 @@ OrderController → LogManager → Provider → Log4jProvider → Log4jContextFa
 - JDK 的回调，除非被回调的类从别处能到达
 - 反序列化：`Serializable` 类可以不经任何调用路径，从攻击者的流里实例化
 - 不写完整类名来点名类的配置文件（XML、YAML、properties）
-- 调用 Java 代码的脚本、模板和表达式语言
+- 调用 Java 代码的脚本、模板和表达式语言。存进代码库的脚本和页面，助手可以[搜索和阅读](mcp.md#脚本和页面)
 - 原生代码
 
 ## 结果里的写法

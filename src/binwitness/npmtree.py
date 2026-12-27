@@ -53,6 +53,14 @@ def _declared(manifest: dict, *kinds: str) -> list[tuple[str, str | None, str]]:
 _REQUIRED = ("dependencies", "optionalDependencies", "peerDependencies")
 
 
+def required_by(data: bytes) -> list[str]:
+    """The packages that an installed package says in its package.json that it needs."""
+    try:
+        return [name for name, _, _ in _declared(_mapping(json.loads(text_of(data))), *_REQUIRED)]
+    except (ValueError, RecursionError):
+        return []
+
+
 def _of_project(manifests: dict[str, dict]) -> dict[str, dict]:
     """The manifest beside the lock file and those of its workspaces: a package.json elsewhere below is a fixture's
     or an example's."""
