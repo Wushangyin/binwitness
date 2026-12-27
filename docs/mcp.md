@@ -46,7 +46,7 @@ Claude Desktop, Cursor and other clients configured with an `mcpServers` JSON fi
 
 | Tool | What it does | Sends |
 |---|---|---|
-| `start_scan` | scans files under a root in a separate `binwitness scan` process and returns a scan id at once; one scan at a time. `products` names what the application is in NVD, as [`--product`](candidates.md#the-application-itself---product) does | what `scan` sends at the lookup level chosen |
+| `start_scan` | scans files under a root in a separate `binwitness scan` process and returns a scan id at once; one scan at a time. `products` names what the application is in NVD, as [`--product`](candidates.md#the-application-itself---product) does. `first_party_groups`, `first_party_npm`, `first_party_pypi`, `public_mirrors`, `public_npm` and `public_pypi` say what is your own, and which hosts and packages are public, as [the options of `scan`](scanning.md#options) do | what `scan` sends at the lookup level chosen |
 | `scan_status` | running (elapsed time, last progress line), finished, failed (the end of the log), or `unreadable` with the `job.json` error | nothing |
 | `open_result` | registers a `binwitness.json` made earlier and gives its overview | nothing |
 | `list_scans` | scans in the results directory and results opened in this session. A damaged `job.json` marks only its own scan `unreadable` | nothing |
@@ -55,7 +55,7 @@ Claude Desktop, Cursor and other clients configured with an `mcpServers` JSON fi
 | `list_unidentified` | unidentified jars with the reason, manifest `hint` (also in `declared`), `embedded_coordinates` and any `same_content_as` matches; `scripts_that_tell_of_themselves`: what scripts without a match say of themselves in their opening comment | nothing |
 | `get_component` | one component by purl or by its full name: evidence, files, findings with fixed versions and advice, upgrade advice, what brings an npm or Python package in; locations on request. A part of a name gets the names that contain it, never one of them as the answer | nothing |
 | `get_vulnerability` | one finding with its OSV record: details, ranges, references, plus any recorded `reviews`; or a CVE of a product that the user named, with NVD's record. At `full`, `scripts` says where a library found as a script file is and [which pages refer to it](#scripts-and-pages) | the advisory id to OSV, when the local datasets lack the record and lookups are allowed |
-| `upgrade_plan` | steps, worst first: remove, upgrade, replace, or change the host of bundled components; each says what it clears, what remains, its caveats and, for an npm or Python package, what brings it in. A release family is one step; its `per_member` lists the members with a target of their own or findings left | nothing |
+| `upgrade_plan` | the steps of [`upgrades.csv`](upgrades.md#in-order-upgradescsv), in the same order: remove, upgrade, replace, or change the host of bundled components, products that the user named included; each says what it clears, what remains and why, how many release lines it crosses, its caveats and, for an npm or Python package, what brings it in. A release family is one step; its `per_member` lists the members with a target of their own or findings left | nothing |
 | `list_candidates` | the scan's [NVD candidates](candidates.md), those with an unflagged component first, then worst first, filtered by text (component, CPE or the product a CNA's record names), severity, or without the disputed ones | nothing |
 | `get_candidate` | one candidate: the NVD record as of the last sync, or the CNA's where NVD has given no CPE (status, description, CVSS, CWE, references, the CNA and its dates), the components it reaches with the version range and whose it is, each one's flags, how each CPE was learned, and what to check before taking it as a finding | nothing |
 | `crosscheck` | classifies another scanner's export against a scan and saves the full report | what `crosscheck` sends; not offered with `--lookup local` |
@@ -118,7 +118,8 @@ used in the next question. `<name>` stands for a name that has no token of its o
 `<mirror<n>>` for the host of a package mirror.
 
 What stays readable at `masked` is what others have published. A class name does if the Java platform or a published
-library of the delivery has that class; a setting, tag, section or file name does if it is on binwitness's list of the
+library of the delivery has that class, and a package that only begins like one of the platform's (`javax.acme`) is not
+one of them; a setting, tag, section or file name does if it is on binwitness's list of the
 names that common frameworks and formats define. All else is taken for the application's own and masked. That can hit
 the name of a less common library's setting too; `full` shows it. The parameters that a `web.xml` gives a servlet or filter
 of a published library are readable where that library's own code has the name; their values are masked. If it is not certain
@@ -129,21 +130,30 @@ and CVE records are not masked. If a top-level package of yours has the name of 
 In a location, a warning or the coordinates that a jar asks for, too, a name is shown only if it is known to be public: the
 folders that every delivery has (`WEB-INF`, `lib`, `node_modules`), the files that a framework or a package manager defines
 (`web.xml`, `pom.xml`, `package-lock.json`), and jars, scripts and packages called after a published package that the scan
-found. Two things are shown all the same:
+found. So a file outside any jar is called `<folder1>/<folder2>/package-lock.json` there. Unless a framework defines it, every line
+of it is masked whole that is not made of public words alone, because the first word of a line in a start script can be a name
+as well. Two things are shown all the same:
 
-- The names of npm and Python packages that a project file, a lock file or an installed package states. Nothing in a delivery
-  says which of them are from a private registry. Name your own npm packages when scanning, with `--first-party-npm`
-  (`first_party_npm` of `start_scan`), and they are not in the result; for Python packages there is no such option.
+- The names of npm and Python packages that a project file, a lock file or an installed package states, unless it says as well
+  that they are from [a host that is not known as public](network.md#packages-from-a-registry-of-your-own), or from an archive or a
+  repository beside the project, and the names are not known to be public either. Name your own packages when scanning, with `--first-party-npm` and `--first-party-pypi`
+  (`first_party_npm` and `first_party_pypi` of `start_scan`): then they are no components, and where one of them brings another
+  package in, a token stands for it.
 - What the client itself said, and in `list_scans` and `start_scan` the server's `--results` and `--root` directories, which it
   needs to start a scan. Do not name them after a client.
 
 Code inspection reads `<scan dir>/code/` created by `binwitness scan --keep-code` (enabled automatically by
-`start_scan` when the server runs with `--code-access` other than `none`). It holds the application's classes and
-configuration files, those in the folders `conf`, `config` and `etc` beside the program included, and the published
-libraries whole, as far as they are 512 MiB of jars or less, and the [scripts and pages](#scripts-and-pages). A configuration
-file is kept up to 8 MiB. What was left out is recorded, and a search says so. A code store of an older version can still be
-opened. One from before 1.16.0 has no scripts and pages, and one from before 1.12.0 only the library classes that findings are
-about, so that no search in it is complete.
+`start_scan` when the server runs with `--code-access` other than `none`). It holds the application's classes, all copies of
+one that a jar has several of, its [settings](#settings) and the files that start it, wherever they lie in the delivery, the
+published libraries whole, as far as they are 512 MiB of jars or less, and the [scripts and pages](#scripts-and-pages). A
+configuration file is kept up to 8 MiB. What was left out is recorded, and a search says so.
+
+A code store of an older version can still be opened. In one from before 1.17.0 a search of the settings that finds nothing is
+not complete, because files outside the program's own folders and start scripts are not in it, nor is a search of the classes
+that a jar has for newer versions of Java. No search is complete there if the scan left an archive unread, because the store
+does not say so. One from before 1.16.0 has no scripts and pages, and one from
+before 1.12.0 only the library classes that findings are about, so that no search in it is complete. Older versions of
+binwitness do not open a code store that 1.17.0 wrote.
 
 Code access treats a jar as public library code only when its bytes match a published artifact (`identical`,
 `repackaged`, or `same-artifact`); a scan that could not check (`--offline`, `--lookup=local` without synced
@@ -157,9 +167,10 @@ no code of your own then, no chain starts in it, and `masked` masks nothing of i
 `--first-party-group` (`first_party_groups` of `start_scan`).
 
 At `--code-access masked`, opening an older scan without a code store withholds chain and entry-class names
-rather than risking an unmasked leak. Coordinates, jars, folders and files have tokens there as well.
+rather than risking an unmasked leak. Coordinates, jars, folders and files have tokens there as well, in reviews too.
 
-A client at `masked` that guesses a name learns nothing from the answer: a right guess is answered as a wrong one is.
+A client at `masked` that guesses a name learns nothing from the answer: a right guess is answered as a wrong one is, also
+where it stands beside a token (`C1.guess`).
 
 ## Searching the code
 
@@ -169,9 +180,9 @@ A client at `masked` that guesses a name learns nothing from the answer: a right
 |---|---|---|
 | `call` | calls of a method, also those made through a class that extends the named one or that it extends or implements; `through` says which | `org.example.Foo.bar`, or one overload: `org.example.Foo.bar(java.lang.String, int)` or `org.example.Foo.bar(Ljava/lang/String;I)V`; a constructor: `org.example.Foo(int)` or `org.example.Foo.<init>` |
 | `type` | every reference to a class: created, extended, called, annotated with, named in a string or in a configuration file | `org.example.Foo`, a nested class as `org.example.Foo$Bar` or `org.example.Foo.Bar` |
-| `string` | string constants in code | a part of the text |
-| `class` | classes by name, those of the libraries too | a part of the name |
-| `config` | lines of the application's configuration files; `max-http-size` and `maxHttpSize` are one name | a part of the line |
+| `string` | string constants in code; for a class or a package use `type`, for the code does not hold those as strings | a part of the text |
+| `class` | classes by name, those of the libraries too; below `full` only those of published libraries | a part of the name |
+| `config` | lines of the application's [settings](#settings) and start scripts; `max-http-size` and `maxHttpSize` are one name | a part of the line |
 | `file` | files by name | a part of the name |
 | `script` | a text in the [scripts and pages](#scripts-and-pages), at `full` only | the text as it is written there |
 
@@ -188,25 +199,58 @@ file name, purl or `group:artifact` that one.
 Every answer says how far it goes:
 
 - `searched`: how many classes and files were read
-- `not_searched`: what was not and why (too large, damaged, not in the code store, out of time after 60 seconds).
+- `not_searched`: what was not and why (too large, damaged, not in the code store, out of time after 60 seconds), how
+  many, and the `names` of the first 20; below `full` only those of published libraries.
+  An archive that was not opened or not read whole (an installer, a damaged zip, a `.7z` without an extractor) counts for
+  every search but one of a single jar: what is asked for may be in it.
   Searches of kind `call`, `type` and `string` that name a `unit` are made one at a time, and waiting does not count
-- `complete`: whether all of the scope was read. For `call`, what the classes extend must be known too: a method of
+- `complete`: whether all of the scope was read. It is never so where nothing was read at all: that a jar with nothing but
+  pages has no such string says nothing. For `call`, what the classes extend must be known too: a method of
   the same name called on a class whose parents are not in the delivery is under `may_be_related`
 - `cannot_see`: what no reading of the code shows, such as calls by reflection
 
 `found: false` therefore means something only together with `complete: true`, and then only for that scope.
 
 The classes that a multi-release jar has for newer versions of Java are searched as well. Their `unit` ends in the
-folder they are in, such as `example-1.0.jar!/META-INF/versions/17`, and `get_class` and `get_method` take it. If a jar has two
-files of one path that differ, the one that Java reads is searched, and the answer is not complete.
+folder they are in, such as `example-1.0.jar!/META-INF/versions/17`, and `get_class` and `get_method` take it. A copy of a class
+that Java does not load, because another one of the same name comes before it, is searched too. A hit in it says so under
+`shadowed`, and does not show that the code runs. If a jar has two configuration files of one path that differ, the one that Java reads is
+searched, and the answer is not complete.
 
 The classes that start a Spring Boot jar (`org.springframework.boot.loader`) are searched with the libraries. Versions
 before 1.15.0 did not keep them in the code store: for such a scan `notes` says so.
 
 Below `full`, `call` and `type` take classes of the published libraries and of the Java platform, `config` searches the
 text that `read_resource` shows, `file` takes the names that frameworks define (`web.xml`, `logback.xml`), `class` finds
-published libraries' classes, and `string` is for libraries only. A hit in application code outside a finding's chain counts
+published libraries' classes, and `string` is for libraries only. A search of kind `class` without a `unit` that finds
+nothing is therefore not complete there: `not_searched` names the application's own classes, and `record_review` does not take
+such an answer for proof that a class is absent. A hit in application code outside a finding's chain counts
 as found, and `hits_not_shown` gives the jar it is in, without the place. At `library` only libraries are searched.
+
+### Settings
+
+A search of kind `config` reads these files of the application, and of the delivery outside any jar:
+
+- those that end in `.xml`, `.properties`, `.yml`, `.yaml`, `.json`, `.conf`, `.cfg`, `.cnf`, `.config`, `.ini`, `.toml` or `.env`,
+  names such as `.env.production`, and what Java and Spring read: `MANIFEST.MF`, the service declarations in
+  `META-INF/services`, `.factories` and `.imports`
+- what starts a program: `.sh`, `.bash`, `.bat`, `.cmd`, `.ps1`, `.service`, `.options`, `.vmoptions`, `.policy`, `Dockerfile`,
+  `Procfile`, files without an extension that begin with `#!`, and the script in front of a jar that can be run by itself
+- samples and older states of all these, such as `application.yml.example` and `log4j2.xml.bak`
+- every file in `etc/default`, `etc/sysconfig` and `etc/conf.d`, whatever its name: what a service is started with is there
+
+Those outside any jar may take 16 MiB together: a program's own come first, then the smallest, and last what an image has in
+`/etc`. If there are more than 32 MiB of them, the choice is among the first 32 MiB that the scan comes to. One that has no room,
+that is too large or that cannot be read is under `not_searched`, and so is an archive that could not be opened. A symbolic link
+with such a name is read as the file that it leads to; if the delivery does not hold that file, the link is under `not_searched`.
+
+Two things are no gap, and `notes` counts them when nothing is found: files of other kinds, those that may hold settings
+first and then those that hold none as a rule (`.css`, `.md`), and the files of what is installed in the delivery, which are
+the system's own in an image (but for `/etc`, which is read), those of a Java runtime and those of npm and Python packages.
+A review that rests on such a search keeps both numbers.
+
+`kind: "file"` finds every name in the delivery, those of files that are not kept as well. Only a hit with a `resource` can be
+opened with `read_resource`.
 
 ### Scripts and pages
 
@@ -226,7 +270,8 @@ the other levels nothing is told of them, not even whether there are any. The re
 - `read_resource` with `line` and `character` reads on from there.
 
 A file is known by its whole place in the delivery: `shop.war!/js/a.js` and `shop.war!/WEB-INF/classes/js/a.js` are two. An end
-of it that only one file has, such as `js/a.js`, is enough in a question.
+of it that only one file has, such as `js/a.js`, is enough in a question. If a zip has two files of one path, the later one is
+kept, as when it is unpacked.
 
 One file is kept up to 8 MiB. Beside Java code all of them together may take a twentieth of the rest of the code store, or
 8 MiB where that is more, and never more than the delivery itself; without Java it is 64 MiB. If that is not enough, the files
@@ -266,13 +311,19 @@ A review answers one question (`aspect`) with `yes`, `no` or `unsure`:
 | `configuration` | does the configuration allow it? |
 | `applies` | does the record cover this component at this version at all? The question of a candidate |
 
+`call` is `no` when the callers of the flawed method were searched level by level, in the application and with
+`unit: "libraries"`, every one of these searches was `complete`, and at the end there is neither a class of the application's
+own nor one that its configuration names. A search does not see reflection: that goes into `assumes`, and is no reason to
+answer `unsure`. It is not the end where the JDK passes the call on, through a service declaration (`META-INF/services`), an
+SPI or deserialization.
+
 Every `yes` or `no` must cite evidence, and binwitness checks each item before it stores the review:
 
 | Evidence | What is checked |
 |---|---|
 | `{class, method[, descriptor, at, unit]}`, `{fact}`, `{resource, line}` | it is in the scan's code store and permitted at the call's access level; a line that this level does not show cannot be cited. When jars hold differing copies of the class, `unit` has to name one |
 | `{resource, line, text}` | `text` is a part of that line of a [script or page](#scripts-and-pages) in the code store, exactly as it is written there: 16 to 1000 characters. If the file has it several times, a longer part is asked for, up to the whole line. At `full` only |
-| `{search: {kind, query[, unit]}, found}` | `search_code` is run again and has to give the same answer. `found: false` is accepted only where the search is complete. The review keeps the scope and how much was read |
+| `{search: {kind, query[, unit]}, found}` | `search_code` is run again and has to give the same answer. `found: false` is accepted only where the search is complete and has read something. The review keeps the scope, how much was read and, for `config`, how many files were not |
 | `{file, line, text}` | `text` is the whole of that line of a file of the scanned directory, spacing aside, or an exact part of one longer than 1000 characters, and the file is [as it was scanned](#files-that-are-as-they-were-scanned). `file` starts at that directory's name (`app/src/find.js`) or is a full path. Files under `node_modules` or `site-packages` can be cited too |
 | `{absent[, in]}` | no file has the name as a whole word; one in a comment or a built file counts. Not searched: dependency folders, lock files, the dependency tables of `package.json`, files such as `pyproject.toml`, `setup.cfg` and `pom.xml` as a whole, binary files and files over 20 MB. The review keeps how many there were. `in` narrows the search to a directory. All files there that the scan read have to be [as they were](#files-that-are-as-they-were-scanned) |
 | `{record, text}` | the advisory or CVE record says so, word for word |

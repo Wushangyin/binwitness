@@ -15,7 +15,7 @@ import pytest
 from binwitness import basis, cli, evidence, scanned_files
 from binwitness.mcp_server import Config, Refused, Service
 from binwitness.net import Net
-from helpers import ScriptedTransport
+from helpers import ScriptedTransport, without_links
 from test_cli import npm_scan, offline
 
 GLOB, FINDING = "pkg:npm/globber@1.0.0", "GHSA-glob-0001"
@@ -492,6 +492,27 @@ def test_what_brings_in_a_package_with_a_finding_is_known_again(deliveries, monk
     scan(deliveries)
     told = record(serve(deliveries, deliveries / "first"), {**INSTALLED, "file": "app/node_modules/wrapper/index.js"}, "yes")
     assert "unconfirmed" in told["evidence"][0]
+
+
+@pytest.mark.parametrize("ahead, later", [(5_000_000_000, 0), (0, 5_000_000_000)])
+def test_a_clock_that_is_set_while_the_scan_runs_hides_nothing_that_was_written_since(tmp_path, monkeypatch, ahead, later):
+    class Clock:
+        monotonic, sleep = time.monotonic, time.sleep
+
+        def time_ns(self):
+            return time.time_ns() + self.ahead
+    clock = Clock()
+    clock.ahead = ahead
+    monkeypatch.setattr(scanned_files, "time", clock)
+    (tmp_path / "before.js").write_text("before", "utf-8")
+    # On Windows the clocks go in steps of 16 ms, and how far they were set back is known no better than that.
+    written = (tmp_path / "before.js").stat().st_mtime_ns
+    while time.time_ns() - written < 5 * scanned_files.CLOCK_STEP:
+        time.sleep(0.005)
+    recorder = scanned_files.Recorder([tmp_path], ["app"])
+    clock.ahead = later
+    (tmp_path / "since.js").write_text("since", "utf-8")
+    assert [recorder._written_meanwhile((tmp_path / name).stat()) for name in ("before.js", "since.js")] == [False, True]
 
 
 def test_a_file_too_large_to_read_is_counted_and_does_not_end_the_search(deliveries):
@@ -1223,7 +1244,7 @@ def test_no_file_outside_the_roots_is_read_to_tell(renamed, monkeypatch):
         (app / "package.json").unlink()
         (app / "package.json").symlink_to(renamed / "secret.json")
     except OSError:
-        pytest.skip("no right to make links")
+        without_links()
     read, content = [], scanned_files.content
     monkeypatch.setattr(scanned_files, "content", lambda path, status: read.append(path) or content(path, status))
     for root in (app, app / "src"):
@@ -1238,7 +1259,7 @@ def test_one_that_was_cited_by_way_of_a_link_from_elsewhere_is_found_again(renam
     try:
         (renamed / "way").symlink_to(renamed / "first/deep", target_is_directory=True)
     except OSError:
-        pytest.skip("no right to make links")
+        without_links()
     record(serve(renamed, renamed / "first"), {**FIND, "file": str(renamed / "way/app-old/src/find.js")}, "yes")
     assert states(renamed, renamed / "first") == ["unchanged"]
 
@@ -1412,7 +1433,7 @@ def test_nothing_is_told_of_what_a_link_leads_to_outside_the_roots(renamed):
         try:
             link.symlink_to(renamed / folder, target_is_directory=True)
         except OSError:
-            pytest.skip("links take a right that this user may lack")
+            without_links()
         with pytest.raises(Refused) as refused:
             record(serve(renamed, renamed / "second"), {**FIND, "file": str(link / "src/find.js")})
         said.add(str(refused.value).replace(link.name, "it"))

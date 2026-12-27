@@ -13,7 +13,7 @@ from binwitness.mcp_server import Config, Refused, Service
 from binwitness.net import Net
 from binwitness.output import write_all
 from binwitness.scan import Options, scan
-from helpers import ScriptedTransport, make_class, make_jar
+from helpers import ScriptedTransport, make_class, make_jar, without_links
 
 PURL = "pkg:maven/org.vulnlib/vulnlib@1.0.0"
 CVE = "CVE-2099-7001"
@@ -613,7 +613,7 @@ def test_a_link_out_of_the_project_that_was_not_there(delivery):
     try:
         (delivery.directory / "shop/web/more").symlink_to(delivery.directory / "elsewhere", target_is_directory=True)
     except OSError:
-        pytest.skip("this system makes no links")
+        without_links()
     assert not_checkable(delivery) == "evidence[0]: more of the project's files cannot be read than when the review was recorded"
 
 
@@ -746,6 +746,16 @@ def test_a_component_of_an_earlier_scan_is_not_for_masked_access(delivery):
     shown = delivery.scan().shown("masked")
     assert [review["component"] for review in shown] == ["<withheld: not in this scan>", *(one["component"] for one in another[1:])]
     assert "ledger-core" not in json.dumps(shown)
+
+
+def test_a_caution_that_names_the_application_s_own_is_masked(delivery):
+    delivery.review([QUOTE], code_access="masked")
+    path = delivery.out / "reviews.json"
+    kept = json.loads(path.read_text("utf-8"))
+    kept["reviews"][0]["caution"] = "com.acme.web.Entry is in shop-app-1.0.jar"
+    path.write_text(json.dumps(kept), "utf-8")
+    [shown] = delivery.shown("masked")
+    assert " is in " in shown["caution"] and "acme" not in shown["caution"] and "shop" not in shown["caution"]
 
 
 def test_what_a_client_without_the_code_wrote_is_not_for_masked_access(delivery):

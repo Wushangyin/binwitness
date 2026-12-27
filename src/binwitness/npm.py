@@ -4,11 +4,12 @@ from __future__ import annotations
 import json
 import posixpath
 import re
+import urllib.parse
 from collections.abc import Iterator
 from dataclasses import dataclass, field
 from itertools import chain
 
-from binwitness.origins import ARCHIVE, FOLDER, REGISTRY, REPOSITORY, Found, not_all_listed, of_address, problem_of, text_of
+from binwitness.origins import ARCHIVE, FOLDER, REGISTRY, REPOSITORY, Found, hosts_of, not_all_listed, of_address, problem_of, text_of
 
 
 @dataclass
@@ -19,6 +20,7 @@ class NpmPackage:
     license: str | None
     source: str         # which kind of file stated it
     archive: bool | None = None
+    hosts: tuple[str, ...] = ()
 
 
 def parse(filename: str, data: bytes) -> Found:
@@ -104,7 +106,8 @@ def _package_lock(text: str) -> Found:
             elif isinstance(name, str):
                 found.take(_origin(entry.get("resolved")), NpmPackage(
                     name, _version(entry.get("version")), "dev" if entry.get("dev") else "runtime",
-                    _license(entry.get("license")), f"package-lock v{lock.get('lockfileVersion')}"))
+                    _license(entry.get("license")), f"package-lock v{lock.get('lockfileVersion')}",
+                    hosts=hosts_of(entry.get("resolved"))))
         return found
 
     def walk(dependencies):
@@ -116,13 +119,13 @@ def _package_lock(text: str) -> Found:
             alias = re.match(r"^npm:(@?[^@]+)@(.+)$", version) if isinstance(version, str) else None
             if alias:
                 name, version = alias.groups()
-            origin = _origin(entry.get("resolved"))
+            origin, hosts = _origin(entry.get("resolved")), hosts_of(entry.get("resolved"))
             if isinstance(version, str) and not _version(version):
                 # Until npm 7 what was not asked of the registry has its address in the place of the version.
                 origin = of_address(version)
-                origin = ARCHIVE if origin == REGISTRY else origin
+                origin, hosts = ARCHIVE if origin == REGISTRY else origin, hosts_of(version)
             found.take(origin, NpmPackage(name, _version(version), "dev" if entry.get("dev") else "runtime", None,
-                                          "package-lock v1"))
+                                          "package-lock v1", hosts=hosts))
             walk(entry.get("dependencies"))
 
     walk(lock.get("dependencies"))
@@ -132,7 +135,8 @@ def _package_lock(text: str) -> Found:
 def spec_name(spec: str) -> str:
     spec = spec.strip().strip('"')
     at = spec.find("@", 1)
-    return spec[:at] if at > 0 else spec
+    # npm takes a name as it is in an address too: "npm:%40scope%2Fname@^1.0".
+    return urllib.parse.unquote(spec[:at] if at > 0 else spec)
 
 
 @dataclass
@@ -152,7 +156,16 @@ class YarnEntry:
                 # In an offline mirror: the file's name alone, which for a repository ends in the commit.
                 return REGISTRY if ".tgz" in resolved else REPOSITORY
             return of_address(resolved)
-        return FOLDER if any(re.search(r"@(workspace|link|portal|file|patch):", s) for s in self.specs) else REGISTRY
+        local = next((spec[at + 1:] for spec in self.specs if (at := spec.find("@", 1)) > 0
+                      and re.match(r"(workspace|link|portal|file|patch):", spec[at + 1:])), None)
+        return of_address(local) if local else REGISTRY
+
+    def hosts(self) -> tuple[str, ...]:
+        """Berry states an address only where it is not the one that its registry has every package's archive at."""
+        resolution = self.fields.get("resolution", "")
+        archive = re.search(r"::(?:[^&]*&)*__archiveUrl=([^&]+)", resolution)
+        return hosts_of(urllib.parse.unquote(archive[1])) if archive else hosts_of(
+            self.fields.get("resolved"), re.sub(r"^@?[^@]+@", "", resolution))
 
     def is_patch(self) -> bool:
         return re.match(r"@?[^@]+@patch:", self.fields.get("resolution", "")) is not None
@@ -200,7 +213,7 @@ def _yarn(text: str) -> Found:
     entries = yarn_entries(text)
     for entry in entries:
         if entry.specs != ["__metadata"] and not entry.is_patch():
-            found.take(entry.origin(), NpmPackage(*entry.stated(), "unknown", None, "yarn.lock"))
+            found.take(entry.origin(), NpmPackage(*entry.stated(), "unknown", None, "yarn.lock", hosts=entry.hosts()))
     # By name alone: a "resolutions" in package.json gives an entry another range than those that need it ask for. The
     # entries are in order: yarn 1 left out what comes before the last one, a package of the repository's own.
     last = entries[-1].specs[0] if entries else ""
@@ -233,6 +246,7 @@ class PnpmLock:
     listed: list[tuple[str, NpmPackage]] = field(default_factory=list)      # by their keys under "packages:", in order
     left_out: list[tuple[str, str | None]] = field(default_factory=list)
     folders: list[str] = field(default_factory=list)
+    elsewhere: list[tuple[str, str, tuple[str, ...]]] = field(default_factory=list)
     flagged: dict[str, str] = field(default_factory=dict)       # key -> what "dev:" states (until 6)
     roots: list[tuple[str, str | None, bool]] = field(default_factory=list)     # (key, declared range, is for development)
     snapshots: dict[str, list[str]] = field(default_factory=dict)   # key with its peers -> keys it leads to (from 9)
@@ -247,7 +261,8 @@ def _pnpm(text: str) -> Found:
     if text.strip() and not re.search(r"(?m)^['\"]?lockfileVersion['\"]?:", text):
         problem = problem or "states no lockfileVersion, as pnpm's do"
     return Found([package for lock in locks for package in _pnpm_scoped(lock)],
-                 [stated for lock in locks for stated in lock.left_out], [name for lock in locks for name in lock.folders], problem)
+                 [stated for lock in locks for stated in lock.left_out], [name for lock in locks for name in lock.folders], problem,
+                 elsewhere=[stated for lock in locks for stated in lock.elsewhere])
 
 
 def pnpm_documents(text: str) -> list[PnpmLock]:
@@ -313,7 +328,8 @@ def _pnpm_document(text: str) -> PnpmLock:
                 group = line.strip()
                 if held := _PNPM_HELD.match(line):
                     packages[name][held.group(1)] = held.group(2)
-            elif name and indent == 6 and group == "resolution:":
+            # On one line as pnpm writes it. What formats a repository's files puts the braces and what is in them on others.
+            elif name and indent >= 6 and group and group.startswith("resolution:"):
                 packages[name]["resolution"] = f"{packages[name].get('resolution', '')} {line.strip()}"
             elif name and indent == 6 and group in _NEEDS and (held := _PNPM_HELD.match(line)):
                 lock.needs.setdefault(name, []).extend(_pnpm_reference(*held.groups(), major))
@@ -361,6 +377,7 @@ def _pnpm_document(text: str) -> PnpmLock:
         lock.listed += [(key, package) for package in found.packages]
         lock.left_out += found.left_out
         lock.folders += found.folders
+        lock.elsewhere += found.elsewhere
         lock.problem = lock.problem or found.problem
         if fields.get("dev") in ("true", "false"):
             lock.flagged[key] = "dev" if fields["dev"] == "true" else "runtime"
@@ -381,16 +398,20 @@ def _pnpm_package(key: str, fields: dict[str, str]) -> tuple[str, NpmPackage]:
     resolution = fields.get("resolution", "")
     name, version = (_pnpm_unquoted(fields[k]) if k in fields else None for k in ("name", "version"))
     of_key = pnpm_key(key) if not name and not version else None
+    tarball, registry, repository = (re.search(rf"\b{kind}: *['\"]?([^\s,}}'\"]+)", resolution) for kind in ("tarball", "registry", "repo"))
     package = NpmPackage(*(of_key or (name or spec_name(key), _version(version))), "unknown", None, "pnpm-lock.yaml")
+    host = _PNPM_HOST.match(_pnpm_plain(key))
+    package.hosts = hosts_of(*(stated[1] for stated in (tarball, registry, repository) if stated)) or hosts_of(
+        f"//{host[0]}" if host else key.removeprefix(f"{package.name}@"))
     if re.search(r"\b(type: git\b|gitHosted: true)", resolution):
         return REPOSITORY, package
     if re.search(r"\bdirectory: ", resolution):
         return FOLDER, package
     if of_key:
         return REGISTRY, package
-    if tarball := re.search(r"\btarball: *['\"]?([^\s,}'\"]+)", resolution):
-        return of_address(tarball.group(1)), package
-    if "registry: " in resolution or pnpm_key(key):
+    if tarball:
+        return of_address(tarball[1]), package
+    if registry or pnpm_key(key):
         return REGISTRY, package        # another registry's than the one pnpm asks by default
     return of_address(key.removeprefix(f"{package.name}@")), package
 
@@ -445,14 +466,21 @@ def _pnpm_reached(roots: list[str], snapshots: dict[str, list[str]]) -> tuple[se
     return {re.sub(r"\(.*$", "", key) for key in seen}, followed
 
 
+# The host of a registry other than the one pnpm asks by default goes before the name.
+_PNPM_HOST = re.compile(r"[^/@]+[.:][^/@]+/(?=(?:@[^/@]+/)?[^/@]+[/@]\d)")
+
+
+def _pnpm_plain(key: str) -> str:
+    # v6/v9 peer suffix: name@1.0.0(react@18.0.0)
+    return re.sub(r"\(.*$", "", key.strip().strip("'\"").lstrip("/"))
+
+
 def pnpm_key(key: str) -> tuple[str, str] | None:
-    key = key.strip().strip("'\"").lstrip("/")
-    key = re.sub(r"\(.*$", "", key)          # v6/v9 peer suffix: name@1.0.0(react@18.0.0)
+    key = _pnpm_plain(key)
     # v5: name/1.0.0_peer. Told first: its peer suffix (_react@18.2.0, _@babel+core@7.0.0) holds the "@"
     # the later form is told by.
     old = re.match(r"^((?:@[^/@]+/)?[^/@]+)/(\d[^_/]*)(?:_.*)?$", key)
-    # The host of a registry other than the one pnpm asks by default goes before the name.
-    if not old and (host := re.match(r"[^/@]+[.:][^/@]+/(?=(?:@[^/@]+/)?[^/@]+[/@]\d)", key)):
+    if not old and (host := _PNPM_HOST.match(key)):
         return pnpm_key(key[host.end():])
     if old:
         name, version = old.groups()
@@ -473,4 +501,5 @@ def _installed(text: str) -> Found:
         return Found()
     found = _license(manifest.get("license")) or _license(manifest.get("licenses"))
     # An installed copy says nothing about whether the package ships; a lockfile beside it does.
-    return Found([NpmPackage(manifest["name"], manifest["version"], None, found, "node_modules package.json")])
+    return Found([NpmPackage(manifest["name"], manifest["version"], None, found, "node_modules package.json",
+                             hosts=hosts_of(manifest.get("_resolved")))])

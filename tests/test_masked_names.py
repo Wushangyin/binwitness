@@ -44,6 +44,15 @@ WEB_XML = """<web-app><display-name>Zqx display</display-name><servlet><servlet-
 <servlet-class>com.zqxgroup.web.ZqxController</servlet-class>
 <init-param><param-name>zqxparam</param-name><param-value>zqxvalue</param-value></init-param></servlet>
 <servlet-mapping><servlet-name>zqxservlet</servlet-name><url-pattern>/zqxurl/*</url-pattern></servlet-mapping></web-app>"""
+# What stands in start scripts: hosts, classes, passwords and tokens, wherever in a line.
+START = """#!/bin/sh
+export ZQX_TOKEN=zqxtoken
+JAVA_OPTS="-Xmx1g -Dzqx.password=zqxpassword -Dspring.datasource.password=zqxpassword -Djava.rmi.server.hostname=zqxdb.zqxhost.example"
+exec java $JAVA_OPTS -cp lib/zqxcore-1.0-zqxver.jar com.zqxgroup.boot.ZqxMain --password=zqxpassword --spring.config.location=/opt/zqx/conf/
+curl -u zqxuser:zqxpassword https://zqxhost.example/zqxpath && com.zqxgroup.boot.ZqxMain
+com.zqxgroup.boot.ZqxMain
+"""
+START_FILES = 13        # that have it
 REQUIREMENTS = """-r zqxreq/zqxbase.txt
 -c zqxconstraints.txt
 --index-url https://zqxuser:zqxpassword@zqxhost.example/simple
@@ -89,6 +98,12 @@ def delivery() -> dict[str, bytes]:
     merged = make_jar("com.zqxgroup", "zqxmerged", "1.0", extra={
         "META-INF/maven/org.mergedlib/mergedlib/pom.properties": "groupId=org.mergedlib\nartifactId=mergedlib\nversion=3.0\n",
         "META-INF/maven/net.zqxvendor/zqxinner/pom.properties": "groupId=net.zqxvendor\nartifactId=zqxinner\nversion=3.0\n",
+        "META-INF/maven/net.zqxelsewhere/zqxforeign/pom.properties": "groupId=net.zqxelsewhere\nartifactId=zqxforeign\nversion=4.0-zqxv\n",
+        "META-INF/maven/net.zqxelsewhere/zqxforeign/pom.xml": POM.format("zqxforeign").replace("com.zqxgroup", "net.zqxelsewhere", 1)
+        .replace("1.0-zqxver", "4.0-zqxv").replace("zqxdeclared", "zqxcore"),
+        "META-INF/maven/org.mergedlib/mergedlib/pom.xml": "<project><groupId>org.mergedlib</groupId><artifactId>mergedlib</artifactId>"
+        "<version>3.0</version><dependencies><dependency><groupId>net.zqxelsewhere</groupId><artifactId>zqxforeign</artifactId></dependency>"
+        "</dependencies></project>",
         "org/mergedlib/Tool.class": make_class("org/mergedlib/Tool", calls=calls)})
     unknown = make_zip({
         "net/zqxunknown/Blob.class": make_class("net/zqxunknown/Blob"), "zqxunkdir/zqxunk.properties": "zqxkey=1\n",
@@ -120,6 +135,22 @@ def delivery() -> dict[str, bytes]:
         "node_modules/zqxgitdep": {"version": "1.0.0", "resolved": "git+ssh://git@git.zqxhost.example/zqxgitdep.git#abc"},
         "node_modules/@zqxscope/zqxworkspace": {"resolved": "packages/zqxworkspace", "link": True},
         "packages/zqxworkspace": {"name": "@zqxscope/zqxworkspace", "version": "1.0"}}}
+    from_git = {"name": "zqxnpm7", "lockfileVersion": 3, "packages": {
+        "": {"name": "zqxnpm7", "dependencies": {"zqxgitdep2": "git+https://git.zqxhost.example/zqxgitdep2.git"}},
+        "node_modules/zqxgitdep2": {"version": "1.0.0", "resolved": "git+ssh://git@git.zqxhost.example/zqxgitdep2.git#abc",
+                                    "dependencies": {"lodash": "4"}},
+        "node_modules/lodash": {"version": "4.17.4", "resolved": "https://registry.npmjs.org/lodash/-/lodash-4.17.4.tgz"}}}
+    # From a registry that passes public packages on, from one that has nothing public, and named with --first-party-npm.
+    inner = {"name": "zqxnpm6", "lockfileVersion": 3, "packages": {
+        "": {"name": "zqxnpm6", "dependencies": {"@zqxinner/zqxui": "1", "zqxinnertool": "2", "@zqxsole/zqxcore": "1", "@zqxours/zqxweb": "3"}},
+        **{f"node_modules/{name}": {"version": version, "resolved": f"https://{host}/{name}/-/{name.rpartition('/')[2]}-{version}.tgz",
+                                    "dependencies": needs}
+           for host, name, version, needs in (
+               ("npm.zqxhost.example", "@zqxinner/zqxui", "1.0.0-zqxver", {"zqxinnertool": "2"}),
+               ("npm.zqxhost.example", "zqxinnertool", "2.0.0", {"lodash": "4.17.4"}),
+               ("npm.zqxhost.example", "lodash", "4.17.4", {}),
+               ("zqxsole.zqxhost.example", "@zqxsole/zqxcore", "1.0.0", {"lodash": "4"}),
+               ("registry.npmjs.org", "@zqxours/zqxweb", "3.0.0", {"@zqxsole/zqxcore": "1"}))}}}
     files = {
         "zqxtop/zqxsuite.ear": make_zip({"zqxinear.war": war, "lib/zqxearlib.jar": core,
                                          "META-INF/application.xml": "<application><display-name>zqxear</display-name></application>"}),
@@ -142,8 +173,19 @@ def delivery() -> dict[str, bytes]:
         "zqxpython/requirements.txt": REQUIREMENTS, "zqxpython2/requirements-zqxenv.txt": "zqxunpinned2\n",
         "zqxpython3/pyproject.toml": '[project]\nname="zqxproject"\ndependencies=["zqxdependency>=1","jinja2"]\n',
         "zqxpython4/poetry.lock": '[[package]]\nname = "zqxbad\nversion = \n',
-        "zqxpython5/uv.lock": 'version = 1\n[[package]]\nname = "zqxownuv"\nversion = "1.0"\nsource = { editable = "." }\n[[package]]\n'
-                              'name = "zqxgitpackage"\nversion = "2.0"\nsource = { git = "https://git.zqxhost.example/zqxgitpackage?rev=1" }\n',
+        "zqxpython5/uv.lock": 'version = 1\n[[package]]\nname = "zqxownuv"\nversion = "1.0"\nsource = { editable = "." }\n'
+                              'dependencies = [{ name = "zqxgitpackage" }]\n[[package]]\n'
+                              'name = "zqxgitpackage"\nversion = "2.0"\nsource = { git = "https://git.zqxhost.example/zqxgitpackage?rev=1" }\n'
+                              'dependencies = [{ name = "zqxstated" }]\n[[package]]\nname = "zqxstated"\nversion = "1.0"\n'
+                              'source = { registry = "https://pypi.org/simple" }\n',
+        # Named with --first-party-pypi, and what is needed by one from a repository.
+        "zqxpython8/pyproject.toml": '[tool.poetry]\nname = "zqxpoetry"\n[tool.poetry.dependencies]\nzqxours-web = "^4"\n'
+                                     'zqxgitpoetry = { git = "https://git.zqxhost.example/zqxgitpoetry.git" }\n',
+        "zqxpython8/poetry.lock": '[[package]]\nname = "zqxours-web"\nversion = "4.0"\n[package.dependencies]\nzqxstated = "*"\n'
+                                  '[[package]]\nname = "zqxstated"\nversion = "1.0"\n[package.dependencies]\n"zqxours.more" = "*"\n'
+                                  '[[package]]\nname = "zqxgitpoetry"\nversion = "5.0"\n[package.dependencies]\nzqxstated = "*"\n[package.source]\n'
+                                  'type = "git"\nurl = "https://git.zqxhost.example/zqxgitpoetry.git"\nreference = "main"\n'
+                                  '[[package]]\nname = "zqxours-more"\nversion = "6.0"\n[metadata]\nlock-version = "2.0"\n',
         "zqxpython6/lib/python3.9/site-packages/zqxstated2-1.0.dist-info/METADATA": "Name: zqxstated2\nVersion: 1.0\n",
         "zqxpython6/lib/python3.9/site-packages/zqxbarepackage/__init__.py": "",
         "zqxpython6/usr/lib/python3/dist-packages/zqxdist-1.0.egg-info/PKG-INFO": "Name: zqxdistpackage\nVersion: 1.0\n",
@@ -152,11 +194,26 @@ def delivery() -> dict[str, bytes]:
                                 ' "zqxgitdep": "git+https://git.zqxhost.example/zqxgitdep.git"}}',
         "zqxnpm2/package-lock.json": json.dumps(lock), "zqxnpm3/yarn.lock": "zqxnotalock\n", "zqxnpm4/package-lock.json": "{zqxbad",
         "zqxnpm5/node_modules/zqxstated3/package.json": '{"name": "zqxstated3", "version": "1.0.0"}',
+        "zqxnpm7/package-lock.json": json.dumps(from_git),
+        # From a registry that is not public.
+        "zqxnpm6/package-lock.json": json.dumps(inner), "zqxnpm6/node_modules/@zqxinner/zqxui/package.json":
+            '{"name": "@zqxinner/zqxui", "version": "1.0.0-zqxver"}',
+        "zqxpython7/uv.lock": 'version = 1\n[[package]]\nname = "zqxinnerpython"\nversion = "3.0"\n'
+                              'source = { registry = "https://pypi.zqxhost.example/simple" }\ndependencies = [{ name = "zqxstated" }]\n'
+                              '[[package]]\nname = "zqxstated"\nversion = "1.0"\nsource = { registry = "https://pypi.org/simple" }\n',
         # Loose files.
         "zqxweb/zqxassets/zqxlib-1.2.3.min.js": "/*! zqxlib v1.2.3 */ var z=1;" + "a" * 600,
         "zqxweb/zqxassets/vendor/bootstrap.min.js": "/*! Bootstrap v3.3.1 */ var b=1;" + "a" * 600,
         "zqxconf/conf/zqxserver.xml": "<Server><zqxtag zqxattr='zqxv'/></Server>", "zqxconf/conf/application.yml": "zqx:\n  secret: zqxv\n",
-        "zqxconf/conf/zqxhuge.yml": f"a: {HUGE}\n", "zqxconf/bin/zqxstart.sh": "#!/bin/sh\necho zqx\n",
+        "zqxconf/conf/zqxhuge.yml": f"a: {HUGE}\n", "zqxconf/bin/zqxstart.sh": START,
+        "zqxconf/bin/zqxstart": START, "zqxconf/bin/zqxstart.cmd": START.replace("export", "set"), "zqxconf/bin/zqxstart.ps1": START,
+        "zqxconf/bin/zqxstart.vmoptions": START, "zqxconf/conf/jvm.options": START, "zqxconf/.env.production": START, "zqxconf/.env": START,
+        "zqxconf/.env.zqxstage": START, "zqxconf/.config/zqxtool.config": "zqxkey = zqxvalue\n",
+        "zqxconf/Dockerfile": START, "zqxconf/zqxstart.service": f"[Service]\nUser=zqxuser\nExecStart=/opt/zqx/bin/zqxstart\n{START}",
+        "zqxconf/conf/application.yml.example": "zqx:\n  host: zqxdb.zqxhost.example\n", "zqxconf/conf/zqx.policy": START,
+        "zqxconf/conf/zqxtool.toml": START, "zqxfar/zqxaway/zqxsettings.json": '{"zqxkey": {"zqxinner": ["zqxvalue"]}}',
+        "zqxfar/zqxaway/log4j2.xml.bak": "<Configuration><zqxtag zqxattr='zqxv'>com.zqxgroup.ZqxLog</zqxtag></Configuration>",
+        "zqxfar/zqxaway/zqxtable.zqxkind": "zqx", "zqxfar/zqxaway/ZQXNOTES": "zqx",
         "zqxmore/WEB-INF/classes/com/zqxgroup/loose/ZqxLoose.class": make_class("com/zqxgroup/loose/ZqxLoose"),
         "zqxmore/META-INF/maven/com.zqxgroup/zqxloose/pom.properties": "groupId=com.zqxgroup\nartifactId=zqxloose\nversion=2\n",
         "日本zqx/顧客zqx.war": war, "zqxcolon: larger than/requirements.txt": "zqxunpinned3\n",
@@ -214,9 +271,12 @@ def scanned(place, inputs, online: bool, **kept):
         "api.osv.dev/v1/vulns/GHSA-test-0001": {
             "id": "GHSA-test-0001", "aliases": [CVE], "summary": "Flaw in org.vulnlib.Parser", "details": "Flaw in org.vulnlib.Parser",
             "affected": affected, "references": [], "database_specific": {"severity": "CRITICAL"}},
-        "known_exploited_vulnerabilities.json": {"vulnerabilities": []}}))
+        "known_exploited_vulnerabilities.json": {"vulnerabilities": []},
+        # As a repository would have them that holds the owner's own.
+        **{f"/{name}-1.0-zqxver.pom": POM.format(name).encode() for name in ("zqxcore", "zqxparent")}}))
     out = place / "out"
-    options = Options(licenses=online, upgrades=online, keep_code=True, first_party_groups=("net.zqxvendor",))
+    options = Options(licenses=online, upgrades=online, keep_code=True, first_party_groups=("net.zqxvendor",), first_party_npm=("@zqxours/",),
+                      first_party_pypi=("zqxours-",))
     result = scan(inputs, net, options, log=lambda _: None, code_dir=out / "code", **kept)
     write_all(result, out)
     return out, result
@@ -290,10 +350,20 @@ def answers(service, out, report) -> list[tuple[str, dict]]:
         for step in chain.get("chain") or ():
             for method in call("get_class", scan_id, step["class"]).get("methods") or ():
                 call("get_method", scan_id, step["class"], method["name"], method["descriptor"])
+    # What is not found, or is more than one, is answered with what there is.
+    for part in ("lodash", "org.vulnlib:vulnlib", "vulnlib", "npm", "o", "ui", "web", "@", "pkg:npm/lodash", "pkg:pypi/jinja2@9"):
+        call("get_component", scan_id, part)
+        call("get_chain", scan_id, CVE, part)
+        call("list_components", scan_id, text=part)
+        call("record_review", scan_id, CVE, part, "call", "unsure", "It is not known.", [])
+    call("get_chain", scan_id, CVE)
     call("get_vulnerability", scan_id, CVE)
     for listed in call("list_candidates", scan_id)["candidates"]:
         call("get_candidate", scan_id, listed["id"])
-    for entry in call("list_resources", scan_id, limit=100).get("resources") or ():
+    resources = []
+    while listed := call("list_resources", scan_id, len(resources), 100).get("resources"):
+        resources += listed
+    for entry in resources:
         # What is listed can be asked for by the name that is shown.
         assert "refused" not in call("read_resource", scan_id, entry["resource"]), entry
     facts = call("get_facts", scan_id).get("facts") or ()
@@ -345,7 +415,7 @@ def test_no_name_of_the_application_is_in_any_answer(shape, online, with_store, 
     out, result = scanned(place, [source, empty], online)
     assert len(result["warnings"]) >= 25
     for key in ("first_party", "unidentified", "components", "not_covered", "not_read", "missing_dependencies", "outside_registry",
-                "packed_scripts", "unpinned_requirements", "from_a_folder", "inputs"):
+                "packed_scripts", "unpinned_requirements", "from_a_folder", "inputs", "kept_back"):
         assert MARK in json.dumps(result[key], ensure_ascii=False).lower(), key
     report = place / "zqxreport.csv"
     report.write_text(report_of_another_scanner(result), "utf-8")
@@ -367,8 +437,18 @@ def test_no_name_of_the_application_is_in_any_answer(shape, online, with_store, 
         assert tools - {tool for tool, answer in given if "refused" not in answer} == {"start_scan"}
     # What anybody may know is still there.
     said = json.dumps([answer for _, answer in given], ensure_ascii=False)
+    read = [answer for tool, answer in given if tool == "read_resource" and "refused" not in answer]
+    if with_store:
+        kept = codestore.CodeStore.open(out)
+        starts = [key for key in kept.resources if "zqxtoken" in kept.read_resource_text(key)]
+        assert len(starts) == START_FILES and len({answer["resource"] for answer in read}) == len(kept.resources)
     # Offline, nothing says that the library is a published one.
-    library_names = ("pkg:maven/org.vulnlib/vulnlib@1.0.0", "org.vulnlib:vulnlib", "WEB-INF/lib/vulnlib-1.0.0.jar") if online else ()
+    library_names = ("pkg:maven/org.vulnlib/vulnlib@1.0.0", "org.vulnlib:vulnlib", "WEB-INF/lib/vulnlib-1.0.0.jar", " > lodash@4.17.4") if online else ()
+    parents = [parent for component in result["components"] for file in component["files"] for parent in (file.get("dependencies") or {}).get("also_from", ())]
+    assert not online or "com.zqxgroup:zqxparent:1.0-zqxver" in parents
+    ways = {step for component in result["components"] for entry in component.get("introduced_by") or () for way in entry["paths"] for step in way["path"]}
+    assert not online or ways > {"@zqxinner/zqxui@1.0.0-zqxver", "@zqxsole/zqxcore@1.0.0", "@zqxours/zqxweb@3.0.0", "zqxinnerpython@3.0",
+                                 "zqxgitdep2@1.0.0", "zqxgitpackage@2.0", "zqxours-web@4.0", "zqxgitpoetry@5.0"}, ways
     for name in ("pkg:npm/lodash@4.17.4", "/package-lock.json", "/pom.xml", "WEB-INF/lib/", *library_names):
         assert name in said, name
 
@@ -415,6 +495,53 @@ def test_no_name_is_in_what_is_said_of_reviews_that_cite_the_projects_files(tmp_
                     assert str(place) not in said and "zqxreason" not in said
         added.unlink()
     assert states >= {None, "unchanged", "changed", "not_checkable"}
+
+
+def test_no_name_is_in_what_is_said_of_a_review_where_there_is_no_code_store(tmp_path):
+    """Of a component of the application, also when a later scan does not have it any more."""
+    out, result = scanned(tmp_path, [written("zip", tmp_path)], True)
+    with_candidate(out, result)
+    shutil.rmtree(out / "code")
+    own = "pkg:maven/com.zqxgroup/zqxcore@1.0-zqxver"
+    assert own in result["candidates"]["CVE-2097-1000"]["affects"]
+    service = Service(Config(results=tmp_path / "results", lookup="local", code_access="masked"),
+                      net=Net(cache_dir=tmp_path / "server-cache", transport=ScriptedTransport({}), offline=True))
+    scan_id = service.open_result(str(out))["scan_id"]
+    token = service._masker_without_store(scan_id).purls[own]
+    recorded = service.record_review(scan_id, "CVE-2097-1000", token, "call", "unsure", "It is not known.", [])
+    assert recorded["review"]["component"] == token
+    [listed] = service.list_reviews(scan_id)["reviews"]
+    assert listed["component"] == token
+    del result["candidates"]["CVE-2097-1000"]["affects"][own]
+    result["identity"] = "that of another scan"
+    result["components"] = [component for component in result["components"] if component["purl"] != own]
+    (out / "binwitness.json").write_text(json.dumps(result), "utf-8")
+    scan_id = service.open_result(str(out))["scan_id"]
+    [listed] = service.list_reviews(scan_id)["reviews"]
+    assert listed["component"] and not list(marked([recorded, listed]))
+
+
+def test_a_store_of_an_older_version_gets_the_names_that_it_has_no_token_for(tmp_path):
+    """Those of the deliverer's own npm and Python packages, and the same ones in every session."""
+    out, _ = scanned(tmp_path, [written("zip", tmp_path)], True)
+    names, index = json.loads((out / "code/names.json").read_text("utf-8")), json.loads((out / "code/index.json").read_text("utf-8"))
+    own = [purl for purl in names["purls"] if purl.startswith(("pkg:npm/", "pkg:pypi/"))]
+    assert own
+    kept = {token: name for name, token in names["purls"].items() if name not in own}
+    names["purls"] = {name: token for token, name in kept.items()}
+    for held in ("packages", "config_keys"):
+        names[held] = {name: token for name, token in names[held].items() if not any(name in purl or name.replace("/", ".") in purl for purl in own)}
+    index["format"] = 4
+    (out / "code/names.json").write_text(json.dumps(names), "utf-8")
+    (out / "code/index.json").write_text(json.dumps(index), "utf-8")
+    said = []
+    for turn in range(2):
+        service = Service(Config(results=tmp_path / f"results{turn}", lookup="local", code_access="masked"),
+                          net=Net(cache_dir=tmp_path / "server-cache", transport=ScriptedTransport({}), offline=True))
+        scan_id = service.open_result(str(out))["scan_id"]
+        said.append({**service.get_component(scan_id, "pkg:npm/lodash@4.17.4", include_locations=True), "scan_id": ""})
+        assert not sorted(marked(said[-1])) and any(step.startswith("K") or "/K" in step for step in re.findall(r'"([^"]*)"', json.dumps(said[-1])))
+    assert said[0] == said[1]
 
 
 # ---- the parts ----
@@ -721,6 +848,13 @@ def test_a_new_scan_into_the_same_directory_has_its_own_names(tmp_path):
         scan_id = service.open_result(str(tmp_path / "out"))["scan_id"]
         shown = service._masker_without_store(scan_id).scrub_text(f"{name}!/portal/portal.jar")
         assert re.fullmatch(r"J[12]\.zip!/<folder1>/J[12]\.jar", shown)
+
+
+def test_an_own_name_that_is_guessed_is_replaced_where_there_is_no_code_store_too(tmp_path):
+    service = Service(Config(results=tmp_path, code_access="masked", roots=(tmp_path,)))
+    saved(tmp_path / "out", "acme.zip")
+    typed = service._typed(service.open_result(str(tmp_path / "out"))["scan_id"], None)
+    assert typed.taken("lodash.js") == "lodash.js" and "portal" not in typed.taken("portal.jar")
 
 
 def test_an_input_is_called_the_same_in_the_list_of_scans(tmp_path):

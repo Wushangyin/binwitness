@@ -1,5 +1,6 @@
 """Upgrade advice against real advisories and version lists (public OSV records and registry listings, trimmed:
 see tests/data/upgrade/*.json "source")."""
+import functools
 import json
 import re
 from pathlib import Path
@@ -273,8 +274,19 @@ def test_where_the_component_was_found_qualifies_the_advice():
              "CVE-2": {"affects": {"pkg:maven/org.example/lib@1.0": {"fixed": ["3.0"],
                                                                      "via": "pkg:maven/org.other/lib@1.0"}}}}
     assert context_caveats(component(), table) == []
-    embedded = context_caveats(component(contained_in=["host-2.0.jar"], files=[], confidence="declared"), table)
-    assert [c["code"] for c in embedded] == ["embedded-in-host"] and "host-2.0.jar" in embedded[0]["text"]
+    released, own = "pkg:maven/org.host/host@2.0", "pkg:maven/org.own/app@2.0"
+    named = {released: {"files": [{"published": "differs"}, {"published": "not-on-central"}]}, own: {"files": [{"published": "not-on-central"}]}}
+    inside = functools.partial(component, files=[], confidence="declared")
+    embedded = context_caveats(inside(contained_in=[released]), table, named)
+    assert [c["code"] for c in embedded] == ["embedded-in-host"] and released in embedded[0]["text"]
+    # What nobody is known to publish has no next release to wait for: a file without a name, or coordinates that no repository has.
+    for host in ("app.jar", own):
+        merged = context_caveats(inside(contained_in=[host]), table, named)
+        assert [c["code"] for c in merged] == ["merged-into-a-build"] and host in merged[0]["text"]
+        both = context_caveats(inside(contained_in=[host, released]), table, named)
+        assert [(c["code"], c["hosts"]) for c in both] == [("embedded-in-host", released), ("merged-into-a-build", host)]
+    # A jar of its own beside the copy inside is changed by itself.
+    assert context_caveats(component(contained_in=["app.jar"]), table, named) == []
     assert [c["code"] for c in context_caveats(component(files=[{"published": "differs"}]), table)] == ["modified-jar"]
     assert [c["code"] for c in context_caveats(component(confidence="declared"), table)] == ["coordinates-unverified"]
     # A lock file's name for a package is the one the registry was asked for.
@@ -289,7 +301,7 @@ def test_where_the_component_was_found_qualifies_the_advice():
 FORBIDDEN = re.compile(r"\b(safe|safely|clean|secure)\b|no (known )?vulnerabilit", re.I)
 
 
-@pytest.mark.parametrize("text", [*upgrades.VERDICT_TEXT.values(), *upgrades.CAVEATS.values()])
+@pytest.mark.parametrize("text", [*upgrades.VERDICT_TEXT.values(), *upgrades.CAVEATS.values(), upgrades.BELOW_ONE, *upgrades.BELOW_ONE_CAVEATS.values()])
 def test_the_advice_never_vouches_for_a_version(text):
     assert not FORBIDDEN.search(text)
 
@@ -545,16 +557,17 @@ def test_a_relocated_artifact_is_followed_to_its_new_coordinates(tmp_path):
 
 
 def test_every_text_names_the_variants_that_do_equally_well(tmp_path):
-    from binwitness.output import _upgrade_cell, family_text, finding_advice, upgrade_text
+    from binwitness.output import finding_advice
+    from binwitness.plan import advice_text, family_text, upgrade_text
     block = {"verdict": "relocated", "target_package": "org.moved:lib", "target": "2.0-android", "alternatives": ["2.0-jre"],
-             "clears": ["CVE-2026-0011"], "remaining": []}
-    component = {"upgrade": block, "ecosystem": "maven", "version": "1.0"}
+             "clears": ["CVE-2026-0011"], "remaining": [], "caveats": []}
+    component = {"upgrade": block, "ecosystem": "maven", "version": "2.0-M1"}
     assert upgrade_text(block) == "relocated org.moved:lib 2.0-android or 2.0-jre"
     assert finding_advice(component, "CVE-2026-0011", {"fixed": []}) == ", move to org.moved:lib 2.0-android or 2.0-jre"
     family = {"family": "org.example@1.0", "group": "org.example", "members": ["a", "b"], "verdict": "upgrade", "target": "2.0-android",
               "alternatives": ["2.0-jre"], "clears": ["CVE-2026-0011"], "remaining": []}
     assert family_text(family) == "org.example@1.0 (2 artifacts): upgrade 2.0-android or 2.0-jre"
-    assert _upgrade_cell(component | {"upgrade": None}, family) == "upgrade 2.0-android or 2.0-jre with its family"
+    assert advice_text(component | {"upgrade": None}, family) == "upgrade 2.0-android or 2.0-jre with its family"
     assert finding_advice(component, "CVE-2026-0011", {"fixed": []}, family) == ", upgrade to 2.0-android or 2.0-jre with the other 1 org.example artifact"
 
 
@@ -586,6 +599,13 @@ def test_without_a_relocation_the_advice_stays_on_the_coordinates(tmp_path):
     block = relocation_scan(tmp_path, None)
     assert (block["verdict"], block["target"], block["remaining"]) == ("partial", "1.1", ["CVE-2026-0011"])
     assert "relocation-unchecked" not in codes(block)
+
+
+def test_a_list_of_advisories_that_is_none_is_asked_for_again(tmp_path):
+    answers = [{"vulns": "garbled"}, {"vulns": [{"id": "CVE-1"}]}]
+    net = Net(cache_dir=tmp_path, transport=ScriptedTransport({"/v1/query": lambda method, url, body: answers.pop(0)}), sleep=lambda seconds: None)
+    assert upgrades.package_records(net, None, "npm", "lib") == [None]
+    assert upgrades.package_records(net, None, "npm", "lib") == [{"id": "CVE-1"}] == upgrades.package_records(net, None, "npm", "lib")
 
 
 def test_offline_the_move_is_read_from_the_cache_like_any_other_answer(tmp_path):
@@ -941,7 +961,7 @@ def test_a_malicious_record_merged_after_a_ghsa_still_marks_the_entry_and_compon
 def test_cross_major_must_improve_on_current(later):
     hits = {"1.0": {"high"}, "1.1": {"critical"}, "2.0": later}
     severity = {"critical": "CRITICAL", "high": "HIGH", "extra": "HIGH"}
-    assert upgrades._choose("maven", "1.0", ["1.1", "2.0"], hits.get, severity)[:2] == ("no-published-fix", None)
+    assert upgrades.choose("maven", "1.0", ["1.1", "2.0"], hits.get, severity)[:2] == ("no-published-fix", None)
 
 
 def test_relocation_counts_new_findings_at_the_old_target():
@@ -1039,7 +1059,8 @@ def test_a_family_is_not_held_back_by_a_member_that_the_index_alone_ends(tmp_pat
     assert (block["verdict"], block["target"], block["remaining"], codes(block)) == ("upgrade", "1.3", [], []) and asked
     # Of a member that the registry has no later version of either, it is true.
     block, _ = behind(tmp_path, {"core": listed, "web": metadata("1.0", "1.1", "1.2")})
-    assert block["target"] is None and codes(block) == ["family-ends"]
+    assert (block["verdict"], block["target"], codes(block)) == ("upgrade", "1.3", ["without-some-members"])
+    assert block["left_behind"] == [{"component": "pkg:maven/org.example/web@1.0", "last_version": "1.2"}]
     # Not known, it is not said; how old the list is, is.
     block, _ = behind(tmp_path, {"core": listed, "web": (503, b"")})
     assert block["target"] is None and codes(block) == ["local-version-list"]

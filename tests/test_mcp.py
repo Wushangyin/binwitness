@@ -76,7 +76,8 @@ def test_without_a_root_only_opening_a_result_works(tmp_path, result_dir):
     assert coverage["not_identified"] == {"unidentified_jars": 1, "unmatched_scripts": 0, "bundled_scripts": 0,
                                           "scripts_without_version": 0, "unmatched_scripts_of_published_jars": 0, "first_party_jars": 1,
                                           "requirements_without_version": 0, "packages_outside_registries": 0,
-                                          "linux_distribution_python_packages": 0, "packed_scripts_of_unknown_contents": 0}
+                                          "linux_distribution_python_packages": 0, "packed_scripts_of_unknown_contents": 0,
+                                          "packages_taken_for_the_deliverers_own": 0}
     assert coverage["not_covered"] == {}
     assert coverage["lookups_complete"] and coverage["statement"] == STATEMENT
     assert coverage["result"] == str((result_dir / "binwitness.json").resolve())
@@ -148,6 +149,14 @@ def test_a_vulnerability_by_any_alias_with_its_record_unless_lookups_are_local(t
     assert "--lookup local" in local.get_vulnerability(scan_id, "CVE-2023-0001")["advisories"][0]["note"]
     with pytest.raises(Refused, match="not among this scan's findings"):
         local.get_vulnerability(scan_id, "CVE-1999-0001")
+
+
+def test_a_record_that_says_it_is_another_one_s_is_none_of_the_vulnerability_asked_about(tmp_path, result_dir):
+    other = {"id": "GHSA-other", "summary": "Something else", "affected": []}
+    served = service(tmp_path, transport=ScriptedTransport({"/v1/vulns/": other}))
+    scan_id = served.open_result(str(result_dir))["scan_id"]
+    record = served.get_vulnerability(scan_id, "CVE-2023-0001")["advisories"][0]
+    assert record["id"] == "GHSA-aaaa" and "could not be fetched" in record["note"] and "Something else" not in json.dumps(record)
 
 
 def test_an_answer_about_one_item_gives_coverage_in_brief(tmp_path, result_dir):
@@ -707,10 +716,12 @@ def test_start_scan_accepts_dash_prefixed_values(tmp_path):
     launch = Launcher()
     served = Service(Config(results=tmp_path / "results", roots=(tmp_path,), lookup="local",
                             cache_dir=tmp_path / "cache", db_dir=tmp_path / "db"), launch=launch)
-    started = served.start_scan([str(jar)], exclude=["-generated/*"], first_party_npm=["--no-js"])
+    started = served.start_scan([str(jar)], exclude=["-generated/*"], first_party_npm=["--no-js"],
+                                public_npm=["corp-pay"], public_pypi=["corp-billing"])
     command, _ = launch.calls[0]
     assert main(command[3:]) == 0
     path = served.results / started["scan_id"] / "binwitness.json"
     options = json.loads(path.read_text("utf-8"))["options"]
     assert options["exclude"] == ["-generated/*"] and options["first_party_npm"] == ["--no-js"]
+    assert options["public_npm"] == ["corp-pay"] and options["public_pypi"] == ["corp-billing"]
     assert options["scan_js"]

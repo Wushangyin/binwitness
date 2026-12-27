@@ -3,8 +3,19 @@ from __future__ import annotations
 
 import io
 import json
+import os
 import tarfile
 import zipfile
+
+import pytest
+
+
+def without_links() -> None:
+    """For where a symbolic link could not be made: an account on Windows may have no right to. The machines that a release is
+    tested on have it, and a test that is passed over there would be missed by nobody."""
+    if os.environ.get("CI"):
+        raise
+    pytest.skip("this account may make no symbolic links")
 
 
 def make_zip(entries: dict[str, bytes | str]) -> bytes:
@@ -27,6 +38,14 @@ def as_bnd_copies(data: bytes) -> bytes:
             copy.extra = bytes.fromhex("5554050001efbfbd7eefbfbd5f")        # as in org.apache.karaf.features.core 4.3.6
             written.writestr(copy, read.read(info))
     return buffer.getvalue()
+
+
+def encrypted(data: bytes) -> bytes:
+    """A zip whose first entry is marked as encrypted."""
+    data = bytearray(data)
+    data[6] |= 1
+    data[data.index(b"PK\x01\x02") + 8] |= 1
+    return bytes(data)
 
 
 def make_jar(group: str | None = None, artifact: str | None = None, version: str | None = None,

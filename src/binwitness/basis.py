@@ -18,7 +18,7 @@ from . import codesearch, codestore, disassembly, evidence as checks, facts, mas
 from .context import Layout, digest
 from .localdb import LocalDb
 from .net import Net, NetError
-from .output import brought_in
+from .tree import brought_in
 
 VERSION = 1
 STATES = UNCHANGED, CHANGED, NOT_CHECKABLE, NOT_COMPARED = "unchanged", "changed", "not_checkable", "not_compared_yet"
@@ -130,7 +130,7 @@ def at_hand(net: Net | None, db: LocalDb | None) -> Callable[[str, str, str], di
         if net is None:
             return None
         try:
-            return net.get_json(f"{vulns.OSV}/vulns/{osv_id}", kind=vulns.RECORD, cached_only=True)
+            return net.get_json(f"{vulns.OSV}/vulns/{osv_id}", kind=vulns.record_of(osv_id), cached_only=True)
         except NetError:
             return None
     return look_up
@@ -481,6 +481,9 @@ def _compare_method(seen: Seen, item: dict, was: dict, _record: dict):
     if not any(copies.values()):
         raise Differs("the method is no longer there")
     several = _several(copies)
+    if several != was["copies"]:
+        # A scan by an older version kept, of the copies in one jar or folder, only the one that Java is taken to load.
+        several = _several({unit: told for unit, told in copies.items() if "beside" not in store.index["units"].get(unit, ())})
     if several != was["copies"]:
         if set(several) < set(was["copies"]) and _may_be_left_out(store, internal):
             raise CannotTell("a copy of the class is not in the code store, which lacks some of what was scanned")
@@ -929,7 +932,7 @@ def _facts(seen: Seen) -> tuple[list[tuple[str, facts.RawFact]], list[list]]:
         except codestore.StoreError:
             raise CannotTell("a configuration file cannot be read") from None
         unread += [(left["unit"], left["name"]) for left in store.left_out
-                   if left["kind"] != "jar" and store.units.get(left["unit"], {}).get("application") is not False]
+                   if left["kind"] in ("class", "resource") and store.units.get(left["unit"], {}).get("application") is not False]
         seen.known[key] = found, sorted([_unread_of(store, unit), name] for unit, name in unread)
     return seen.known[key]
 

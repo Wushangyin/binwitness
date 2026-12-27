@@ -1160,8 +1160,8 @@ def test_the_annotation_changes_no_finding_and_no_count(tmp_path, application):
     off = scanned(tmp_path / "off", application, transport, reachability=False)
     assert not any("github.com" in url for _, url, _ in transport.calls)
     assert sorted(on["vulnerabilities"]) == sorted(off["vulnerabilities"])
-    assert {k: v for k, v in on["summary"].items() if k != "reachability"} == {
-        k: v for k, v in off["summary"].items() if k != "reachability"}
+    assert {k: v for k, v in on["summary"].items() if k not in ("reachability", "requests")} == {
+        k: v for k, v in off["summary"].items() if k not in ("reachability", "requests")}
     found = off["vulnerabilities"]["CVE-2023-0001"]["affects"]["pkg:maven/org.example/lib@1.0"]["reachability"]
     assert found["reason_code"] == "turned_off"
     assert off["reachability"]["not_analysed"] == "turned off for this scan (--no-reachability)"
@@ -1182,8 +1182,8 @@ def test_every_output_carries_the_annotation_and_none_reads_as_a_verdict(tmp_pat
     paths = write_all(result, tmp_path / "out")
     table = (tmp_path / "out" / "vulnerabilities.csv").read_text(encoding="utf-8-sig")
     heading, row = table.splitlines()[:2]
-    assert heading.endswith("not a verdict on exploitability),only in development dependencies,only in components known by a trace")
-    assert row.endswith(f'"potential path (bytecode): {PATH_TEXT}",,')
+    assert heading.endswith("not a verdict on exploitability),only in development dependencies,only in components known by a trace,accepted")
+    assert row.endswith(f'"potential path (bytecode): {PATH_TEXT}",,,')
     assert paths
 
 
@@ -1275,11 +1275,11 @@ def test_a_library_both_in_a_jar_of_its_own_and_shaded_into_another_is_searched_
 
 
 def comparable(result):
-    """A result without what reachability adds: with the analysis off it is the same."""
+    """A result without what reachability adds, and what was asked for it: with the analysis off it is the same."""
     def plain(finding):
         return {**finding, "affects": {ref: {k: v for k, v in affected.items() if k != "reachability"}
                                        for ref, affected in finding["affects"].items()}}
-    return ({k: v for k, v in result["summary"].items() if k != "reachability"}, result["components"],
+    return ({k: v for k, v in result["summary"].items() if k not in ("reachability", "requests")}, result["components"],
             {key: plain(v) for key, v in result["vulnerabilities"].items()}, sorted(result["warnings"]))
 
 
@@ -1379,7 +1379,7 @@ def test_an_affected_entry_keeps_of_each_part_only_what_is_of_its_type():
 @pytest.mark.parametrize("reach", [True, False])
 def test_a_vulnerability_listed_without_an_id_leaves_its_package_not_checked(tmp_path, application, garbled, said,
                                                                               reach):
-    from binwitness.cli import UNCHECKED
+    from binwitness.gate import UNCHECKED
     from test_scan import querybatch
     def unnamed(method, url, body):
         answer = querybatch(method, url, body)

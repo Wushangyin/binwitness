@@ -8,7 +8,7 @@ Code tools read only from this store and never re-read the scanned inputs. The s
 - ``jars/<sha1>.jar``: jars whole, as they were delivered: those verified as published, and those of the application
   that classes of libraries are merged into.
 - ``scripts.zip``: scripts and pages by the hash of their content; index.json says where in the delivery each lies.
-- ``files.json``: the names of the other files in the application's jars and wars.
+- ``files.json``: the names of all files of the delivery but those in the jars that are kept whole.
 - ``index.json``: format version, unit inventory, application class decisions, chain steps, targets, library packages
   needed by masking, and what was left out with the reason.
 - ``names.json``: deterministic real-name -> token map (ordered by SHA-256) for the ``masked`` level.
@@ -30,34 +30,50 @@ import tempfile
 import zipfile
 import zlib
 from collections import Counter
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Container, Iterable, Iterator
 from contextlib import closing
 from pathlib import Path
 from typing import Any, BinaryIO
+from urllib.parse import quote
 
-from binwitness import classfile, disassembly, masking, pages, reachability
-from binwitness.archive import CONFIG_FOLDERS, SYSTEM_ACCOUNTS, Walker, open_zip, printable
+from binwitness import classfile, disassembly, masking, pages, places, reachability
+from binwitness.archive import (CODE_FOLDERS, CONFIG_FILES, CONFIG_FOLDERS, INSTALLED_PACKAGES, JAR_SUFFIXES, Walker, begins_as_script,
+                                 holds_settings, open_zip, printable)
 from binwitness.jar import file_digests
 
 # 1: what is merged into an application's own jar counted as public. 2: held no whole jars, no configuration files and no
-# account of what was left out. 3: no scripts and pages. Each can still be read.
-STORE_FORMAT = 4
-_ACCOUNTS_FOR_GAPS = (3, STORE_FORMAT)
+# account of what was left out. 3: no scripts and pages. 4: of a class that a unit has more than once only one copy, and the
+# names of the files in the application's jars and wars only. Each can still be read.
+STORE_FORMAT = 5
+_ACCOUNTS_FOR_GAPS = (3, 4, STORE_FORMAT)
+_WITH_SCRIPTS = (4, STORE_FORMAT)
 JARS_MAX = 512 << 20            # bytes of whole jars in one store
 JARS_UNPACKED_MAX = 4 << 30     # and of what is in them, which is what a search reads
 CONFIG_MAX = 16 << 20           # bytes of configuration files in one store
 RESOURCE_MAX = 8 << 20          # bytes of one configuration file, though the scan itself reads none above 1 MiB
 LARGE_MAX = 32 << 20            # bytes of those above that in one store
-FILE_NAMES_MAX = 200_000
+FILE_NAMES_MAX = 200_000        # of the application's jars and wars; of the libraries' jars; and of what is in neither
+OTHER_COPIES_IN_MEMORY = 32 << 20
 PAGES_IN_MEMORY = 48 << 20      # characters of scripts and pages that are held decoded
 _LAUNCHER = "org/springframework/boot/loader/"
 BESIDE_THE_PROGRAM = "beside the program"
 CODE_DIR_NAME = "code"
 JARS_DIR_NAME = "jars"
 CLASS_MAX = reachability.CLASS_MAX
-RESOURCE_EXTENSIONS = (
-    ".xml", ".properties", ".yml", ".yaml", ".json", ".conf", ".cfg", ".ini", ".factories", ".imports",
-)
+RESOURCE_EXTENSIONS = (*CONFIG_FILES, ".factories", ".imports", ".mf")
+OUTSIDE = "files outside any jar"
+_FOLDERS_OF_A_PROGRAM = {*CONFIG_FOLDERS, "bin"}
+# What says that the folder above is the root of an installed system, and where that has its own files. An application's are
+# elsewhere, or in a folder of its own that has its jars as well. In etc/ are those of both.
+_SYSTEM_ACCOUNTS = "etc/passwd"
+_MAY_BE_IN_ETC = re.compile(r"(?:.*/)?etc/")
+_ALWAYS_THE_SYSTEMS = r"(?:s?bin|usr/s?bin)/"
+_THE_SYSTEMS = (rf"(?:{_ALWAYS_THE_SYSTEMS}|(?:boot|dev|lib(?:x?32|64)?|proc|run|sys)/|usr/(?!local/|src/)[^/]+/|"
+                r"var/(?!app/|opt/|www/)[^/]+/)")
+_MAY_BE_THE_SYSTEMS = re.compile(rf"(?:.*/)?{_THE_SYSTEMS}")
+_ALWAYS_THE_SYSTEMS, _THE_SYSTEMS = re.compile(_ALWAYS_THE_SYSTEMS), re.compile(_THE_SYSTEMS)
+CONFIG_FULL = f"the configuration files reached {CONFIG_MAX >> 20} MiB"
+_IN_A_JAR = re.compile(rf"(?:{'|'.join(map(re.escape, JAR_SUFFIXES))})!/", re.IGNORECASE)
 ARCHIVE_SUFFIXES = (".jar", ".war", ".ear", ".zip", ".hpi", ".jpi", ".aar", ".nar", ".kar")
 _INF_DIR = re.compile(r"(?:^|/)(WEB-INF|BOOT-INF)/")
 _CLASSES_DIR = re.compile(r"(?:^|/)(?:WEB-INF|BOOT-INF)/classes/")
@@ -89,7 +105,7 @@ def is_store_resource(path: str) -> bool:
     lower = path.lower()
     if lower.endswith((".class", ".jar", ".war", ".ear")):
         return False
-    return lower.endswith(RESOURCE_EXTENSIONS) or "meta-inf/services/" in lower
+    return lower.endswith(RESOURCE_EXTENSIONS) or holds_settings(path) or "meta-inf/services/" in lower
 
 
 def logical_resource_path(location: str) -> str:
@@ -188,14 +204,75 @@ def _program_folders(locations: Iterable[str]) -> tuple[set[str], set[str]]:
     return folders, around
 
 
-def _config_folder(location: str, folders: set[str], around: set[str]) -> tuple[str, str] | None:
-    """(folder, what the file is called from there on) of a configuration file of one of the programs, else None."""
+def _config_folder(location: str, folders: set[str], around: set[str], of_systems: Container[str]) -> tuple[str, str] | None:
+    """(folder, what the file is called from there on) of a configuration file of one of the programs, else None.
+    ``of_systems``: folders that are no program's, whatever lies beside them."""
     parts = location.split("/")
     for at, part in enumerate(parts[:-1]):
-        if part in CONFIG_FOLDERS and (above := "/".join(parts[:at])) in around:
-            return posixpath.join(above, part), "/".join(parts[at:])
+        if part in _FOLDERS_OF_A_PROGRAM and (above := "/".join(parts[:at])) in around and (
+                folder := posixpath.join(above, part)) not in of_systems:
+            return folder, "/".join(parts[at:])
     above = posixpath.dirname(location)
-    return (above, parts[-1]) if above in folders and parts[-1] != "passwd" else None
+    return (above, parts[-1]) if above in folders else None
+
+
+class _SettingsOutside:
+    """The files outside any jar that may hold settings, but for those among an application's classes. Which of them are the
+    system's of an image, and which are the smallest, is known when all have been seen: until then they are held in ``held``."""
+
+    def __init__(self, is_of_a_program: Callable[[str], bool], held: BinaryIO):
+        self.is_of_a_program, self.held = is_of_a_program, held
+        self.roots: set[str] = set()                    # of the systems that are installed in the delivery
+        self.etc: set[str] = set()                      # and their folders of that name
+        self.files: list[tuple[str, int, int]] = []     # (where, where its bytes begin in ``held``, how many there are)
+        self.not_held: list[tuple[str, str]] = []       # (where, why)
+        self.sizes: Counter[str] = Counter()
+
+    def told_of(self, location: str):
+        if location == _SYSTEM_ACCOUNTS or location.endswith(f"/{_SYSTEM_ACCOUNTS}"):
+            self.roots.add(location.removesuffix(_SYSTEM_ACCOUNTS))
+            self.etc.add(posixpath.dirname(location))
+
+    def is_the_systems(self, location: str) -> bool:
+        if not self.roots:
+            return False
+        kind = _ALWAYS_THE_SYSTEMS if self.is_of_a_program(location) else _THE_SYSTEMS
+        return any(location.startswith(root) and kind.match(location, len(root)) for root in self.roots)
+
+    def no_room(self, location: str, size: int) -> str | None:
+        return CONFIG_FULL if self.sizes[self._whose(location)] + size > 2 * CONFIG_MAX else None
+
+    def _whose(self, location: str) -> str:
+        """So that what may be a system's takes no room from the others."""
+        return ("a program's" if self.is_of_a_program(location) else "in etc" if _MAY_BE_IN_ETC.match(location) else
+                "a system's" if _MAY_BE_THE_SYSTEMS.match(location) else "a program's")
+
+    def hold(self, location: str, data: bytes):
+        if why := self.no_room(location, len(data)):
+            self.not_held.append((location, why))
+            return
+        self.sizes[self._whose(location)] += len(data)
+        self.files.append((location, self.held.tell(), len(data)))
+        self.held.write(data)
+
+    def kept(self) -> Iterator[tuple[str, bytes]]:
+        """Those with room, a program's own first, those in a system's etc/ last and the smallest before the others; what has
+        none is ``not_held`` afterwards."""
+        def turn(file: tuple[str, int, int]):
+            location, _, size = file
+            is_own = self.is_of_a_program(location)
+            return not is_own, not is_own and any(location.startswith(f"{folder}/") for folder in self.etc), size, location
+        room = CONFIG_MAX
+        self.files = [file for file in self.files if not self.is_the_systems(file[0])]
+        self.not_held = [(location, why) for location, why in self.not_held if not self.is_the_systems(location)]
+        for location, begins, length in sorted(self.files, key=turn):
+            if length <= reachability.RESOURCE_MAX:
+                if length > room:
+                    self.not_held.append((location, CONFIG_FULL))
+                    continue
+                room -= length
+            self.held.seek(begins)
+            yield location, self.held.read(length)
 
 
 def _package_of(internal_name: str) -> str:
@@ -242,8 +319,28 @@ def _own_names(result: dict, verified_filenames: set[str]) -> tuple[set[str], se
     jars = {entry["filename"] for key in ("first_party", "unidentified") for entry in result.get(key) or () if entry.get("filename")}
     jars |= {posixpath.basename(entry["name"]) for entry in result.get("inputs") or ()
              if (entry.get("name") or "").lower().endswith(ARCHIVE_SUFFIXES)}
-    return jars, {component["purl"] for component in result.get("components") or ()
-                  if not _is_public_coordinate(component, verified_filenames)}
+    kept_back = {(entry["ecosystem"], entry["package"]) for entry in result.get("kept_back") or ()}
+    components = result.get("components") or ()
+    purls = {component["purl"] for component in components
+             if not _is_public_coordinate(component, verified_filenames)
+             or (component["ecosystem"], component["name"]) in kept_back and not component.get("vulnerabilities")}
+    return jars, purls | _named_by_the_ways(components, {(one["ecosystem"], one["name"]) for one in components if one["purl"] not in purls})
+
+
+def _named_by_the_ways(components: Iterable[dict], public: set[tuple[str, str]]) -> set[str]:
+    """The npm and Python packages that bring others in and are not ``public``. The deliverer's own are no components, but the
+    ways lead through them."""
+    purls = set()
+    for component in components:
+        for entry in component.get("introduced_by") or ():
+            labels = {*entry.get("through", ()), *(label for way in entry["paths"] for label in way["path"]),
+                      *(need.get(who) for need in entry["required_by"] for who in ("package", "bundled_in"))} - {None}
+            for label in labels:
+                at = label.find("@", 1)     # an npm scope begins with one
+                name, version = (label, "") if at < 0 else (label[:at], label[at:])
+                if (component["ecosystem"], name) not in public:
+                    purls.add(f"pkg:{component['ecosystem']}/{quote(name)}{quote(version, safe='@')}")
+    return purls
 
 
 def masker_without_store(result: dict) -> masking.Masker:
@@ -497,6 +594,13 @@ def write_store(
         if entry_path:
             needed_jar_paths.setdefault(uid, {})[entry_path] = internal
 
+    def other_paths(uid: str) -> dict[str, str]:
+        """Where else a jar has the classes that are kept of it; those of a jar kept whole are read there, but for the
+        application's, which a search without a unit looks for among the classes kept."""
+        unit = unit_obj[uid]
+        return {name: internal for internal, versions in unit.versions.items() if (uid, internal) in kept_classes
+                and (uid not in whole_jars or is_app_in_unit(uid, internal)) for name, _ in versions if name != main_path(unit, internal)}
+
     app_jar_units = {
         uid for uid, spec in unit_app_spec.items()
         if unit_meta[uid]["kind"] == "jar" and (spec is True or (isinstance(spec, set) and bool(spec)))
@@ -515,31 +619,47 @@ def write_store(
             leave_out(uid, "class", name, why)
         for name, why in sorted(unit.unreadable_resources.items()):
             leave_out(uid, "resource", name, why)
-        for internal, versions in sorted(unit.versions.items()):
-            for name, _ in versions:
-                if name != main_path(unit, internal) and (uid not in whole_jars or is_app_in_unit(uid, internal)):
-                    leave_out(uid, "class", name, "another version of a class that was kept, for other Java versions or shadowed")
 
     first_gaps = len(left_out)
     beside = [place for meta in unit_meta.values() for place in (meta["locations"] if meta["kind"] == "jar" else [meta["scope"] or ""])]
     program_folders, around = _program_folders(place for place in beside if place)
-    config_files: dict[str, tuple[str, str, bytes]] = {}
-    system_folders: set[str] = set()
-    config_size = large_size = jars_size = jars_unpacked = 0
-    config_left: list[tuple[str, str, str]] = []            # folder, name, why
+    large_size = jars_size = jars_unpacked = 0
     file_names: dict[str, list[str]] = {}
     named: Counter[str] = Counter()
-    names_kept = 0
+    names_kept: Counter[str] = Counter()
+    outside = _loose_unit_id(None)
+    of_runtimes: set[str] = set()
+    accounted_for: set[tuple[str, str]] = set()     # (unit, name) of the files outside jars that are read, or on record as not
+    not_read: dict[str, Counter[str]] = {}          # unit -> of how many files of which extension a search of settings reads nothing
+    installed: Counter[str] = Counter()             # unit -> how many that hold settings are of what is installed there
 
     def name_file(uid: str, name: str):
-        nonlocal names_kept
-        lower = name.lower()
-        if lower.endswith((".class", ".jar")):
-            return
         named[uid] += 1
-        if names_kept < FILE_NAMES_MAX:
-            names_kept += 1
+        # Each has room of its own: a folder of installed packages must not cost the names of the application's files.
+        whose = "outside" if uid == outside else "own" if unit_app_spec.get(uid) or unit_meta[uid]["kind"] != "jar" else "libraries"
+        if names_kept[whose] < FILE_NAMES_MAX:
+            names_kept[whose] += 1
             file_names.setdefault(uid, []).append(name)
+
+    def outside_unit() -> str:
+        if outside not in unit_meta:
+            unit_meta[outside] = {"label": OUTSIDE, "kind": "loose", "sha1": None, "scope": None, "locations": [], "component": None,
+                                  "packed": None}
+            unit_app_spec[outside] = True
+        return outside
+
+    def name_files_in(jar: Any, location: str, sha1: str):
+        try:
+            with open_zip(jar) as archive:
+                names = [name for name in archive.namelist() if not name.endswith("/")]
+        except (zipfile.BadZipFile, OSError) as error:
+            leave_out(sha1 if sha1 in unit_meta else outside_unit(), "file", location, f"cannot be opened ({error.__class__.__name__})")
+            return
+        for name in names:
+            if sha1 in unit_meta:
+                name_file(sha1, name)
+            else:
+                name_file(outside_unit(), f"{location}!/{name}")
 
     def not_kept(size: int) -> str | None:
         """Why a configuration file of this size is not, if so."""
@@ -563,10 +683,46 @@ def write_store(
             unit_app_spec[uid] = True
         return uid
 
-    def told_of(location: str):
+    def name_in_folder(location: str) -> tuple[str, str] | None:
+        """(unit, name in it) of a file of an application's war or folder."""
+        scope = reachability.scope_of(location)[0] if loose_scope_to_id else None
+        if scope is None or scope not in loose_scope_to_id:
+            return None
+        return loose_scope_to_id[scope], location.removeprefix(scope).lstrip("!/")
+
+    def config_folder(location: str) -> tuple[str, str] | None:
+        return None if name_in_folder(location) else _config_folder(location, program_folders, around, settings.etc)
+
+    def note_file(location: str, of_runtime: bool):
+        settings.told_of(location)
+        if in_folder := name_in_folder(location):
+            name_file(*in_folder)
+        elif not _IN_A_JAR.search(location):       # of which all names are taken when it is opened
+            name_file(outside_unit(), location)
+            if of_runtime:
+                of_runtimes.add(location)
+
+    def settings_unit(location: str) -> tuple[str, str]:
+        """(unit, name there) of a file outside any jar that is not among an application's classes."""
+        accounted_for.add(name_in_folder(location) or (outside, location))
+        if in_folder := name_in_folder(location):
+            return in_folder
+        if found := config_folder(location):
+            return config_unit(*found), found[1]
+        return outside_unit(), location
+
+    def is_among_classes(location: str) -> bool:
+        """Whether it is a file that Java finds by its path in the application's classes, or one that is beside those."""
         scope = reachability.scope_of(location)[0]
-        if scope is not None and scope in loose_scope_to_id:
-            name_file(loose_scope_to_id[scope], location.removeprefix(scope).lstrip("!/"))
+        return scope in loose_scope_to_id and bool(CODE_FOLDERS.intersection(location.removeprefix(scope or "").split("/")[:-1]))
+
+    def count_not_read(uid: str, name: str, is_installed: bool = False):
+        extension = posixpath.splitext(name.lower())[1]
+        if is_installed or INSTALLED_PACKAGES.intersection(name.split("/")):
+            installed[uid] += holds_settings(name)
+        # An archive that was not opened is a gap of its own.
+        elif not name.lower().endswith((".class", *places.ARCHIVE_SUFFIXES)):
+            not_read.setdefault(uid, Counter())[extension] += 1
 
     code_dir.parent.mkdir(parents=True, exist_ok=True)
     tmp_dir = Path(tempfile.mkdtemp(prefix=f".{code_dir.name}.tmp-", dir=code_dir.parent))
@@ -575,20 +731,85 @@ def write_store(
         resources_zip_path = tmp_dir / "resources.zip"
         written_classes: dict[str, dict[str, Any]] = {}
         written_resources: dict[str, dict[str, Any]] = {}
-        written_sums: dict[str, int] = {}
+        written_sums: dict[str, bytes] = {}
+        places_of_resources: dict[str, str] = {}
+        # Of the classes that a unit has more than once, what is not the copy that Java is taken to load:
+        # (unit, class, where it is, sum, where its bytes are among ``other_bytes``, how many there are)
+        other_copies: list[tuple[str, str, str, bytes, int, int]] = []
         done_jars: set[str] = set()
         kept_whole: set[str] = set()
         for_java: dict[str, list[int]] = {}
 
         def is_second(key: str, kind: str, uid: str, name: str, data: bytes) -> bool:
             """Whether an entry of this key is in the store already; if it says something else, that is on record."""
-            total = zlib.crc32(data)
+            total = hashlib.sha256(data).digest()
             if key not in written_sums:
                 written_sums[key] = total
                 return False
             if written_sums[key] != total:
                 leave_out(uid, kind, name, "a second file of the same path, which says something else")
             return True
+
+        def keep_resource(uid: str, name: str, data: bytes, place: str):
+            """``place``: where in the jar or folder it is, from which it has its name when another file has that one."""
+            key = f"{uid}/{name}"
+            if key in places_of_resources and place != places_of_resources[key] and written_sums[key] != hashlib.sha256(data).digest():
+                name = place if place != name else f"./{place}"
+                key = f"{uid}/{name}"
+            if not is_second(key, "resource", uid, name, data):
+                places_of_resources[key] = place
+                resources_zf.writestr(key, data)
+                written_resources[key] = {"unit": uid, "path": name, "size": len(data), **({"is_place": True} if uid == outside else {})}
+
+        def keep_class(uid: str, internal: str, place: str, is_main: bool, data: bytes):
+            key = f"{uid}/{internal}.class"
+            total = hashlib.sha256(data).digest()
+            if not is_main or key in written_classes:
+                # Which of them says something else than the others is known when all are there.
+                other_copies.append((uid, internal, place, total, other_bytes.tell(), len(data)))
+                other_bytes.write(data)
+                return
+            written_sums[key] = total
+            classes_zf.writestr(key, data)
+            version = _FOR_JAVA.match(place)
+            written_classes[key] = {
+                "unit": uid,
+                "class": internal,
+                "application": is_app_in_unit(uid, internal),
+                **({"unproven": True} if is_unproven_in_unit(uid, internal) or is_launcher(uid, internal) else {}),
+                **({"entry": place, "for_java": [int(version.group(1))]} if version else {}),
+            }
+
+        def keep_other_copies():
+            """Each in a unit beside the one that has it: what such a class does is not what the one does that Java loads. A copy
+            that says the same as another one says nothing more, but that a later Java loads it too."""
+            told: dict[tuple[str, str], dict[bytes, str]] = {}
+            for uid, internal, place, total, begins, size in sorted(other_copies):
+                first = f"{uid}/{internal}.class"
+                known = told.setdefault((uid, internal), {written_sums[first]: first} if first in written_sums else {})
+                version = _FOR_JAVA.match(place)
+                if total in known:
+                    if version and (number := int(version.group(1))) not in (
+                            versions := written_classes[known[total]].setdefault("for_java", [])):
+                        versions.append(number)
+                    continue
+                for_java = f"{uid}!/META-INF/versions/{int(version.group(1))}" if version else ""
+                beside, number = for_java or f"{uid}!/shadowed copies", 1
+                while f"{beside}/{internal}.class" in written_classes:
+                    number += 1
+                    beside = f"{uid}!/shadowed copies{f' {number}' if number > 1 else ''}"
+                if beside not in unit_meta:
+                    meta = {key: value for key, value in unit_meta[uid].items() if key != "class_files"}
+                    unit_meta[beside] = {**meta, "label": meta["label"] + beside.removeprefix(uid), "filenames": [], "beside": uid,
+                                         **({} if beside.partition("!/")[2].startswith("META-INF/") else {"shadowed": True})}
+                    unit_app_spec[beside] = unit_app_spec.get(uid, False)
+                other_bytes.seek(begins)
+                key = known[total] = f"{beside}/{internal}.class"
+                classes_zf.writestr(key, other_bytes.read(size))
+                written_classes[key] = {**{name: value for name, value in (
+                    ("application", is_app_in_unit(uid, internal)), ("unproven", is_unproven_in_unit(uid, internal) or is_launcher(uid, internal)))
+                    if value or name == "application"}, "unit": beside, "class": internal, "entry": place,
+                    **({"for_java": [int(version.group(1))]} if beside == for_java else {})}
 
         published = {printable(place): sha1_to_purl[sha1] for sha1 in verified_public_sha1s & jars.keys() for place in jars[sha1].locations}
         keeper = pages.Keeper(pages.Places(result, published, requires, stored), tmp_dir / "scripts.zip")
@@ -597,18 +818,21 @@ def write_store(
             exclude=options.exclude,
             unpacker=options.unpacker,
             code=True,
-            json_resources=True,
-            config_files=True,
-            told_of=told_of,
+            settings=lambda location: not settings.is_the_systems(location),
+            no_room=lambda location, size: None if is_among_classes(location) else settings.no_room(location, size),
+            told_of=note_file,
             pages=keeper.wants,
             resource_max=RESOURCE_MAX,
         )
         (tmp_dir / JARS_DIR_NAME).mkdir()
 
         with (
+            tempfile.SpooledTemporaryFile(OTHER_COPIES_IN_MEMORY, dir=tmp_dir) as other_bytes,
             zipfile.ZipFile(classes_zip_path, "w", zipfile.ZIP_DEFLATED, compresslevel=1) as classes_zf,
             zipfile.ZipFile(resources_zip_path, "w", zipfile.ZIP_DEFLATED, compresslevel=1) as resources_zf,
+            tempfile.SpooledTemporaryFile(CONFIG_MAX, dir=tmp_dir) as settings_bytes,
         ):
+            settings = _SettingsOutside(lambda location: bool(name_in_folder(location) or config_folder(location)), settings_bytes)
             for path, label in zip(inputs, labels):
                 with closing(walker.walk(path, label)) as walked:
                     for item in walked:
@@ -637,45 +861,26 @@ def write_store(
                                     else:
                                         shutil.copyfile(item.source, kept)
                                     kept_whole.add(sha1)
+                            done_jars.add(sha1)
+                            if sha1 not in kept_whole:
+                                name_files_in(item.source, item.location, sha1)
                             if not wanted_paths and not want_resources:
                                 continue
-                            done_jars.add(sha1)
                             _extract_from_jar(
                                 sha1,
                                 item.source,
-                                wanted_paths or {},
+                                {**wanted_paths, **other_paths(sha1)} if wanted_paths else {},
+                                set(wanted_paths or ()),
                                 want_resources,
                                 unit_meta[sha1]["packed"],
-                                is_app_in_unit,
-                                lambda *of: is_unproven_in_unit(*of) or is_launcher(*of),
-                                classes_zf,
-                                resources_zf,
-                                written_classes,
-                                written_resources,
-                                name_file,
+                                keep_class,
+                                keep_resource,
                                 leave_out,
-                                is_second,
                                 not_kept,
+                                count_not_read,
                             )
                         elif item.kind == "page":
                             keeper.add(item.location, item.read())
-                        elif item.kind == "config":
-                            if (found := _config_folder(item.location, program_folders, around)) is None:
-                                continue
-                            folder, name = found
-                            if name == SYSTEM_ACCOUNTS:
-                                system_folders.add(folder)
-                                continue
-                            data = item.read()
-                            if why := not_kept(len(data)):
-                                config_left.append((folder, name, why))
-                                continue
-                            if len(data) <= reachability.RESOURCE_MAX:
-                                if config_size + len(data) > CONFIG_MAX:
-                                    config_left.append((folder, name, f"the configuration files reached {CONFIG_MAX >> 20} MiB"))
-                                    continue
-                                config_size += len(data)
-                            config_files[item.location] = (folder, printable(name), data)
                         elif item.kind == "class":
                             scope = reachability.scope_of(item.location)[0]
                             uid = loose_scope_to_id.get(scope)
@@ -683,53 +888,37 @@ def write_store(
                                 continue
                             unit = unit_obj[uid]
                             internal = unit.by_path.get(item.location)
-                            if not internal or item.location != unit.paths.get(internal):
+                            if not internal or (uid, internal) not in kept_classes:
                                 continue
-                            if (uid, internal) not in kept_classes:
-                                continue
-                            entry_key = f"{uid}/{internal}.class"
                             data = item.read()
                             if len(data) > CLASS_MAX:
                                 leave_out(uid, "class", internal, f"larger than {CLASS_MAX >> 20} MiB")
                                 continue
-                            if is_second(entry_key, "class", uid, internal, data):
-                                continue
-                            classes_zf.writestr(entry_key, data)
-                            written_classes[entry_key] = {
-                                "unit": uid,
-                                "class": internal,
-                                "application": is_app_in_unit(uid, internal),
-                            }
+                            keep_class(uid, internal, item.location, item.location == unit.paths.get(internal), data)
                         elif item.kind == "resource":
-                            scope = reachability.scope_of(item.location)[0]
-                            uid = loose_scope_to_id.get(scope)
-                            if not uid or not is_store_resource(item.location):
+                            if not is_among_classes(item.location):
+                                settings.hold(item.location, item.read())
                                 continue
+                            uid = loose_scope_to_id[reachability.scope_of(item.location)[0]]
                             logical = logical_resource_path(item.location)
                             if not logical:
                                 continue
-                            res_key = f"{uid}/{logical}"
+                            accounted_for.add(in_folder := name_in_folder(item.location) or (outside, item.location))
                             data = item.read()
                             if why := not_kept(len(data)):
                                 leave_out(uid, "resource", logical, why)
                                 continue
-                            if is_second(res_key, "resource", uid, logical, data):
-                                continue
-                            resources_zf.writestr(res_key, data)
-                            written_resources[res_key] = {
-                                "unit": uid,
-                                "path": logical,
-                                "size": len(data),
-                            }
+                            keep_resource(uid, logical, data, printable(in_folder[1]))
 
-            for location, (folder, name, data) in sorted(config_files.items()):
-                if folder in system_folders:
-                    continue
-                uid = config_unit(folder, name)
-                res_key = f"{uid}/{name}"
-                if not is_second(res_key, "resource", uid, name, data):
-                    resources_zf.writestr(res_key, data)
-                    written_resources[res_key] = {"unit": uid, "path": name, "size": len(data)}
+            keep_other_copies()
+            # Last: of two files of one path that of the classes is the one that counts.
+            for location, data in settings.kept():
+                uid, name = settings_unit(location)
+                name = printable(name)
+                if why := not_kept(len(data)):
+                    leave_out(uid, "resource", name, why)
+                else:
+                    keep_resource(uid, name, data, name)
 
         # The scan reads no such file above 1 MiB. One that is in the store all the same is no gap of the store's, and one
         # that it did not keep either is on record once.
@@ -743,22 +932,36 @@ def write_store(
 
         told_of = {(left["unit"], logical_resource_path(left["name"])) for left in left_out if left["kind"] == "resource"}
         for where, why in walker.skipped_resources:
-            if found := _config_folder(where, program_folders, around):
-                config_left.append((*found, why))
-            elif (uid := loose_scope_to_id.get(reachability.scope_of(where)[0])) and is_store_resource(where):
-                # The scan reads no .json, so that it has none on record.
-                if (about := (uid, logical_resource_path(where))) not in told_of:
-                    told_of.add(about)
-                    leave_out(uid, "resource", about[1], why)
-        for folder, name, why in config_left:
-            if folder not in system_folders:
-                leave_out(config_unit(folder, name), "resource", name, why)
+            if not is_among_classes(where):
+                if not settings.is_the_systems(where):
+                    settings.not_held.append((where, why))
+                continue
+            accounted_for.add(name_in_folder(where) or (outside, where))
+            uid = loose_scope_to_id[reachability.scope_of(where)[0]]
+            # The scan reads no .json, so that it has none on record.
+            if (about := (uid, logical_resource_path(where))) not in told_of:
+                told_of.add(about)
+                leave_out(uid, "resource", about[1], why)
+        for location, why in settings.not_held:
+            uid, name = settings_unit(location)
+            leave_out(uid, "resource", printable(name), why)
         # What an analysed class was read from and the second walk did not find again: the input changed meanwhile.
         for uid, internal in sorted(kept_classes):
             if f"{uid}/{internal}.class" not in written_classes and (is_app_in_unit(uid, internal) or is_launcher(uid, internal)):
                 leave_out(uid, "class", internal, "not found when the code store was written")
         for uid in sorted(whole_jars - done_jars):
             leave_out(uid, "jar", unit_meta[uid]["label"], "not found when the code store was written")
+        for location, kind in walker.not_opened.items():
+            leave_out(outside_unit(), kind, printable(location), "an archive that was not opened or not read whole")
+        for uid in [uid for uid in file_names if unit_meta[uid]["kind"] == "loose"]:
+            for name in file_names[uid]:
+                if (uid, name) not in accounted_for:
+                    count_not_read(uid, name, uid == outside and (name in of_runtimes or settings.is_the_systems(name)))
+        if outside in file_names:
+            # Those have their names from the unit of the folder that they are in.
+            of_programs = {name for uid, name in accounted_for if uid == outside and config_folder(name)}
+            named[outside] -= sum(name in of_programs for name in file_names[outside])
+            file_names[outside] = [name for name in file_names[outside] if name not in of_programs]
         for uid, number in sorted(named.items()):
             if more := number - len(file_names.get(uid, ())):
                 leave_out(uid, "file", "", f"{more} of its file names, over the {FILE_NAMES_MAX} kept in all")
@@ -798,12 +1001,14 @@ def write_store(
                     except classfile.Malformed:
                         continue
 
+        by_place = frozenset(meta["path"] for meta in written_resources.values() if meta.get("is_place"))
+
         def iter_resource_texts() -> Iterator[tuple[str, str]]:
             with zipfile.ZipFile(resources_zip_path, "r") as zf:
                 for res_key in sorted(written_resources):
-                    raw = zf.read(res_key)
                     path = written_resources[res_key]["path"]
-                    yield path, decoded(raw, path)[0]
+                    if path not in by_place or masking.is_masked_by_kind(path):
+                        yield path, decoded(zf.read(res_key), path)[0]
 
         masker = masking.build_masker(
             application_classes=application_classes,
@@ -811,6 +1016,7 @@ def write_store(
             disassembled_classes=iter_disassembled(),
             application_jars=set(printable(list(application_jars))),
             resource_entries=iter_resource_texts(),
+            outside=by_place,
             extra_classes=extra_classes,
             application_purls=application_purls,
             holds_library_class=public.__contains__,
@@ -822,6 +1028,10 @@ def write_store(
             meta = dict(unit_meta[uid])
             spec = unit_app_spec.get(uid, False)
             meta["application"] = sorted(spec) if isinstance(spec, set) else bool(spec)
+            if not_read.get(uid):
+                meta["not_read"] = dict(sorted(not_read[uid].items()))
+            if installed[uid]:
+                meta["installed"] = installed[uid]
             if uid in unit_obj:
                 meta["class_files"] = len(unit_obj[uid].classes) + len(unit_obj[uid].unreadable)
             units_out[uid] = meta
@@ -895,18 +1105,14 @@ def _extract_from_jar(
     sha1: str,
     source: Any,
     wanted_paths: dict[str, str],
+    main_paths: set[str],
     want_resources: bool,
     packed: str | None,
-    is_app_in_unit,
-    is_unproven_in_unit,
-    classes_zf: zipfile.ZipFile,
-    resources_zf: zipfile.ZipFile,
-    written_classes: dict[str, dict[str, Any]],
-    written_resources: dict[str, dict[str, Any]],
-    name_file,
-    leave_out,
-    is_second,
-    not_kept,
+    keep_class: Callable[[str, str, str, bool, bytes], None],
+    keep_resource: Callable[[str, str, bytes, str], None],
+    leave_out: Callable[[str, str, str, str], None],
+    not_kept: Callable[[int], str | None],
+    count_not_read: Callable[[str, str], None],
 ):
     try:
         with open_zip(source) as zf:
@@ -915,11 +1121,8 @@ def _extract_from_jar(
                 if info.is_dir():
                     continue
                 name = info.filename
-                if want_resources:
-                    name_file(sha1, name)
                 if name in wanted_paths:
                     internal = wanted_paths[name]
-                    entry_key = f"{sha1}/{internal}.class"
                     if info.file_size > CLASS_MAX:
                         leave_out(sha1, "class", internal, f"larger than {CLASS_MAX} bytes, not kept")
                         continue
@@ -932,16 +1135,8 @@ def _extract_from_jar(
                     if len(data) > CLASS_MAX:
                         leave_out(sha1, "class", internal, f"larger than {CLASS_MAX} bytes, not kept")
                         continue
-                    if is_second(entry_key, "class", sha1, internal, data):
-                        continue
-                    classes_zf.writestr(entry_key, data)
-                    written_classes[entry_key] = {
-                        "unit": sha1,
-                        "class": internal,
-                        "application": is_app_in_unit(sha1, internal),
-                        **({"unproven": True} if is_unproven_in_unit(sha1, internal) else {}),
-                    }
-                elif want_resources and is_store_resource(name):
+                    keep_class(sha1, internal, name, name in main_paths, data)
+                elif want_resources and (is_store_resource(name) or _is_start_script(zf, info)):
                     # In a packed Spring Boot / war jar, keep resources inside WEB-INF/, BOOT-INF/ or META-INF/
                     # and skip anything inside nested lib/ directories.
                     if packed and (name.startswith("WEB-INF/lib/") or name.startswith("BOOT-INF/lib/")):
@@ -952,23 +1147,27 @@ def _extract_from_jar(
                     logical = logical_resource_path(name)
                     if not logical:
                         continue
-                    res_key = f"{sha1}/{logical}"
                     try:
                         with zf.open(info, "r") as handle:
                             data = handle.read(RESOURCE_MAX + 1)
                     except (zipfile.BadZipFile, RuntimeError, OSError, EOFError, zlib.error) as error:
                         leave_out(sha1, "resource", name, f"cannot be read ({error.__class__.__name__})")
                         continue
-                    if is_second(res_key, "resource", sha1, logical, data):
-                        continue
-                    resources_zf.writestr(res_key, data)
-                    written_resources[res_key] = {
-                        "unit": sha1,
-                        "path": logical,
-                        "size": len(data),
-                    }
+                    keep_resource(sha1, logical, data, printable(name))
+                elif want_resources:
+                    count_not_read(sha1, name)
     except (zipfile.BadZipFile, OSError):
         return
+
+
+def _is_start_script(archive: zipfile.ZipFile, info: zipfile.ZipInfo) -> bool:
+    if "." in info.filename.rpartition("/")[2]:
+        return False
+    try:
+        with archive.open(info) as handle:
+            return begins_as_script(handle.read(2))
+    except (zipfile.BadZipFile, RuntimeError, OSError, EOFError, zlib.error):
+        return False
 
 
 def _atomic_swap_dir(src: Path, dst: Path):
@@ -999,7 +1198,7 @@ def _check_whole(code_dir: Path, index: dict[str, Any]):
         if not isinstance(index.get(table), kind):
             raise StoreError(f"the code store at {code_dir} is damaged: index.json has no {table}")
     holding = {"classes.zip": index["classes"].keys(), "resources.zip": index["resources"].keys()}
-    if index["format"] == STORE_FORMAT:
+    if index["format"] in _WITH_SCRIPTS:
         scripts, missing = index.get("scripts"), index.get("scripts_left_out")
         if not isinstance(scripts, dict) or not isinstance(missing, list) or not all(
                 isinstance(entry, dict) and isinstance(entry.get("content"), str) and isinstance(entry.get("size"), int)
@@ -1027,7 +1226,8 @@ def _check_whole(code_dir: Path, index: dict[str, Any]):
         raise StoreError(f"the code store at {code_dir} is damaged: a list in index.json holds something else than names")
     if (not (code_dir / "files.json").is_file() or any(not (code_dir / JARS_DIR_NAME / f"{sha1}.jar").is_file() for sha1 in index["jars"])
             or not {*index["jars"], *index["for_java"], *(entry.get("unit") for table in ("classes", "resources")
-                                                          for entry in index[table].values())} <= units.keys()):
+                                                          for entry in index[table].values()),
+                        *(meta["beside"] for meta in units.values() if "beside" in meta)} <= units.keys()):
         raise StoreError(f"the code store at {code_dir} is damaged: a file or a unit of it is missing")
 
 
@@ -1163,7 +1363,8 @@ class CodeStore:
 
         self.classes_by_name: dict[str, list[str]] = {}
         self.beside_the_application: Counter[str] = Counter()       # unit -> its classes here that are not the application's
-        for meta in self.classes.values():
+        # Of several copies of a class in one unit the one that Java is taken to load comes first.
+        for meta in sorted(self.classes.values(), key=lambda meta: "beside" in self.units.get(meta["unit"], ())):
             self.classes_by_name.setdefault(meta["class"], []).append(meta["unit"])
             self.beside_the_application[meta["unit"]] += not meta.get("application")
 
@@ -1178,14 +1379,24 @@ class CodeStore:
         self.scripts: dict[str, dict[str, Any]] | None = index.get("scripts")
         self.scripts_left_out: list[dict[str, Any]] = index.get("scripts_left_out") or []
         self.whole_jars: dict[str, dict[str, str]] = dict(index.get("jars") or {})
-        # A jar's classes for later Javas are units of their own beside it: what they do is not what its others do.
+        # A jar's classes for later Javas are units of their own beside it, and so are copies that another one hides: what they do
+        # is not what its others do.
         self.for_java: dict[str, tuple[str, ...]] = {}
         for unit_id, versions in (index.get("for_java") or {}).items():
             self.for_java[unit_id] = tuple(f"{unit_id}!/META-INF/versions/{version}" for version in versions)
             for version_id in self.for_java[unit_id]:
-                self.units[version_id] = {**self.units[unit_id], "filenames": [],
-                                          "label": self.units[unit_id]["label"] + version_id.removeprefix(unit_id)}
+                # There already with the application's classes for that Java, where the jar has some.
+                self.units.setdefault(version_id, {**self.units[unit_id], "filenames": [],
+                                                   "label": self.units[unit_id]["label"] + version_id.removeprefix(unit_id)})
                 self.whole_jars[version_id] = {}
+        self.beside: dict[str, tuple[str, ...]] = dict(self.for_java)
+        for unit_id, meta in (index.get("units") or {}).items():
+            if (host := meta.get("beside")) and unit_id not in self.beside.get(host, ()):
+                self.beside[host] = (*self.beside.get(host, ()), unit_id)
+        # Of an older one the start scripts are not here either, nor what lies outside the usual folders.
+        self.names_all_files: bool = index.get("format") == STORE_FORMAT
+        # Nor does an older one say which of what the scan did not read are archives.
+        self.may_lack_archives: bool = self.accounts_for_gaps and not self.names_all_files
         self.undecoded: dict[str, str] = {}         # resource -> what of its text cannot be relied on
         self._entries_in_jars: dict[str, dict[str, str]] | None = None
         self._units_in_jars: dict[str, list[str]] | None = None
@@ -1253,6 +1464,7 @@ class CodeStore:
                 frozenset(index.get("application_classes") or ()),
                 frozenset(index.get("library_packages") or ()),
                 public_purls=public_purls,
+                outside=frozenset(meta["path"] for meta in (index.get("resources") or {}).values() if meta.get("is_place")),
             )
         except (OSError, ValueError, KeyError) as error:
             raise StoreError(f"cannot read code store names.json: {error}") from error
@@ -1264,7 +1476,12 @@ class CodeStore:
         store = cls.open(scan_dir)
         if not store.is_of(result):
             raise StoreMissing(OTHER_SCAN)
-        store.masker.places.learn(result, (unit["label"] for unit in store.units.values() if unit.get("label")))
+        store.may_lack_archives &= result.get("not_read") != []
+        if not store.names_all_files:
+            # Nor has an older one a token for the deliverer's own npm and Python packages.
+            store.masker.learn_purls(purl for purl in _own_names(result, set())[1] if purl.startswith(("pkg:npm/", "pkg:pypi/")))
+        store.masker.places.learn(result, (*(unit["label"] for unit in store.units.values() if unit.get("label")),
+                                           *sorted(store.masker.outside)))
         store.number_names()
         return store
 
@@ -1421,7 +1638,7 @@ class CodeStore:
                                   if clean == meta.get("label") or clean in (meta.get("filenames") or ()))
 
     def file_names(self) -> dict[str, list[str]]:
-        """unit -> the files in it that are neither classes nor jars; empty for a store of an older version."""
+        """unit -> the names of its files, but for the jars kept whole; see ``names_all_files``."""
         path = self.code_dir / "files.json"
         try:
             files = json.loads(path.read_text("utf-8")) if path.is_file() else {}

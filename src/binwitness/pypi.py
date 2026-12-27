@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import posixpath
 import re
+import shlex
 import urllib.parse
 from collections import defaultdict
 from collections.abc import Iterable, Iterator
@@ -11,7 +12,7 @@ from dataclasses import dataclass, field
 
 from binwitness import origins
 from binwitness.licenses import detect
-from binwitness.origins import ARCHIVE, FOLDER, REGISTRY, REPOSITORY, not_all_listed, of_address, problem_of, text_of
+from binwitness.origins import ARCHIVE, FOLDER, REGISTRY, REPOSITORY, hosts_of, not_all_listed, of_address, problem_of, text_of
 from binwitness.versions import pypi_key
 
 # Folders whose files are requirements, whatever they are called.
@@ -39,6 +40,7 @@ class PythonPackage:
     license: dict | None = None
     archive: bool | None = None
     requires: list[str] | None = None   # of an installed one, as it declares them; None when it does not say
+    hosts: tuple[str, ...] = ()
 
 
 @dataclass
@@ -46,6 +48,7 @@ class Found(origins.Found):
     unpinned: list[str] = field(default_factory=list)   # requirements without an exact version
     includes: list[str] = field(default_factory=list)   # files a requirements file takes in (-r, -c)
     limits: list[str] = field(default_factory=list)     # those of them that only say in which versions (-c)
+    indexes: list[tuple[str, str]] = field(default_factory=list)    # the options of a requirements file that say where to look
 
 
 EGG_INFO = "egg-info"       # the folder of an egg's metadata, where another package's is <name>.egg-info
@@ -110,6 +113,16 @@ def is_prose(location: str, data: bytes) -> bool:
         # What is no requirement in it is to be told, unless most of it is sentences.
         return 2 * sum(bool(_SENTENCE.match(line)) for line in lines) > sum(map(bool, lines))
     return not all(re.match(r"-|$|[a-z+]+://|[\w.-]+\s*(\[[^\]]*\]\s*)?($|[=<>!~;@(])", line, re.I) for line in lines)
+
+
+_AS_REQUIRED = re.compile(r"""--?[a-z]|[a-z+]+://|[^\s=/\\]*[/\\]\S*$|[\w.-]+\s*(?:\[[^\]]*\]\s*)?(?:$|[=<>!~]=|[<>;@]|\(\s*[=<>!~])""", re.I)
+
+
+def is_mostly_required(data: bytes) -> bool:
+    """Whether a file that another takes in as a list is one. One line that pip would refuse makes it no other text."""
+    text = text_of(data)
+    lines = [line for one in joined_lines(text) if (line := re.sub(r"(^|\s)#.*$", "", one).strip())]
+    return "\0" not in text and 2 * sum(_AS_REQUIRED.match(line) is not None for line in lines) >= len(lines)
 
 
 def is_lock(name: str) -> bool:
@@ -251,18 +264,47 @@ def parse(filename: str, data: bytes) -> Found:
 
 
 _INCLUDED = re.compile(r"""^(?:-r|--requirement|-c|--constraint)[\s=]*("[^"]+"|'[^']+'|\S+)$""")
+_INDEX_OPTIONS = {"-i": "--index-url", "--index-url": "--index-url", "--pypi-url": "--index-url", "--extra-index-url": "--extra-index-url",
+                  "-f": "--find-links", "--find-links": "--find-links"}
+
+
+def _index_options(line: str) -> Iterator[tuple[str, str]]:
+    """Those that say where packages are looked for, of a line that has nothing but options: there can be several."""
+    try:
+        words = iter(shlex.split(line))
+    except ValueError:      # a quotation mark without another
+        words = iter(line.split())
+    for word in words:
+        option, equals, value = word.partition("=")
+        if word == "--no-index":
+            yield word, ""
+        elif known := _INDEX_OPTIONS.get(option):
+            yield known, value if equals else next(words, "")
+        elif word[:2] in ("-i", "-f"):
+            yield _INDEX_OPTIONS[word[:2]], word[2:]
+
+
 _REQUIREMENT = re.compile(r"^([A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?)\s*(?:\[[^\]]*\])?\s*(.*)$")
 
 
+# One requirement with the hashes of some hundreds of files. What is longer was not written to be read, and takes long to.
+LINE_MAX_LENGTH = 64 << 10
+
+
 def joined_lines(text: str) -> list[str]:
-    """The lines of a requirements file, each with those that a backslash at its end takes in. A comment goes on in none."""
-    lines, parts = [], []
+    """The lines of a requirements file, each with those that a backslash at its end takes in, up to a length. A comment
+    goes on in none."""
+    lines, parts, length = [], [], 0
     for line in text.splitlines():
+        if parts and length + len(line) > LINE_MAX_LENGTH:
+            lines.append(" ".join(parts))
+            parts, length = [], 0
         goes_on = line.rstrip().endswith("\\") and not line.lstrip().startswith("#")
         parts.append(line.rstrip()[:-1] if goes_on else line)
+        length += len(parts[-1]) + 1
         if not goes_on:
             lines.append(" ".join(parts))
-            parts = []
+            parts, length = [], 0
     return [*lines, " ".join(parts)] if parts else lines
 
 
@@ -280,11 +322,16 @@ def _requirements(text: str, base: str) -> Found:
     found = Found(problem=problem_of(text))
     for line in joined_lines(text):
         line = re.sub(r"(^|\s)#.*$", "", line).strip()
+        if len(line) > LINE_MAX_LENGTH:
+            found.problem = found.problem or f"has a line of more than {LINE_MAX_LENGTH} characters"
+            continue
         # A constraints file (-c) states versions of what others require: read or not, it is part of what is installed.
         if included := _INCLUDED.match(line):
             found.includes.append(included.group(1).strip("'\""))
             if line.startswith(("-c", "--constraint")):
                 found.limits.append(found.includes[-1])
+        elif line.startswith("-"):
+            found.indexes += _index_options(line)
         line = re.sub(r"^(-e|--editable)[\s=]+", "", line)
         if not line or line.startswith("-"):
             continue
@@ -301,14 +348,21 @@ def _requirements(text: str, base: str) -> Found:
         if wanted and not re.match(r"[=<>!~]", wanted):
             # "name @ URL", or a URL or a path alone.
             by_name = wanted.startswith("@")
-            address = wanted[1:].strip() if by_name else re.sub(r"\s*\[[^\]]*\]$", "", asked)
+            address = wanted[1:].strip() if by_name else re.sub(r"(?<!\s)\s*\[[^\[\]]*\]$", "", asked)
             origin = of_address(address)
-            if by_name and origin == FOLDER and _BUILT_BY_CONDA.search(address):
-                found.unpinned.append(stated)
-                continue
-            package = PythonPackage(*_of_address(normalized(name) if by_name else None, address), "unknown", f"pinned in {base}")
+            package = PythonPackage(*_of_address(normalized(name) if by_name else None, address), "unknown", f"pinned in {base}",
+                                    hosts=hosts_of(address))
+            if by_name and origin in (FOLDER, ARCHIVE) and _BUILT_BY_CONDA.search(address):
+                # Where conda's own build of it was, on another machine.
+                if origin == FOLDER or not package.version:
+                    found.unpinned.append(stated)
+                    continue
+                origin = REGISTRY
             if origin != FOLDER:
                 found.take(origin, package)
+                if origin == ARCHIVE and not package.version:
+                    # A file that is called by its package's name alone, which the installed copy goes by.
+                    found.elsewhere.append((normalized(_ARCHIVE_SUFFIX.sub("", package.name)), origin, package.hosts))
             elif package.name.strip("."):
                 # By the name of the folder, unless it is the project's own ("-e .").
                 found.folders.append(normalized(package.name))
@@ -321,6 +375,9 @@ def _requirements(text: str, base: str) -> Found:
         else:
             found.unpinned.append(stated)
     return found
+
+
+_ARCHIVE_SUFFIX = re.compile(r"\.(whl|tar\.(gz|bz2|xz|Z)|tar|tgz|zip)$")
 
 
 def _of_address(name: str | None, address: str) -> tuple[str, str | None]:
@@ -346,7 +403,7 @@ def _of_address(name: str | None, address: str) -> tuple[str, str | None]:
 def file_version(name: str, filename: str) -> str | None:
     """The version in the name of a wheel or a source archive, the files pip installs; both a project's name and its
     version may hold a "-" (scikit-learn-1.0.tar.gz, demo-1.0-1.tar.gz)."""
-    stem = re.sub(r"\.(whl|tar\.(gz|bz2|xz|Z)|tgz|zip)$", "", filename)
+    stem = _ARCHIVE_SUFFIX.sub("", filename)
     if stem == filename:
         return None
     parts = stem.split("-")
@@ -386,7 +443,7 @@ def _toml_lock(base: str, text: str) -> Found:
     found = Found(problem="has an entry that names no package" if len(entries) < len(listed) else None)
     for entry in entries:
         version = entry["version"] if isinstance(entry.get("version"), str) else _archive_version(entry)
-        found.take(_origin(entry), PythonPackage(normalized(entry["name"]), version, scope(entry), f"listed in {base}"))
+        found.take(_origin(entry), PythonPackage(normalized(entry["name"]), version, scope(entry), f"listed in {base}", hosts=_hosts(entry)))
     if base == "poetry.lock" and entries and "metadata" not in document:
         found.problem = found.problem or "ends before its metadata: it may have been cut short"
     # The entries are in order: what comes before the last one was left out, as pdm does with the project itself.
@@ -421,7 +478,24 @@ def _origin(entry: dict) -> str:
     if archive := stated.get("archive"):
         return _of_archive(archive.get("url") if isinstance(archive, dict) else None)
     address = next((stated[k] for k in ("url", "file", "path") if isinstance(stated.get(k), str)), None)
-    return of_address(address) if address else REGISTRY
+    if address:
+        return of_address(address)
+    # As the standard's lock file (pylock.toml) has what lies beside it: each file by its path, and no index.
+    listed = [file for file in (entry.get("sdist"), *(entry["wheels"] if isinstance(entry.get("wheels"), list) else ())) if isinstance(file, dict)]
+    is_beside = any(file.get("path") for file in listed) and not any(file.get("url") for file in listed)
+    return ARCHIVE if is_beside and not source and not entry.get("index") else REGISTRY
+
+
+def _hosts(entry: dict) -> tuple[str, ...]:
+    """Where a lock file has a package from: the index, else what holds the files it lists."""
+    source, archive = (entry[key] if isinstance(entry.get(key), dict) else {} for key in ("source", "archive"))
+    listed = [entry.get("sdist")]
+    for key in ("wheels", "files"):
+        listed += entry[key] if isinstance(entry.get(key), list) else []
+    vcs = entry["vcs"] if isinstance(entry.get("vcs"), dict) else {}
+    own = [stated.get(key) for stated in (source, entry) for key in ("url", "file", "path", "git", "hg", "svn", "bzr")]
+    return hosts_of(source.get("registry"), *own, vcs.get("url"), entry.get("index"), archive.get("url")) or hosts_of(
+        *(file.get("url") for file in listed if isinstance(file, dict)))
 
 
 def _archive_version(entry: dict, name: str | None = None) -> str | None:
@@ -516,6 +590,9 @@ def _pipfile(text: str) -> Found:
     if not isinstance(document, dict):
         return Found(problem="holds no JSON object")
     found = Found()
+    meta = document.get("_meta")
+    sources = meta.get("sources") if isinstance(meta, dict) else None
+    indexes = {source.get("name"): source.get("url") for source in sources if isinstance(source, dict)} if isinstance(sources, list) else {}
     for section, listed in document.items():
         if section == "_meta" or not isinstance(listed, dict):
             continue
@@ -526,7 +603,10 @@ def _pipfile(text: str) -> Found:
                 version = entry.get("version")
                 pinned = version.lstrip("=").strip() if isinstance(version, str) and version.startswith("==") \
                     else _archive_version(entry, name)
-                found.take(_origin(entry), PythonPackage(normalized(name), pinned, scope, "listed in pipfile.lock"))
+                origin, hosts = _origin(entry), _hosts(entry)
+                if origin == REGISTRY and not hosts:
+                    hosts = hosts_of(*([indexes[entry["index"]]] if entry.get("index") in indexes else indexes.values()))
+                found.take(origin, PythonPackage(normalized(name), pinned, scope, "listed in pipfile.lock", hosts=hosts))
     kept: dict[tuple[str, str], PythonPackage] = {}
     for package in found.packages:
         # As for every sighting: shipped if one section says so, for development only if all do.
@@ -580,12 +660,7 @@ def is_distributions(location: str) -> bool:
 def installed_from(notes: dict[str, bytes]) -> str:
     """Where an installed package is from, by its ``direct_url.json`` (PEP 610): the registry without one, and with one
     that names a file, which is most often a wheel of the registry's kept beside an image's build."""
-    try:
-        stated = json.loads(notes["direct_url.json"])
-    except (KeyError, ValueError, RecursionError):
-        return REGISTRY
-    if not isinstance(stated, dict):
-        return REGISTRY
+    stated = _direct_url(notes)
     if "vcs_info" in stated:
         return REPOSITORY
     address = stated.get("url")
@@ -593,3 +668,15 @@ def installed_from(notes: dict[str, bytes]) -> str:
         by_conda = notes.get("INSTALLER", b"").strip() == b"conda" or isinstance(address, str) and _BUILT_BY_CONDA.search(address)
         return REGISTRY if by_conda else FOLDER
     return REGISTRY if not isinstance(address, str) or address.startswith("file:") else _of_archive(address)
+
+
+def hosts_installed_from(notes: dict[str, bytes]) -> tuple[str, ...]:
+    return hosts_of(_direct_url(notes).get("url"))
+
+
+def _direct_url(notes: dict[str, bytes]) -> dict:
+    try:
+        stated = json.loads(notes["direct_url.json"])
+    except (KeyError, ValueError, RecursionError):
+        return {}
+    return stated if isinstance(stated, dict) else {}

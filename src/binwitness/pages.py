@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from binwitness import masking
-from binwitness.archive import NOT_ARCHIVES, PAGE_MAX_SIZE, Walker, printable
+from binwitness.archive import PAGE_MAX_SIZE, Walker, printable
 
 if TYPE_CHECKING:
     from binwitness.codestore import CodeStore
@@ -211,6 +211,8 @@ class Keeper:
             if self.kept[location]["content"] != name:
                 self.leave_out(location, "a second file of the same path, which says something else", public)
             return None
+        if location in self._left:      # the one that counts of this path is not here
+            return None
         cost = _ENTRY_COST + 2 * len(location)
         if name not in self._costs:
             self.archive.writestr(name, data)
@@ -226,10 +228,8 @@ class Keeper:
         for location, why in walker.skipped_pages:
             location = printable(location)
             self.leave_out(location, why, self.places.of(location)[1])
-        for location in map(printable, walker.not_read):
-            # Not a list of packages, or a text, that was too large.
-            if posixpath.splitext(location)[1][1:].lower() not in NOT_ARCHIVES:
-                self.leave_out(location, NOT_OPENED)
+        for location in map(printable, walker.not_opened):
+            self.leave_out(location, NOT_OPENED)
         if sum(self._spent.values()) > room:
             self._make_room(room)
         if self._installed:

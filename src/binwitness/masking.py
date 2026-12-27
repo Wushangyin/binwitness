@@ -18,27 +18,36 @@ import pkgutil
 import re
 import secrets
 import string
-from collections.abc import Callable, Collection, Iterable
+from collections.abc import Callable, Collection, Iterable, Mapping
 from dataclasses import dataclass, field
 from types import CodeType
 from typing import Any
+from urllib.parse import unquote
 from xml.parsers import expat
 
 import binwitness
 from binwitness import classfile, disassembly
-from binwitness.archive import CONFIG_FOLDERS, printable
+from binwitness.archive import CONFIG_FOLDERS, as_written, printable
 from binwitness.places import ARCHIVE_TOKEN, PLACE_TOKEN, Places, archive_suffix
 from binwitness.public_names import (
-    JAVA_CLASSES, JAVA_EE_PACKAGES, KEY_WORDS, NAMESPACE_WORDS, XML_PREFIXES, XML_WORDS,
+    JAVA_CLASSES, JAVA_EE_PACKAGES, KEY_WORDS, NAMESPACE_WORDS, PLATFORM_PACKAGES, XML_PREFIXES, XML_WORDS,
 )
 
 NAMES_FORMAT = 1
 
-# Platform class prefixes whose names are public (never application code unless overridden in an app unit).
-PLATFORM_PREFIXES = (
-    "java/", "javax/", "jakarta/", "jdk/", "sun/", "com/sun/",
-    "org/w3c/", "org/xml/", "org/ietf/", "org/omg/",
-)
+
+def _platform_prefixes() -> tuple[str, ...]:
+    prefixes, root = ["java/"], ""      # below which the JVM lets nobody else define a class
+    for word in PLATFORM_PACKAGES.split():
+        if word.endswith(":"):
+            root = word[:-1]
+        else:
+            prefixes.append(f"{root}/{word}/")
+    return tuple(prefixes)
+
+
+# What the names begin with that are public (never application code unless overridden in an app unit).
+PLATFORM_PREFIXES = _platform_prefixes()
 # Top-level / parent prefixes owned by the platform, so they never become application-only packages.
 _PLATFORM_ROOTS = frozenset({
     "java", "javax", "jakarta", "jdk", "sun", "com", "com/sun",
@@ -67,7 +76,7 @@ FRAMEWORK_CONFIG_PREFIXES = frozenset({
 
 # Known text resource extensions (used so R<n>.<ext> never leaks a class name from a service file path).
 RESOURCE_EXTENSIONS = (
-    ".xml", ".properties", ".yml", ".yaml", ".json", ".conf", ".cfg", ".ini", ".factories", ".imports",
+    ".xml", ".properties", ".yml", ".yaml", ".json", ".conf", ".cfg", ".ini", ".factories", ".imports", ".sh", ".bat", ".cmd", ".ps1",
 )
 
 # Names of the frameworks, none that an application chose. They are kept at the classpath root, in WEB-INF, META-INF and
@@ -297,6 +306,12 @@ def is_well_known_resource(path: str) -> bool:
     return parent in ("WEB-INF", "META-INF", *CONFIG_FOLDERS) and _is_public_file(filename)
 
 
+def is_masked_by_kind(outside: str) -> bool:
+    """Whether a file outside any jar is one that a framework defines. Of the others there can be thousands, of any tool: their
+    settings get no tokens."""
+    return _is_public_file(as_written(outside.rpartition("/")[2]))
+
+
 def _is_public_file(filename: str) -> bool:
     stem, _, extension = filename.lower().rpartition(".")
     name, *suffixes = stem.split("-")
@@ -333,9 +348,10 @@ def _names_none(_internal_name: str) -> frozenset[str]:
 
 def _resource_extension(path: str) -> str:
     lower = path.lower()
+    of_what = as_written(lower)
     for ext in RESOURCE_EXTENSIONS:
-        if lower.endswith(ext):
-            return ext
+        if of_what.endswith(ext):
+            return ext + lower[len(of_what):]       # that it is a sample is told as well
     if "meta-inf/services/" in lower:
         return ".service"
     return ".res"
@@ -343,6 +359,46 @@ def _resource_extension(path: str) -> str:
 
 def _package_of(internal_class: str) -> str:
     return internal_class.rsplit("/", 1)[0] if "/" in internal_class else ""
+
+
+_COMMON_VERSION = re.compile(r"[0-9]+(?:\.[0-9]+)*(?:[.-](?:SNAPSHOT|RELEASE|Final|GA|RC\d*|M\d*|alpha\d*|beta\d*|sp\d*))?")
+
+
+def _purl_parts(purl: str) -> tuple[str, str | None, str, str | None]:
+    """The ecosystem of a coordinate, its group or scope, its name and its version."""
+    body, version = purl[4:], None
+    if "@" in body:
+        body, version = body.rsplit("@", 1)
+    segments = body.split("/")
+    return (segments[0], "/".join(segments[1:-1]) if len(segments) >= 3 else None,
+            segments[-1] if len(segments) >= 2 else body, version)
+
+
+def _names_in_purls(parts: Iterable[tuple[str, str | None, str, str | None]], public: Collection[str]) -> tuple[set[str], set[str]]:
+    """What gets a token of coordinates of the application's own: as a package, and as a word."""
+    packages: set[str] = set()
+    words: set[str] = set()
+    for _, group, name, version in parts:
+        if group:
+            internal = group.replace(".", "/")
+            if internal in public:
+                words.add(group)
+            else:
+                packages.update(prefix for prefix in _package_prefixes(internal) if prefix not in public)
+        if name:
+            words.add(name)
+        if version and not _COMMON_VERSION.fullmatch(version):
+            words.add(version)
+    return packages, words
+
+
+def _masked_purl(ecosystem: str, group: str | None, name: str, version: str | None, packages: Mapping[str, str],
+                 words: Mapping[str, str]) -> str:
+    masked = f"pkg:{ecosystem}/"
+    if group:
+        masked += f"{packages.get(group.replace('.', '/')) or words.get(group) or group}/"
+    masked += words.get(name, name)
+    return masked if version is None else f"{masked}@{words.get(version, version)}"
 
 
 def _package_prefixes(pkg: str) -> list[str]:
@@ -400,6 +456,8 @@ def _is_ip_literal(text: str) -> bool:
             return False
     if host.startswith("[") and "]" in host:
         host = host[1:host.index("]")]
+    if ":" not in host and host.count(".") != 3:
+        return False        # what the parser would say after a few microseconds, for every text of a large file
     try:
         ipaddress.ip_address(host)
         return True
@@ -529,6 +587,9 @@ class Masker:
     holds_library_class: Callable[[str], bool] = field(default=_holds_none, repr=False, compare=False)
     # The names that the published jar with a class has as strings and as properties. Without the jars, none.
     names_beside_class: Callable[[str], Collection[str]] = field(default=_names_none, repr=False, compare=False)
+    # The resources that are called by where they are in the delivery: they are shown as any other place is, and of what is in
+    # them only what is public as a whole line, unless their name says how they are read.
+    outside: frozenset[str] = field(default_factory=frozenset, repr=False, compare=False)
     # Reverse maps for unscrubbing (built in __post_init__).
     _rev_classes: dict[str, str] = field(default_factory=dict, repr=False)
     _rev_packages: dict[str, str] = field(default_factory=dict, repr=False)
@@ -561,6 +622,20 @@ class Masker:
         self._lib_prefixes = frozenset(prefixes)
         self._rebuild_regexes()
 
+    def learn_purls(self, purls: Iterable[str]):
+        """Coordinates of the application's own that the names were written without. Before ``places`` learn of the scan: they
+        are made anew. What of a coordinate has a token keeps it, and what has none gets the same one in every session."""
+        parts = {purl: _purl_parts(purl) for purl in sorted(purls, key=_sha256_key) if purl not in self.purls}
+        if not parts:
+            return
+        packages, config_keys = _names_in_purls(parts.values(), self._lib_prefixes)
+        for names, letter, held in ((packages, "P", self.packages), (config_keys, "K", self.config_keys)):
+            number = max((int(token[1:]) for token in held.values()), default=0)
+            for number, name in enumerate(sorted(names - held.keys(), key=_sha256_key), number + 1):
+                held[name] = f"{letter}{number}"
+        self.purls |= {purl: _masked_purl(*of, self.packages, self.config_keys) for purl, of in parts.items()}
+        self.__post_init__()
+
     @functools.cached_property
     def _scrub_class_path_re(self) -> re.Pattern | None:
         """Matches internal class paths ending in .class (e.g. WEB-INF/classes/com/acme/App.class). Made on first use: with
@@ -572,6 +647,7 @@ class Masker:
 
     def _rebuild_regexes(self):
         self._scrub_purl_map: dict[str, str] = {}
+        self._scrub_packages_map: dict[str, str] = {}       # as the way that brings one in is written: name@version
         if self.purls:
             for real_p, masked_p in self.purls.items():
                 for variant in _purl_variants(real_p, masked_p):
@@ -586,10 +662,15 @@ class Masker:
                         if r_sep and m_sep:
                             self._scrub_purl_map.setdefault(f"{r_grp}:{r_art}:{r_ver}", f"{m_grp}:{m_art}:{m_ver}")
                         self._scrub_purl_map.setdefault(f"{r_grp}:{r_art}", f"{m_grp}:{m_art}")
+                elif real_p.startswith(("pkg:npm/", "pkg:pypi/")):
+                    self._scrub_packages_map[unquote(real_p.partition("/")[2])] = masked_p.partition("/")[2]
             ordered = sorted(self._scrub_purl_map, key=len, reverse=True)
             self._scrub_purls_re = re.compile("|".join(re.escape(p) for p in ordered))
         else:
             self._scrub_purls_re = None
+        self._scrub_packages_re = re.compile(
+            r"(?<![\w@/.\-])(?:" + "|".join(re.escape(name) for name in sorted(self._scrub_packages_map, key=len, reverse=True))
+            + r")(?![\w.+\-])") if self._scrub_packages_map else None
         public_tokens: set[str] = set()
         for pub in self.public_purls:
             if not isinstance(pub, str) or not pub.startswith("pkg:") or pub in self.purls:
@@ -648,7 +729,8 @@ class Masker:
     def from_json(cls, data: dict, application_classes: frozenset[str],
                   library_packages: frozenset[str],
                   public_purls: frozenset[str] = frozenset(),
-                  holds_library_class: Callable[[str], bool] = _holds_none) -> Masker:
+                  holds_library_class: Callable[[str], bool] = _holds_none,
+                  outside: frozenset[str] = frozenset()) -> Masker:
         if not isinstance(data, dict) or data.get("format") != NAMES_FORMAT:
             raise ValueError(f"unsupported names.json format: {data.get('format') if isinstance(data, dict) else None}")
         return cls(
@@ -664,6 +746,7 @@ class Masker:
             purls=dict(data.get("purls") or {}),
             public_purls=frozenset(public_purls),
             holds_library_class=holds_library_class,
+            outside=outside,
         )
 
     # ---- name classification & mapping ------------------------------------------------------------------
@@ -681,7 +764,7 @@ class Masker:
         pkg = internal_pkg.strip("/")
         if not pkg or pkg in self.packages:
             return False
-        if any(pkg == p.rstrip("/") or pkg.startswith(p) for p in PLATFORM_PREFIXES):
+        if f"{pkg}/".startswith(PLATFORM_PREFIXES):
             return True
         return pkg in self.library_packages or pkg in self._lib_prefixes
 
@@ -699,6 +782,10 @@ class Masker:
     @staticmethod
     def is_public_file_name(filename: str) -> bool:
         return _is_public_file(filename)
+
+    @staticmethod
+    def is_public_addition(word: str) -> bool:
+        return word in _FILE_SUFFIXES
 
     @staticmethod
     def has_own_words(text: str) -> bool:
@@ -827,6 +914,8 @@ class Masker:
         self._rebuild_regexes()
 
     def mask_resource_path(self, logical_path: str) -> str:
+        if logical_path in self.outside:
+            return self.places.shown(logical_path, certain=True) or self.places.place(logical_path)
         if is_well_known_resource(logical_path):
             return logical_path
         tok = self.resources.get(logical_path)
@@ -844,7 +933,9 @@ class Masker:
     def mask_resource_name(self, name: str) -> str:
         """A name of ``CodeStore.resource_name``, whose path may have its jar before it."""
         unit, separator, path = name.rpartition("!/")
-        return f"{self.scrub_text(unit)}{separator}{self.mask_resource_path(path)}" if separator else self.mask_resource_path(name)
+        if name in self.outside or not separator:
+            return self.mask_resource_path(name)
+        return f"{self.scrub_text(unit)}{separator}{self.mask_resource_path(path)}"
 
     def mask_config_key(self, key: str, above: str = "") -> str:
         """``key`` as its file has it, below the path ``above``. Of a framework's key the words that frameworks define are
@@ -1179,7 +1270,9 @@ class Masker:
     def mask_resource_lines(self, logical_path: str, text: str) -> list[tuple[int, str]]:
         """The masked view as ``(line of the file, masked text)``: comments and blank lines are left out and continued
         lines joined, so the lines are numbered as in the file, which is what evidence and facts cite."""
-        lower = logical_path.lower()
+        lower = as_written(logical_path.lower())
+        if logical_path in self.outside and not is_masked_by_kind(logical_path):
+            lower = ""
         if "meta-inf/services/" in lower or lower.endswith(".imports"):
             return self._mask_class_list(text)
         if lower.endswith(".factories"):
@@ -1192,7 +1285,8 @@ class Masker:
             return self._mask_xml(text)
         if lower.endswith(".json"):
             return self._mask_json(text)
-        # Unknown text type: mask every non-empty line via section 5.2.
+        # A start script and any other kind: names and passwords may be anywhere in a line, so that each is masked whole
+        # unless all of it is public.
         return [(number, self.mask_string(line.strip())) for number, line in enumerate(lines_of(text), 1) if line.strip()]
 
     def _mask_class_name_text(self, raw: str) -> str:
@@ -1547,7 +1641,9 @@ class Masker:
             return text
         if (place := self.places.shown(text)) is not None:
             return place
-        out = self.places.odd_in_text(text)
+        # Before the folders are replaced: the scope of an npm package is one of them.
+        out = self._scrub_packages_re.sub(lambda m: self._scrub_packages_map[m.group(0)], text) if self._scrub_packages_re else text
+        out = self.places.odd_in_text(out)
         # 0. Replace application / first-party component purls before name-run scrubbing.
         if self._scrub_purls_re is not None:
             out = self._scrub_purls_re.sub(lambda m: self._scrub_purl_map[m.group(0)], out)
@@ -1946,6 +2042,8 @@ class Masker:
 
     def unscrub_resource(self, resource: str) -> str:
         cleaned = resource.strip()
+        if cleaned in self._rev_resources:
+            return self._rev_resources[cleaned]
         if "!/" in cleaned:
             unit_part, _, res_part = cleaned.partition("!/")
             return f"{self.unscrub_text(unit_part)}!/{self.unscrub_resource(res_part)}"
@@ -2241,6 +2339,13 @@ _RES_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9_$\-])R[0-9]+\.[a-z0-9]+(?![A-Za-z0-9
 _SIMPLE_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9_$\-])(?:C|P|K)[0-9]+(?![A-Za-z0-9_$\-])")
 
 
+def _echoed_parts(text: str) -> tuple[str, ...]:
+    """A method is looked up by its owner, its name and its descriptor, each of which a refusal can name."""
+    name, opened, descriptor = text.strip().partition("(")
+    name = name.removesuffix(".class")
+    return text.strip(), name, *name.rpartition(".")[::2], opened + descriptor
+
+
 class Typed:
     """What a client typed in one call, so that a name it guesses right gets the answer of one it guesses wrong.
 
@@ -2250,15 +2355,14 @@ class Typed:
     def __init__(self, masker: Masker | None):
         self._masker = masker
         self._words: dict[str, str] = {}        # stand-in -> what was typed
-        self._echoes: set[str] = set()
+        self._echoes: dict[str, str] = {}       # what a refusal may echo -> as it is shown
 
     def taken(self, value: Any) -> Any:
         """The argument to call with."""
         if isinstance(value, str):
             if self._masker is not None and self._masker.names_private(value):
                 value = self._without_names(value)
-            if not _ANY_TOKEN.search(value):
-                self.echoes(value)
+            self.echoes(value)
             return value
         if isinstance(value, dict):
             return {self.taken(k): v if k == "text" and "search" not in value else self.taken(v) for k, v in value.items()}
@@ -2293,11 +2397,22 @@ class Typed:
         for text in [value] if isinstance(value, str) else value if isinstance(value, (list, tuple)) else ():
             if not isinstance(text, str):
                 continue
-            # A method is looked up by its owner, its name and its descriptor, each of which a refusal can name.
-            name, opened, descriptor = text.strip().partition("(")
-            name = name.removesuffix(".class")
-            for part in (text.strip(), name, *name.rpartition(".")[::2], opened + descriptor):
-                self._echoes |= {form for form in (part, part.replace("/", ".")) if len(form) >= 3}
+            typed = _echoed_parts(text)
+            for part in typed:
+                self._echo(part, part)
+            # The call has the names in place of the tokens, and so has a refusal: also of what was guessed beside one.
+            if self._masker is not None and (_ANY_TOKEN.search(text) or _PLACE_TOKEN_RE.search(text)):
+                try:
+                    named = _echoed_parts(self._masker.unscrub_text(text))
+                except UnknownToken:
+                    continue
+                for part, shown in zip(named, typed):
+                    self._echo(part, shown)
+
+    def _echo(self, part: str, shown: str):
+        for form, as_shown in ((part, shown), (part.replace("/", "."), shown.replace("/", ".")), (part.replace(".", "/"), shown)):
+            if len(form) >= 3:
+                self._echoes.setdefault(form, as_shown)
 
     def hold(self, message: str, settled: Iterable[str] = ()) -> str:
         """A refusal with what it echoes of the client's own words, and what is as it may be shown already, put out of
@@ -2311,7 +2426,7 @@ class Typed:
                 made = "".join(secrets.choice(string.ascii_lowercase) for _ in range(20))
                 message, number = re.subn(rf"(?<![^\s'\"(\[]){re.escape(echo)}(?=[\s'\"),;:\]]|\.\s|\.?$)", made, message)
                 if number:
-                    self._words[made] = echo
+                    self._words[made] = self._echoes[echo]
         return message
 
     def restored(self, value: Any) -> Any:
@@ -2468,6 +2583,7 @@ def build_masker(
     extra_classes: Iterable[str] = (),
     application_purls: Iterable[str] = (),
     holds_library_class: Callable[[str], bool] = _holds_none,
+    outside: frozenset[str] = frozenset(),
 ) -> Masker:
     """Build a deterministic :class:`Masker` for a code store, ordered by SHA-256 of each real name."""
     app_classes = frozenset(application_classes)
@@ -2616,42 +2732,20 @@ def build_masker(
                 app_only_pkgs.add(prefix)
 
     # Application/first-party component purls: collect their namespaces & artifact names so purls mask cleanly.
-    app_purl_list = sorted({p for p in application_purls if isinstance(p, str) and p.startswith("pkg:")},
-                           key=_sha256_key)
-    purl_parts: list[tuple[str, str, str | None, str, str | None]] = []
-    _STD_VER = re.compile(r"^[0-9]+(?:\.[0-9]+)*(?:[.-](?:SNAPSHOT|RELEASE|Final|GA|RC\d*|M\d*|alpha\d*|beta\d*|sp\d*))?$")
-
-    config_keys: set[str] = set()
-    for purl in app_purl_list:
-        body = purl[4:]
-        ver = None
-        if "@" in body:
-            body, ver = body.rsplit("@", 1)
-        segs = body.split("/")
-        ptype = segs[0] if segs else "generic"
-        ns = "/".join(segs[1:-1]) if len(segs) >= 3 else None
-        art = segs[-1] if len(segs) >= 2 else body
-        if ns:
-            ns_internal = ns.replace(".", "/")
-            if ns_internal not in lib_prefixes:
-                for prefix in _package_prefixes(ns_internal):
-                    if prefix not in lib_prefixes:
-                        app_only_pkgs.add(prefix)
-            else:
-                config_keys.add(ns)
-        if art:
-            config_keys.add(art)
-        if ver and not _STD_VER.fullmatch(ver):
-            config_keys.add(ver)
-        purl_parts.append((purl, ptype, ns, art, ver))
+    purl_parts = {purl: _purl_parts(purl) for purl in sorted(
+        {p for p in application_purls if isinstance(p, str) and p.startswith("pkg:")}, key=_sha256_key)}
+    packages_in_purls, config_keys = _names_in_purls(purl_parts.values(), lib_prefixes)
+    app_only_pkgs |= packages_in_purls
 
     # Masking the files and strings once names whatever in them gets a token, so that it is the same token in every session.
     packages = {name: f"P{i}" for i, name in enumerate(sorted(app_only_pkgs, key=_sha256_key), 1)}
     met = Masker(application_classes=app_classes, library_packages=lib_pkgs, packages=packages,
                  classes={name: f"C{i}" for i, name in enumerate(masked_classes, 1)},
-                 config_keys={key: f"K{i}" for i, key in enumerate(config_keys, 1)}, holds_library_class=holds_library_class)
+                 config_keys={key: f"K{i}" for i, key in enumerate(config_keys, 1)}, holds_library_class=holds_library_class,
+                 outside=outside)
     for logical_path, text in resource_entries:
-        met.mask_resource_path(logical_path)
+        if logical_path not in outside:
+            met.mask_resource_path(logical_path)
         met.mask_resource_lines(logical_path, text)
     for text in strings:
         met.mask_string(text)
@@ -2680,19 +2774,7 @@ def build_masker(
         key: f"K{i}"
         for i, key in enumerate(sorted(met.config_keys, key=_sha256_key), 1)
     }
-    purl_map: dict[str, str] = {}
-    for purl, ptype, ns, art, ver in purl_parts:
-        if ns:
-            ns_tok = packages.get(ns.replace(".", "/")) or key_map.get(ns) or ns
-            art_tok = key_map.get(art, art)
-            masked = f"pkg:{ptype}/{ns_tok}/{art_tok}"
-        else:
-            art_tok = key_map.get(art, art)
-            masked = f"pkg:{ptype}/{art_tok}"
-        if ver is not None:
-            ver_tok = key_map.get(ver, ver)
-            masked = f"{masked}@{ver_tok}"
-        purl_map[purl] = masked
+    purl_map = {purl: _masked_purl(*parts, packages, key_map) for purl, parts in purl_parts.items()}
     return Masker(
         application_classes=app_classes,
         library_packages=lib_pkgs,
@@ -2705,4 +2787,5 @@ def build_masker(
         config_keys=key_map,
         purls=purl_map,
         holds_library_class=holds_library_class,
+        outside=outside,
     )

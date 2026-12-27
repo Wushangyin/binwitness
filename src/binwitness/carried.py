@@ -9,11 +9,12 @@ from typing import NamedTuple
 from binwitness import maven
 from binwitness.licenses import UNKNOWN
 from binwitness.net import Net, NetError, map_parallel
-from binwitness.scan import awaits_published_pom, in_groups
+from binwitness.outgoing import in_groups
+from binwitness.scan import lacks_published_pom
 
 LICENSE, POM = "license", "pom"
 # What a scan asks for each of them, so that the cache holds the answers under the requests the next scan makes.
-ASKED = {LICENSE: lambda net, coordinate: maven.licenses_for(net, coordinate, None), POM: maven.published_pom}
+ASKED = {LICENSE: lambda net, coordinate: maven.licenses_for(net, coordinate, None), POM: maven.published_poms}
 
 
 class Wanted(NamedTuple):
@@ -40,7 +41,7 @@ def wanted(result: dict, db, cache: Net) -> Wanted:
         license_ = component.get("license")
         needs = [need for need, lacking in (
             (LICENSE, license_ and license_["family"] == UNKNOWN and not license_["source"]),
-            (POM, any(map(awaits_published_pom, component["files"])))) if lacking]
+            (POM, lacks_published_pom(component))) if lacking]
         group, artifact, version = coordinate = (*component["name"].split(":", 1), component["version"])
         if not (needs := [need for need in needs if _not_answered(cache, coordinate, need)]):
             continue

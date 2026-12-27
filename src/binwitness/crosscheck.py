@@ -225,9 +225,9 @@ def _group_advisories(net: Net, group: str) -> list[dict]:
     for start in range(0, len(bodies), 500):
         answer = net.post_json(f"{vulns.OSV}/querybatch", {"queries": bodies[start:start + 500]})
         if not isinstance(answer, dict):
-            raise NetError("not found" if answer is None else "the answer is not a record")
+            raise NetError("the answer is not a record")
         ids |= {x["id"] for result in answer.get("results", []) for x in result.get("vulns", [])}
-    return [r for r in (net.get_json(f"{vulns.OSV}/vulns/{i}", stable=True) for i in sorted(ids)) if r]
+    return [r for r in (net.get_json(f"{vulns.OSV}/vulns/{i}", stable=True, kind=vulns.record_of(i)) for i in sorted(ids)) if r]
 
 
 def _ghsa(net: Net, ghsa: str, token: str | None):

@@ -1455,11 +1455,15 @@ def _cna_candidate(record: dict, nvd_status: str | None, kev_dates: dict) -> dic
             "url": f"{NVD_CVE}/{ident}" if nvd_status else f"{CVE_ORG}{ident}", "affects": {}}
 
 
+def severity_of(record: dict) -> str:
+    severity = (record.get("cvss") or {}).get("severity")
+    return severity if severity in SEVERITIES else "UNKNOWN"
+
+
 def as_candidate(record: dict, kev_dates: dict) -> dict:
     cvss = record.get("cvss") or {}
-    severity = cvss.get("severity") if cvss.get("severity") in SEVERITIES else "UNKNOWN"
     return {"id": record["id"], "status": record["status"], "disputed": record["disputed"],
-            "severity": severity, "cvss_score": cvss.get("score"), "cvss_vector": cvss.get("vector"),
+            "severity": severity_of(record), "cvss_score": cvss.get("score"), "cvss_vector": cvss.get("vector"),
             "cvss_source": cvss.get("source"),
             "kev_date_added": record.get("kev_date_added") or kev_dates.get(record["id"]),
             "published": record.get("published"), "modified": record.get("modified"), "cwe": record["cwe"],

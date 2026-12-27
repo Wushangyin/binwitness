@@ -186,7 +186,7 @@ product      xuxueli:xxl-job 2.4.0, named by the user: 11 of its 24 NVD records 
 
 `--product` 的写法是 `厂商:产品:版本`，也可以用 CPE 2.3 名称，可以给多个。它需要 `nvd` 数据集。数据集里没有的名字会被拒绝，并列出相近的名字：查不到记录看上去会像没有漏洞。没法与记录里的版本范围比较的版本也会被拒绝，例如 `9,4,0`、`release-9.4.0`。
 
-查到的内容自成一组，在 `binwitness.json` 的 `products` 里：不计入发现，不参与 `--fail-on`，也不写进 SBOM，因为 NVD 的范围常比实际受影响的宽。`vulnerabilities.csv` 里这些行的 `affects` 写有 `product named by the user`。每条记录都列出覆盖该版本的范围，以及要留意的地方：
+查到的内容自成一组，在 `binwitness.json` 的 `products` 里：不计入发现，不参与 `--fail-on`，也不写进 SBOM，因为 NVD 的范围常比实际受影响的宽。`vulnerabilities.csv` 里这些行的 `affects` 写有 `product named by the user`；[`upgrades.csv`](upgrades.md#指定的产品) 里有它的一步，目标版本以 NVD 的范围能说明的为限。每条记录都列出覆盖该版本的范围，以及要留意的地方：
 
 | 标记 | 含义 |
 |---|---|

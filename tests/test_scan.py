@@ -1082,7 +1082,8 @@ def test_upgrade_advice_names_the_nearest_release_outside_the_advisories(tmp_pat
     named["org.example:lib"]["upgrade_family"] = "org.example@1.0"
     result["upgrade_families"] = [{"family": "org.example@1.0", "group": "org.example", "version": "1.0",
                                    "members": [named["org.example:lib"]["purl"], "pkg:maven/org.example/b@1.0"],
-                                   "verdict": "upgrade", "target": "1.2", "remaining": ["CVE-2023-0009"]}]
+                                   "verdict": "upgrade", "target": "1.2", "remaining": ["CVE-2023-0009"], "clears": [], "introduced": [],
+                                   "caveats": [], "per_member": []}]
     write_all(result, out)
     rows = {r.split(",")[1]: r for r in (out / "components.csv").read_text("utf-8-sig").splitlines()}
     assert rows["org.example:lib"].endswith(",upgrade 1.2 (1 remain) with its family (alone: upgrade 1.1),"
@@ -1173,6 +1174,30 @@ def test_an_answer_osv_does_not_give_in_full_is_not_taken_for_none_found(tmp_pat
     expected = len(result["components"]) if unchecked is None else unchecked
     assert result["summary"]["incomplete"]["vulnerabilities_not_checked"] == expected
     assert any(w.startswith("OSV") for w in result["warnings"])
+
+
+def test_an_answer_that_cannot_be_used_is_not_kept_for_the_next_scan(tmp_path, delivery):
+    """Kept, one element that is none would leave the same package unchecked until the entry expires."""
+    whole, _ = run(tmp_path / "whole", delivery, ScriptedTransport(routes()))
+
+    def odd_element(method, url, body):
+        answer = querybatch(method, url, body)
+        return {"results": [{"error": "busy"}, *answer["results"][1:]]}
+    for answer in (odd_element, None):
+        first, _ = run(tmp_path, delivery, ScriptedTransport(routes(querybatch=answer)))
+        assert first["summary"]["incomplete"]["vulnerabilities_not_checked"]
+    again, _ = run(tmp_path, delivery, ScriptedTransport(routes()))
+    assert again["summary"]["incomplete"] == {} and again["vulnerabilities"] == whole["vulnerabilities"]
+
+
+def test_the_record_of_another_advisory_is_no_answer(tmp_path, delivery):
+    asked = next(iter(RECORDS))
+    routed = routes(**{f"/v1/vulns/{asked}": {**RECORDS[asked], "id": "GHSA-zzzz"}})
+    routed = {f"/v1/vulns/{asked}": routed.pop(f"/v1/vulns/{asked}"), **routed}
+    result, _ = run(tmp_path, delivery, ScriptedTransport(routed))
+    assert "GHSA-zzzz" not in json.dumps(result["vulnerabilities"]) and result["summary"]["incomplete"]["vulnerabilities_not_checked"]
+    again, _ = run(tmp_path, delivery, ScriptedTransport(routes()))
+    assert again["summary"]["incomplete"] == {}
 
 
 def test_commits_are_not_given_as_versions_that_fix():
@@ -1501,6 +1526,39 @@ def test_repeated_page_preserves_hits_and_marks_incomplete(tmp_path):
     results, failures, incomplete = vulns.query(net, [package])
     assert results[package] == [{"id": "GHSA-test"}] and incomplete == {package}
     assert "page token" in failures[0]
+
+
+def test_a_question_that_could_not_be_answered_leaves_the_answers_to_the_others(tmp_path):
+    """One question is for 500 packages. The answer to another one is kept, though something is incomplete by then."""
+    from binwitness import vulns
+    asked = []
+
+    def batch(method, url, body):
+        asked.append(len(json.loads(body)["queries"]))
+        return {"results": [{}] * asked[-1]} if asked[-1] < 500 else {"results": []}
+    net = Net(cache_dir=tmp_path, transport=ScriptedTransport({"querybatch": batch}), sleep=lambda seconds: None)
+    packages = [("maven", "g:a", str(number)) for number in range(501)]
+    assert vulns.query(net, packages)[2] == set(packages[:500])
+    once = asked.count(1)
+    vulns.query(net, packages)
+    assert once == asked.count(1) == 1 and asked.count(500) > 1
+
+
+def test_a_page_that_leads_to_itself_is_asked_for_again_the_next_time(tmp_path):
+    from binwitness import vulns
+    pages = [{"next_page_token": "again"}, {"vulns": [{"id": "GHSA-last"}]}]
+    net = Net(cache_dir=tmp_path, transport=ScriptedTransport({"/v1/query": lambda method, url, body: pages.pop(0)}), sleep=lambda seconds: None)
+    with pytest.raises(NetError, match="page token"):
+        list(vulns.later_pages(net, {}, {"next_page_token": "again"}))
+    assert list(vulns.later_pages(net, {}, {"next_page_token": "again"})) == [{"vulns": [{"id": "GHSA-last"}]}]
+
+
+def test_an_answer_about_a_group_that_is_no_record_fails_the_lookup(tmp_path):
+    from binwitness.crosscheck import _group_advisories
+    found = {"response": {"numFound": 1, "docs": [{"g": "org.example", "a": "lib"}]}}
+    net = Net(cache_dir=tmp_path, transport=ScriptedTransport({"solrsearch": found, "querybatch": []}), sleep=lambda seconds: None)
+    with pytest.raises(NetError):
+        _group_advisories(net, "org.example")
 
 
 def pom_properties(artifact, version, group="org.example"):

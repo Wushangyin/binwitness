@@ -14,7 +14,7 @@ from pathlib import Path
 from binwitness import traces
 from binwitness.archive import listed_once, open_zip
 from binwitness import pom
-from binwitness.dependencies import declared as declared_dependencies, shipped
+from binwitness.dependencies import OWN_POM, Stated, is_of, names as names_needed, shipped, stated as stated_in
 from binwitness.licenses import detect, manifest_value, pom_licenses
 
 MANIFEST_KEYS = ("Implementation-Title", "Implementation-Version", "Implementation-Vendor",
@@ -49,8 +49,10 @@ class JarFacts:
     # Of each coordinate among those above, the licenses that the pom.xml beside its pom.properties states; more than one
     # set when the jar holds several copies.
     pom_licenses: dict[tuple[str, str, str], set[tuple[str, ...]]] = field(default_factory=dict)
-    # groupId:artifactId of what the jar's own pom.xml depends on; None when it carries no pom.xml of its own.
-    dependencies: list[str] | None = None
+    # And what it says that the library depends on. None when several copies say different things.
+    pom_dependencies: dict[tuple[str, str, str], Stated | None] = field(default_factory=dict)
+    # The same of the jar's own pom.xml; None when it carries none of its own.
+    dependencies: Stated | None = None
     readable: bool = True
     damaged: list[str] = field(default_factory=list)  # entries that could not be read
     # zlib-compressed "crc size name" of the file entries, NUL between them (the one character zipfile leaves
@@ -149,6 +151,11 @@ def _read_facts(facts: JarFacts, archive: zipfile.ZipFile, collect=None):
                 if not project or project.coordinate == stated and project.licenses:
                     facts.pom_licenses.setdefault(stated, set()).add(
                         tuple(sorted(detect(project.licenses))) if project else ())
+            text = pom.decoded(read(f"{base}/pom.xml")) if f"{base}/pom.xml" in by_name else ""
+            if is_of(text, stated) and (needed := stated_in(text)) is not None:
+                known = facts.pom_dependencies.setdefault(stated, needed)
+                if known is not None and (known.parent != needed.parent or set(names_needed(known)) != set(names_needed(needed))):
+                    facts.pom_dependencies[stated] = None
             if name.startswith("META-INF/maven/"):
                 gavs.append((*stated, base))
             else:
@@ -161,13 +168,15 @@ def _read_facts(facts: JarFacts, archive: zipfile.ZipFile, collect=None):
         facts.coordinate = (g, a, v)
         facts.embedded = sorted({x[:3] for x in gavs if x[:3] != (g, a, v)})
         if f"{base}/pom.xml" in names:
-            text = read(f"{base}/pom.xml").decode("utf-8", "replace")
-            found = pom_licenses(text)
-            if found:
-                facts.licenses, facts.license_source = found, "jar: pom.xml"
-            # An entry that could not be read says nothing, not "no dependencies".
-            facts.dependencies = declared_dependencies(text) if "<project" in text else None
-            facts.asks = shipped(text)
+            text = pom.decoded(read(f"{base}/pom.xml"))
+            # One left from another project says nothing of this one.
+            if is_of(text, (g, a, v)):
+                found = pom_licenses(text)
+                if found:
+                    facts.licenses, facts.license_source = found, OWN_POM
+                # An entry that could not be read says nothing, not "no dependencies".
+                facts.dependencies = stated_in(text)
+                facts.asks = shipped(text)
     else:
         # No pom.properties matches the file: every embedded GAV is a candidate, none is the jar itself.
         facts.embedded = sorted({x[:3] for x in gavs})

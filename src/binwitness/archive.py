@@ -50,6 +50,7 @@ CACHE_DIRS = ((".next", "cache"), (".nuxt", "cache"), (".angular", "cache"), ("n
               ("node_modules", ".vite"), (".parcel-cache",), (".turbo",),
               # What apt-get update downloads: lists of packages, in a compression that Python does not read.
               ("var", "lib", "apt", "lists"))
+_IN_CACHE_DIRS = frozenset(pair[-1] for pair in CACHE_DIRS)
 # Manifests of ecosystems binwitness does not read: a delivery holding only these would otherwise look empty.
 # A Python project file states no installed versions: it counts when no file has those it asks for (see uncovered).
 FOREIGN_MANIFESTS = {"pyproject.toml": "Python", "setup.py": "Python", "setup.cfg": "Python", "pipfile": "Python",
@@ -105,10 +106,15 @@ PAGES = (".js", ".mjs", ".cjs", ".html", ".htm", ".xhtml", ".jsp", ".jspx", ".js
 PAGE_MAX_SIZE = 8 << 20
 # Where a program that comes with its start scripts keeps its configuration, and what a Spring Boot jar reads beside it.
 CONFIG_FOLDERS = {"conf", "config", "configuration", "etc"}
-_CONFIG_FILES = (".xml", ".properties", ".yml", ".yaml", ".json", ".conf", ".cfg", ".cnf", ".config", ".ini", ".toml", ".env")
-_CONFIG_BESIDE = re.compile(r"(?:application|bootstrap|logback|log4j2?)(?:-[\w.\-]+)?\.(?:xml|properties|ya?ml|json)")
-# What says that a folder etc is the system's.
-SYSTEM_ACCOUNTS = "etc/passwd"
+CONFIG_FILES = (".xml", ".properties", ".yml", ".yaml", ".json", ".conf", ".cfg", ".cnf", ".config", ".ini", ".toml", ".env")
+# What starts a program often has the only word of its -D switches, its JAVA_OPTS and the variables of its environment.
+START_FILES = (".sh", ".bash", ".bat", ".cmd", ".ps1", ".service", ".options", ".vmoptions", ".policy", ".dockerfile")
+_START_NAMES = frozenset({"dockerfile", "containerfile", "procfile"})
+_COPIES = (".example", ".sample", ".template", ".bak", ".dist")
+# Of a system: each file there has the variables that one service is started with, and is called what the service is.
+_OF_SERVICES = re.compile(r"(?:.*/)?etc/(?:default|sysconfig|conf\.d)/")
+# Folders of what was installed there, whose files are a library's.
+INSTALLED_PACKAGES = frozenset({"node_modules", "site-packages", "dist-packages"})
 # A class file is read whatever its size up to this: the largest a compiler makes are a few megabytes.
 CLASS_MAX_SIZE = 16 << 20
 # Vendored scripts below this size are almost never a library worth a registry lookup.
@@ -120,6 +126,8 @@ PACKED_JS_MIN_SIZE = 16 * 1024
 PROGRAM_MIN_SIZE = 16 * 1024
 PACKED_MIN_SIZE = 1024 ** 2
 MANIFEST_MAX_SIZE = 256 * 1024 ** 2
+# One that is read only because another file names it.
+LIST_MAX_SIZE = 16 * 1024 ** 2
 IMAGE_METADATA_MAX_SIZE = 16 * 1024 ** 2
 ENTRY_MAX_SIZE = 4 * 1024 ** 3
 # Entries larger than this are copied to a temporary file and read from there, so that memory does not grow
@@ -174,8 +182,8 @@ JAVA_HOME_MARKERS = ("bin/java", "bin/java.exe", "lib/modules", "lib/rt.jar", "j
 class Item:
     # "jar" | "runtime-jar" (in a JDK or JRE, though not known to be its own) | "lockfile" | "npm-package" | "npm-project" |
     # "npm-workspaces" | "python-lock" | "python-package" | "python-note" | "js" | "npm-script" (of an
-    # installed package that its package.json tells of) | "class" | "resource" (see Walker.code) | "config" (see
-    # Walker.config_files) | "page" (see Walker.pages)
+    # installed package that its package.json tells of) | "class" | "resource" (see Walker.code and
+    # Walker.settings) | "page" (see Walker.pages)
     kind: str
     location: str
     # The content, or for jars the path of a file holding it: a file on disk, or an entry too large to keep
@@ -205,6 +213,7 @@ class _Entry:
 
 # Kinds of Item that are read for what they say; the others are identified by their content.
 _READ_AS_TEXT = {"lockfile", "npm-package", "npm-project", "java-build", "python-lock", "python-package", "python-note", "foreign:Python"}
+_ARCHIVES = {"jar", "runtime-jar", "zip", "zip-or-jar", "tar", "asar", "external", "rar", "sniff", "program", "package"}
 EXTERNAL_TIMEOUT = 3600  # seconds an external extractor may take over one archive
 
 
@@ -212,8 +221,9 @@ class _Unsupported(Exception):
     pass
 
 
+_NOT_HELD = "a symbolic link to what the delivery does not hold"
 # What reading a member of an archive may raise.
-_UNREADABLE = (zipfile.BadZipFile, tarfile.TarError, OSError, EOFError, ValueError, RuntimeError, NotImplementedError, zlib.error,
+UNREADABLE = (zipfile.BadZipFile, tarfile.TarError, OSError, EOFError, ValueError, RuntimeError, NotImplementedError, zlib.error,
                lzma.LZMAError, _Unsupported)
 
 
@@ -226,17 +236,27 @@ class Walker:
     # Also yield the class files outside any jar (a war's WEB-INF/classes) and, beside them, the files that may name
     # classes (web.xml, a Spring XML): the application's own code, for reachability.
     code: bool = False
-    # Also yield .json files inside CODE_FOLDERS when building the code store (never set during the scan pass).
-    json_resources: bool = False
-    # Also yield the configuration files outside any jar ("config": see _is_config), and tell of every file by its location.
-    config_files: bool = False
-    told_of: Callable[[str], None] | None = None
+    # For the code store, never in the scan's own pass: every file outside a jar that may hold settings (see holds_settings)
+    # is yielded as a "resource" whatever else it is (a pom.xml, a package.json), if this says by the location that it is wanted.
+    settings: Callable[[str], bool] | None = None
+    # Why there is no room for a "resource" at this location and of this size, if there is none: it is not read then.
+    no_room: Callable[[str, int], str | None] | None = None
+    # Is told of every file outside a jar by its location, and whether a Java runtime has it.
+    told_of: Callable[[str, bool], None] | None = None
     # Also yield the scripts and pages, those in jars too, of which this says by the location that they are wanted.
     pages: Callable[[str], bool] | None = None
+    # Yield nothing but the files at these locations, each as a "python-list", and open only what holds one: requirements
+    # files take them in, whatever they are called.
+    lists: Collection[str] | None = None
+    # What an image with a requirements file has in the end (see _in_the_end), by its location and layers. The walk for
+    # ``lists`` is given it: to unpack all layers for that once more takes as long as the first time.
+    images: dict[tuple[str, ...], tuple[dict[str, int], dict[str, str], set[str]]] = field(default_factory=dict)
     resource_max: int = CODE_MAX_SIZE
     warnings: list[str] = field(default_factory=list)
     # Where something is that could not be opened or read whole: what it holds is not in the result.
     not_read: list[str] = field(default_factory=list)
+    # Those of them that hold other files, and what may be among these: "archive", or "python-archive" with no Java code.
+    not_opened: dict[str, str] = field(default_factory=dict)
     skipped_runtime_jars: int = 0
     skipped_caches: list[str] = field(default_factory=list)
     not_covered: dict[str, list[str]] = field(default_factory=dict)
@@ -254,6 +274,15 @@ class Walker:
     skipped_pages: list[tuple[str, str]] = field(default_factory=list)
     skipped_runtime_pages: int = 0
     _runtime_jars: set[str] = field(default_factory=set)
+
+    def __post_init__(self):
+        # With every folder and archive that one is in.
+        self._on_the_way = frozenset(way for at in self.lists or () for part in [at, *(at[:cut.start()] for cut in re.finditer("/", at))]
+                                     for way in (part, part.removesuffix("!")))
+
+    def leads_nowhere(self, location: str) -> bool:
+        """Whether there is nothing to look for at a location or in what is there, if only some files are (see ``lists``)."""
+        return self.lists is not None and location not in self._on_the_way
 
     def walk(self, path: Path, label: str | None = None) -> Iterator[Item]:
         path = Path(path)
@@ -277,9 +306,12 @@ class Walker:
         return (len(self.warnings) + len(self.skipped_caches) + self.skipped_runtime_jars + len(self.python_folders)
                 + sum(map(len, self.not_covered.values())))
 
-    def _unread(self, location: str, why: str):
+    def _unread(self, location: str, why: str, holds: str | None = "archive"):
+        """``holds``: see ``not_opened``; None for a file that is no archive."""
         self.warnings.append(f"{location}: {why}")
         self.not_read.append(location)
+        if holds:
+            self.not_opened.setdefault(location, holds)
 
     # ---- containers -----------------------------------------------------------------------------------
 
@@ -321,7 +353,7 @@ class Walker:
             if only and not relative:
                 dirs[:] = [only]
                 continue
-            if follow_links:
+            if follow_links and self.lists is None:
                 # A link back up the tree, or two links to one directory: walk it once.
                 status = here.stat()
                 identity = (status.st_dev, status.st_ino) if status.st_ino else here.resolve()
@@ -339,7 +371,7 @@ class Walker:
                 links |= {relative + name: _target(here / name) for name in dirs + files if (here / name).is_symlink()}
             kept = []
             for name in sorted(dirs):
-                if name in SKIP_DIRS or self._pruned(f"{prefix}{relative}{name}"):
+                if name in SKIP_DIRS or self._pruned(f"{prefix}{relative}{name}") or self.leads_nowhere(f"{prefix}{relative}{name}"):
                     continue
                 if _is_cache(f"{relative}{name}".split("/")) or _tagged_cache(here / name):
                     self.skipped_caches.append(f"{prefix}{relative}{name}")
@@ -364,7 +396,7 @@ class Walker:
             for name in sorted(files):
                 full = here / name
                 rel = relative + name
-                if any(fnmatch(prefix + rel, pattern) for pattern in self.exclude):
+                if self.leads_nowhere(prefix + rel) or any(fnmatch(prefix + rel, pattern) for pattern in self.exclude):
                     continue
                 if full.is_symlink():
                     if not follow_links:
@@ -372,10 +404,10 @@ class Walker:
                     if not full.exists():
                         why = "broken symbolic link, skipped"
                         if self._stands_for_a_component(rel, _target(full)):
-                            self._unread(prefix + rel, why)
+                            self._unread(prefix + rel, why, _held_by_name(rel))
                         else:
                             self.warnings.append(f"{prefix}{rel}: {why}")
-                        self._page_not_there(prefix + rel, rel)
+                        self._not_there(prefix + rel, rel, tuple(homes))
                         continue
                 if not full.is_file():
                     continue
@@ -387,9 +419,10 @@ class Walker:
         def is_there(path: str) -> bool:
             return os.path.lexists(root / path)
 
-        for name, target in [*self._linked(links, is_there, under, prefix),
+        for name, target in [*self._linked(links, is_there, lambda path: (root / path).is_file(), under, prefix, tuple(homes)),
                              *(made for link, folder in again for made in self._made_packages(link, folder, under, is_there, prefix))]:
-            if (root / target).is_file():
+            # A link that was passed over on the way may lead out of what was unpacked.
+            if (root / target).is_file() and (follow_links or os.path.realpath(root / target).startswith(os.path.join(top, ""))):
                 yield from self._file(prefix + name, name, _disk_entry(root / target), depth, tuple(homes), told)
 
     def _made_packages(self, link: str, folder: str, under: Callable[[str], Iterable[str]], is_there: Callable[[str], bool],
@@ -408,12 +441,19 @@ class Walker:
                     self.linked[prefix + renamed] = (prefix + package, any(is_there(posixpath.join(package, own)) for own in _OF_A_PROJECT))
                 yield renamed, name
 
-    def _linked(self, links: dict[str, str], holds: Callable[[str], bool], under: Callable[[str], Iterable[str]], prefix: str,
+    def _linked(self, links: dict[str, str], holds: Callable[[str], bool], is_file: Callable[[str], bool],
+                under: Callable[[str], Iterable[str]], prefix: str, homes: tuple[str, ...],
                 whole_system: bool = False) -> Iterator[tuple[str, str]]:
         """What the symbolic links of an archive lead to in it, where it is not read as what the link's name says. One
         that leads out of it to a component or a lock file is named as not read: whoever unpacks it may have that. Of
         a ``whole_system`` the others are not told of: they lead to what is there when it runs (/proc/mounts).
         ``under``: the files in a folder of it."""
+        if self.lists is not None:
+            for at in sorted(self._on_the_way):
+                name = at.removeprefix(prefix)
+                if name != at and (held := _resolved(name, links)) not in (None, name) and is_file(held):
+                    yield name, held
+            return
         astray = []
         # A folder may have nothing but links in it.
         folders = _with_folders(map(posixpath.dirname, links))
@@ -425,13 +465,14 @@ class Walker:
             if any(fnmatch(prefix + name, pattern) for pattern in self.exclude):
                 continue
             kind = self._kind(name, posixpath.basename(name).lower())
+            is_settings = _is_named_for_settings(name) and self._may_hold_settings(prefix + name, name, homes)
             held = _resolved(name, links)
             if held is None or not is_there(held):
                 held = next((path for path in _as_installed(name, target) if is_there(path)), None)
             if held is None:
-                self._page_not_there(prefix + name, name)
+                self._not_there(prefix + name, name, homes)
                 if self._stands_for_a_component(name, target):
-                    self._unread(prefix + name, f"a symbolic link to {target}, which the archive does not hold")
+                    self._unread(prefix + name, f"a symbolic link to {target}, which the archive does not hold", _held_by_name(name))
                 elif kind is not None and not whole_system:
                     astray.append(name)
             elif posixpath.basename(name) in _PACKAGE_FOLDERS or _INSTALLED_PACKAGE.search(name):
@@ -440,8 +481,13 @@ class Walker:
                             "node_modules" not in folder.split("/") or _STORED.search(folder)):
                         yield from self._made_packages(place, folder, under, is_there, prefix)
             elif (kind not in (None, "sniff") and (kind in _READ_AS_TEXT or kind != self._kind(held, posixpath.basename(held).lower()))
-                    or self._is_page(name)):
+                    # A system's own are left out by where they are, and the link to one may be what makes it a program's.
+                    or self._is_page(name) or is_settings):
                 yield name, held
+                continue
+            # Of one that is read the name is told of when it is.
+            if self.told_of and held is not None and is_file(held) and not self._is_left_out(prefix + name, name):
+                self.told_of(prefix + name, _is_of_runtime(name, homes))
         if astray:
             self.warnings.append(f"{prefix.removesuffix('!/')}: {len(astray)} symbolic link{'s lead' if len(astray) > 1 else ' leads'} to "
                                  f"what it does not hold ({', '.join(astray[:3])}{f' and {len(astray) - 3} more' if astray[3:] else ''})")
@@ -452,28 +498,47 @@ class Walker:
             return False    # Debian's JDK links to its sources, which are in a package of their own
         for path in (link, target.replace("\\", "/").rstrip("/")):
             parts = path.split("/")
-            if (self._kind(path, parts[-1].lower()) not in (None, "sniff", "sniff-resource", "resource", "class", "js", "npm-script", "program", "npm-workspaces", "python-folder", "config")
+            if (self._kind(path, parts[-1].lower()) not in (None, "sniff", "sniff-resource", "resource", "class", "js", "npm-script", "program", "npm-workspaces", "python-folder")
                     or parts[-1] in _PACKAGE_FOLDERS or parts[-2:] in (["WEB-INF", "lib"], ["BOOT-INF", "lib"])):
                 return True
         # A package. One that a project links to where it would be installed is the lock file's to tell of.
         parts = link.split("/")
         return parts[-2:-1] == ["node_modules"] and parts[-1] != ".bin" or parts[-3:-2] == ["node_modules"] and parts[-2][:1] == "@"
 
+    def _is_left_out(self, location: str, inner_name: str) -> bool:
+        # macOS archivers add __MACOSX/ and ._name AppleDouble entries: metadata, never content.
+        # An image's layer marks a file as removed with an empty one, .wh.<name>.
+        *folders, name = inner_name.split("/")
+        return (any(fnmatch(location, pattern) for pattern in self.exclude) or bool(SKIP_DIRS & set(folders))
+                or name.startswith(("._", ".wh.")) or _is_cache(folders))
+
+    def _may_hold_settings(self, location: str, inner_name: str, homes: tuple[str, ...]) -> bool:
+        """By its name. Of one without an extension only its beginning says it."""
+        return (("." not in posixpath.basename(inner_name) or _is_named_for_settings(inner_name))
+                and self._are_settings_wanted(location, inner_name, homes))
+
+    def _are_settings_wanted(self, location: str, inner_name: str, homes: tuple[str, ...]) -> bool:
+        return (self.settings is not None and not INSTALLED_PACKAGES.intersection(inner_name.split("/")[:-1])
+                and not _is_of_runtime(inner_name, homes) and self.settings(location))
+
     def _file(self, location: str, inner_name: str, entry: _Entry, depth: int,
               homes: tuple[str, ...] = (), told: Collection[str] | None = None, only_page: bool = False) -> Iterator[Item]:
         """``homes``: see _java_homes. ``told``: see _told_packages; None where nobody looked. ``only_page``: a page in a jar,
         which nothing else is asked about."""
-        if any(fnmatch(location, pattern) for pattern in self.exclude):
+        if self.leads_nowhere(location) or self._is_left_out(location, inner_name):
             return
-        # macOS archivers add __MACOSX/ and ._name AppleDouble entries: metadata, never content.
-        # An image's layer marks a file as removed with an empty one, .wh.<name>.
-        *folders, name = inner_name.split("/")
-        if SKIP_DIRS & set(folders) or name.startswith(("._", ".wh.")) or _is_cache(folders):
-            return
+        name = posixpath.basename(inner_name)
         if self.told_of and not only_page:
-            self.told_of(location)
+            self.told_of(location, _is_of_runtime(inner_name, homes))
         is_page = self._is_page(inner_name)
-        kind = None if only_page else self._kind(inner_name, posixpath.basename(inner_name).lower(), homes, told)
+        kind = None if only_page else self._kind(inner_name, name.lower(), homes, told)
+        may_hold = not only_page and self._may_hold_settings(location, inner_name, homes)
+        # A start script may be an archive with a script in front, as an executable jar is.
+        is_named_for_it = may_hold and _is_named_for_settings(inner_name)
+        if is_named_for_it and (kind is None or holds_settings(name) and not name.lower().endswith(START_FILES)):
+            kind = "resource"
+        if self.lists is not None and location in self.lists:
+            kind = "python-list"
         if kind is None:
             if is_page:
                 yield from self._page(location, inner_name, entry, homes)
@@ -498,7 +563,8 @@ class Walker:
             if kind in ("sniff", "rar", "sniff-resource", "program"):
                 sniffed = self._sniffed_kind(entry, "sniff" if kind == "sniff-resource" else kind, location)
                 # A file under a name a resource may have (spring.factories) is one unless it is an archive.
-                kind = "resource" if sniffed is None and kind == "sniff-resource" else sniffed
+                kind = "resource" if sniffed is None and (
+                    kind == "sniff-resource" or is_named_for_it or may_hold and begins_as_script(entry.head())) else sniffed
                 if kind is None:
                     if is_page:
                         yield from self._page(location, inner_name, entry, homes)
@@ -518,22 +584,24 @@ class Walker:
                     # (without the analysis it would not have been read at all).
                     try:
                         data = entry.read()
-                    except _UNREADABLE as error:
+                    except UNREADABLE as error:
                         self.skipped_classes.append((location, f"cannot be read ({error.__class__.__name__}: "
                                                                f"{error})"))
                         return
                     yield Item(kind, location, data)
                 return
-            if kind in ("resource", "config"):
+            if kind == "resource":
                 # Read only for reachability, as a class is: one not read is listed there, and is no warning.
                 if entry.size is not None and entry.size > self.resource_max:
                     self.skipped_resources.append((location, f"larger than {self.resource_max} bytes, not read"))
                 elif self._bomb(entry, location, warn=False):
                     self.skipped_resources.append((location, "a likely decompression bomb, not read"))
+                elif self.no_room and entry.size is not None and (why := self.no_room(location, entry.size)):
+                    self.skipped_resources.append((location, why))
                 else:
                     try:
                         data = entry.read()
-                    except _UNREADABLE as error:
+                    except UNREADABLE as error:
                         self.skipped_resources.append((location, f"cannot be read ({error.__class__.__name__}: "
                                                                  f"{error})"))
                         return
@@ -544,12 +612,12 @@ class Walker:
                 is_script = kind in ("js", "npm-script")
                 if kind == "npm-script" and entry.size is not None and entry.size < PACKED_JS_MIN_SIZE:
                     return
-                limit = JS_MAX_SIZE if is_script else MANIFEST_MAX_SIZE
+                limit = JS_MAX_SIZE if is_script else LIST_MAX_SIZE if kind == "python-list" else MANIFEST_MAX_SIZE
                 if entry.size is not None and entry.size > limit:
                     if not is_script:
-                        self._unread(location, f"larger than {limit} bytes, skipped")
+                        self._unread(location, f"larger than {limit} bytes, skipped", None)
                     return
-                if self._bomb(entry, location):
+                if self._bomb(entry, location, holds=None):
                     return
                 data = entry.read()
                 if is_script and not JS_MIN_SIZE <= len(data) <= JS_MAX_SIZE:
@@ -567,6 +635,8 @@ class Walker:
             if kind == "tar":
                 _refuse_compression(entry.head())
             with _materialized(entry) as source:
+                if self._are_settings_wanted(location, inner_name, homes):
+                    yield from self._script_in_front(source, location)
                 if kind == "zip-or-jar":
                     kind = "jar" if _holds_classes(source) else "zip"
                 if kind in ("jar", "runtime-jar"):
@@ -582,19 +652,40 @@ class Walker:
                     yield from self._asar(source, location, depth + 1)
                 elif kind == "external":
                     yield from self._external(source, location, depth + 1)
-        except _UNREADABLE as error:
+        except UNREADABLE as error:
             if kind == "sniff-resource":
                 self.skipped_resources.append((location, f"cannot be read ({error.__class__.__name__}: {error})"))
                 return
-            self._unread(location, f"cannot open ({error.__class__.__name__}: {error})")
+            self._unread(location, f"cannot open ({error.__class__.__name__}: {error})", "archive" if kind in _ARCHIVES else None)
+
+    def _script_in_front(self, archive: bytes | Path, location: str) -> Iterator[Item]:
+        """What an executable jar begins with starts it: Spring Boot's launcher may have the JAVA_OPTS written into it."""
+        with open(archive, "rb") if isinstance(archive, Path) else io.BytesIO(archive) as handle:
+            script = handle.read(HEAD_SIZE)
+            if not begins_as_script(script):
+                return
+            script += handle.read(self.resource_max)
+        script = script.partition(b"PK\x03\x04")[0]
+        if len(script) > self.resource_max:
+            self.skipped_resources.append((location, f"the script in front of an archive is larger than {self.resource_max} bytes, not read"))
+        elif self.no_room and (why := self.no_room(location, len(script))):
+            self.skipped_resources.append((location, why))
+        else:
+            yield Item("resource", location, script)
 
     def _is_page(self, name: str) -> bool:
         return self.pages is not None and name.lower().endswith(PAGES)
 
-    def _page_not_there(self, location: str, inner_name: str):
+    def _not_there(self, location: str, inner_name: str, homes: tuple[str, ...]):
+        """A link that leads to nothing, if it is named for a page or for settings."""
         folders = inner_name.split("/")[:-1]
         if self._is_page(inner_name) and not (SKIP_DIRS & set(folders) or _is_cache(folders)) and self.pages(location):
-            self.skipped_pages.append((location, "a symbolic link to what the delivery does not hold"))
+            self.skipped_pages.append((location, _NOT_HELD))
+        if (_is_named_for_settings(inner_name) and self._may_hold_settings(location, inner_name, homes)
+                and not self._is_left_out(location, inner_name)):
+            if self.told_of:
+                self.told_of(location, False)
+            self.skipped_resources.append((location, _NOT_HELD))
 
     def _page(self, location: str, inner_name: str, entry: _Entry, homes: tuple[str, ...]) -> Iterator[Item]:
         if _is_java_runtime(inner_name) or inner_name.startswith(homes) or location.rpartition("!/")[0] in self._runtime_jars:
@@ -609,7 +700,7 @@ class Walker:
             # The scan has told of what it could not read, and a page that it did not read at all is no warning.
             try:
                 data = entry.read()
-            except _UNREADABLE as error:
+            except UNREADABLE as error:
                 self.skipped_pages.append((location, f"cannot be read ({error.__class__.__name__})"))
                 return
             yield Item("page", location, data)
@@ -674,12 +765,8 @@ class Walker:
             if lower.endswith(".class"):
                 return None if lower == "module-info.class" else "class"
             # A service file is named for the interface it lists implementations of, without an extension of its own.
-            if CODE_FOLDERS & set(parts[:-1]) and (lower.endswith(CODE_RESOURCES)
-                                                   or (self.json_resources and lower.endswith(".json"))
-                                                   or parts[-3:-1] == ["META-INF", "services"]):
+            if CODE_FOLDERS & set(parts[:-1]) and (lower.endswith(CODE_RESOURCES) or parts[-3:-1] == ["META-INF", "services"]):
                 return "resource" if extension in NOT_ARCHIVES else "sniff-resource"
-            if self.config_files and _is_config(parts, lower):
-                return "config"
         # Shared libraries (libc.so.6) and manual pages carry numbered extensions.
         if extension in NOT_ARCHIVES or extension.isdigit():
             return None
@@ -735,23 +822,25 @@ class Walker:
         program.seek(max(program.seek(0, os.SEEK_END) - PACKED_MIN_SIZE, 0))
         found = _PYINSTALLER.search(program.read()) is not None
         if found:
-            self._unread(location, "a program made with PyInstaller, not opened: the Python packages in it are not in this result")
+            self._unread(location, "a program made with PyInstaller, not opened: the Python packages in it are not in this result",
+                         "python-archive")
         return found
 
     def _is_no_requirements(self, entry: _Entry, location: str) -> bool:
         """Whether a file is only called what a list of required Python packages is; what cannot be read is one."""
         try:
             return (entry.size or 0) <= CODE_MAX_SIZE and pypi.is_prose(location, entry.head(CODE_MAX_SIZE))
-        except _UNREADABLE:
+        except UNREADABLE:
             return False
 
-    def _bomb(self, entry: _Entry, location: str, warn: bool = True) -> bool:
-        """``warn``: False for a file read only for reachability, which without it would not be read at all."""
+    def _bomb(self, entry: _Entry, location: str, warn: bool = True, holds: str | None = "archive") -> bool:
+        """``warn``: False for a file read only for reachability, which without it would not be read at all.
+        ``holds``: see _unread."""
         if (entry.compressed is not None and entry.size is not None and entry.size > SPOOL_SIZE
                 and entry.size > BOMB_RATIO * max(entry.compressed, 1)):
             if warn:
                 self._unread(location, f"expands {entry.size // max(entry.compressed, 1)}:1 to {entry.size} bytes, "
-                                       "skipped as a likely decompression bomb")
+                                       "skipped as a likely decompression bomb", holds)
             return True
         return False
 
@@ -779,12 +868,15 @@ class Walker:
                 if stat.S_ISLNK(info.external_attr >> 16) and info.file_size <= HEAD_SIZE and not info.flag_bits & 1}
             entries = [(name, _Entry(info.file_size, lambda info=info: archive.open(info), compressed=info.compress_size))
                        for name, info in infos if name not in links]
-            for name, entry in entries:
+            files = dict(entries)
+            # Of two files of one path the later is what an unpacked archive has. It comes first: what is kept of one path is
+            # the first that comes.
+            for name, entry in sorted(entries, key=lambda one: files[one[0]] is not one[1]):
                 yield from self._file(f"{location}!/{name}", folder + name, entry, depth, homes, told,
                                       only_page=name in pages and not name.lower().endswith(IN_A_JAR))
-            files = dict(entries) if links else {}
+            files = files if links else {}
             held = _with_folders(files)
-            for name, target in self._linked(links, held.__contains__, _under(files), f"{location}!/"):
+            for name, target in self._linked(links, held.__contains__, files.__contains__, _under(files), f"{location}!/", homes):
                 if target in files:
                     yield from self._file(f"{location}!/{name}", folder + name, files[target], depth, homes, told)
 
@@ -820,7 +912,7 @@ class Walker:
             homes, told = _java_homes(files), _told_packages(files)
             for name, entry in files.items():
                 yield from self._file(f"{location}!/{name.removeprefix(top)}", name, entry, depth, homes, told)
-            for name, target in self._linked(links, _with_folders(files).__contains__, _under(files), f"{location}!/"):
+            for name, target in self._linked(links, _with_folders(files).__contains__, files.__contains__, _under(files), f"{location}!/", homes):
                 if target in files:
                     yield from self._file(f"{location}!/{name.removeprefix(top)}", name, files[target], depth, homes, told)
 
@@ -869,7 +961,7 @@ class Walker:
                     yield from self._file(f"{location}!/{name}", name, _tar_entry(archive, member), depth, homes, told)
             links = {name: m.linkname for name, m in named.items() if m.issym() and name not in unreadable}
             held = _with_folders(name for name, m in named.items() if not m.issym()) if links else set()
-            for name, target in self._linked(links, held.__contains__, _under(files), f"{location}!/"):
+            for name, target in self._linked(links, held.__contains__, files.__contains__, _under(files), f"{location}!/", homes):
                 if target in files and target not in unreadable:
                     yield from self._file(f"{location}!/{name}", name, _tar_entry(archive, files[target]), depth, homes, told)
 
@@ -960,12 +1052,48 @@ class Walker:
         if absent and not images and not known:
             # An index names the image of every platform, and most often only one of them is delivered.
             self.not_read.append(location)
+            self.not_opened.setdefault(location, "archive")
         return images
 
     def _image(self, open_layer: Callable[[str, bool], contextlib.AbstractContextManager[tarfile.TarFile]], layers: list[str],
                location: str, depth: int) -> Iterator[Item]:
-        """Apply the layers in order (whiteouts included) and walk only the files present in the final image.
-        ``open_layer``: takes the layer, and whether it is only listed."""
+        """Walk only the files present in the final image. ``open_layer``: takes the layer, and whether it is only listed."""
+        held = self.images.get((location, *layers)) or self._in_the_end(open_layer, layers, location)
+        if held is None:
+            return
+        final, links, folders = held
+        homes, told = _java_homes(final), _told_packages(final)
+        named_by_links: dict[str, list[str]] = {}
+        there = _with_folders([*final, *folders]) if links else set()
+        for name, target in self._linked(links, there.__contains__, final.__contains__, _under(final), f"{location}/", homes, whole_system=True):
+            named_by_links.setdefault(target, []).append(name)
+        in_layers: dict[int, set[str]] = {}
+        for path, index in final.items():
+            if self.lists is not None and all(self.leads_nowhere(f"{location}/{name}") for name in [path, *named_by_links.get(path, [])]):
+                continue
+            kind = self._kind(path, posixpath.basename(path).lower(), homes, told)
+            if kind in ("python-lock", "foreign:Python"):
+                self.images[(location, *layers)] = held
+            if (path in named_by_links or self._is_page(path) or kind is not None
+                    or self._may_hold_settings(f"{location}/{path}", path, homes) or self.lists is not None):
+                in_layers.setdefault(index, set()).add(path)
+            elif self.told_of and not self._is_left_out(f"{location}/{path}", path):
+                self.told_of(f"{location}/{path}", _is_of_runtime(path, homes))
+        for index, layer in enumerate(layers):
+            if not (wanted := in_layers.get(index)):
+                continue
+            with open_layer(layer, False) as layer_tar:
+                # A name stored twice in a layer unpacks to its last member.
+                last = {path: member for member in layer_tar for path in [_clean(member.name)] if path in wanted}
+                for path, member in last.items():
+                    if member.isfile() or member.islnk():
+                        for name in [path, *named_by_links.get(path, [])]:
+                            yield from self._file(f"{location}/{name}", name, _tar_entry(layer_tar, member), depth, homes, told)
+
+    def _in_the_end(self, open_layer: Callable[[str, bool], contextlib.AbstractContextManager[tarfile.TarFile]], layers: list[str],
+                    location: str) -> tuple[dict[str, int], dict[str, str], set[str]] | None:
+        """What there is when the layers were applied in order (whiteouts included): the files with the layer that each is in,
+        the links with their targets, and the folders."""
         final: dict[str, int] = {}
         links: dict[str, str] = {}
         folders: set[str] = set()
@@ -1006,24 +1134,8 @@ class Walker:
                 folders |= entered
         except (tarfile.TarError, OSError, EOFError, zlib.error, lzma.LZMAError, _Unsupported) as error:
             self._unread(location, f"a layer cannot be read ({error}), image skipped")
-            return
-        homes, told = _java_homes(final), _told_packages(final)
-        named_by_links: dict[str, list[str]] = {}
-        held = _with_folders([*final, *folders]) if links else set()
-        for name, target in self._linked(links, held.__contains__, _under(final), f"{location}/", whole_system=True):
-            named_by_links.setdefault(target, []).append(name)
-        for index, layer in enumerate(layers):
-            wanted = {p for p, i in final.items() if i == index and (
-                p in named_by_links or self._is_page(p) or self._kind(p, posixpath.basename(p).lower(), homes, told) is not None)}
-            if not wanted:
-                continue
-            with open_layer(layer, False) as layer_tar:
-                # A name stored twice in a layer unpacks to its last member.
-                last = {path: member for member in layer_tar for path in [_clean(member.name)] if path in wanted}
-                for path, member in last.items():
-                    if member.isfile() or member.islnk():
-                        for name in [path, *named_by_links.get(path, [])]:
-                            yield from self._file(f"{location}/{name}", name, _tar_entry(layer_tar, member), depth, homes, told)
+            return None
+        return final, links, folders
 
     def _external(self, source: bytes | Path, location: str, depth: int) -> Iterator[Item]:
         tool = self.unpacker or next((t for t in ("unrar", "7zz", "7z", "bsdtar") if shutil.which(t)), None)
@@ -1176,10 +1288,35 @@ def printable(value):
     return value
 
 
-def _is_config(parts: list[str], lower: str) -> bool:
-    """``lower``: the file's own name. The list of accounts is not kept: it tells which folder etc is the system's."""
-    return (bool(CONFIG_FOLDERS.intersection(parts[:-1])) and lower.endswith(_CONFIG_FILES)
-            or bool(_CONFIG_BESIDE.fullmatch(lower)) or "/".join(parts[-2:]) == SYSTEM_ACCOUNTS)
+def as_written(name: str) -> str:
+    """The name without what says that the file is a sample or an older state: application.yml.example is a YAML file."""
+    while name.lower().endswith(_COPIES):
+        name = name.rpartition(".")[0]
+    return name
+
+
+def holds_settings(path: str) -> bool:
+    """Whether a file of this name is one that holds settings, or that starts a program. One without an extension may be a
+    start script as well, which only its beginning says (see begins_as_script)."""
+    name = as_written(path.rpartition("/")[2].lower())
+    return name.endswith((*CONFIG_FILES, *START_FILES)) or name in _START_NAMES or name.startswith((".env.", "dockerfile."))
+
+
+def _is_named_for_settings(path: str) -> bool:
+    return holds_settings(path) or _OF_SERVICES.match(path) is not None
+
+
+def begins_as_script(head: bytes) -> bool:
+    return head.startswith(b"#!")
+
+
+def _held_by_name(link: str) -> str | None:
+    """What a link that leads nowhere may stand for (see Walker.not_opened): an archive or a folder, unless it is named as a text."""
+    return None if posixpath.splitext(link)[1][1:].lower() in NOT_ARCHIVES else "archive"
+
+
+def _is_of_runtime(path: str, homes: tuple[str, ...]) -> bool:
+    return _is_java_runtime(path) or bool(homes) and path.startswith(homes)
 
 
 def _is_of_one_inside(archive: zipfile.ZipFile) -> bool:
@@ -1626,7 +1763,7 @@ def _tagged_cache(directory: Path) -> bool:
 
 
 def _is_cache(parts: list[str]) -> bool:
-    return any(tuple(parts[i:i + len(pair)]) == pair for pair in CACHE_DIRS for i in range(len(parts)))
+    return not _IN_CACHE_DIRS.isdisjoint(parts) and any(tuple(parts[i:i + len(pair)]) == pair for pair in CACHE_DIRS for i in range(len(parts)))
 
 
 def _blob_path(descriptor) -> str | None:

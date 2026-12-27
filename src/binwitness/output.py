@@ -7,14 +7,16 @@ import json
 import re
 import uuid
 from collections import Counter
+from collections.abc import Callable
 from datetime import datetime, timezone
 from pathlib import Path
 
-from binwitness import __version__, dependencies, products, reachability, uncovered
+from binwitness import __version__, dependencies, outgoing, products, reachability, registries, uncovered, upgrades
 from binwitness.licenses import is_spdx_expression, spdx_id
 from binwitness.nvd import LEFT_OUT
 from binwitness.scan import CONFIDENCE, HASH_INDEX_MISSING, OFFLINE_UNKNOWN, dev_only, known_by_a_trace, lookup_failed, scopes_of, trace_only
-from binwitness.tree import SCOPE_ORDER
+from binwitness.plan import HOST, advice_text, crossing, crossing_text, families_of, family_text, plan, step_text, target_text, upgrade_text
+from binwitness.tree import brought_in
 from binwitness.versions import compare
 from binwitness.vulns import SEVERITIES
 
@@ -26,7 +28,7 @@ _SCOPE = {"runtime": "required", "dev": "excluded"}
 def write_all(result: dict, out_dir: Path) -> list[Path]:
     out_dir.mkdir(parents=True, exist_ok=True)
     paths = [out_dir / "binwitness.json", out_dir / "sbom.cdx.json", out_dir / "components.csv",
-             out_dir / "vulnerabilities.csv", out_dir / "candidates.csv", out_dir / "sbom.spdx.json"]
+             out_dir / "vulnerabilities.csv", out_dir / "candidates.csv", out_dir / "sbom.spdx.json", out_dir / "upgrades.csv"]
     # All three made before any is written: one that cannot be made leaves no file that looks like a result.
     documents = {0: result, 1: cyclonedx(result), 5: spdx(result)}
     for index, document in documents.items():
@@ -34,6 +36,7 @@ def write_all(result: dict, out_dir: Path) -> list[Path]:
     components_csv(result, paths[2])
     vulnerabilities_csv(result, paths[3])
     candidates_csv(result, paths[4])
+    upgrades_csv(result, paths[6])
     return paths
 
 
@@ -62,6 +65,7 @@ def cyclonedx(result: dict) -> dict:
     components = []
     refs: dict[str, list[str]] = {}
     file_refs: dict[str, str] = {}  # SHA-1 -> bom-ref, for the dependency graph
+    merged_refs: dict[str, str] = {}    # purl -> bom-ref of what of a component is merged into jars
     families = families_of(result)
     for c in result["components"]:
         group, name = c["name"].split(":", 1) if c["ecosystem"] == "maven" else ("", c["name"])
@@ -101,20 +105,24 @@ def cyclonedx(result: dict) -> dict:
             properties.append({"name": "binwitness:vulnerabilities", "value": "not checked: the lookup failed"})
         # One entry per file: a tampered copy and the original share coordinates but not hashes, and a
         # reviewer needs to know which of them was changed.
-        for file in c["files"] or [None]:
+        for file, locations in (copies := _copies(c)):
             copy = dict(entry)
+            if len(copies) > 1:
+                copy["evidence"] = {**entry["evidence"], "occurrences": [{"location": loc} for loc in locations]}
             if file:
                 if len(c["files"]) > 1:
                     copy["bom-ref"] = f"{c['purl']}#{file['sha1']}"
-                    copy["evidence"] = {**entry["evidence"],
-                                        "occurrences": [{"location": loc} for loc in file["locations"]]}
                 copy["hashes"] = _hashes(file)
                 extra = [{"name": "binwitness:published", "value": file["published"]}]
                 if file.get("repository"):
                     extra.append({"name": "binwitness:repository", "value": file["repository"]})
                 copy["properties"] = extra + properties
-            elif properties:
-                copy["properties"] = properties
+            else:
+                if c["files"]:
+                    copy["bom-ref"] = f"{c['purl']}#merged"
+                merged_refs[c["purl"]] = copy["bom-ref"]
+                if properties:
+                    copy["properties"] = properties
             refs.setdefault(c["purl"], []).append(copy["bom-ref"])
             if file:
                 file_refs[file["sha1"]] = copy["bom-ref"]
@@ -184,32 +192,48 @@ def cyclonedx(result: dict) -> dict:
         "bomFormat": "CycloneDX", "specVersion": "1.5", "serialNumber": f"urn:uuid:{uuid.uuid4()}", "version": 1,
         "metadata": metadata,
         "components": components,
-        "dependencies": _dependency_graph(result, file_refs, [s["bom-ref"] for s in subjects],
+        "dependencies": _dependency_graph(result, file_refs, merged_refs, [s["bom-ref"] for s in subjects],
                                           metadata.get("component", {}).get("bom-ref")),
         "vulnerabilities": vulnerabilities,
     }
 
 
-def _dependency_graph(result: dict, file_refs: dict[str, str], input_refs: list[str], root: str | None) -> list[dict]:
+def _copies(component: dict) -> list[tuple[dict | None, list[str]]]:
+    """What a component has entries for, and where that is: each of its files, and what is merged into jars, which is no file.
+    A component that has neither, such as an npm package, has one."""
+    files = [(file, file["locations"]) for file in component["files"]]
+    if files and not component.get("merged_copies"):
+        return files
+    at_files = {location for _, locations in files for location in locations}
+    return [*files, (None, [location for location in component["locations"] if location not in at_files])]
+
+
+def _dependency_graph(result: dict, file_refs: dict[str, str], merged_refs: dict[str, str], input_refs: list[str],
+                      root: str | None) -> list[dict]:
     """A jar whose dependencies are known is listed, with none when none of them is delivered; a jar whose POM
     could not be read is not, which in CycloneDX means not known. Each input depends on the jars in it that no
     other jar there is found to depend on."""
-    graph = dependencies.edges(result)
-    out = []
-    for sha1, ref in file_refs.items():
-        if sha1 in graph:
-            out.append({"ref": ref, "dependsOn": sorted({file_refs[t] for t in graph[sha1] if t in file_refs})})
+    graph, found = dependencies.edges(result), dependencies.nodes(result)
+    ref_of = file_refs | {node["id"]: merged_refs[node["component"]["purl"]] for node in found if node["merged_into"]}
+    needs: dict[str, set[str]] = {}
+    for ident, ref in ref_of.items():
+        if ident in graph:
+            needs.setdefault(ref, set()).update({ref_of[t] for t in graph[ident] if t in ref_of} - {ref})
+    out = [{"ref": ref, "dependsOn": sorted(needed)} for ref, needed in needs.items()]
     names = [i["name"] for i in result["inputs"]]
     in_input: dict[int, set[str]] = {}
-    for node in dependencies.nodes(result):
+    merged: dict[str, list[str]] = {}
+    for node in found:
+        if node["merged_into"]:
+            merged.setdefault(node["merged_into"], []).append(node["id"])
         for location in node["locations"]:
             number = dependencies.input_of(location, names)
             if number is not None:
-                in_input.setdefault(number, set()).add(node["sha1"])
+                in_input.setdefault(number, set()).add(node["id"])
     tops = []
     for number, ref in enumerate(input_refs):
         inside = in_input.get(number, set())
-        reached = {t for s in inside for t in graph.get(s, ())}
+        reached = {t for s in inside for each in (s, *merged.get(s, ())) for t in graph.get(each, ())}
         tops.append({"ref": ref, "dependsOn": sorted({file_refs[s] for s in inside - reached if s in file_refs})})
     if root and root not in input_refs:
         tops.insert(0, {"ref": root, "dependsOn": list(input_refs)})
@@ -218,7 +242,7 @@ def _dependency_graph(result: dict, file_refs: dict[str, str], input_refs: list[
 
 def spdx(result: dict) -> dict:
     """SPDX 2.3: a package per input and per delivered file (a component found in several different files has
-    one per file, as in CycloneDX); CONTAINS follows where each was found, DEPENDS_ON the dependency graph.
+    one per file, and one for its copies in other jars, as in CycloneDX); CONTAINS follows where each was found, DEPENDS_ON the dependency graph.
     Vulnerabilities are advisory references of the packages they affect."""
     names = [i["name"] for i in result["inputs"]]
     packages, relationships, extracted = [], [], {}
@@ -237,9 +261,10 @@ def spdx(result: dict) -> dict:
         for affected in v["affects"]:
             advisories.setdefault(affected, []).append(v)
     by_file, at = {}, {}  # SHA-1 -> SPDXID; location of a file -> SPDXID
+    merged = {}           # purl of a component -> SPDXID of what of it is merged into jars
     placed = []  # (SPDXID, locations, host found at the same location)
     for c in result["components"]:
-        for file in c["files"] or [None]:
+        for file, found_at in _copies(c):
             ident = f"SPDXRef-Package-{len(placed) + 1}"
             entry = {"SPDXID": ident, "name": c["name"], "versionInfo": c["version"], "downloadLocation": "NOASSERTION",
                      "filesAnalyzed": False, "primaryPackagePurpose": "LIBRARY",
@@ -259,8 +284,10 @@ def spdx(result: dict) -> dict:
                 by_file[file["sha1"]] = ident
                 for location in file["locations"]:
                     at.setdefault(location, ident)
+            else:
+                merged[c["purl"]] = ident
             packages.append(entry)
-            placed.append((ident, file["locations"] if file else c["locations"], not file))
+            placed.append((ident, file["locations"] if file else found_at, not file))
     for kind, entries in (("first-party", result["first_party"]), ("unidentified", result["unidentified"])):
         for jar in entries:
             ident = f"SPDXRef-Package-{len(placed) + 1}"
@@ -288,9 +315,11 @@ def spdx(result: dict) -> dict:
             if holder and holder != ident and holder not in holders:
                 holders.append(holder)
         relationships += [_relationship(holder, "CONTAINS", ident) for holder in holders]
-    for sha1, targets in dependencies.edges(result).items():
-        relationships += [_relationship(by_file[sha1], "DEPENDS_ON", related)
-                          for related in sorted(by_file[t] for t in targets if t in by_file)]
+    by_file |= {node["id"]: merged[node["component"]["purl"]] for node in dependencies.nodes(result) if node["merged_into"]}
+    needs: dict[str, set[str]] = {}
+    for ident, targets in dependencies.edges(result).items():
+        needs.setdefault(by_file[ident], set()).update({by_file[t] for t in targets if t in by_file} - {by_file[ident]})
+    relationships += [_relationship(element, "DEPENDS_ON", related) for element, needed in needs.items() for related in sorted(needed)]
     stamp = datetime.fromisoformat(result["finished"]).astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     document = {
         "spdxVersion": "SPDX-2.3", "dataLicense": "CC0-1.0", "SPDXID": "SPDXRef-DOCUMENT",
@@ -410,9 +439,9 @@ def components_csv(result: dict, path: Path):
                 *(n or "" if _unchecked(c, result) else n for n in _counts(c, table)),
                 " ".join(c["vulnerabilities"] + (["(lookup incomplete)"] if c.get("vulnerabilities_checked") is False
                                                  else [])),
-                len(c["locations"]), c["locations"][0], _upgrade_cell(c, families.get(c.get("upgrade_family"))),
+                len(c["locations"]), c["locations"][0], advice_text(c, families.get(c.get("upgrade_family"))),
                 family_text(families[c["upgrade_family"]]) if c.get("upgrade_family") in families else "",
-                _brought_in_cell(c), as_a_product.get(c["purl"], "")])
+                "; ".join(brought_in_by(c)), as_a_product.get(c["purl"], "")])
         # What was delivered is no component when it is first-party, or when nothing says what it is.
         for row in not_checked:
             if not row["purl"]:
@@ -420,26 +449,12 @@ def components_csv(result: dict, path: Path):
                                  row["location"] or "", *[""] * 3, row["text"]])
 
 
-def brought_in(component: dict) -> dict:
-    """The ways that lead from the project's own npm or Python dependencies to a package, over all its lock files.
-    ``direct`` is None where it is not known whether the project asks for it, and ``silent`` how many of the other
-    packages do not tell what they require."""
-    entries = component.get("introduced_by") or []
-    kept = sorted((p for entry in entries for p in entry["paths"]), key=lambda p: SCOPE_ORDER.index(p["scope"]))
-    paths = dict.fromkeys(tuple(p["path"]) for p in kept)
-    left_out = sum(entry["paths_total"] - len(entry["paths"]) for entry in entries)
-    direct = {entry["direct"] for entry in entries}
-    return {"direct": True if True in direct else False if direct == {False} else None,
-            "paths": list(paths), "total": len(paths) + left_out,
-            "silent": max((entry.get("requirements_unknown", 0) for entry in entries), default=0)}
-
-
-def _brought_in_cell(component: dict) -> str:
+def brought_in_by(component: dict) -> list[str]:
+    """The ways to a component from what the project itself requires."""
     found = brought_in(component)
     ways = [" > ".join(path) for path in found["paths"] if len(path) > 1][:3]
     more = found["total"] - len(ways) - sum(1 for path in found["paths"] if len(path) == 1)
-    return "; ".join((["the project itself"] if found["direct"] else []) + ways
-                     + ([f"{more} more"] if more > 0 else []))
+    return (["the project itself"] if found["direct"] else []) + ways + ([f"{more} more"] if more > 0 else [])
 
 
 def _brought_in_text(component: dict) -> str:
@@ -453,26 +468,17 @@ def _brought_in_text(component: dict) -> str:
     return f", brought in by {found['paths'][0][0]}{more}"
 
 
-def _upgrade_cell(component: dict, family: dict | None) -> str:
-    """A family member moves with its family: the family's advice comes first, so that a reader of this
-    column alone does not upgrade spring-web and spring-core to different versions."""
-    own = upgrade_text(component["upgrade"]) if component.get("upgrade") else ""
-    if not family:
-        return own
-    text = family["verdict"]
-    if family.get("target"):
-        text += f" {target_text(family)}" + (f" ({len(family['remaining'])} remain)" if family["remaining"] else "")
-    text += " with its family"
-    return text + (f" (alone: {own})" if own else "")
-
-
-def vulnerabilities_csv(result: dict, path: Path):
+def vulnerabilities_csv(result: dict, path: Path, accepted: dict[tuple[str, str, str], str] | None = None):
+    """``accepted``: by id, ecosystem and package, what a gate was told of a finding's acceptance."""
+    accepted_of: dict[str, list[str]] = {}
+    for (ident, _, _), text in (accepted or {}).items():
+        accepted_of.setdefault(ident, []).append(text)
     with path.open("w", newline="", encoding="utf-8-sig") as handle:
         writer = _Sheet(handle)
         writer.writerow(["id", "aliases", "severity", "severity source", "cvss score", "cvss vector",
                          "known exploited (CISA KEV)", "malicious package", "published", "affects", "summary",
                          "reachability (whether application code can call the affected classes; not a verdict on "
-                         "exploitability)", "only in development dependencies", "only in components known by a trace"])
+                         "exploitability)", "only in development dependencies", "only in components known by a trace", "accepted"])
         scopes, by_a_trace = scopes_of(result), known_by_a_trace(result)
         of_products = _of_products(result)
         for v in result["vulnerabilities"].values():
@@ -487,16 +493,102 @@ def vulnerabilities_csv(result: dict, path: Path):
             writer.writerow([v["id"], " ".join(v["aliases"]), v["severity"], v["severity_source"], v["cvss_score"],
                              v["cvss_vector"], v["kev_date_added"] or "", "yes" if v["malicious"] else "",
                              v["published"], affects, v["summary"], reach, "yes" if dev_only(v, scopes) else "",
-                             "yes" if trace_only(v, by_a_trace) else ""])
+                             "yes" if trace_only(v, by_a_trace) else "", "; ".join(accepted_of.get(v["id"], ()))])
         for ident, stated in of_products.items():
             entry = stated[0][1]
             writer.writerow([ident, "", entry["severity"], entry["cvss_source"], entry["cvss_score"], entry["cvss_vector"],
                              entry["kev_date_added"] or "", "", entry["published"], "; ".join(text for text, _ in stated),
-                             entry["description"], "", "", ""])
+                             entry["description"], "", "", "", ""])
         # Without it, a table without rows reads the same whether nothing was found or nothing was looked up.
         missing = gaps(result)
         if missing:
-            writer.writerow(["INCOMPLETE", *[""] * 9, "; ".join(missing), "", "", ""])
+            writer.writerow(["INCOMPLETE", *[""] * 9, "; ".join(missing), "", "", "", ""])
+
+
+UPGRADE_COLUMNS = ["step", "action", "what to change", "what of it", "version in use", "target version", "new coordinates", "release lines crossed",
+                   "worst severity", "known exploited (CISA KEV)", "findings with a potential path", "clears", "remain", "brings in",
+                   "findings cleared", "findings that remain", "why they remain", "findings brought in", "without leaving the release line",
+                   "with the whole family", "fixed under other coordinates", "merged into", "brought in by", "identified as", "verdict", "notes"]
+
+
+def upgrades_csv(result: dict, path: Path):
+    """A row for each step of the plan, in its order, then one for each component or family that no advice could be worked out for."""
+    with path.open("w", newline="", encoding="utf-8-sig") as handle:
+        writer = _Sheet(handle)
+        writer.writerow(UPGRADE_COLUMNS)
+        steps, not_checked = plan(result)
+        for number, step in enumerate(steps, 1):
+            writer.writerow(_upgrade_row(step, number))
+        for entry in not_checked:
+            writer.writerow(_upgrade_row({"action": "not checked", "target": None, "remaining": entry["findings"], "clears": [], "introduced": [],
+                                          "why_remaining": [{"reason": entry["reason"], "ids": entry["findings"]}], **entry}, ""))
+        missing = gaps(result)
+        if not result["options"].get("upgrades") and result["options"].get("vulnerabilities", True):
+            missing.append("upgrade targets not looked for")
+        if missing:
+            writer.writerow(["", "INCOMPLETE", *[""] * 23, "; ".join(missing)])
+
+
+def outcome_text(found: dict | None) -> str:
+    """5.3.39 (clears 10, 2 remain: CVE-…, CVE-…)"""
+    if not found:
+        return ""
+    return f"{target_text(found)} (clears {len(found['clears'])}" + "".join(
+        f", {len(found[key])} {verb}: {' '.join(found[key])}" for key, verb in (("remaining", "remain"), ("introduced", "brought in")) if found[key]) + ")"
+
+
+def what_of_it(step: dict, shown: Callable[[str], str] = str) -> list[str]:
+    """The artifacts of a family, with what each keeps and what it would need alone, or what is inside a host, with where to it goes.
+    ``shown``: how the purl of one is written."""
+    if step.get("bundled"):
+        return [step_text({**one, "action": "upgrade" if one["target"] else "replace or remove"}) for one in step["bundled"]]
+    alone = {one["component"]: one for one in step.get("per_member") or ()}
+    parts = []
+    for purl in step.get("members") or ():
+        one = alone.get(purl, {})
+        said = [f"{len(one[key])} {verb}: {' '.join(one[key])}" for key, verb in (("remaining", "remain"), ("introduced", "brought in"))
+                if one.get(key)] + ([f"alone it would need {one['own_target']}"] if one.get("own_target") else [])
+        parts.append(shown(purl) + (f" ({'; '.join(said)})" if said else ""))
+    return parts + [f"{shown(one['component'])} (left behind: last release {one['last_version']})" for one in step.get("left_behind") or ()]
+
+
+def step_notes(step: dict) -> list[str]:
+    """What to know before a step is taken."""
+    if step["action"] == HOST:
+        return [step["meaning"]] + ([f"advice for the host itself: {step['host_upgrade']}"] if step["host_upgrade"] else [])
+    notes = [*step.get("caveats", ()), *(f"{x['id']} comes from the advisory of {x['via']} (fixed: {', '.join(x['fixed']) or 'none listed'})"
+                                         for x in step.get("via_alias") or ())]
+    if step.get("osv_fixed") and not step["target"]:
+        notes.append(f"the advisories name as fixed: {', '.join(step['osv_fixed'])}")
+    return notes
+
+
+def fixed_elsewhere(step: dict) -> str:
+    found: dict[str, dict] = {}
+    for one in [step, *step.get("per_member", ())]:
+        for other in one.get("fixed_elsewhere", ()):
+            found.setdefault(other["package"], {}).update(other["fixed"])
+    return upgrades.elsewhere_text([{"package": package, "fixed": fixed} for package, fixed in found.items()])
+
+
+def step_ways(step: dict) -> list[str]:
+    """From which dependencies of the project's own the ways lead to what a step changes."""
+    ways = step.get("brought_in_by") or {}
+    more = ways.get("total", 0) - len(ways.get("paths", ())) - (1 if ways.get("direct") else 0)
+    return (["the project itself"] if ways.get("direct") else []) + list(ways.get("paths", ())) + ([f"{more} more"] if more > 0 else [])
+
+
+def _upgrade_row(step: dict, number: int | str) -> list:
+    paths = step["with_potential_path"]
+    return [number, step["action"], step.get("family") or step.get("product") or step.get("host") or step["component"], "; ".join(what_of_it(step)),
+            step.get("version", ""), target_text(step) if step.get("target") or step.get("later_than") else "", step.get("target_package", ""), crossing_text(step.get("crosses")),
+            (step["worst_severity"] or "").lower(), "yes" if step["known_exploited"] else "", "" if paths is None else paths,
+            *(len(step[key]) for key in ("clears", "remaining", "introduced")), " ".join(step["clears"]), " ".join(step["remaining"]),
+            "; ".join(f"{' '.join(why['ids'])}: {why['reason']}" if why["ids"] else str(why["reason"]) for why in step.get("why_remaining") or ()),
+            " ".join(step["introduced"]), outcome_text(step.get("same_line")), outcome_text(step.get("with_all_members")),
+            fixed_elsewhere(step),
+            "; ".join(dict.fromkeys(host for one in step.get("merged_into") or () for host in one["in"])),
+            "; ".join(step_ways(step)), step.get("confidence", ""), step.get("verdict", ""), "; ".join(step_notes(step))]
 
 
 def _of_products(result: dict) -> dict[str, list[tuple[str, dict]]]:
@@ -669,6 +761,7 @@ def render_summary(result: dict) -> str:
                             "that is not published" if unpublished else "")
                          + (f"; {together} release famil{'y' if together == 1 else 'ies'} (artifacts of one group "
                             "and version) with one target each" if together else ""))
+        lines += _step_lines(result)
         lines += _candidate_lines(s.get("candidates"))
         lines += _product_lines(result)
     if not options.get("licenses", True):
@@ -678,6 +771,8 @@ def render_summary(result: dict) -> str:
     incomplete = _incomplete(result)
     if incomplete:
         lines.append("INCOMPLETE   " + "; ".join(incomplete) + " (see warnings)")
+        lines += [f"             {text}" for text in registries.told(result, registries.NOT_CHECKED)]
+    lines += [f"own          {text}" for text in registries.told(result, registries.OWN)]
     files, folders = uncovered.projects_and_packages(result.get("not_covered") or {})
     if files:
         lines.append("NOT COVERED  " + "; ".join(f"{ecosystem}: {uncovered.first_few(found_at)}" for ecosystem, found_at in files.items())
@@ -705,9 +800,48 @@ def render_summary(result: dict) -> str:
                          if not options.get("class_search") else "",
                          "--maven-repo URL also checks another repository (milestones, a vendor's own)"
                          if not options.get("maven_repos") else "") if x).rstrip(";"))
+    lines += _names_not_published(result)
     if result["warnings"]:
         lines.append(f"warnings     {len(result['warnings'])} (see binwitness.json)")
+    lines += _sent(s.get("requests"))
     return "\n".join(lines)
+
+
+OPTIONS_SHOWN = 10
+
+
+def _names_not_published(result: dict) -> list[str]:
+    entries = result.get("names_not_published") or []
+    if not entries:
+        return []
+    count, more = sum(len(entry["names"]) for entry in entries), len(entries) - OPTIONS_SHOWN
+    return [f"tip          {count} name{'' if count == 1 else 's'} asked about that no registry has. If they are your own, these options keep "
+            "them here the next time:", *(f"             {entry['option']} {entry['prefix']}  ({uncovered.first_few(entry['names'])})" for entry in entries[:OPTIONS_SHOWN]),
+            *([f"             and {more} more (names_not_published in binwitness.json)"] if more > 0 else [])]
+
+
+def _sent(requests: dict | None) -> list[str]:
+    if requests is None:    # a result from before 1.17.0
+        return []
+    names, services, questions = (f"{requests[key]} {word}{'' if requests[key] == 1 else 's'}" for key, word in (
+        ("names", "name"), ("services", "service"), ("questions", "request")))
+    cached = f"{requests['from_cache']} answer{'' if requests['from_cache'] == 1 else 's'} from the cache"
+    return [f"sent out     {names} to {services} in {questions}; {cached} ({outgoing.FILE_NAME} has each of them)"
+            if requests["questions"] else f"sent out     nothing; {cached}" + (f" ({outgoing.FILE_NAME} has each of them)" if requests["from_cache"] else "")]
+
+
+STEPS_SHOWN = 20
+
+
+def _step_lines(result: dict) -> list[str]:
+    steps, _ = plan(result)
+    if not steps:
+        return []
+    more = len(steps) - STEPS_SHOWN
+    return ["in order     " + f"{len(steps)} step{'' if len(steps) == 1 else 's'}" + (f", the first {STEPS_SHOWN} of them" if more > 0 else "")
+            + " (upgrades.csv has them in full)"] + [
+        f"             {number:>2}. {step_text(step)}" for number, step in enumerate(steps[:STEPS_SHOWN], 1)] + (
+        [f"             and {more} more" ] if more > 0 else [])
 
 
 def _candidate_lines(summary: dict | None) -> list[str]:
@@ -804,6 +938,10 @@ INCOMPLETE = {
     "lockfiles_not_read": "{n} lock file(s) not read",
     "jar_files_not_compared": "{n} jars not compared with the published artifact",
     "vulnerabilities_not_checked": "vulnerabilities not checked for {n} components",
+    "names_not_sent": "{n} packages not looked up: they are from hosts that are not known as public registries, or from files beside the "
+                      "project, and their names are on no public list, so they were not sent (--public-npm or --public-pypi "
+                      "NAME: it is public; --public-mirror HOST: it has public packages only; --first-party-npm or "
+                      "--first-party-pypi PREFIX: they are your own)",
     "licenses_not_looked_up": "licenses not looked up for {n} components",
     "kev_catalog_unavailable": "CISA KEV catalog unavailable",
     "upgrade_versions_not_checked": "upgrade targets not checked for {n} components",
@@ -831,7 +969,8 @@ def gaps(result: dict) -> list[str]:
     files, folders = uncovered.projects_and_packages(result.get("not_covered") or {})
     return skipped + _incomplete(result) + [
         f"{ecosystem} project files found, whose components are not in this result: {uncovered.first_few(found_at)}"
-        for ecosystem, found_at in files.items()] + ([uncovered.without_metadata(folders)] if folders else []) + uncovered.missing_dependencies(result) + uncovered.without_version(result) + uncovered.packed_unknown(result) + (
+        for ecosystem, found_at in files.items()] + ([uncovered.without_metadata(folders)] if folders else []) + uncovered.missing_dependencies(result) + uncovered.without_version(result) + uncovered.packed_unknown(result) + registries.told(
+        result, registries.OWN) + (
         [f"{len(unknown)} jar{'' if len(unknown) == 1 else 's'} that could not be identified: {uncovered.first_few(unknown)}"]
         if unknown else [])
 
@@ -965,15 +1104,6 @@ def _worst(result: dict) -> list[str]:
     return lines
 
 
-def families_of(result: dict) -> dict[str, dict]:
-    return {f["family"]: f for f in result.get("upgrade_families") or []}
-
-
-def target_text(upgrade: dict) -> str:
-    """The target, and the variant builds that do equally well (33.7.2-android or 33.7.2-jre)."""
-    return " or ".join([upgrade["target"], *upgrade.get("alternatives", [])])
-
-
 def _next_fixed(component: dict, fixed: list[str]) -> str | None:
     """The first fixed release after the version in use: advisories list a fix per release line, and the
     fix on an older line (5.7.13 for a 6.1.5) is no upgrade path."""
@@ -981,21 +1111,9 @@ def _next_fixed(component: dict, fixed: list[str]) -> str | None:
     return min(later, key=functools.cmp_to_key(lambda a, b: compare(component["ecosystem"], a, b)), default=None)
 
 
-def upgrade_text(upgrade: dict) -> str:
-    text = upgrade["verdict"]
-    if upgrade.get("target"):
-        text += (f" {upgrade['target_package']}" if upgrade.get("target_package") else "") + f" {target_text(upgrade)}"
-        if upgrade["remaining"]:
-            text += f" ({len(upgrade['remaining'])} remain)"
-    return text
-
-
-def family_text(family: dict) -> str:
-    """org.springframework@5.3.4 (9 artifacts): upgrade-across-major 6.2.19"""
-    text = f"{family['family']} ({len(family['members'])} artifacts): {family['verdict']}"
-    if family.get("target"):
-        text += f" {target_text(family)}" + (f" ({len(family['remaining'])} remain)" if family["remaining"] else "")
-    return text
+def _crossed(component: dict, target: str) -> str:
+    crossed = crossing(component["ecosystem"], component["version"], target)
+    return f" ({crossing_text(crossed)})" if crossed else ""
 
 
 def finding_advice(component: dict, key: str, affected: dict, family: dict | None = None) -> str:
@@ -1009,12 +1127,11 @@ def finding_advice(component: dict, key: str, affected: dict, family: dict | Non
         others = len(family["members"]) - 1
         return (f", upgrade to {target_text(family)} with the other {others} {family['group']} "
                 f"artifact{'' if others == 1 else 's'}"
-                + (" (next major)" if family["verdict"] == "upgrade-across-major" else ""))
+                + _crossed(component, family["target"]))
     if target and upgrade.get("target_package") and key in upgrade["clears"]:
         return f", move to {upgrade['target_package']} {target_text(upgrade)}"
     if target and key in upgrade["clears"]:
-        return f", upgrade to {target_text(upgrade)}" + (
-            " (next major)" if upgrade["verdict"] == "upgrade-across-major" else "")
+        return f", upgrade to {target_text(upgrade)}" + _crossed(component, target)
     if upgrade and upgrade["verdict"] == "no-published-fix" and key in upgrade["remaining"]:
         return ", no published fix"
     if target and key in upgrade["remaining"]:

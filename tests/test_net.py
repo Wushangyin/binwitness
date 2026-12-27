@@ -173,6 +173,14 @@ def test_not_found_is_remembered_no_longer_than_other_answers_even_when_stable(t
     assert client.get_json("https://example.test/a", stable=True) == {"v": 1}
 
 
+def test_that_nothing_is_found_where_a_question_is_posted_is_not_taken_from_the_cache(tmp_path):
+    """An earlier version kept it."""
+    client = net.Net(cache_dir=tmp_path, transport=ScriptedTransport({"/query": {"vulns": []}}), sleep=lambda seconds: None)
+    url, asked = "https://example.test/query", {"package": "a"}
+    client._store(client._path("POST", url, client._body(asked), None), {"url": url, "status": 404, "fetched": time.time(), "body": ""})
+    assert client.post_json(url, asked) == {"vulns": []}
+
+
 def test_an_answer_from_the_future_is_asked_for_again(tmp_path, monkeypatch):
     """Kept while the clock was wrong, it would be taken for a new one until that time comes."""
     answers, now = [(200, b'{"v": 1}', {}), (200, b'{"v": 2}', {})], time.time()

@@ -13,13 +13,15 @@ import time
 from collections import Counter
 from collections.abc import Callable, Container, Iterable, Iterator
 from dataclasses import dataclass, field
+from typing import Any, NamedTuple
 
 from binwitness import classfile, codestore, disassembly, masking, pages
+from binwitness.archive import NOT_ARCHIVES, START_FILES, as_written
 from binwitness.context import digest
 
 # Raised when a query that was understood can get another answer: a stored review says by which it was made. One that was
 # misread and is understood now is not such a query: made again, it shows that the review's answer was wrong.
-VERSION = 2
+VERSION = 3
 LEVELS = ("library", "masked", "full")
 KINDS = ("call", "type", "string", "class", "config", "file", "script")
 SECONDS = 60
@@ -37,6 +39,16 @@ NO_SCRIPTS = ("this code store has no scripts: an older version of binwitness wr
 _NO_LAUNCHER = ("the classes that start a Spring Boot jar (org.springframework.boot.loader) were not searched: the version of "
                 "binwitness that wrote this code store did not keep them")
 NOT_HELD = "is not in the code store, so what it extends is not known"
+NOTHING_READ = "there is nothing here of what a search of this kind reads"
+_SETTINGS_FEWER = ("an older version of binwitness wrote this code store: start scripts and the configuration files outside the usual "
+                   "folders are not in it; a new scan with --keep-code has all")
+_NAMES_FEWER = ("an older version of binwitness wrote this code store: the names of classes, jars and what is in no jar are not in "
+                "it; a new scan with --keep-code has all")
+_ARCHIVES_UNTOLD = ("the scan did not read all of the delivery, and an older version of binwitness wrote this code store, which does not "
+                    "say what kind of file that was; a new scan with --keep-code does")
+_VERSIONS_FEWER = ("an older version of binwitness wrote this code store: the classes that a jar has for a later Java only, or the same "
+                   "as for the others, are with the jar's own; a new scan with --keep-code tells them")
+SHADOWED = "the jar or folder has this class more than once, and this is not the copy that Java is taken to load"
 AT_MASKED = ("call", "type", "config", "file")
 
 CANNOT_SEE = {
@@ -48,12 +60,28 @@ CANNOT_SEE = {
     "string": "strings put together at run time or kept encoded",
     "class": "classes generated at run time or loaded from outside the delivery",
     "config": "values from the environment, the command line or a configuration service, defaults in a library's code, and "
-              "what a placeholder (${...}) stands for",
-    "file": "files outside the delivery",
+              "what a placeholder (${...}) stands for; and files of other kinds than those that are read "
+              f"({', '.join(sorted({*codestore.RESOURCE_EXTENSIONS, *START_FILES}))}, .env.*, Dockerfile, Procfile, "
+              "META-INF/services, files without an extension that begin with #!, and samples of all these, such as "
+              "application.yml.example), so that texts, style sheets and pages are not, nor what a scan was told to leave out",
+    "file": "files outside the delivery and those that the scan was told to leave out, folders of version control and of caches, "
+            "and what is in the jars of a Java runtime that is delivered as well",
     "script": "the same thing written in another way: a name put together at run time or read from an array, a method called "
               "through another name for its object, names that a packer made short; and scripts loaded from elsewhere",
 }
-_PLATFORM_ONLY = ("java/", "jdk/", "sun/", "com/sun/", "javax/crypto/", "javax/management/", "javax/naming/", "javax/net/",
+# Kinds of files that hold no settings as a rule. Those of a page or a script are what kind script searches.
+_NO_SETTINGS = frozenset(f".{extension}" for extension in """
+    md markdown rst adoc txt text log csv tsv html htm xhtml jsp jspx jspf tag tagx ftl ftlh vm vue svelte js mjs cjs jsx ts tsx map css
+    scss sass less styl svg png jpg jpeg gif bmp ico icns webp tif tiff psd mp3 mp4 wav ogg webm avi mov flv woff woff2 ttf otf eot
+    pdf doc docx xls xlsx ppt pptx odt ods odp epub java kt kts scala c h cc cpp hpp go rs swift pyc pyo so dll dylib exe o a lib
+    obj node wasm sf rsa dsa ec asc sig sha1 sha256 md5 gitignore gitattributes gitkeep npmignore editorconfig license notice xsd dtd wsdl
+""".split())
+_KINDS_NAMED = 8
+_UNOPENED = ("archive", "python-archive")       # as in Walker.not_opened
+_PLATFORM_ONLY = ("java/", "jdk/", "sun/", "com/sun/beans/", "com/sun/crypto/", "com/sun/imageio/", "com/sun/java/",
+                  "com/sun/jdi/", "com/sun/jmx/", "com/sun/jndi/", "com/sun/management/", "com/sun/naming/", "com/sun/net/",
+                  "com/sun/nio/", "com/sun/org/apache/", "com/sun/rmi/", "com/sun/rowset/", "com/sun/security/",
+                  "com/sun/tools/javac/", "com/sun/xml/internal/", "javax/crypto/", "javax/management/", "javax/naming/", "javax/net/",
                   "javax/script/", "javax/security/auth/", "javax/sql/", "javax/xml/parsers/", "javax/xml/transform/",
                   "javax/xml/stream/", "javax/xml/xpath/", "javax/xml/validation/", "org/w3c/dom/", "org/xml/sax/")
 _OBJECT = "java/lang/Object"
@@ -73,7 +101,10 @@ _PRIMITIVES = {"byte": "B", "char": "C", "double": "D", "float": "F", "int": "I"
 _PLACE_OF_CLASSES = re.compile(r"(?:(?:^|(?<=/))(?:(?:WEB|BOOT)-INF/)?(?:classes|java|kotlin|groovy|scala)|!|(?<=/)versions/\d+)/")
 # ... and these are not.
 _NO_PACKAGE = re.compile(r".*(?:(?:^|/)(?:(?:WEB|BOOT)-INF/classes|src/\w+/(?:java|kotlin|groovy|scala))|!|/versions/\d+)/(?=.*/)")
+_A_NAME = re.compile(r"[^\W\d][\w$]*(?:\.[^\W\d][\w$]*)+")
 _WORD_OR_MARK = re.compile(r"\w+|[^\w\s]")
+_OWN_CLASSES = ("the application's own classes, and those of jars that are not verified as published: a search of kind class takes "
+                "them in at 'full' access only")
 _NOT_PUBLIC = ("this query is not offered at this access level: it takes a class of a library that is verified as published, "
                "or of the Java platform; anything else needs 'full'")
 
@@ -106,8 +137,10 @@ class Answer:
     classes: int = 0
     files: int = 0
     gaps: Counter = field(default_factory=Counter)      # (unit, why) -> how many
+    names: dict[tuple[str, str], set[str]] = field(default_factory=dict)       # of a gap: which files and classes, where that is known
     unresolved: set[str] = field(default_factory=set)   # the classes that may, or may not, be related to the queried one
     notes: list[str] = field(default_factory=list)
+    other_files: dict[str, Any] = field(default_factory=dict)       # of a search in settings: see other_files_told
     late: bool = False                                  # stopped at its time limit
 
     @property
@@ -159,6 +192,44 @@ def _searched(store: codestore.CodeStore, key: tuple[str, str, str | None, str],
     return answer
 
 
+class _ClassFile(NamedTuple):
+    unit: str
+    entry: str                  # in its jar, where that is known
+    application: bool
+    data: bytes
+    shadowed: bool = False
+
+
+def other_files_shown(others: dict[str, Any], public_only: bool) -> dict[str, Any]:
+    """``others`` with the extensions that are known, where a reader may not have the names of the application's own files."""
+    if not public_only:
+        return others
+    kinds: Counter[str] = Counter()
+    for extension, number in others.get("kinds", {}).items():
+        kinds[extension if not extension or extension in _NO_SETTINGS or extension[1:] in NOT_ARCHIVES else "other"] += number
+    return {**others, **({"kinds": dict(kinds)} if kinds else {})}
+
+
+def other_files_told(others: dict[str, Any]) -> str:
+    """What a search of settings did not read: ``others`` has "kinds", an extension -> how many files, and "installed", the
+    number of configuration files that belong to a system, a runtime or a package."""
+    kinds = others.get("kinds") or {}
+    told = []
+    for are_known, meaning in ((False, "that may hold settings and that it does not know"), (True, "that hold none as a rule")):
+        listed = sorted(((number, extension) for extension, number in kinds.items() if (extension in _NO_SETTINGS) == are_known),
+                        key=lambda one: (-one[0], one[1]))
+        if listed:
+            total = sum(number for number, _ in listed)
+            some = ", ".join(f"{number} {'without an extension' if not extension else 'of others' if extension == 'other' else extension}"
+                             for number, extension in listed[:_KINDS_NAMED])
+            more = f", and {len(listed) - _KINDS_NAMED} more kinds" if len(listed) > _KINDS_NAMED else ""
+            told.append(f"{total} of kinds {meaning} ({some}{more})")
+    if others.get("installed"):
+        told.append(f"{others['installed']} configuration files of what is installed in the delivery (a system, a Java runtime, "
+                    f"packages of npm or Python)")
+    return f"files that were not read for it: {'; '.join(told)}" if told else ""
+
+
 class _Search:
     def __init__(self, store, kind: str, query: str, unit: str | None, level: str, until: float):
         self.store, self.kind, self.query, self.level, self.until = store, kind, query, level, until
@@ -197,6 +268,8 @@ class _Search:
     def run(self) -> Answer:
         with self.reader:
             getattr(self, f"_{self.kind}")()
+        if not (self.answer.hits or self.answer.classes or self.answer.files or self.answer.gaps):
+            self._gap("", NOTHING_READ)
         if not self.answer.hits and not self.answer.late:
             self._found_nothing()
         self.answer.hits.sort(key=lambda hit: (hit.get("rank", 0), not hit.get("application", True), *(
@@ -219,17 +292,30 @@ class _Search:
 
     # ---- what is read
 
-    def _gap(self, unit: str, why: str, number: int = 1):
+    def _gap(self, unit: str, why: str, number: int = 1, name: str = ""):
         self.answer.gaps[unit, why] += number
+        if name:
+            self.answer.names.setdefault((unit, why), set()).add(name)
 
     def _recorded_gaps(self, *kinds: str):
         """What the store was written without, of the units searched."""
         if not self.store.accounts_for_gaps:
             self._gap("", "an older version of binwitness wrote this code store, without a record of what it lacks; a new "
                           "scan with --keep-code has one")
+        if self.store.may_lack_archives and (self.units is None or self.all_libraries):
+            self._gap("", _ARCHIVES_UNTOLD)
+        if "class" in kinds and not self.store.names_all_files:
+            for unit in self.units or ():
+                jar, _, inside = unit.partition("!/")
+                if inside.startswith("META-INF/versions/") and jar not in self.units and unit not in self.store.whole_jars:
+                    self._gap(unit, _VERSIONS_FEWER)
         for left in self.store.left_out:
             unit = left["unit"]
             if left["kind"] not in kinds:
+                continue
+            # What is in an archive that was not opened may be the application's or a library's.
+            if left["kind"] in _UNOPENED and (self.units is None or self.all_libraries):
+                self._gap(unit, left["why"], name=left["name"])
                 continue
             if self.units is not None and unit not in self.units:
                 continue
@@ -239,13 +325,21 @@ class _Search:
                 continue
             if self.kind == "class" and self.public_only and not self.store.units.get(unit, {}).get("published"):
                 continue
-            self._gap(unit, left["why"])
+            self._gap(unit, left["why"], name=_dotted(left["name"]) if left["kind"] == "class" else left["name"])
 
-    def _class_files(self) -> Iterator[tuple[str, str, bool, bytes]]:
-        """(unit, entry in its jar or "", whether the application's, class file) of the classes searched."""
+    def _searched(self, meta: dict) -> bool:
+        """Whether a class kept is one of the units searched. What a jar has for a later Java is a unit of its own, and a class that
+        the jar has for that Java only, or the same as for others, is kept once."""
+        jar = meta["unit"].partition("!")[0]
+        return meta["unit"] in self.units or any(
+            unit in self.units and unit not in self.store.whole_jars
+            for unit in (f"{jar}!/META-INF/versions/{number}" for number in meta.get("for_java", ())))
+
+    def _class_files(self) -> Iterator[_ClassFile]:
+        """The classes searched, those included that another one of their name hides."""
         store = self.store
         wanted = sorted((meta["unit"], meta["class"], key) for key, meta in store.classes.items()
-                        if (meta.get("application") if self.units is None else meta["unit"] in self.units))
+                        if (meta.get("application") if self.units is None else self._searched(meta)))
         whole = [unit for unit in self.units or () if unit in store.whole_jars]
         for unit, name, key in wanted:
             application = bool(store.classes[key].get("application"))
@@ -256,10 +350,10 @@ class _Search:
             try:
                 data = self.reader.entry_bytes(store.code_dir / "classes.zip", key)
             except codestore.StoreError:
-                self._gap(unit, "class files that cannot be read")
+                self._gap(unit, "class files that cannot be read", name=_dotted(name))
                 continue
             self.answer.classes += 1
-            yield unit, "", application, data
+            yield _ClassFile(unit, store.classes[key].get("entry", ""), application, data, bool(store.units[unit].get("shadowed")))
         for unit in self.units or ():
             self._note_not_whole(unit)
             jar = unit.partition("!")[0]
@@ -270,8 +364,8 @@ class _Search:
                                          "them needs 'full'")
                 continue
             # Several in one jar where it has classes for later Javas.
-            held = {entry: (one, name) for one in (jar, *store.for_java.get(jar, ()))
-                    for name, entry in store.entries_in_jars()[one].items()}
+            entries = store.entries_in_jars()
+            held = {entry: (one, name) for one in (jar, *store.for_java.get(jar, ())) for name, entry in entries[one].items()}
             path = store.jar_path(unit)
             archive = self.reader.archive(path)
             for info in archive.infolist():
@@ -283,20 +377,19 @@ class _Search:
                 holder, name = held.get(entry, (jar, entry.removesuffix(".class")))
                 if holder not in self.units:
                     continue
-                if (last := archive.getinfo(entry)) is not info:
-                    if last.CRC != info.CRC:
-                        self._gap(holder, "class files that the jar has twice, of which Java reads the last")
-                    continue
                 application = store.is_application_class(holder, name)
                 if application and (self.all_libraries or f"{holder}/{name}.class" in store.classes):
                     continue
+                last = archive.getinfo(entry)       # which of two is the one that Java reads
                 try:
                     data = self.reader.entry_bytes(path, info)
+                    if last is not info and data == self.reader.entry_bytes(path, last):
+                        continue
                 except codestore.StoreError:
-                    self._gap(holder, "class files that cannot be read")
+                    self._gap(holder, "class files that cannot be read", name=entry)
                     continue
                 self.answer.classes += 1
-                yield holder, entry, application, data
+                yield _ClassFile(holder, entry, application, data, last is not info)
 
     def _note_not_whole(self, unit: str):
         if not_whole(self.store, unit):
@@ -442,7 +535,7 @@ class _Search:
         return any(not self.public_only or self.store.units[unit].get("published") for unit in self.store.units_holding(name))
 
     def _note_other_classes(self):
-        if self.units is None and self.store.whole_jars:
+        if self.units is None and (self.store.whole_jars or +self.store.beside_the_application):
             self.answer.notes.append(f"the code of the libraries was not searched, which can do the same: unit {LIBRARIES!r} "
                                      f"searches all of it, and a jar's name one")
 
@@ -496,9 +589,10 @@ class _Search:
         # A class that names neither the queried one nor these parameters has no call that counts.
         described = [] if name == "<init>" else [classfile.encoded(one) for one in parameters] or [b""]
         others, related, others_unresolved = set(), set(), set()
-        self._recorded_gaps("class", "jar")
+        self._recorded_gaps("class", "jar", "archive")
         self._note_other_classes()
-        for unit, entry, application, data in self._class_files():
+        for file in self._class_files():
+            unit, data = file.unit, file.data
             if folded and folded in data.lower():
                 in_other_capitals |= self._called_in_other_capitals(unit, data, name, family)
             if needle not in data or itself not in data and not any(one in data for one in described):
@@ -506,7 +600,7 @@ class _Search:
             try:
                 refs, names = classfile.calls_of(data, name)
             except classfile.Malformed:
-                self._gap(unit, "class files that cannot be read")
+                self._gap(unit, "class files that cannot be read", name=file.entry)
                 continue
             how, unknown = {}, set()
             for ref in refs:
@@ -539,8 +633,7 @@ class _Search:
                             if ref not in how or bound and (how[ref] == "supertype" or how[ref] == "subtype"
                                                             and family.bound_below(ref)):
                                 continue
-                            self._add_call(unit, entry, application, parsed.name, method, instruction, ref, how[ref],
-                                           made, family)
+                            self._add_call(file, parsed.name, method, instruction, ref, how[ref], made, family)
         if not self.answer.hits and not self.answer.late and not others:
             self._refuse_other_capitals(_CALL_WRITTEN, {f"{owner}.{other}" for other in in_other_capitals})
         if guess and not self.answer.late:
@@ -574,19 +667,24 @@ class _Search:
         if others:
             self.answer.notes.append(f"{method} is called with other parameters than those asked for: {there}")
 
-    def _add_call(self, unit, entry, application, name, method, instruction, ref, relation, made, family):
-        hit = {"class": name, "unit": unit, "application": application, "method": method.name,
+    def _add_call(self, file, name, method, instruction, ref, relation, made, family):
+        hit = {"class": name, "method": method.name,
                "descriptor": method.descriptor, "flags": method.flags, "at": instruction.offset, "opcode": instruction.opcode, "member": ref,
                "through": relation}
         if made:
             hit["made_into"] = "a function object: the method runs when that is called"
         if relation == "subtype" and (declares := family.overriding(ref)):
             hit["overridden_in"] = declares
-        self._add(hit, entry)
+        self._add(hit, file)
 
-    def _add(self, hit: dict, entry: str):
-        if entry and entry != f"{hit['class']}.class":
-            hit["entry"] = entry
+    def _add(self, hit: dict, file: _ClassFile):
+        name = hit["class"]
+        hit |= {"unit": file.unit, "application": file.application}
+        if file.entry and file.entry != f"{name}.class":
+            hit["entry"] = file.entry
+        if file.shadowed or file.unit in self.store.whole_jars and file.entry and (
+                self.store.entries_in_jars()[file.unit].get(name, file.entry) != file.entry):
+            hit["shadowed"] = SHADOWED
         self.answer.hits.append(hit)
 
     def _only_public(self, name: str):
@@ -641,9 +739,10 @@ class _Search:
         # A class that the delivery lacks: what refers to it, or to those in a package, shows how it is written.
         folded = set() if self._held(name) else {needle.lower() for needle in needles}
         meant, is_package = set(), False
-        self._recorded_gaps("class", "jar", *(() if self.library else ("resource",)))
+        self._recorded_gaps("class", "jar", "archive", *(() if self.library else ("resource",)))
         self._note_other_classes()
-        for unit, entry, application, data in self._class_files():
+        for file in self._class_files():
+            unit, data = file.unit, file.data
             if not any(needle in data for needle in needles) and not (folded and any(one in data.lower() for one in folded)):
                 continue
             held = self._texts(unit, data)
@@ -655,11 +754,11 @@ class _Search:
                 continue
             places = _places(parsed, name, named)
             for (member, descriptor, how), (at, number) in places.items():
-                self._add({"class": parsed.name, "unit": unit, "application": application, "method": member,
-                           "descriptor": descriptor, "at": at, "as": how, "times": number}, entry)
+                self._add({"class": parsed.name, "method": member, "descriptor": descriptor, "at": at, "as": how,
+                           "times": number}, file)
             if not places:
-                self._add({"class": parsed.name, "unit": unit, "application": application, "as": "a name in the class file "
-                           "only: a catch clause, a throws clause, debugging data or an annotation not kept at run time"}, entry)
+                self._add({"class": parsed.name, "as": "a name in the class file only: a catch clause, a throws clause, "
+                           "debugging data or an annotation not kept at run time"}, file)
         if not self.library:
             self._lines(named.search, name_is_public=True)
         if not self.answer.hits and not self.answer.late:
@@ -675,9 +774,15 @@ class _Search:
         needle = classfile.encoded(self.query).lower()
         # Of a letter outside ASCII the two cases have different bytes.
         folds = self.query.isascii() or self.query.lower() == self.query.upper()
-        self._recorded_gaps("class", "jar")
+        # What looks like the name of a class or a package is in the code that refers to it, and no string constant there.
+        name, below = re.sub(r"[/$]", ".", wanted).strip(".*"), 0
+        package = name.replace(".", "/") if _A_NAME.fullmatch(name) else ""
+        self._recorded_gaps("class", "jar", "archive")
         self._note_other_classes()
-        for unit, entry, application, data in self._class_files():
+        for file in self._class_files():
+            unit, data = file.unit, file.data
+            if package and not self.answer.hits and package.encode() in data.lower():
+                below += _refers_below(self._texts(unit, data), _name_of(data), package)
             if folds and needle not in data.lower():
                 continue
             texts = {at for at, text in self._texts(unit, data).items() if wanted in text.lower()}
@@ -685,9 +790,12 @@ class _Search:
                 continue
             for member, descriptor, at, how, text in _strings(parsed):
                 if wanted in text.lower():
-                    self._add({"class": parsed.name, "unit": unit, "application": application, "method": member,
-                               "descriptor": descriptor, "at": at, "as": how, "text": _around(text, wanted),
-                               **({"whole": digest(text)} if len(text) > TEXT_SHOWN else {})}, entry)
+                    self._add({"class": parsed.name, "method": member, "descriptor": descriptor, "at": at, "as": how,
+                               "text": _around(text, wanted),
+                               **({"whole": digest(text)} if len(text) > TEXT_SHOWN else {})}, file)
+        if below and not self.answer.hits:
+            self.answer.notes.append(f"no string constant has it, but {below} of the classes searched refer to a type of this name or "
+                                     f"below it: kind type finds what refers to a class")
 
     # ---- class, file, config
 
@@ -696,17 +804,20 @@ class _Search:
         if written[:1] in ("L", "l") and written.endswith(";"):
             written = written[1:-1]
         written = written.removesuffix(".class") or written
-        self._recorded_gaps("jar", "class")
+        self._recorded_gaps("jar", "class", "archive")
         units = self.store.units if self.units is None else self.units
-        held = {(meta["unit"], meta["class"]): "" for meta in self.store.classes.values()}
+        held = {(meta["unit"], meta["class"]): meta.get("entry", "") for meta in self.store.classes.values()
+                if self.units is None or self._searched(meta)}
         for unit, entries in self.store.entries_in_jars().items():
-            held.update({(unit, name): entry for name, entry in entries.items()})
+            if unit in units:
+                held.update({(unit, name): entry for name, entry in entries.items()})
         for unit, meta in self.store.units.items():
             if unit in units and (meta.get("published") or not self.public_only):
                 self._note_not_whole(unit)
-        among = []
+        among, is_all = [], True
         for (unit, name), entry in held.items():
-            if unit not in units or self.public_only and not self.store.units[unit].get("published"):
+            if self.public_only and not self.store.units[unit].get("published"):
+                is_all = False
                 continue
             application = self.store.is_application_class(unit, name)
             if application and self.all_libraries:
@@ -733,32 +844,47 @@ class _Search:
             if asked.lower().startswith(outer) and asked[len(outer):len(outer) + 1].islower():
                 raise SearchRefused(f"a query of kind class is a part of a class's name and nothing else; {_dotted(name)} is one: a "
                                     f"method is what kind call takes", _dotted(name))
+        if not is_all:
+            self._gap("", _OWN_CLASSES)
 
     def _classes_with(self, wanted: str, among: list[tuple[str, str, str, bool]]):
         nested = []
         for unit, name, entry, application in among:
             if wanted in _dotted(name).lower():
                 simple = name.rpartition("/")[2].lower()
-                self._add({"class": name, "unit": unit, "application": application,
-                           "rank": 0 if wanted in (_dotted(name).lower(), simple) else 1 if wanted in simple else 2}, entry)
+                self._add({"class": name, "rank": 0 if wanted in (_dotted(name).lower(), simple) else 1 if wanted in simple else 2}, self._listed(unit, entry, application))
             elif not wanted.endswith(".") and wanted in _dotted(name).lower().replace("$", "."):
-                nested.append(({"class": name, "unit": unit, "application": application}, entry))
+                nested.append(({"class": name}, self._listed(unit, entry, application)))
         if not self.answer.hits:        # Java writes a nested class with a dot
-            for hit, entry in nested:
-                self._add(hit, entry)
+            for hit, file in nested:
+                self._add(hit, file)
+
+    def _listed(self, unit: str, entry: str, application: bool) -> _ClassFile:
+        return _ClassFile(unit, entry, application, b"", bool(self.store.units[unit].get("shadowed")))
 
     def _file(self):
         wanted = self.query.lower().replace("\\", "/").strip("*").removeprefix("./").lstrip("/")
         if self.public_only and not self.library and wanted not in masking.PUBLIC_FILES:
             raise SearchRefused("at 'masked' access a search of kind file takes the exact name of a file that frameworks "
                                 f"define, one of: {', '.join(sorted(masking.PUBLIC_FILES))}")
-        self._recorded_gaps("file", "jar")
-        listed = dict(self.store.file_names())
+        self._recorded_gaps("file", "jar", *_UNOPENED)
+        listed = {unit: names for unit, names in self.store.file_names().items()
+                  if self.units is not None or self.store.units[unit].get("application")}
         for unit in self.units or ():
             jar, _, version = unit.partition("!/")
             if unit in self.store.whole_jars and unit not in listed and (not version or jar not in self.units):
                 listed[unit] = [n for n in self.reader.archive(self.store.jar_path(unit)).namelist()
-                                if n.startswith(version) and not n.endswith(("/", ".class"))]
+                                if n.startswith(version) and not n.endswith("/")]
+        if self.units is None:
+            if any(not meta.get("application") for meta in self.store.units.values()):
+                self.answer.notes.append(f"the files in the libraries were not searched: unit {LIBRARIES!r} searches the names of "
+                                         f"all, and a jar's name one")
+            if not self.store.names_all_files:
+                self._gap("", _NAMES_FEWER)
+        elif not self.store.names_all_files:
+            for unit in self.units:
+                if unit not in self.store.whole_jars and self.store.units[unit].get("kind") != "config":
+                    self._gap(unit, _NAMES_FEWER)
         readable = {(meta["unit"], meta["path"]): key for key, meta in self.store.resources.items()}
         for (unit, path) in readable:
             if self.store.units[unit].get("kind") == "config":
@@ -766,7 +892,8 @@ class _Search:
         for left in self.store.left_out:
             if left["kind"] == "resource" and self.store.units.get(left["unit"], {}).get("kind") == "config":
                 listed.setdefault(left["unit"], []).append(left["name"])
-        with_its_folder = []
+        with_its_folder, of_code = [], []
+        code = re.search(r"\.(?:class|jar)\b", wanted)
         for unit, names in listed.items():
             if self.units is not None and unit not in self.units:
                 continue
@@ -775,18 +902,27 @@ class _Search:
                 self.answer.files += 1
                 fits = wanted in name.lower() if self.library or not self.public_only else wanted == name.lower().rsplit("/", 1)[-1]
                 if fits or any(wanted.replace("!/", "/") in f"{folder}{name}".lower() for folder in folders):
-                    key = readable.get((unit, name)) or readable.get((unit, codestore.logical_resource_path(name)))
-                    (self.answer.hits if fits else with_its_folder).append(
-                        {"file": name, "unit": unit, **({"resource": key} if key else {})})
-        # A file's path in the delivery has more in front than its path in the jar or below the application's folder.
-        if not self.answer.hits and "/" in wanted:
-            self.answer.hits.extend(with_its_folder)
+                    key = next(filter(None, (readable.get((unit, path)) for path in (
+                        f"./{name}", name, codestore.logical_resource_path(name)))), None)
+                    hit = {"file": name, "unit": unit, **({"resource": key} if key else {})}
+                    if fits and not code and name.lower().endswith((".class", ".jar")):
+                        of_code.append(hit)
+                    else:
+                        (self.answer.hits if fits else with_its_folder).append(hit)
+        if not self.answer.hits:
+            # A file's path in the delivery has more in front than its path in the jar or below the application's folder.
+            self.answer.hits.extend(of_code or (with_its_folder if "/" in wanted else ()))
+        elif of_code:
+            self.answer.notes.append(f"{len(of_code)} classes and jars have it in their names too: with .class or .jar behind it "
+                                     f"the search is of these")
 
     def _config(self):
         if self.library:
             raise SearchRefused("a search of kind config is of the application's files; kind file lists those of a library")
         wanted, loose = self.query.lower(), _loose(self.query)
-        self._recorded_gaps("resource")
+        self._recorded_gaps("resource", *_UNOPENED)
+        if not self.store.names_all_files:
+            self._gap("", _SETTINGS_FEWER)
         if self.public_only and _STAND_IN_AT_THE_END.search(self.query):
             whole = re.compile(re.escape(wanted) + r"(?!\d)")       # K1 is another setting than K10
             self._lines(lambda text: bool(whole.search(text.lower())))
@@ -798,6 +934,17 @@ class _Search:
         if self.public_only:
             # Of the view that is searched, the names and values that are left out are not known.
             self._gap("", MASKED_VIEW)
+        if not self.answer.hits:
+            kinds: Counter[str] = Counter()
+            installed = 0
+            for unit, meta in self.store.units.items():
+                if meta.get("application") if self.units is None else unit in self.units:
+                    kinds.update(meta.get("not_read") or {})
+                    installed += meta.get("installed") or 0
+            self.answer.other_files = {**({"kinds": dict(sorted(kinds.items()))} if kinds else {}),
+                                       **({"installed": installed} if installed else {})}
+            if told := other_files_told(other_files_shown(self.answer.other_files, self.public_only)):
+                self.answer.notes.append(told)
 
     def _lines(self, matches, or_else=None, name_is_public: bool = False):
         """``or_else``: what counts where nothing matches."""
@@ -808,15 +955,15 @@ class _Search:
             try:
                 text = self.store.read_resource_text(key)
             except codestore.StoreError:
-                self._gap(meta["unit"], "configuration files that cannot be read")
+                self._gap(meta["unit"], "configuration files that cannot be read", name=meta["path"])
                 continue
             self.answer.files += 1
             doubt = self.store.undecoded.get(key)
             if doubt == "all" or doubt and not self.query.isascii():
-                self._gap(meta["unit"], NOT_DECODED)
+                self._gap(meta["unit"], NOT_DECODED, name=meta["path"])
             lines = self.store.masker.mask_resource_lines(meta["path"], text) if self.public_only else \
                 list(enumerate(masking.lines_of(text), 1))
-            keys = _yaml_keys(lines) if meta["path"].lower().endswith((".yml", ".yaml")) else {}
+            keys = _yaml_keys(lines) if as_written(meta["path"].lower()).endswith((".yml", ".yaml")) else {}
             before = len(self.answer.hits)
             for number, line in lines:
                 for way, hits in ((matches, self.answer.hits), (or_else, otherwise)):
@@ -854,6 +1001,8 @@ class _Search:
             left_out = [left for left in store.scripts_left_out if ("of" in left) == of_libraries or left["why"] == pages.NOT_OPENED]
             scope = "the scripts and pages of public libraries" if of_libraries else "the application's own scripts and pages"
         self.answer = Answer(self.kind, self.query, scope, (), place=place)
+        if store.may_lack_archives and place not in store.scripts:
+            self._gap("", _ARCHIVES_UNTOLD)
         for left in left_out:
             self._gap(left["name"], left["why"], left.get("number", 1))
         if not unit and any("of" in entry for entry in (*store.scripts.values(), *store.scripts_left_out)):
@@ -1097,7 +1246,7 @@ class _Family:
 def not_whole(store: codestore.CodeStore, unit: str) -> bool:
     """Whether a unit has classes of libraries that the store does not hold, though nothing was left out of it."""
     meta, beside = store.units[unit], store.beside_the_application[unit]
-    if unit in store.whole_jars or meta.get("kind") == "config" or meta.get("application") is True:
+    if unit in store.whole_jars or meta.get("beside") or meta.get("kind") == "config" or meta.get("application") is True:
         return False
     if meta.get("class_files") == (len(meta["application"]) if meta["application"] else 0) + beside:
         return False
@@ -1126,9 +1275,9 @@ def resolve_units(store: codestore.CodeStore, text: str, level: str) -> list[str
         return [unit for unit, meta in store.units.items() if meta.get("published")
                 or level == "full" and meta.get("kind") != "config" and meta.get("application") is not True]
     found = []
-    versions = {version for of_jar in store.for_java.values() for version in of_jar}
+    beside = {unit for of_one in store.beside.values() for unit in of_one}
     for unit, meta in store.units.items():
-        if unit in versions and (level == "full" or meta.get("published")):
+        if unit in beside and (level == "full" or meta.get("published")):
             names = {unit, store.unit_name(unit)}    # its jar's other names mean the whole jar
         elif level == "full" or meta.get("published"):
             names = {unit, store.unit_name(unit), meta.get("label"), *(meta.get("filenames") or ()),
@@ -1148,7 +1297,7 @@ def resolve_units(store: codestore.CodeStore, text: str, level: str) -> list[str
         shown = [store.unit_name(u) if level == "full" or store.units[u].get("published") else
                  store.masker.scrub_text(store.unit_name(u)) for u in sorted(found)]
         raise SearchRefused(f"unit is the name of {len(found)}; give one of: {some(shown)}")
-    return [*found, *store.for_java.get(found[0], ())]
+    return [*found, *store.beside.get(found[0], ())]
 
 
 def _coordinates(purl: str | None) -> set[str]:
@@ -1162,7 +1311,7 @@ def _coordinates(purl: str | None) -> set[str]:
 def _folders(unit: dict) -> list[str]:
     """What is in front of the names of a unit's files where the delivery has it."""
     places = [place.replace("!/", "/") for place in unit.get("locations") or ()]
-    if unit.get("kind") == "config":        # its files' names begin with its own
+    if unit.get("kind") == "config" and unit.get("label") != codestore.BESIDE_THE_PROGRAM:       # its files' names begin with its own
         return [place[:len(place) - len(place.rpartition("/")[2])] for place in places]
     return [f"{place}/" for place in places]
 
@@ -1184,10 +1333,12 @@ def _allowed(store: codestore.CodeStore, unit: str, name: str, level: str) -> bo
 
 
 def copies(store: codestore.CodeStore, name: str, level: str, unit: str | None = None) -> list[str]:
-    """The units with a copy of a class that the level may read, that of a finding's chain first."""
+    """The units with a copy of a class that the level may read, that of a finding's chain first, and last those that another
+    copy hides from Java."""
     among = resolve_units(store, unit, level) if unit is not None and unit.strip() else None
     found = [u for u in store.units_holding(name) if (among is None or u in among) and _allowed(store, u, name, level)]
-    return sorted(found, key=lambda u: (u, name) not in store.chain_steps)
+    return sorted(found, key=lambda u: (among is not None and u != among[0], bool(store.units[u].get("shadowed")),
+                                        (u, name) not in store.chain_steps))
 
 
 def held_names(store: codestore.CodeStore, level: str) -> set[str]:
@@ -1258,6 +1409,19 @@ def _whole(*names: str, folded: bool = False) -> re.Pattern:
 def _below(package: str) -> re.Pattern:
     """A class in the package, as a class file refers to it."""
     return re.compile(rf"{_BEFORE_A_NAME}{re.escape(package)}/[\w$]")
+
+
+def _refers_below(texts: dict[int, str], itself: str, name: str) -> bool:
+    """Whether a class file that is not of this name or below it refers to a type that is."""
+    named = re.compile(rf"{_BEFORE_A_NAME}{re.escape(name)}(?![\w.])", re.IGNORECASE)
+    return not named.match(itself) and any(map(named.search, texts.values()))
+
+
+def _name_of(data: bytes) -> str:
+    try:
+        return classfile.outline(data).name
+    except classfile.Malformed:
+        return ""           # told of by who takes it apart
 
 
 def _loose(text: str) -> str:

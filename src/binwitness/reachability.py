@@ -21,6 +21,7 @@ from dataclasses import dataclass, field, replace
 
 from binwitness import classfile, fixes, nvd
 from binwitness.net import Net, NetError, OfflineMiss, map_parallel
+from binwitness.outgoing import about
 
 # The grades of an edge, strongest first; a path is as strong as its weakest edge. A potential path is made of the
 # first two only.
@@ -906,12 +907,19 @@ class FixReader:
     def prepare(self, wanted: Iterable[dict]):
         """Fetches, a few at a time, the diffs each finding's advisories cite: {"cves", "references",
         "fix_references"} of each."""
-        keys = [key for advisory in wanted for key in self._chosen(advisory)[0]]
-        keys = [k for k in dict.fromkeys(keys) if k not in self.diffs and self._stored(k) is None]
+        cited_for: dict[str, list[str]] = {}
+        for advisory in wanted:
+            for key in self._chosen(advisory)[0]:
+                cited_for.setdefault(key, []).extend(_said_of(advisory))
+        keys = [k for k in cited_for if k not in self.diffs and self._stored(k) is None]
         if keys:
             self.log(f"reachability: reading {len(keys)} fix commit or pull request diff(s) "
                      f"{'from the cache' if self.net.offline else 'from GitHub'}")
-        for key, answer in zip(keys, map_parallel(self._read, keys, FIX_WORKERS)):
+
+        def read(key):
+            with about(*dict.fromkeys(cited_for[key])):
+                return self._read(key)
+        for key, answer in zip(keys, map_parallel(read, keys, FIX_WORKERS)):
             self.diffs[key] = answer
 
     def fix(self, advisory: dict, searched: bool = True) -> Fix:
@@ -928,7 +936,8 @@ class FixReader:
             if answer is None:
                 answer = self.diffs.get(key)
                 if answer is None:
-                    answer = self.diffs[key] = self._read(key)
+                    with about(*_said_of(advisory)):
+                        answer = self.diffs[key] = self._read(key)
             if isinstance(answer, Exception) or answer.get("unread"):
                 reason = str(answer) if isinstance(answer, Exception) else answer["unread"]
                 if isinstance(answer, Exception) and self._held(key) is not None:
@@ -1055,6 +1064,10 @@ class FixReader:
         return fixes.corrected(found)
 
 
+def _said_of(advisory: dict) -> list[str]:
+    return [advisory["id"]] if advisory.get("id") else advisory.get("cves") or []
+
+
 OUTDATED_FIXES = "in a form this version no longer uses: run `binwitness db sync fixes`"
 
 
@@ -1116,7 +1129,7 @@ def annotate(delivery: Delivery | None, table: dict, items: list[dict],
     pairs = [(key, ref) for key, entry in sorted(table.items()) for ref in entry["affects"]]
     java = [(key, ref) for key, ref in pairs if (named.get(ref) or {}).get("ecosystem") == "maven"]
     if reader is not None and delivery is not None and delivery.has_entries():
-        reader.prepare(advisories.get(key, {}) for key in sorted({k for k, _ in java}))
+        reader.prepare({**advisories.get(key, {}), "id": key} for key in sorted({k for k, _ in java}))
     counts = {grade: 0 for grade in FINDINGS}
     reasons: dict[str, int] = {}
     without_target = dict.fromkeys(NO_TARGET, 0)
@@ -1390,13 +1403,10 @@ def _assumed(groups: list[list[str]]) -> str:
     return " and ".join(each(g) for g in groups)
 
 
-def brief(found: dict | None) -> str:
-    """One line for a table cell."""
-    if not found:
-        return ""
+def outcome(found: dict) -> str:
+    """What was found where no path was, without what that does not say."""
     if found["finding"] == "not_analysed":
-        return (f"not analysed: {found['reason']}; so nothing is judged: whether the component's classes are called, "
-                f"whether input reaches them, privileges, configuration, environment")
+        return f"not analysed: {found['reason']}"
     if found["finding"] == "no_path_found":
         created = found.get("if_created")
         condition = (f"; a path if {_assumed(created['assumes'])} were created outside the analysis"
@@ -1410,8 +1420,19 @@ def brief(found: dict | None) -> str:
         others = len(unsearched(found))
         apart = f"; {others} other application(s) holding it not searched" if others else ""
         return (f"no path found from {found['searched']['entry_classes']} entry classes to {aimed} "
-                f"({' and '.join(found['targets_from'])}){condition}{incomplete}{apart}; not proof it cannot be "
-                f"exploited: "
+                f"({' and '.join(found['targets_from'])}){condition}{incomplete}{apart}")
+    raise ValueError(found["finding"])
+
+
+def brief(found: dict | None) -> str:
+    """One line for a table cell."""
+    if not found:
+        return ""
+    if found["finding"] == "not_analysed":
+        return (f"{outcome(found)}; so nothing is judged: whether the component's classes are called, "
+                f"whether input reaches them, privileges, configuration, environment")
+    if found["finding"] == "no_path_found":
+        return (f"{outcome(found)}; not proof it cannot be exploited: "
                 f"unresolved reflection, proxies, injection by type and configuration that names a class other than "
                 f"by its full name are not followed; {NOT_JUDGED_BRIEF}")
     names = [step["class"].rsplit(".", 1)[-1] for step in found["chain"]]

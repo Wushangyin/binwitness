@@ -1,4 +1,4 @@
-"""Command line: binwitness scan, compare, crosscheck, products, cache, db and mcp."""
+"""Command line: binwitness scan, compare, crosscheck, report, reviews, products, cache, db and mcp."""
 from __future__ import annotations
 
 import argparse
@@ -9,37 +9,20 @@ import threading
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from binwitness import __version__, basis, carried, codestore, comparison, evidence, products, progress, reviews
+from binwitness import (__version__, acceptances, basis, carried, codestore, comparison, evidence, gate, origins, products, progress,
+                        reviews)
 from binwitness.crosscheck import CLASSES, crosscheck, load_other
 from binwitness.localdb import (DATASETS, GROUPS, HASHES_REFRESH_DAYS, STALE_DAYS, LocalDb, SyncError,
                                 default_db_dir, expand)
 from binwitness.maven import CENTRAL
 from binwitness.net import Net, default_cache_dir
-from binwitness.output import render_summary, write_all
-from binwitness.scan import STATED_OF_ITSELF, Options, scan
-from binwitness.uncovered import first_few, missing_dependencies, packed_unknown, projects_and_packages, without_metadata, without_version
+from binwitness.output import render_summary, vulnerabilities_csv, write_all
+from binwitness.report import write as write_report
+from binwitness.scan import Options, scan
 from binwitness.vulns import SEVERITIES
 
 DESCRIPTION = ("Evidence-backed software composition analysis for delivered binaries: jars, wars, container images "
                "and front-end builds.")
-# What a --fail-on gate cannot vouch for: components it could not name, or could not look up.
-UNCHECKED = ("jars_not_looked_up", "scripts_not_looked_up", "files_not_read", "lockfiles_not_read", "vulnerabilities_not_checked")
-
-
-def _not_vouched_for(result: dict) -> list[str]:
-    """What a gate that passes says nothing about: what was found in the inputs and has no version, or no name, to look
-    up. It does not fail the gate, which would then fail on every scan of such a project."""
-    unrated = [v["id"] for v in result["vulnerabilities"].values() if v["severity"] == "UNKNOWN"]
-    jars = len(result["unidentified"])
-    lists = result["summary"]["incomplete"].get("requirements_not_looked_up")
-    files, folders = projects_and_packages(result["not_covered"])
-    return ([f"{len(unrated)} finding{'' if len(unrated) == 1 else 's'} whose advisories state no severity "
-             f"({first_few(unrated)})"] if unrated else []) + [
-        f"what the {ecosystem} project files ask for" for ecosystem in files] + (
-        [without_metadata(folders)] if folders else []) + missing_dependencies(result) + (
-        [f"what {lists} package{' of the requirements files brings' if lists == 1 else 's of the requirements files bring'} in"] if lists else []) + [
-        text.partition(", not looked up")[0] for text in without_version(result)] + packed_unknown(result) + (
-        [f"{jars} jar{'' if jars == 1 else 's'} that could not be identified"] if jars else [])
 
 
 def _at_least_one(text: str) -> int:
@@ -256,6 +239,13 @@ def _repositories(parser: argparse.ArgumentParser, urls: list[str]) -> tuple[str
     return repositories
 
 
+def _mirror_hosts(parser: argparse.ArgumentParser, stated: list[str]) -> tuple[str, ...]:
+    hosts = tuple(dict.fromkeys(origins.host_of(one if "//" in one else f"https://{one}") or "" for one in stated))
+    if "" in hosts:
+        parser.error("--public-mirror takes the name of a host, as in npm.example.com")
+    return hosts
+
+
 def _serve(parser: argparse.ArgumentParser, args) -> int:
     from binwitness import mcp_server
     for root in args.root:
@@ -293,6 +283,60 @@ def main(argv: list[str] | None = None) -> int:
         return 130
 
 
+def _gate_arguments(parser: argparse.ArgumentParser, counted: str):
+    group = parser.add_argument_group("gate for CI")
+    group.add_argument("--fail-on", choices=[s.lower() for s in SEVERITIES[:4]],
+                       help=f"exit with status 3 if {counted} at or above this severity is found, or 4 if none is but the scan could "
+                            "not check everything (failed or offline lookups, files that could not be read) or found nothing to "
+                            "check; low includes findings whose advisories state no severity")
+    group.add_argument("--fail-on-kev", action="store_true",
+                       help=f"the same for {counted} that is known to be exploited (CISA KEV), whatever its severity; with or without "
+                            "--fail-on")
+    group.add_argument("--fail-on-ignore-dev", action="store_true",
+                       help="the gate does not count findings that only development dependencies have (they stay in the result); "
+                            "malicious packages always count")
+    group.add_argument("--accepted", type=Path, metavar="FILE",
+                       help="risks that were accepted, each for one version of a component and until a day: the gate does not count them. "
+                            "Keep the file with what runs the gate, not in what is scanned")
+
+
+def _switches(parser: argparse.ArgumentParser, args) -> gate.Switches | None:
+    if not args.fail_on and not args.fail_on_kev:
+        for option, given in (("--fail-on-ignore-dev", args.fail_on_ignore_dev), ("--accepted", args.accepted)):
+            if given:
+                parser.error(f"{option} needs --fail-on or --fail-on-kev")
+        return None
+    return gate.Switches(args.fail_on, args.fail_on_kev, args.fail_on_ignore_dev)
+
+
+def _accepted(parser: argparse.ArgumentParser, args) -> list[acceptances.Acceptance]:
+    """Read before the scan, which can take long, and used whole or not at all."""
+    try:
+        return acceptances.load(args.accepted) if args.accepted else []
+    except acceptances.Invalid as error:
+        parser.exit(2, "".join(f"binwitness: --accepted: {problem}\n" for problem in error.problems))
+
+
+def _gate(args, switches: gate.Switches | None, accepted, evaluate, directory: Path | None, tell_accepted) -> int:
+    if switches is None:
+        return 0
+    try:
+        outcome = evaluate(accepted=accepted, accepted_in=args.accepted.name if args.accepted else None)
+    except acceptances.Invalid as error:
+        for problem in error.problems:
+            print(f"binwitness: --accepted: {args.accepted}, {problem}", file=sys.stderr)
+        return 2
+    if directory is not None:
+        if any(entry["state"] == "holds" for entry in outcome["acceptances"]):
+            tell_accepted(outcome)
+        print(f"wrote {gate.write(outcome, directory)}", file=sys.stderr)
+    # In a log the two outputs are one, and what is written to a pipe waits: the summary would come after what failed the build.
+    sys.stdout.flush()
+    for line in gate.told(switches, outcome):
+        print(f"binwitness: {line}", file=sys.stderr)
+    return outcome["exit_status"]
+
+
 def _output_directory(parser: argparse.ArgumentParser, path: Path):
     """Checked before the scan rather than after it: a large delivery takes many minutes to scan."""
     if path.exists() and not path.is_dir():
@@ -303,6 +347,13 @@ def _output_directory(parser: argparse.ArgumentParser, path: Path):
         parser.error(f"cannot create --out {path}: {error}")
     if not os.access(path, os.W_OK):
         parser.error(f"cannot write to --out {path}")
+
+
+def _forget_the_last_gate(parser: argparse.ArgumentParser, directory: Path):
+    try:
+        gate.remove(directory)
+    except OSError as error:
+        parser.error(f"cannot remove {directory / gate.FILE_NAME}, which is about an earlier result: {error}")
 
 
 def _main(argv: list[str] | None) -> int:
@@ -319,6 +370,15 @@ def _main(argv: list[str] | None) -> int:
                      help="jar file name prefix of your own code (repeatable)")
     run.add_argument("--first-party-npm", action="append", default=[], metavar="PREFIX",
                      help="npm package name prefix of your own code, e.g. @acme/ (repeatable)")
+    run.add_argument("--first-party-pypi", action="append", default=[], metavar="PREFIX",
+                     help="Python package name prefix of your own code, e.g. acme- (repeatable)")
+    run.add_argument("--public-mirror", action="append", default=[], metavar="HOST",
+                     help="a host in your lock files or requirements that has public packages only, so that all of them can be looked "
+                          "up; what is on no list of public packages is not, when it comes from another host (repeatable)")
+    run.add_argument("--public-npm", action="append", default=[], metavar="NAME",
+                     help="an npm package that is public and can be looked up wherever you have it from; @acme/ for a whole scope (repeatable)")
+    run.add_argument("--public-pypi", action="append", default=[], metavar="NAME",
+                     help="the same for a Python package (repeatable)")
     run.add_argument("--exclude", action="append", default=[], metavar="GLOB",
                      help="skip locations matching this glob (repeatable)")
     run.add_argument("--class-search", action="store_true",
@@ -345,14 +405,7 @@ def _main(argv: list[str] | None) -> int:
                      help="what the delivery is, as NVD names it: its CVEs at this version are listed apart from those of "
                           "the components (repeatable; `binwitness products TEXT` finds the name)")
     run.add_argument("--unpacker", help="rar/7z extractor to use (unrar, 7z or bsdtar; default: first on PATH)")
-    run.add_argument("--fail-on", choices=[s.lower() for s in SEVERITIES[:4]],
-                     help="exit with status 3 if any vulnerability at or above this severity is found, or 4 if "
-                          "none is but the scan could not check everything (failed or offline lookups, files "
-                          "that could not be read) or found nothing to check; low includes findings whose "
-                          "advisories state no severity")
-    run.add_argument("--fail-on-ignore-dev", action="store_true",
-                     help="--fail-on does not count findings that only development dependencies have (they stay in "
-                          "the result); malicious packages always count")
+    _gate_arguments(run, "any vulnerability")
     _network_arguments(run)
     _lookup_arguments(run)
 
@@ -367,6 +420,7 @@ def _main(argv: list[str] | None) -> int:
     retest.add_argument("old", type=Path, help="the earlier scan: binwitness.json or its directory")
     retest.add_argument("new", type=Path, help="the later scan: binwitness.json or its directory")
     retest.add_argument("-o", "--out", type=Path, help="also write comparison.json and comparison.csv to this directory")
+    _gate_arguments(retest, "any vulnerability that is new, or has become worse,")
 
     judged = commands.add_parser("reviews", help="the reviews an assistant recorded for a scan: a summary, and a table "
                                                  "beside what the scan says")
@@ -379,6 +433,11 @@ def _main(argv: list[str] | None) -> int:
                         help=f"response cache, for the advisories that reviews quote (default {default_cache_dir()}, or "
                              f"$BINWITNESS_CACHE); nothing is fetched")
     _db_dir_argument(judged)
+
+    reported = commands.add_parser("report", help="a scan's result as one HTML page to hand on, which can be printed: what was not "
+                                                  "looked up, what to change, and what each vulnerability rests on")
+    reported.add_argument("result", type=Path, help="binwitness.json from a scan, or its directory")
+    reported.add_argument("-o", "--out", type=Path, help="write report.html to this directory (default: beside the result)")
 
     named = commands.add_parser("products", help="find what NVD calls a product, for scan --product: the names in the local nvd "
                                                  "dataset that have a text in them, with how many CVE records each has")
@@ -458,14 +517,20 @@ def _main(argv: list[str] | None) -> int:
     if args.command == "compare":
         if args.out:
             _output_directory(parser, args.out)
+        switches = _switches(parser, args)
+        if args.out:
+            _forget_the_last_gate(parser, args.out)
+        accepted = _accepted(parser, args)
         try:
-            compared = comparison.compare_results(comparison.load(args.old), comparison.load(args.new))
+            old, new = comparison.load(args.old), comparison.load(args.new)
+            compared = comparison.compare_results(old, new)
         except ValueError as error:
             parser.error(str(error))
         for path in comparison.write(compared, args.out) if args.out else ():
             print(f"wrote {path}", file=sys.stderr)
         print(comparison.render(compared))
-        return 0
+        return _gate(args, switches, accepted, lambda **more: gate.evaluate(switches, new, old, compared, **more), args.out,
+                     lambda outcome: comparison.write(compared, args.out, gate.accepted_findings(outcome)))
     if args.command == "reviews":
         try:
             result = comparison.load(args.result)
@@ -486,14 +551,23 @@ def _main(argv: list[str] | None) -> int:
             print(f"wrote {reviews.write_csv(result, stored, args.out, compared)}", file=sys.stderr)
         print(reviews.render(result, stored, compared))
         return 0
+    if args.command == "report":
+        directory = args.result if args.result.is_dir() else args.result.parent
+        if args.out:
+            _output_directory(parser, args.out)
+        try:
+            path = write_report(comparison.load(args.result), directory, args.out or directory)
+        except (ValueError, OSError) as error:
+            parser.error(str(error))
+        print(f"wrote {path}", file=sys.stderr)
+        return 0
     if args.command == "scan":
         missing = [str(p) for p in args.inputs if not p.exists()]
         if missing:
             parser.error(f"not found: {', '.join(missing)}")
-        if args.fail_on and args.no_vulns:
-            parser.error("--fail-on needs the vulnerability lookup that --no-vulns turns off")
-        if args.fail_on_ignore_dev and not args.fail_on:
-            parser.error("--fail-on-ignore-dev needs --fail-on")
+        switches = _switches(parser, args)
+        if switches and args.no_vulns:
+            parser.error(f"{switches.name} needs the vulnerability lookup that --no-vulns turns off")
         if args.keep_code and args.no_reachability:
             parser.error("--keep-code needs the reachability analysis that --no-reachability turns off")
         if args.product and args.no_vulns:
@@ -505,9 +579,13 @@ def _main(argv: list[str] | None) -> int:
             except ValueError as error:
                 parser.error(str(error))
         _output_directory(parser, args.out)
+        _forget_the_last_gate(parser, args.out)
+        accepted = _accepted(parser, args)
         options = Options(first_party_groups=tuple(args.first_party_group),
                           first_party_jars=tuple(args.first_party_jar),
-                          first_party_npm=tuple(args.first_party_npm), exclude=tuple(args.exclude),
+                          first_party_npm=tuple(args.first_party_npm), first_party_pypi=tuple(args.first_party_pypi),
+                          public_mirrors=_mirror_hosts(parser, args.public_mirror),
+                          public_npm=tuple(args.public_npm), public_pypi=tuple(args.public_pypi), exclude=tuple(args.exclude),
                           scan_js=not args.no_js, licenses=not args.no_licenses,
                           vulnerabilities=not args.no_vulns, workers=args.workers, unpacker=args.unpacker,
                           class_search=args.class_search, maven_repos=repositories, upgrades=not args.no_upgrades,
@@ -522,30 +600,8 @@ def _main(argv: list[str] | None) -> int:
         for path in write_all(result, args.out):
             print(f"wrote {path}", file=sys.stderr)
         print(render_summary(result))
-        if args.fail_on:
-            # A finding without a severity counts at the lowest one that can be given: there is none below it.
-            threshold = SEVERITIES.index("UNKNOWN" if args.fail_on == "low" else args.fail_on.upper())
-            reached = [v for v in result["vulnerabilities"].values() if SEVERITIES.index(v["severity"]) <= threshold]
-            ignored = [v for v in reached if v["dev_only"] and not v["malicious"]] if args.fail_on_ignore_dev else []
-            if ignored:
-                print(f"binwitness: --fail-on-ignore-dev: {len(ignored)} finding{'' if len(ignored) == 1 else 's'} at "
-                      f"that severity {'is' if len(ignored) == 1 else 'are'} only in development dependencies and "
-                      f"{'was' if len(ignored) == 1 else 'were'} not counted", file=sys.stderr)
-            if len(reached) > len(ignored):
-                return 3
-            summary = result["summary"]
-            unchecked = any(summary["incomplete"].get(k) for k in UNCHECKED)
-            # What a war states of itself says nothing of what is to be in it.
-            if unchecked or not summary["jars"]["distinct_files"] and all(
-                    evidence["method"] == STATED_OF_ITSELF for component in result["components"] for evidence in component["evidence"]):
-                print(f"binwitness: --fail-on: nothing {'else ' if ignored else ''}at that severity was found, but "
-                      "the scan " + ("could not check everything" if unchecked else "found nothing to check"), file=sys.stderr)
-                return 4
-            left_out = _not_vouched_for(result)
-            if left_out:
-                print("binwitness: --fail-on: nothing at that severity was found in what was identified; that leaves out "
-                      + ", ".join(left_out), file=sys.stderr)
-        return 0
+        return _gate(args, switches, accepted, lambda **more: gate.evaluate(switches, result, **more), args.out,
+                     lambda outcome: vulnerabilities_csv(result, args.out / "vulnerabilities.csv", gate.accepted_findings(outcome)))
 
     if args.out.is_dir():
         parser.error(f"--out {args.out} is a directory; give the name of the JSON file to write")

@@ -21,6 +21,7 @@ from binwitness.conditions import requirement
 from binwitness.output import _listing, _Sheet
 from binwitness.products import NAMED_BY_THE_USER
 from binwitness.pypi import requirement_name
+from binwitness.registries import OWN
 from binwitness.scan import dev_only, known_by_a_trace, scopes_of, trace_only
 from binwitness.uncovered import (INSTALLED_INTO, first_few, folder_in, folders_above, listed_for, lists_what_is_used,
                                   nearest_first, packed_places, project_folder, projects_and_packages, without_metadata)
@@ -56,11 +57,12 @@ REASONS = {
     "not-checked-before": "not checked in the old scan", "advisory-data-changed": "advisory data changed since",
 }
 # Options that decide what a scan finds: compared, so that a difference they make is not taken for the delivery's.
-OPTIONS = ("first_party_groups", "first_party_jars", "first_party_npm", "exclude", "scan_js", "class_search",
+OPTIONS = ("first_party_groups", "first_party_jars", "first_party_npm", "first_party_pypi", "public_mirrors", "public_npm",
+           "public_pypi", "exclude", "scan_js", "class_search",
            "maven_repos", "lookup", "offline")
 # Those of them that leave components out, by ecosystem: by a list of names, or when they are off.
 LEAVE_OUT = {"maven": ("exclude", "first_party_groups", "first_party_jars"), "npm": ("exclude", "first_party_npm"),
-             "pypi": ("exclude",)}
+             "pypi": ("exclude", "first_party_pypi")}
 SEARCHES = {"maven": "class_search", "npm": "scan_js"}
 # What a result counts as not looked up that can be a component of the ecosystem.
 NOT_LOOKED_UP = {"maven": "jars_not_looked_up", "npm": "scripts_not_looked_up"}
@@ -84,7 +86,9 @@ VERSION_IN_NAME = re.compile(r"""
 IMAGE = re.compile(r"(?:(?<=/)|^)<[^<>]*>$")
 COLUMNS = ["status", "reason", "id", "aliases", "severity", "package", "ecosystem", "old versions", "new versions",
            "known exploited (CISA KEV)", "malicious package", "only in development dependencies", "only in components known by a trace",
-           "same vulnerability also in", "summary"]
+           "same vulnerability also in", "summary", "severity in the old scan", "accepted"]
+# The status of a row that is no finding.
+NEW_CANDIDATE = "new NVD candidate"
 
 
 def load(path: Path) -> dict:
@@ -100,6 +104,10 @@ def load(path: Path) -> dict:
     if not (isinstance(result, dict) and all(isinstance(result.get(k), kind) for k, kind in shape.items())
             and result["tool"].get("name") == "binwitness"):
         raise ValueError(f"{file} is not a binwitness result")
+    # A finding of what is not listed would be taken for one that is gone. No scan writes such a result.
+    listed = {item["purl"] for item in result["components"]}
+    if missing := sorted({ref for finding in result["vulnerabilities"].values() for ref in finding["affects"]} - listed):
+        raise ValueError(f"{file} was changed after the scan: it has findings in {missing[0]}, which is not among its components")
     return result
 
 
@@ -166,7 +174,7 @@ class _Scan:
         for (ecosystem, name), by_version in self.components.items():
             for version, item in by_version.items() if ecosystem == "pypi" else ():
                 for at in item["locations"]:
-                    out[_project(self.result, at)][name][pypi.is_list(at)].add(identity("pypi", version))
+                    out[_project(self.result, at)][name][_is_list(at)].add(identity("pypi", version))
         return out
 
     @cached_property
@@ -181,14 +189,18 @@ class _Scan:
                     out[_project(self.result, entry["file"]), name].add((requirement(text) or (name, (), "*"))[2])
         for entry in self.result.get("outside_registry") or []:
             for at in entry["locations"] if entry["ecosystem"] == "pypi" else ():
-                if pypi.is_list(at):
+                if _is_list(at):
                     out[_project(self.result, at), entry["package"]].add(None)
         return out
+
+    @cached_property
+    def taken_for_own(self) -> set[tuple[str, str]]:
+        """The packages that the scan found and did not look up, for they are from a host that has no public ones."""
+        return {(entry["ecosystem"], entry["package"]) for entry in self.result.get("kept_back") or [] if entry["status"] == OWN}
 
     def delivers(self, package: tuple[str, str], versions: set[str]) -> list[dict]:
         """The components of the package at one of the versions, however it is written ("3.2" and "3.2.0")."""
         return [item for version, item in self.components.get(package, {}).items() if _is_among(package, version, versions)]
-
 
     def has_file_of(self, items: list[dict]) -> bool:
         return any(digest in self.identified for item in items for digest in _digests(item))
@@ -199,7 +211,10 @@ def _digests(item: dict) -> set[str]:
 
 
 def _is_among(package: tuple[str, str], version: str, versions: set[str]) -> bool:
-    return version in versions or any(compare(package[0], version, other) == 0 for other in versions)
+    # Two builds of one Python version, 2.0.1+cpu and 2.0.1+cu118, are two things to deliver.
+    return version in versions or any(
+        identity("pypi", version) == identity("pypi", other) if package[0] == "pypi" else compare(package[0], version, other) == 0
+        for other in versions)
 
 
 def compare_results(old: dict, new: dict) -> dict:
@@ -214,38 +229,38 @@ def compare_results(old: dict, new: dict) -> dict:
     hidden = _Hidden(before, after, lost, same_folders)
     findings, matched, fixed_in = [], set(), set()
     for (key, package), versions in before.affected.items():
-        now = {(k, package) for k in same.get(key, ())} & after.affected.keys()
+        was = old["vulnerabilities"][key]
+        now = {(k, package) for k in same[key]} & after.affected.keys()
         matched |= now
-        left = set().union(*(after.affected[pair] for pair in now))
-        if left:
-            status = "remaining"
+        # An advisory that was given several CVEs is a finding for each of them.
+        for pair in sorted(now):
+            left = after.affected[pair]
             reason = ("same-version" if any(_is_among(package, version, versions) for version in left)
                       else "still-affected-at-new-version")
-            scan, finding = after, new["vulnerabilities"][min(now)[0]]
-        else:
-            status, reason = _gone(package, versions, before, after, hidden)
-            scan, finding = before, old["vulnerabilities"][key]
-            left = set(after.components.get(package, ()))
-            if status == "fixed" and package[0] == "npm":
-                fixed_in |= {_place(old, at)[0] for version in versions for at in before.components[package][version]["locations"]
-                             if not at.lower().endswith(".js")}
-        elsewhere = {ref for k in same.get(key, ()) for ref in new["vulnerabilities"][k]["affects"]} - {
+            findings.append(_row("remaining", reason, new["vulnerabilities"][pair[0]], after, package, versions, left, (), was))
+        if now:
+            continue
+        status, reason = _gone(package, versions, before, after, hidden)
+        if status == "fixed" and package[0] == "npm":
+            fixed_in |= {_place(old, at)[0] for version in versions for at in before.components[package][version]["locations"]
+                         if not at.lower().endswith(".js")}
+        elsewhere = {ref for k in same[key] for ref in new["vulnerabilities"][k]["affects"]} - {
             item["purl"] for item in after.components.get(package, {}).values()}
-        findings.append(_row(status, reason, finding, scan, package, versions, left,
-                             elsewhere if status != "remaining" else ()))
+        findings.append(_row(status, reason, was, before, package, versions, after.components.get(package, ()), elsewhere, was))
     for (key, package), versions in after.affected.items():
         if (key, package) not in matched:
             finding = new["vulnerabilities"][key]
             reason = _brought(finding, package, versions, [after.components[package][v] for v in versions], before,
                               old.get("finished") or "")
-            findings.append(_row("new", reason, finding, after, package, before.components.get(package, ()), versions, ()))
+            findings.append(_row("new", reason, finding, after, package, before.components.get(package, ()), versions, (), None))
     findings = _one_row_each(findings)
     findings.sort(key=lambda f: (list(STATUSES).index(f["status"]), not f["malicious"], not f["known_exploited_since"],
                                  SEVERITIES.index(f["severity"]), f["package"], f["id"]))
-    return {"tool": {"name": "binwitness", "version": __version__}, "old": _described(old), "new": _described(new),
+    return {"tool": {"name": "binwitness", "version": __version__}, "old": described(old), "new": described(new),
             "summary": _summary(findings), "findings": findings,
             "components": _component_changes(before, after),
             **({"products": told} if (told := _products(old, new)) else {}),
+            "candidates": _candidates(before, after),
             "notes": _notes(old, new, lost, gained, _missing_only_in(new, old, same_folders),
                             hidden.not_packed_again(fixed_in))}
 
@@ -293,6 +308,33 @@ def _products(old: dict, new: dict) -> list[dict]:
     return out
 
 
+def _candidates(before: _Scan, after: _Scan) -> dict:
+    """The NVD candidates that only the new scan has, by CVE and package. Apart from the findings: they are product names that
+    match, not known to be of the component."""
+    looked = {name: ((scan.result.get("summary") or {}).get("candidates") or {}).get("checked") for name, scan in (("old", before), ("new", after))}
+    if not all(looked.values()):
+        lacking = [name for name, checked in looked.items() if not checked]
+        return {"compared": False, "looked_for": {name: bool(checked) for name, checked in looked.items()},
+                "why": f"not looked for in the {' and the '.join(lacking)} scan"}
+    were, are = ({} for _ in range(2))
+    for scan, held in ((before, were), (after, are)):
+        named = {item["purl"]: (package, version) for package, by_version in scan.components.items() for version, item in by_version.items()}
+        for key, candidate in (scan.result.get("candidates") or {}).items():
+            for package, version in (named[ref] for ref in candidate["affects"] if ref in named):
+                held.setdefault((key, package), set()).add(version)
+    known = {name for key, finding in before.result["vulnerabilities"].items() for name in ids_of(key, finding)}
+    rows = []
+    for (key, package), versions in are.items():
+        if (key, package) not in were:
+            candidate = after.result["candidates"][key]
+            rows.append({"id": candidate["id"], "severity": candidate["severity"], "known_exploited_since": candidate["kev_date_added"],
+                         "ecosystem": package[0], "package": package[1], "old_versions": sorted(before.components.get(package, ())),
+                         "new_versions": sorted(versions), "a_finding_before": key in known, "summary": candidate["description"]})
+    rows.sort(key=lambda row: (SEVERITIES.index(row["severity"]), row["package"], row["id"]))
+    return {"compared": True, "summary": {"new": len(rows), "remaining": len(are.keys() & were.keys()), "gone": len(were.keys() - are.keys())},
+            "new": rows}
+
+
 def _one_row_each(findings: list[dict]) -> list[dict]:
     """Two advisories of the old scan that turned out to be one in the new are one finding left, of the versions of
     both."""
@@ -303,6 +345,9 @@ def _one_row_each(findings: list[dict]) -> list[dict]:
             row["old_versions"] = sorted({*row["old_versions"], *f["old_versions"]})
             if f["reason"] == "same-version":
                 row["reason"] = f["reason"]
+            row["old_severity"] = min(row["old_severity"], f["old_severity"], key=SEVERITIES.index)
+            if row["old_known_exploited_since"] is None:
+                row["old_known_exploited_since"] = f["old_known_exploited_since"]
     return list(rows.values())
 
 
@@ -310,12 +355,20 @@ def _same_findings(old: dict, new: dict) -> dict[str, set[str]]:
     """The new scan's keys for each of the old's: a finding keeps its other ids when it is given a CVE."""
     by_id: dict[str, set[str]] = {}
     for key, finding in new.items():
-        for name in _ids(key, finding):
+        for name in ids_of(key, finding):
             by_id.setdefault(name, set()).add(key)
-    return {key: set().union(*(by_id.get(name, ()) for name in _ids(key, finding))) for key, finding in old.items()}
+
+    def is_the_same(key: str, now: str) -> bool:
+        """Two CVEs with an advisory in common are two flaws, unless there is only one of them left, and it is said to be
+        the other as well."""
+        return now == key or not (key.startswith("CVE-") and now.startswith("CVE-")) or key not in new and (
+            key in new[now].get("aliases", ()) or now not in old and now in old[key].get("aliases", ()))
+    return {key: {now for name in ids_of(key, finding) for now in by_id.get(name, ()) if is_the_same(key, now)}
+            for key, finding in old.items()}
 
 
-def _ids(key: str, finding: dict) -> set[str]:
+def ids_of(key: str, finding: dict) -> set[str]:
+    """What else a finding is called."""
     # A record may list several CVEs: the one a finding is keyed by is the only one that tells it from the others.
     return {key, *(i for i in [*finding.get("aliases", []), *finding.get("osv_ids", [])]
                    if not (i.startswith("CVE-") and key.startswith("CVE-")))}
@@ -450,7 +503,8 @@ class _Hidden:
                       for was in [lists_before.get((same_folders.get(folder_in(after.result, at)), posixpath.basename(at)))]]
         self.locked = {_project(after.result, at) for (ecosystem, _), versions in after.components.items() if ecosystem == "pypi"
                        for item in versions.values() for at in item["locations"] if pypi.is_lock(posixpath.basename(at).lower())}
-        self.told_to_pass_over = set(after.result["options"].get("exclude") or ()) - set(before.result["options"].get("exclude") or ())
+        # Those that the old scan had as well too: they may match what has another name now.
+        self.told_to_pass_over = after.result["options"].get("exclude") or ()
         self.unread = {(folder_in(after.result, at), _stem(at)): at for at in after.result.get("not_read") or []}
         # Those that only it could not read, or not in full: the lock files and lists by ecosystem, the others under None. A
         # result of a version before 1.8.0 has only how many there are.
@@ -487,8 +541,8 @@ class _Hidden:
         return self.read_again(location) or bool(alone) and (ecosystem, self.now_at.get(INSTALLED_INTO.sub("", folder)), "") in self.shown
 
     def passed_over(self, location: str) -> bool:
-        """Whether the new scan was told to leave out the file, or a folder or an archive that it is in, and the old one was
-        not: what is there now in its place says nothing of it."""
+        """Whether the new scan was told to leave out the file, or a folder or an archive that it is in, which the old one
+        has looked into: what is there now in its place says nothing of it."""
         if not self.told_to_pass_over:
             return False
         folder, inputs = folder_in(self.before.result, location), self.after.result["inputs"]
@@ -847,9 +901,9 @@ def _gone(package: tuple[str, str], versions: set[str], before: _Scan, after: _S
     ecosystem, name = package
     delivered = after.components.get(package)
     were = [before.components[package][version] for version in versions]
+    if any(item.get("vulnerabilities_checked") is False for item in (delivered or {}).values()) or package in after.taken_for_own:
+        return "unconfirmed", "not-checked"
     if delivered:
-        if any(item.get("vulnerabilities_checked") is False for item in delivered.values()):
-            return "unconfirmed", "not-checked"
         if after.delivers(package, versions):
             return "no-longer-reported", "same-version"
     if after.has_file_of(were):
@@ -924,8 +978,9 @@ def _gone(package: tuple[str, str], versions: set[str], before: _Scan, after: _S
 
 
 def _is_list(location: str) -> bool:
+    """Whether a file with Python packages is a list of requirements. One that another takes in may have any name."""
     name = posixpath.basename(location).lower()
-    return pypi.is_requirements(location.lower().split("/")) and not pypi.is_lock(name)
+    return not (pypi.is_lock(name) or name in ("metadata", "pkg-info") or name.endswith((".dist-info", ".egg-info")) or INSTALLED_INTO.search(location))
 
 
 def _may_hold_others(unread: str) -> bool:
@@ -1014,7 +1069,8 @@ def _tree(result: dict) -> dict[str, set[str]]:
     tree: dict[str, set[str]] = defaultdict(set)
     listed = [item["locations"] for item in result["components"]]
     listed += [found_at for kind in ("not_covered", "covered_from_elsewhere", "missing_dependencies", "not_covered_asks") for found_at in (result.get(kind) or {}).values()]
-    listed += [entry.get("locations") or () for kind in ("unidentified", "outside_registry", "version_from_elsewhere", "from_a_folder", "scripts_without_version")
+    listed += [entry.get("locations") or () for kind in ("unidentified", "outside_registry", "version_from_elsewhere", "from_a_folder", "kept_back",
+                                                             "scripts_without_version")
                for entry in result.get(kind) or []]
     listed += [result.get(kind) or () for kind in (*UNNAMED_SCRIPTS, "not_read", "lockfiles_without_packages")]
     listed.append([entry["file"] for entry in result.get("unpinned_requirements") or []])
@@ -1091,17 +1147,20 @@ def _brought(finding: dict, package: tuple[str, str], versions: set[str], items:
     return "published-since" if (finding.get("published") or "")[:10] > scanned[:10] else "advisory-data-changed"
 
 
-def _row(status, reason, finding, scan: _Scan, package, old_versions, new_versions, elsewhere) -> dict:
+def _row(status, reason, finding, scan: _Scan, package, old_versions, new_versions, elsewhere, was: dict | None) -> dict:
     here = {item["purl"] for item in scan.components.get(package, {}).values()}
     return {"status": status, "reason": reason, "id": finding["id"], "aliases": finding.get("aliases", []),
             "severity": finding["severity"], "ecosystem": package[0], "package": package[1],
             "old_versions": sorted(old_versions), "new_versions": sorted(new_versions),
             "known_exploited_since": finding.get("kev_date_added"), "malicious": bool(finding.get("malicious")),
             # Not in the results of versions before 1.5.0.
-            "dev_only": dev_only(finding, scan.scopes), 
+            "dev_only": dev_only(finding, scan.scopes),
             # Of this package: another that the finding is of may be known by better means.
             "trace_only": trace_only({"affects": {ref: x for ref, x in finding["affects"].items() if ref in here}}, scan.by_a_trace),
             "same_vulnerability_in": sorted(elsewhere),
+            # What the old scan said of it: a finding that is still there can have become a worse one.
+            "old_severity": was["severity"] if was else None,
+            "old_known_exploited_since": was.get("kev_date_added") if was else None,
             "summary": finding.get("summary", "")}
 
 
@@ -1127,7 +1186,7 @@ def _component_changes(before: _Scan, after: _Scan) -> dict:
     return {"added": only(after, before), "removed": only(before, after), "changed": changed}
 
 
-def _described(result: dict) -> dict:
+def described(result: dict) -> dict:
     return {"inputs": [i["name"] for i in result["inputs"]], "finished": result.get("finished"),
             "scanned_by": f"binwitness {result['tool']['version']}", "components": len(result["components"]),
             "vulnerabilities": len(result["vulnerabilities"]), "unidentified_jars": len(result.get("unidentified") or [])}
@@ -1147,7 +1206,8 @@ def _notes(old: dict, new: dict, lost: dict[str, list[str]], gained: dict[str, l
         notes.append(f"the new scan has {more} more unidentified jar{'' if more == 1 else 's'} than the old one: what is "
                      "in them is in neither list")
     for name, result in (("old", old), ("new", new)):
-        not_checked = ((result.get("summary") or {}).get("incomplete") or {}).get("vulnerabilities_not_checked")
+        incomplete = (result.get("summary") or {}).get("incomplete") or {}
+        not_checked = incomplete.get("vulnerabilities_not_checked", 0) + incomplete.get("names_not_sent", 0)
         if not_checked:
             notes.append(f"the {name} scan did not check the vulnerabilities of {not_checked} "
                          f"component{'' if not_checked == 1 else 's'}")
@@ -1173,7 +1233,8 @@ def _notes(old: dict, new: dict, lost: dict[str, list[str]], gained: dict[str, l
     return notes
 
 
-def write(compared: dict, out_dir: Path) -> list[Path]:
+def write(compared: dict, out_dir: Path, accepted: dict[tuple[str, str, str], str] | None = None) -> list[Path]:
+    """``accepted``: by id, ecosystem and package, what a gate was told of a finding's acceptance."""
     out_dir.mkdir(parents=True, exist_ok=True)
     document, table = out_dir / "comparison.json", out_dir / "comparison.csv"
     document.write_text(json.dumps(compared, ensure_ascii=False, indent=1), "utf-8")
@@ -1183,12 +1244,16 @@ def write(compared: dict, out_dir: Path) -> list[Path]:
         writer.writerows([f["status"], REASONS[f["reason"]], f["id"], " ".join(f["aliases"]), f["severity"], f["package"],
                           f["ecosystem"], " ".join(f["old_versions"]), " ".join(f["new_versions"]),
                           f["known_exploited_since"] or "", "yes" if f["malicious"] else "",
-                          "yes" if f["dev_only"] else "", "yes" if f["trace_only"] else "", " ".join(f["same_vulnerability_in"]), f["summary"]]
+                          "yes" if f["dev_only"] else "", "yes" if f["trace_only"] else "", " ".join(f["same_vulnerability_in"]), f["summary"],
+                          f["old_severity"] or "", (accepted or {}).get((f["id"], f["ecosystem"], f["package"]), "")]
                          for f in compared["findings"])
         for one in compared.get("products") or ():
             writer.writerows([row["status"], REASONS[row["reason"]], row["id"], "", row["severity"], one["product"], NAMED_BY_THE_USER,
                               " ".join(one["old_versions"]), " ".join(one["new_versions"]), row["known_exploited_since"] or "", "", "", "", "",
-                              row["summary"]] for row in one.get("vulnerabilities") or ())
+                              row["summary"], "", ""] for row in one.get("vulnerabilities") or ())
+        writer.writerows([NEW_CANDIDATE, "", row["id"], "", row["severity"], row["package"], row["ecosystem"], " ".join(row["old_versions"]),
+                          " ".join(row["new_versions"]), row["known_exploited_since"] or "", "", "", "", "", row["summary"], "", ""]
+                         for row in compared["candidates"].get("new") or ())
     return [document, table]
 
 
@@ -1222,7 +1287,8 @@ def render(compared: dict) -> str:
             versions = ", ".join(f["new_versions"] or f["old_versions"])
             if f["reason"] == "still-affected-at-new-version":
                 versions = f"{', '.join(f['old_versions'])} -> {versions}"
-            lines.append(f"  {f['severity'].lower():8} {f['id']:20} {f['package']} {versions}"
+            was = f["old_severity"] if status == "remaining" and f["old_severity"] != f["severity"] else None
+            lines.append(f"  {f['severity'].lower():8} {f['id']:20} {f['package']} {versions}" + (f" (was {was.lower()})" if was else "")
                          + (" MALICIOUS" if f["malicious"] else "") + (" KEV" if f["known_exploited_since"] else "")
                          + (" [dev only]" if f["dev_only"] else "") + (" [trace]" if f["trace_only"] else ""))
         if SHOWN[status] and len(rows) > SHOWN[status]:
@@ -1241,6 +1307,17 @@ def render(compared: dict) -> str:
                   for row in left[:SHOWN["remaining"]]]
         if len(left) > SHOWN["remaining"]:
             lines.append(f"  ... {len(left) - SHOWN['remaining']} more (-o DIR writes all of them)")
+    candidates = compared["candidates"]
+    if candidates["compared"]:
+        counts, rows = candidates["summary"], candidates["new"]
+        if any(counts.values()):
+            lines.append(f"candidates   {counts['new']} new, {counts['remaining']} remaining, {counts['gone']} gone: NVD candidates, not counted above")
+        lines += [f"  {row['severity'].lower():8} {row['id']:20} {row['package']} {', '.join(row['new_versions'])}"
+                  + (" KEV" if row["known_exploited_since"] is not None else "") for row in rows[:SHOWN["unconfirmed"]]]
+        if len(rows) > SHOWN["unconfirmed"]:
+            lines.append(f"  ... {len(rows) - SHOWN['unconfirmed']} more (-o DIR writes all of them)")
+    elif any(candidates["looked_for"].values()):
+        lines.append(f"candidates   not compared: {candidates['why']}")
     lines += [f"note         {note}" for note in compared["notes"]]
-    lines.append("             counted per vulnerability and package; NVD candidates are not compared")
+    lines.append("             counted per vulnerability and package")
     return "\n".join(lines)

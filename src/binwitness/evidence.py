@@ -863,7 +863,7 @@ def flag(item: dict, flags: list[str]) -> dict:
 
 
 def owners_of(ways: dict) -> list[str]:
-    """The project's own dependencies that bring a package in, as output.brought_in has it."""
+    """The project's own dependencies that bring a package in, as tree.brought_in has it."""
     return sorted({path[0].rsplit("@", 1)[0] for path in ways["paths"] if len(path) > 1})
 
 

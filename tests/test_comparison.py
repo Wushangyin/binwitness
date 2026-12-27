@@ -5,7 +5,7 @@ import posixpath
 
 import pytest
 
-from binwitness import cli
+from binwitness import cli, comparison
 from binwitness.comparison import compare_results, render
 
 from test_cli import npm_scan
@@ -548,10 +548,20 @@ def test_an_upgrade_beside_the_file_that_was_passed_over_does_not_make_it_fixed(
     for scan, at in ((old, "release/lib/a-1.0.0.jar"), (new, "next/lib/a-2.0.0.jar")):
         scan["components"][0].update(ecosystem="maven", locations=[at])
     assert told(old, new) == {("CVE-2026-1", "a"): ("fixed" if reason == "version-changed" else "unconfirmed", reason)}
-    # It was passed over before as well.
+    # That the old scan was told the same changes nothing: the file had another name then, or it would not have been found.
     old["options"]["exclude"], old["not_read"] = new["options"]["exclude"], []
-    if "not_read" not in more:
-        assert told(old, new) == {("CVE-2026-1", "a"): ("fixed", "version-changed")}
+    assert told(old, new) == {("CVE-2026-1", "a"): ("fixed" if reason == "version-changed" else "unconfirmed", reason)}
+
+
+def test_another_build_of_the_same_python_version_is_another_version():
+    old = python(result(["npm:a@2.0.1+cpu"], [("CVE-2026-1", "HIGH", ["npm:a@2.0.1+cpu"])]))
+    both = python(result(["npm:a@2.0.1+cpu", "npm:a@2.0.1+cu118"], [("CVE-2026-1", "HIGH", ["npm:a@2.0.1+cpu", "npm:a@2.0.1+cu118"])]))
+    other = python(result(["npm:a@2.0.1+cu118"], [("CVE-2026-1", "HIGH", ["npm:a@2.0.1+cu118"])]))
+    assert told(old, both)["CVE-2026-1", "a"] == ("remaining", "same-version")
+    assert told(old, other)["CVE-2026-1", "a"] == ("remaining", "still-affected-at-new-version")
+    # However it is written.
+    respelled = python(result(["npm:a@2.0.1.0+CPU"], [("CVE-2026-1", "HIGH", ["npm:a@2.0.1.0+CPU"])]))
+    assert told(old, respelled)["CVE-2026-1", "a"] == ("remaining", "same-version")
 
 
 @pytest.mark.parametrize("exclude, reason", [
@@ -1525,6 +1535,56 @@ def test_an_advisory_given_its_cve_since_is_the_same_finding():
     assert (compared["reason"], compared["old_versions"]) == ("same-version", ["1.0.0", "2.0.0"])
 
 
+GHSA = {"aliases": ["GHSA-aaaa-bbbb-cccc"]}
+
+
+@pytest.mark.parametrize("before, now, expected", [
+    # Another CVE of the same advisory is another flaw.
+    ({"CVE-2026-2": GHSA}, {"CVE-2026-2": GHSA, "CVE-2026-3": GHSA}, {"CVE-2026-2": "remaining", "CVE-2026-3": "new"}),
+    ({"CVE-2026-2": GHSA}, {"CVE-2026-2": GHSA, "CVE-2026-1": GHSA}, {"CVE-2026-2": "remaining", "CVE-2026-1": "new"}),
+    ({"CVE-2026-2": {"aliases": ["CVE-2026-3", "GHSA-aaaa-bbbb-cccc"]}}, {"CVE-2026-2": GHSA, "CVE-2026-3": GHSA},
+     {"CVE-2026-2": "remaining", "CVE-2026-3": "new"}),
+    # In place of the first as well, unless one is said to be the other.
+    ({"CVE-2026-2": GHSA}, {"CVE-2026-3": GHSA}, {"CVE-2026-2": "no-longer-reported", "CVE-2026-3": "new"}),
+    ({"CVE-2026-2": GHSA}, {"CVE-2026-1": {"aliases": ["CVE-2026-2", "GHSA-aaaa-bbbb-cccc"]}}, {"CVE-2026-1": "remaining"}),
+    ({"CVE-2026-2": {"aliases": ["CVE-2026-3", "GHSA-aaaa-bbbb-cccc"]}}, {"CVE-2026-3": GHSA}, {"CVE-2026-3": "remaining"}),
+    # What was told apart, and is one of them now, is that one.
+    ({"CVE-2026-2": {"aliases": ["CVE-2026-3", "GHSA-aaaa-bbbb-cccc"]}, "CVE-2026-3": GHSA}, {"CVE-2026-3": GHSA},
+     {"CVE-2026-2": "no-longer-reported", "CVE-2026-3": "remaining"}),
+    ({"CVE-2026-2": GHSA, "CVE-2026-3": GHSA}, {"CVE-2026-2": {"aliases": ["CVE-2026-3", "GHSA-aaaa-bbbb-cccc"]}}, {"CVE-2026-2": "remaining"}),
+    # One advisory without a CVE that has two now was about both.
+    ({"GHSA-aaaa-bbbb-cccc": {}}, {"CVE-2026-2": GHSA, "CVE-2026-3": GHSA}, {"CVE-2026-2": "remaining", "CVE-2026-3": "remaining"}),
+    ({"PYSEC-1": {}}, {"CVE-2026-2": {"aliases": ["GHSA-aaaa-bbbb-cccc", "PYSEC-1"]}, "CVE-2026-3": GHSA},
+     {"CVE-2026-2": "remaining", "CVE-2026-3": "new"})])
+def test_findings_that_share_an_advisory_are_each_told(before, now, expected):
+    old, new = (result(["npm:a@1.0.0"], [(key, "HIGH", ["npm:a@1.0.0"], more) for key, more in found.items()]) for found in (before, now))
+    assert {f["id"]: f["status"] for f in compare_results(old, new)["findings"]} == expected
+    assert {f["id"] for f in compare_results(old, new)["findings"]} >= now.keys()
+
+
+def test_another_cve_of_the_same_advisory_on_another_package_is_not_the_finding():
+    old = result(["npm:a@1.0.0", "npm:b@1.0.0"], [("CVE-2026-2", "HIGH", ["npm:a@1.0.0", "npm:b@1.0.0"], GHSA)])
+    new = result(["npm:a@1.0.0", "npm:b@1.0.0"], [("CVE-2026-2", "HIGH", ["npm:b@1.0.0"], GHSA), ("CVE-2026-3", "HIGH", ["npm:a@1.0.0"], GHSA)])
+    assert told(old, new) == {("CVE-2026-2", "a"): ("no-longer-reported", "same-version"), ("CVE-2026-2", "b"): ("remaining", "same-version"),
+                              ("CVE-2026-3", "a"): ("new", "advisory-data-changed")}
+    # An advisory without a CVE is followed package by package.
+    old["vulnerabilities"] = result([], [("GHSA-aaaa-bbbb-cccc", "HIGH", ["npm:a@1.0.0", "npm:b@1.0.0"])])["vulnerabilities"]
+    new["vulnerabilities"] = result([], [("GHSA-aaaa-bbbb-cccc", "HIGH", ["npm:b@1.0.0"]), ("CVE-2026-3", "HIGH", ["npm:a@1.0.0"], GHSA)])["vulnerabilities"]
+    assert told(old, new) == {("CVE-2026-3", "a"): ("remaining", "same-version"), ("GHSA-aaaa-bbbb-cccc", "b"): ("remaining", "same-version")}
+
+
+def test_a_finding_that_is_still_there_says_what_the_old_scan_said_of_it():
+    old = result(["npm:a@1.0.0"], [("CVE-2026-1", "MEDIUM", ["npm:a@1.0.0"])])
+    new = result(["npm:a@1.0.0"], [("CVE-2026-1", "HIGH", ["npm:a@1.0.0"], {"kev_date_added": "2026-05-01"}), ("CVE-2026-2", "LOW", ["npm:a@1.0.0"])])
+    was = {f["id"]: (f["old_severity"], f["old_known_exploited_since"]) for f in compare_results(old, new)["findings"]}
+    assert was == {"CVE-2026-1": ("MEDIUM", None), "CVE-2026-2": (None, None)}
+    # Of two that are one now, the worse: that one was told of too.
+    old = result(["npm:a@1.0.0"], [("CVE-2026-1", "MEDIUM", ["npm:a@1.0.0"]), ("PYSEC-1", "HIGH", ["npm:a@1.0.0"], {"kev_date_added": "2026-01-01"})])
+    new["vulnerabilities"]["CVE-2026-1"]["aliases"] = ["PYSEC-1"]
+    row, _ = sorted(compare_results(old, new)["findings"], key=lambda f: f["id"])
+    assert (row["old_severity"], row["old_known_exploited_since"]) == ("HIGH", "2026-01-01")
+
+
 def test_results_of_earlier_versions_tell_development_dependencies_by_their_scope():
     old = result(["npm:a@1.0.0"], [("CVE-2026-1", "HIGH", ["npm:a@1.0.0"])])
     del old["vulnerabilities"]["CVE-2026-1"]["dev_only"]
@@ -1828,3 +1888,62 @@ def test_a_package_that_what_is_still_required_brings_is_not_gone_with_its_line(
         for item in new["components"]:
             item["locations"] = [f"release/{whole}"]
         assert told(old, new)["CVE-2026-1", "a"][0] == "fixed"
+
+
+def with_candidates(scan, *candidates, checked=True):
+    """``candidates``: (id, severity, [components], date in KEV)."""
+    scan["summary"]["candidates"] = {"checked": checked}
+    scan["candidates"] = {id_: {"id": id_, "severity": severity, "kev_date_added": known, "description": f"flaw {id_}",
+                                "affects": {"pkg:npm/" + one.removeprefix("npm:"): {} for one in affected}}
+                          for id_, severity, affected, known in candidates}
+    return scan
+
+
+def test_candidates_are_compared_apart_from_the_findings(tmp_path):
+    old = with_candidates(result(["npm:a@1.0.0", "npm:b@1.0.0"], [("CVE-2026-4", "HIGH", ["npm:a@1.0.0"])]),
+                          ("CVE-2026-1", "HIGH", ["npm:a@1.0.0"], None), ("CVE-2026-2", "LOW", ["npm:b@1.0.0"], None))
+    new = with_candidates(result(["npm:a@1.1.0", "npm:b@1.0.0"]),
+                          ("CVE-2026-1", "HIGH", ["npm:a@1.1.0", "npm:b@1.0.0"], None), ("CVE-2026-3", "CRITICAL", ["npm:a@1.1.0"], ""),
+                          ("CVE-2026-4", "HIGH", ["npm:a@1.1.0"], None))
+    compared = compare_results(old, new)
+    assert [f["id"] for f in compared["findings"]] == ["CVE-2026-4"]
+    told = compared["candidates"]
+    assert (told["compared"], told["summary"]) == (True, {"new": 3, "remaining": 1, "gone": 1})
+    assert [(row["id"], row["package"], row["old_versions"], row["new_versions"], row["known_exploited_since"], row["a_finding_before"])
+            for row in told["new"]] == [
+        ("CVE-2026-3", "a", ["1.0.0"], ["1.1.0"], "", False), ("CVE-2026-4", "a", ["1.0.0"], ["1.1.0"], None, True),
+        ("CVE-2026-1", "b", ["1.0.0"], ["1.0.0"], None, False)]
+    lines = comparison.render(compared).splitlines()
+    at = next(n for n, line in enumerate(lines) if line.startswith("candidates "))
+    assert lines[at] == "candidates   3 new, 1 remaining, 1 gone: NVD candidates, not counted above"
+    assert lines[at + 1].split() == ["critical", "CVE-2026-3", "a", "1.1.0", "KEV"]
+    comparison.write(compared, tmp_path)
+    with (tmp_path / "comparison.csv").open(encoding="utf-8-sig", newline="") as handle:
+        rows = [row for row in csv.DictReader(handle) if row["status"] == "new NVD candidate"]
+    assert [(row["id"], row["old versions"], row["new versions"]) for row in rows] == [
+        ("CVE-2026-3", "1.0.0", "1.1.0"), ("CVE-2026-4", "1.0.0", "1.1.0"), ("CVE-2026-1", "1.0.0", "1.0.0")]
+
+
+def test_the_worst_of_the_new_candidates_is_told_first_and_nothing_when_there_are_none():
+    old, new = with_candidates(result(["npm:a@1.0.0", "npm:b@1.0.0"])), with_candidates(
+        result(["npm:a@1.0.0", "npm:b@1.0.0"]), ("CVE-2026-1", "LOW", ["npm:a@1.0.0"], None), ("CVE-2026-2", "HIGH", ["npm:b@1.0.0"], None))
+    assert [row["id"] for row in compare_results(old, new)["candidates"]["new"]] == ["CVE-2026-2", "CVE-2026-1"]
+    assert "candidates" not in comparison.render(compare_results(old, old))
+
+
+@pytest.mark.parametrize("old, new, why", [
+    (True, False, "not looked for in the new scan"), (False, True, "not looked for in the old scan"), (False, False, None)])
+def test_candidates_that_one_scan_did_not_look_for_are_not_compared(old, new, why):
+    compared = compare_results(*(with_candidates(result(["npm:a@1.0.0"]), checked=checked) for checked in (old, new)))
+    assert compared["candidates"]["compared"] is False and "new" not in compared["candidates"]
+    # When neither did there is nothing to say of it.
+    assert [line for line in comparison.render(compared).splitlines() if line.startswith("candidates")] == (
+        [f"candidates   not compared: {why}"] if why else [])
+
+
+def test_the_summary_says_where_a_severity_rose_or_fell():
+    def line(before, after):
+        shown = comparison.render(compare_results(result(["npm:a@1.0.0"], [("CVE-2026-1", before, ["npm:a@1.0.0"])]),
+                                                  result(["npm:a@1.0.0"], [("CVE-2026-1", after, ["npm:a@1.0.0"])])))
+        return next(line for line in shown.splitlines() if "CVE-2026-1" in line)
+    assert "(was medium)" in line("MEDIUM", "HIGH") and "(was high)" in line("HIGH", "LOW") and "(was" not in line("HIGH", "HIGH")

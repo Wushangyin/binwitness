@@ -909,7 +909,15 @@ def test_a_lookup_that_fails_for_one_copy_leaves_what_was_found_of_the_others(tm
     result = npm.scan(tmp_path, {in_a_jar: PLAIN, copied: PLAIN}, retries=1)
     assert found(result) == {in_a_jar: {"acme-grid@2.1.0 exact"}}
     assert result["summary"]["incomplete"].get("scripts_not_looked_up", 0) == 1 and result["unmatched_scripts"] == [f"app/{copied}"]
+    assert result["scripts_not_looked_up"] == [f"app/{copied}"]
     assert any("script lookup failed" in warning for warning in result["warnings"])
+
+
+def test_the_scripts_that_were_not_looked_up_are_in_the_order_of_where_they_are(tmp_path):
+    npm = Npm({})
+    npm.routes = {"/lookup/hash/": _fails}
+    result = npm.scan(tmp_path, {"js/a.js": PLAIN, "js/b.js": GRID, "js/c.js": PLAIN}, retries=1)
+    assert result["scripts_not_looked_up"] == ["app/js/a.js", "app/js/b.js", "app/js/c.js"] and result["summary"]["incomplete"]["scripts_not_looked_up"] == 2
 
 
 def test_a_release_that_could_not_be_looked_into_leaves_a_script_not_looked_up(tmp_path):
@@ -945,6 +953,7 @@ def test_without_the_network_a_check_that_the_cache_does_not_have_is_no_failure(
 def test_without_the_network_a_script_that_was_never_looked_up_is_counted_and_is_no_failure(tmp_path):
     result = Npm({}).scan(tmp_path, {"js/some.js": PLAIN, "META-INF/resources/webjars/acme-grid/2.1.0/some.js": PLAIN}, offline=True)
     assert result["summary"]["incomplete"]["scripts_not_looked_up"] == 1
+    assert result["scripts_not_looked_up"] == ["app/META-INF/resources/webjars/acme-grid/2.1.0/some.js", "app/js/some.js"]
     assert not any("lookup failed" in text for text in result["warnings"])
 
 

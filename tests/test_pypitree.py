@@ -11,7 +11,7 @@ from binwitness.comparison import compare_results
 from binwitness.conditions import Environment, applies, requirement
 from binwitness.mcp_server import Config, Service
 from binwitness.net import Net
-from binwitness.cli import _not_vouched_for
+from binwitness.gate import _not_looked_at
 from binwitness.output import gaps, render_summary, write_all
 from binwitness.scan import Options, scan
 from binwitness.versions import pypi_accepts
@@ -941,8 +941,8 @@ def test_that_it_is_not_known_offline_what_a_list_leaves_out_is_told(tmp_path):
     said = "what 2 package(s) of the requirements files bring in not looked up"
     assert said in render_summary(offline) and said in gaps(offline)
     # The gate passes, as it does with what is known to be left out, and says so too.
-    assert "what 2 packages of the requirements files bring in" in _not_vouched_for(offline)
-    assert not [text for text in _not_vouched_for(again) if "bring" in text]
+    assert "what 2 packages of the requirements files bring in" in _not_looked_at(offline)
+    assert not [text for text in _not_looked_at(again) if "bring" in text]
     # Another machine's lists are not asked about with --no-vulns.
     assert "requirements_not_looked_up" not in scanned(tmp_path / "4", files, offline=True, vulnerabilities=False)["summary"]["incomplete"]
 

@@ -2014,7 +2014,9 @@ def test_a_jar_that_the_hash_index_does_not_know_is_ones_own_in_an_offline_scan(
     (tmp_path / "db").mkdir()
     if indexed:
         hash_index(tmp_path / "db", indexed)
-    jar = make_jar("com.acme", "shop", version, {"META-INF/maven/com.acme/shop/pom.xml": pom("shop", "org.lib:log", "org.lib:web"), "shop/Main.class": b"\xca\xfe\xba\xbe"})
+    jar = make_jar("com.acme", "shop", version, {
+        "META-INF/maven/com.acme/shop/pom.xml": pom("shop", "org.lib:log", "org.lib:web").replace("<version>1</version>", f"<version>{version}</version>"),
+        "shop/Main.class": b"\xca\xfe\xba\xbe"})
     result = scanned(tmp_path, {f"shop-{version}.jar": jar})
     # Without an index nothing tells; what is a snapshot is on Maven Central in no case.
     expected = "SNAPSHOT" in version if named is None else named

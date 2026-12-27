@@ -46,7 +46,8 @@ SOURCES = {
 ANY_SOURCE = set().union(*SOURCES.values())
 # What a scan, and what is done with its result, writes into a directory beside binwitness.json.
 WRITTEN = {"binwitness.json", "sbom.cdx.json", "sbom.spdx.json", "components.csv", "vulnerabilities.csv", "candidates.csv",
-           FILE_NAME, "reviews.json", "reviews.csv", "comparison.json", "comparison.csv", "job.json", "summary.txt", "scan.log"}
+           FILE_NAME, "reviews.json", "reviews.csv", "comparison.json", "comparison.csv", "job.json", "summary.txt", "scan.log",
+           "gate.json", "upgrades.csv", "requests.jsonl", "requests.unfinished.jsonl", "report.html"}
 _RESULT = re.compile(rb'\s*\{\s*"tool"\s*:\s*\{\s*"name"\s*:\s*"binwitness"')
 _ENVIRONMENT = re.compile(rb"^\s*home\s*=", re.IGNORECASE | re.MULTILINE)
 # A file against what the scan kept of it: UNREAD then, and NEW since.
@@ -255,11 +256,16 @@ def _time_before() -> int:
     return then
 
 
+def _ahead() -> int:
+    """How far the clock is ahead of the one that is never set."""
+    return time.time_ns() - int(time.monotonic() * 1e9)
+
+
 class Recorder:
     def __init__(self, inputs: Iterable[Path], labels: Iterable[str]):
         """Reads the directories: what comes into them while the scan runs is not what was scanned."""
         self.salt = secrets.token_bytes(16)
-        self.began = _time_before()
+        self.began, self._ahead = _time_before(), _ahead()
         self.directories = [(label, Path(path), Files(self.salt)) for path, label in zip(inputs, labels) if Path(path).is_dir()]
         self._read = [(files, key, path, stamp(status)) for _, base, files in self.directories
                       for key, path, status in files.add(base, base)]
@@ -269,7 +275,10 @@ class Recorder:
         """Whether a file read just now was written to since the scan began. When it was last changed can be set to anything, the
         future included, as unpacking an archive does. What nobody can set is st_ctime, which on Windows is something else."""
         times = (status.st_ctime_ns, status.st_mtime_ns) if os.name == "nt" else (status.st_ctime_ns,)
-        return any(self.began < at <= time.time_ns() + CLOCKS_APART for at in times)
+        # On a clock that was set back since, what is written now has a time from before the scan.
+        set_back = self._ahead - _ahead()
+        began = self.began - (set_back if set_back > CLOCK_STEP else 0)
+        return any(began < at <= time.time_ns() + CLOCKS_APART for at in times)
 
     def add_packages(self, result: dict):
         """The installed packages that a review may have to cite: those with findings or candidates, and those that bring them

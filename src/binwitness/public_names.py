@@ -1261,6 +1261,28 @@ javax/websocket javax/websocket/server javax/ws/rs javax/ws/rs/client javax/ws/r
 javax/xml/bind javax/xml/soap javax/xml/ws
 """.split())
 
+# What the packages of the JDKs 8 to 21, of Java EE and Jakarta EE and of the published APIs and libraries that are named like them
+# begin with. Of the names below "javax" and the like only these are anybody's: an application has them as well.
+PLATFORM_PACKAGES = """
+com/sun: accessibility activation awt beans btrace codemodel corba crypto demo el faces grizzly image imageio istack java java_cup
+ jdi jersey jmx jna jndi mail management media msv naming net nio org pdfview research rmi rowset script security servicetag
+ source star swing syndication tools tracing xml
+jakarta: activation annotation batch data decorator ejb el enterprise faces inject interceptor jms json jws mail mvc persistence
+ resource security servlet transaction validation websocket ws xml
+javax: accessibility activation activity annotation batch cache crypto decorator ejb el enterprise faces help imageio inject
+ interceptor jcr jdo jmdns jms json jws lang mail management measure media money mvc naming net persistence portlet print resource
+ rmi script sdp security servlet sip smartcardio sound sql swing tools transaction usb validation vecmath websocket ws wsdl xml
+jdk: dynalink editpad incubator internal javadoc jfr jpackage jshell management net nio random security swing tools vm xml
+org/ietf: jgss ldap
+org/omg: ATLAS BiDirPolicy CONV_FRAME CORBA CORBA_2_3 CORBA_2_5 CORBA_3_0 CosNaming CosTransactions CosTSInteroperation
+ CosTSPortability CSI CSIIOP Dynamic DynamicAny ETF GIOP GSSUP IIOP IOP Messaging MIOP PortableGroup PortableInterceptor
+ PortableServer RTCORBA RTPortableServer Security SecurityAdmin SecurityLevel1 SecurityLevel2 SendingContext SSLIOP stub TimeBase
+org/w3c: css dom tidy
+org/xml: sax
+sun: applet audio awt beans corba datatransfer dc font instrument invoke io java2d jdbc jkernel jvm jvmstat launcher management
+ misc net nio org print reflect rmi security swing text tools tracing usagetracker util
+"""
+
 # By package; a line that begins with a space goes on with the package before it.
 JAVA_CLASSES = """
 com/sun/jndi/cosnaming: CNCtxFactory

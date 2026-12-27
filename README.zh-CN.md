@@ -66,9 +66,11 @@ binwitness scan INPUT... -o OUTDIR [options]
 
 | 选项 | 作用 |
 |---|---|
-| `--first-party-group com.acme` | 自有代码的 Maven groupId：不做查询，单独列出 |
+| `--first-party-group com.acme` | 自有代码的 Maven groupId：不做查询，单独列出。自有的包用 `--first-party-npm @acme/` 和 `--first-party-pypi acme-` |
 | `--fail-on high` | 发现该等级及以上的问题时以状态码 3 退出；没有发现、但扫描不完整或什么都没找到时以状态码 4 退出（用于 CI）；[状态码 0 的含义](https://github.com/Wushangyin/binwitness/blob/main/docs/zh-CN/scanning.md#--fail-on-的退出状态码) |
-| `--fail-on-ignore-dev` | 配合 `--fail-on`：只影响开发依赖的发现不计入，恶意包除外 |
+| `--fail-on-kev` | 对已知被利用的发现同样处理，不看等级 |
+| `--fail-on-ignore-dev` | 配合以上任一选项：只影响开发依赖的发现不计入，恶意包除外 |
+| `--accepted 文件` | 配合以上任一选项：文件里[已接受的风险](https://github.com/Wushangyin/binwitness/blob/main/docs/zh-CN/gate.md#已接受的风险)不计入 |
 | `--lookup auto\|local\|online` | 由[本地数据集](#本地数据集)还是在线服务回答查询 |
 | `--offline` | 不联网，只用本地数据集和响应缓存 |
 | `--class-search` | 尝试识别不带坐标的重新构建 jar；每个这样的 jar 会向 Maven Central 发送一个类名 |
@@ -83,6 +85,7 @@ binwitness scan INPUT... -o OUTDIR [options]
 | `binwitness.json` | 全部信息：组件及其证据和位置、发现、升级建议、未识别文件、警告、各数据源及日期 |
 | `sbom.cdx.json`、`sbom.spdx.json` | CycloneDX 1.5 和 SPDX 2.3 的 SBOM |
 | `components.csv`、`vulnerabilities.csv` | 组件和漏洞的表格形式 |
+| `upgrades.csv` | 按先后顺序列出[要升级什么](#升级建议)、每一步能消除什么、还剩什么 |
 | `candidates.csv` | [NVD 候选](#nvd-候选) |
 | `project-files.json` | 扫描目录时才有：目录中文件的加盐摘要，用来核对[审阅的证据](https://github.com/Wushangyin/binwitness/blob/main/docs/zh-CN/mcp.md#跟扫描时一样的文件) |
 
@@ -102,7 +105,7 @@ jar 之间按各自 POM 声明的依赖相连，两份 SBOM 都带这张图。�
 
 ### 升级建议
 
-对每个有漏洞的组件，binwitness 读取该包的全部公告和实际发布过的版本列表，给出离开这些公告的最近版本，同一主版本线上有的优先。只有换主版本线才有用、没有任何已发布版本有用，或构件已迁到新坐标时，都会写明。Spring 各模块这类一起发布的构件只给一个共同的目标。不评估与应用的兼容性。见[升级建议](https://github.com/Wushangyin/binwitness/blob/main/docs/zh-CN/upgrades.md)。
+对每个有漏洞的组件，binwitness 读取该包的全部公告和实际发布过的版本列表，给出离开这些公告的最近版本，同一主版本线上有的优先。只有换主版本线才有用、没有任何已发布版本有用，或构件已迁到新坐标时，都会写明。Spring 各模块这类一起发布的构件只给一个共同的目标。`upgrades.csv` 按先后顺序列出每一步，摘要显示前 20 步。不评估与应用的兼容性。见[升级建议](https://github.com/Wushangyin/binwitness/blob/main/docs/zh-CN/upgrades.md)。
 
 ### 可达性
 
@@ -131,6 +134,16 @@ binwitness compare first/ second/ -o comparison
 
 用于复测。每条发现给出一个状态和原因：`fixed`（已修复）、`remaining`（仍存在）、`new`（新出现）、`unconfirmed`（没有出现，但新扫描说明不了原因）或 `no-longer-reported`（变的是公告，不是交付物）。不查询任何服务。见[对比两次扫描](https://github.com/Wushangyin/binwitness/blob/main/docs/zh-CN/comparing.md#对比两次扫描)。
 
+`compare` 也可以用 `--fail-on` 这组选项，这时只计入新增的和变严重的。哪些计入、怎样把一条风险接受到某一天为止，以及 GitHub Actions 的写法，见 [CI 门禁](https://github.com/Wushangyin/binwitness/blob/main/docs/zh-CN/gate.md)。
+
+## 可以转交的报告
+
+```
+binwitness report out
+```
+
+用扫描结果生成 `out/report.html`：单独一页，可以在浏览器里看或打印，没有脚本，也不加载任何内容。先写没查到的，再写要改什么，最后是每条漏洞及其依据。见 [`report.html`](https://github.com/Wushangyin/binwitness/blob/main/docs/zh-CN/output.md#reporthtml)。
+
 ## 核对其他扫描工具的结果
 
 ```
@@ -151,7 +164,7 @@ claude mcp add binwitness -- binwitness mcp --root /home/me/deliveries --lookup 
 
 ## 哪些信息会离开你的机器
 
-不上传任何文件内容。联网扫描会发送 jar 的 SHA-1、可能是拷入库的 JavaScript 文件的 SHA-256、这些文件所属或自称的公开包名、组件坐标和版本、CVE 编号；计算可达性时，会获取公告所引用的修复提交。自有 jar 不做查询。只有开启 `--class-search` 才会发送类名。使用 `--lookup local` 时不发送任何内容。
+不上传任何文件内容。联网扫描会发送 jar 的 SHA-1、可能是拷入库的 JavaScript 文件的 SHA-256、这些文件所属或自称的公开包名、组件坐标和版本、CVE 编号；计算可达性时，会获取公告所引用的修复提交。自有 jar 不做查询；来自你自己的包仓库、又不确定是否公开的包名也不发送。只有开启 `--class-search` 才会发送类名。使用 `--lookup local` 时不发送任何内容。每次扫描都把发送了什么、为哪一项发送写进 `requests.jsonl`。
 
 MCP 服务返回的内容会交给所连接的客户端，进而可能进入模型服务。完整清单和访问的每个服务，见[哪些信息会离开你的机器](https://github.com/Wushangyin/binwitness/blob/main/docs/zh-CN/network.md)。
 
@@ -175,7 +188,8 @@ MCP 服务返回的内容会交给所连接的客户端，进而可能进入模�
 | [升级建议](https://github.com/Wushangyin/binwitness/blob/main/docs/zh-CN/upgrades.md) | 各种结论、目标版本的选法、注意事项 |
 | [可达性](https://github.com/Wushangyin/binwitness/blob/main/docs/zh-CN/reachability.md) | 三种答案、怎样搜索、不跟踪的情形 |
 | [本地数据集](https://github.com/Wushangyin/binwitness/blob/main/docs/zh-CN/datasets.md) | 内容和大小、查询方式、更新机制、来源与条款 |
-| [对比与核对](https://github.com/Wushangyin/binwitness/blob/main/docs/zh-CN/comparing.md) | 同一交付物的两次扫描、另一个扫描工具的报告 |
+| [对比与核对](https://github.com/Wushangyin/binwitness/blob/main/docs/zh-CN/comparing.md) | 同一交付物的两次扫描、复测的步骤、另一个扫描工具的报告 |
+| [CI 门禁](https://github.com/Wushangyin/binwitness/blob/main/docs/zh-CN/gate.md) | 退出状态码、哪些计入、已接受的风险、例子 |
 | [MCP 服务](https://github.com/Wushangyin/binwitness/blob/main/docs/zh-CN/mcp.md) | 客户端配置、工具、代码访问、审阅记录、披露日志 |
 | [哪些信息会离开你的机器](https://github.com/Wushangyin/binwitness/blob/main/docs/zh-CN/network.md) | 发送什么、发给哪个服务 |
 | [局限](https://github.com/Wushangyin/binwitness/blob/main/docs/zh-CN/limitations.md) | 结果说明不了什么 |

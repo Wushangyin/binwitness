@@ -78,3 +78,17 @@ def introduced(tree: Tree, copies: set[str], name: str, version: str,
             "paths_total": len(paths),
             # What else brings it, by a longer way or by one that is not listed: `compare` asks for it.
             **({"through": through} if through or len(paths) > len(kept) else {})}
+
+
+def brought_in(component: dict) -> dict:
+    """The ways that lead from the project's own npm or Python dependencies to a package, over all its lock files.
+    ``direct`` is None where it is not known whether the project asks for it, and ``silent`` how many of the other
+    packages do not tell what they require."""
+    entries = component.get("introduced_by") or []
+    kept = sorted((p for entry in entries for p in entry["paths"]), key=lambda p: SCOPE_ORDER.index(p["scope"]))
+    paths = dict.fromkeys(tuple(p["path"]) for p in kept)
+    left_out = sum(entry["paths_total"] - len(entry["paths"]) for entry in entries)
+    direct = {entry["direct"] for entry in entries}
+    return {"direct": True if True in direct else False if direct == {False} else None,
+            "paths": list(paths), "total": len(paths) + left_out,
+            "silent": max((entry.get("requirements_unknown", 0) for entry in entries), default=0)}

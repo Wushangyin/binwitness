@@ -12,15 +12,22 @@ REPOSITORY = "repository"   # a copy of somebody's source, whose name and versio
 FOLDER = "folder"           # beside the project: a part of it
 
 _WRITABLE = re.compile(r"[^\s\x00-\x1f\ud800-\udfff]+")
-_NAME = re.compile(r"(@[^\s/:@]+/)?[^\s/:@]+")
+_NAME = re.compile(r"(@[^\s/:@%]+/)?[^\s/:@%]+")
 _ARCHIVE_NAME = re.compile(r"\.(tgz|tar|tar\.gz|tar\.bz2|tar\.xz|whl|zip)$", re.I)
+# What comes before a host, and the host: "https://user:password@nexus.example:8081/x", "//nexus.example/x".
+_HOST = re.compile(r"(?:[a-z][a-z0-9+.-]*:)?//(?:[^/?#\\]*@)?(\[[^\]/?#]*\]|[^/?#:\\]*)", re.I)
+# As git and ssh take it: "git@git.example:team/lib.git". And as npm does: "github:owner/lib".
+_SCP = re.compile(r"[\w.-]+@([\w.-]+):(?!//)")
+_FORGES = {"github": "github.com", "gitlab": "gitlab.com", "bitbucket": "bitbucket.org", "gist": "github.com"}
+_VARIABLE = re.compile(r"\$\{?\w+\}?")
 _FORGE = re.compile(r"((www|codeload|api)\.)?github\.com|(www\.)?(gitlab\.com|bitbucket\.org)")
 
 
 @dataclass
 class Found:
-    """What a file states. A package has a ``name``, a ``version`` (None when the file states none to look up) and
-    ``archive``: whether it is from an archive kept outside a registry, None when the file does not say."""
+    """What a file states. A package has a ``name``, a ``version`` (None when the file states none to look up), ``archive``:
+    whether it is from an archive kept outside a registry, None when the file does not say, and ``hosts``: those that it may
+    come from by what the file says, none when it does not say."""
     packages: list = field(default_factory=list)
     # (name, version if stated) of what is from a repository, which is another thing than the registry's package of
     # that name and has advisories of its own, or from an archive of a version nobody states.
@@ -28,6 +35,8 @@ class Found:
     folders: list[str] = field(default_factory=list)    # names of what is from a folder: a part of the project
     problem: str | None = None      # why the file, or a part of it, could not be read
     guessed: set[str] = field(default_factory=set)      # names among them that only the address of a repository tells
+    # (name, origin, hosts) of the ``left_out``: an installed copy does not tell where it is from.
+    elsewhere: list[tuple[str, str, tuple[str, ...]]] = field(default_factory=list)
 
     def take(self, origin: str, package) -> None:
         if origin == FOLDER:
@@ -37,6 +46,7 @@ class Found:
             self.packages.append(package)
         elif origin != REGISTRY:
             self.left_out.append((package.name, package.version))
+            self.elsewhere.append((package.name, origin, package.hosts))
         else:
             self.problem = self.problem or f"states no version that can be looked up for {without_credentials(package.name)}"
 
@@ -52,6 +62,7 @@ class Found:
             self.problem = self.problem or "has an entry whose name or version is no package's"
         self.left_out = [stated for stated in self.left_out if writable(*stated)]
         self.folders = [name for name in self.folders if writable(name, None)]
+        self.elsewhere = [stated for stated in self.elsewhere if writable(stated[0], None)]
 
 
 def text_of(data: bytes) -> str:
@@ -84,6 +95,26 @@ def without_credentials(stated: str) -> str:
     """A range or a key as it may be shown: an address in it without the user, the password and the query, where the keys
     to a private server are."""
     return re.sub(r"(://)(?:[^/?#\s]*@)?([^?#\s]*)(?:\?[^#\s]*)?", r"\1\2", stated)
+
+
+def host_of(address: object) -> str | None:
+    """The host of an address, with nothing of what is around it: the user, the password, the port. None for what is on the
+    machine itself. An address that a variable of the environment holds is of a host that is not known, called as it is."""
+    if not isinstance(address, str) or re.match(r"\s*file:", address, re.I):
+        return None
+    if found := _HOST.match(address.strip()):
+        return found[1].strip("[]").rstrip(".").lower() or None
+    if found := _SCP.match(address.strip()):
+        return found[1].lower()
+    if forge := _FORGES.get(address.strip().partition(":")[0]):
+        return forge
+    variable = _VARIABLE.match(address.strip())
+    return variable[0].lower() if variable else None
+
+
+def hosts_of(*addresses: object) -> tuple[str, ...]:
+    """Those that something may come from by its addresses, each once."""
+    return tuple(dict.fromkeys(filter(None, map(host_of, addresses))))
 
 
 def of_address(address: str) -> str:

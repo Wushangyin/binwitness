@@ -118,6 +118,45 @@ def test_what_an_offline_scan_lacked_is_there_after_the_round_trip(tmp_path, del
         assert carried.read(listed.read_text("utf-8")) == {}
 
 
+def test_the_parents_that_an_offline_scan_lacked_are_on_the_list_as_the_library_that_needs_them(tmp_path, monkeypatch, capsys):
+    library = make_jar("org.example", "lib", "1.0", {"org/example/Lib.class": b"\xca\xfe with a pom", "META-INF/maven/org.example/lib/pom.xml": LIBRARY_POM})
+    path = tmp_path / "delivery.zip"
+    path.write_bytes(make_zip({"app/lib-1.0.jar": library, "app/other-2.0.jar": OTHER}))
+    db = installed(tmp_path, [("org.example", "lib", "1.0", hashlib.sha1(library).hexdigest()), ("org.example", "other", "2.0", hashlib.sha1(OTHER).hexdigest())])
+    before = offline_scan(path, db, tmp_path / "empty")
+    assert before["summary"]["dependencies"]["parents_not_read"] == 1
+    listed, answers = tmp_path / "wanted.txt", tmp_path / "answers"
+    assert cli.main(["cache", "wanted", str(save(tmp_path, before)), "-o", str(listed), "--db-dir", str(tmp_path / "db"), "--cache-dir", str(tmp_path / "empty")]) == 0
+    text = listed.read_text("utf-8")
+    assert "org.example:lib:1.0 license pom" in text and "parent" not in text
+    parent = LIBRARY_POM.replace(PARENT, "").replace("<artifactId>lib<", "<artifactId>parent<").encode()
+    asked = answering(monkeypatch, {**REGISTRY, "parent-7.pom": parent})
+    assert cli.main(["cache", "fetch", str(listed), "-o", str(answers)]) == 0
+    assert any(url.endswith("parent-7.pom") for _, url, _ in asked.calls)
+    after = offline_scan(path, db, answers)
+    assert after["summary"]["dependencies"]["parents_not_read"] == 0
+    (file,) = next(c for c in after["components"] if c["name"] == "org.example:lib")["files"]
+    assert file["dependencies"]["also_from"] == ["org.example:parent:7"]
+    assert carried.wanted(after, db, Net(cache_dir=answers, offline=True)) == ({}, [])
+
+
+def test_the_parents_of_a_merged_library_are_fetched_with_its_pom_alone(tmp_path, monkeypatch):
+    path = tmp_path / "delivery.zip"
+    text = pom("org.merged", "lib", "1.0", extra="<parent><groupId>org.merged</groupId><artifactId>parent</artifactId><version>7</version></parent>")
+    path.write_bytes(make_zip({"app/all.jar": merged(("lib", "1.0", text), ("core", "1.0", pom("org.merged", "core", "1.0")))}))
+    db = installed(tmp_path, [("org.merged", "lib", "1.0", "0" * 40)])
+    before = offline_scan(path, db, tmp_path / "empty")
+    asked, _ = carried.wanted(before, db, Net(cache_dir=tmp_path / "empty", offline=True))
+    assert asked == {"org.merged:lib:1.0": ["pom"]}
+    listed, answers = tmp_path / "wanted.txt", tmp_path / "answers"
+    listed.write_text(carried.written(asked, "1"), "utf-8")
+    parent = pom("org.merged", "parent", "7", extra="<dependencies><dependency><groupId>org.merged</groupId><artifactId>core</artifactId></dependency></dependencies>")
+    answering(monkeypatch, {"lib-1.0.pom": text.encode(), "parent-7.pom": parent.encode()})
+    assert cli.main(["cache", "fetch", str(listed), "-o", str(answers)]) == 0
+    after = offline_scan(path, db, answers)
+    assert next(c for c in after["components"] if c["name"] == "org.merged:lib")["depends_on"] == ["pkg:maven/org.merged/core@1.0"]
+
+
 def test_only_what_is_missing_is_asked_for(tmp_path, delivery, db):
     cache = Net(cache_dir=tmp_path / "empty", offline=True)
     result = offline_scan(delivery, db, tmp_path / "empty")

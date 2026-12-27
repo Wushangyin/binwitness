@@ -7,7 +7,7 @@ import json
 import pytest
 
 from binwitness import banners, staticjs
-from binwitness.cli import _not_vouched_for
+from binwitness.gate import _not_looked_at
 from binwitness.net import Net
 from binwitness.npm_names import NPM_NAMES
 from binwitness.output import gaps, render_summary
@@ -244,7 +244,7 @@ def test_every_output_names_the_packed_scripts_that_nothing_tells_the_contents_o
     result, _ = scan_tree(tmp_path, files)
     said = [text for text in gaps(result) if "packed script" in text]
     assert said == ([f"{len(told)} packed script{'' if len(told) == 1 else 's'} whose contents are not known: {', '.join(told)}"] if told else [])
-    assert [text for text in _not_vouched_for(result) if "packed script" in text] == said
+    assert [text for text in _not_looked_at(result) if "packed script" in text] == said
     # A plugin of Grafana's is one minified file: "0 distinct" vulnerabilities, and "unmatched 1" was all that was said.
     assert [line for line in render_summary(result).splitlines() if "packed script" in line] == [f"NOT KNOWN    {text} (see binwitness.json)" for text in said]
 

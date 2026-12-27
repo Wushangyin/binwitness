@@ -22,7 +22,7 @@ from binwitness.localdb import LocalDb
 from binwitness.net import Net
 from binwitness.scan import Options, scan
 
-from helpers import ScriptedTransport, as_bnd_copies, make_jar, make_tar, make_zip
+from helpers import ScriptedTransport, as_bnd_copies, encrypted, make_jar, make_tar, make_zip, without_links
 from test_archive import tar_of
 from test_cli import offline
 from test_localdb import fetcher, osv_zip
@@ -52,13 +52,6 @@ def gated(tmp_path, files: dict, *extra) -> tuple[int, dict]:
 
 def incomplete(result: dict) -> dict:
     return result["summary"]["incomplete"]
-
-
-def encrypted(data: bytes) -> bytes:
-    data = bytearray(data)
-    data[6] |= 1
-    data[data.index(b"PK\x01\x02") + 8] |= 1
-    return bytes(data)
 
 
 def nested(levels: int) -> bytes:
@@ -472,7 +465,7 @@ def folder_of_links(files: dict, links: dict, top) -> None:
         try:
             (top / name).symlink_to(target.replace("/", "\\") if os.name == "nt" else target, target_is_directory=True)
         except OSError:
-            pytest.skip("symbolic links are not permitted here")
+            without_links()
 
 
 def installed_in(tmp_path, name, pack, files, links, *extra):
@@ -482,6 +475,14 @@ def installed_in(tmp_path, name, pack, files, links, *extra):
     _, result = gated(tmp_path, {name: pack(files, links)} if pack is not folder_of_links else {}, *extra)
     return {f"{item['name']}@{item['version']}": sorted(re.split(r"app/(?:folder/|a\.(?:tar|zip)!/|image\.tar!/<shop:1>/)", at)[1] for at in item["locations"])
             for item in result["components"] if item["name"] != "picocolors"}, result
+
+
+def test_a_package_that_a_folder_has_by_links_out_of_it_is_found(tmp_path):
+    """Whoever scans a folder has what its links lead to."""
+    folder_of_links({"shared/package.json": b'{"name": "lodash", "version": "4.17.20"}', "app/packages/tool/index.js": b"1"},
+                    {"app/packages/tool/package.json": "../../../shared/package.json", "app/node_modules/lodash": "../packages/tool"}, tmp_path)
+    _, result = gated(tmp_path, {})
+    assert [item["locations"] for item in result["components"] if item["name"] == "lodash"] == [["app/node_modules/lodash/package.json"]]
 
 
 LINKED = pytest.mark.parametrize("name, pack", [("a.tar", tar_of_links), ("a.zip", zip_of_links), ("image.tar", image_of_links), ("folder", folder_of_links)])
@@ -547,7 +548,7 @@ def test_what_a_link_makes_a_folder_of_packages_in_a_folder_is_read_as_one(tmp_p
     try:
         (tmp_path / "app/node_modules").symlink_to(real, target_is_directory=True)
     except OSError:
-        pytest.skip("symbolic links are not permitted here")
+        without_links()
     status, result = gated(tmp_path, {"package.json": b'{"dependencies": {"lodash": "^4"}}'})
     assert (status, result["not_covered"]) == (3, {})
     assert [item["locations"] for item in result["components"] if item["name"] == "lodash"] == [["app/node_modules/lodash/package.json"]]
@@ -587,7 +588,7 @@ def test_what_a_link_makes_a_lock_file_in_a_folder_is_read_as_one(tmp_path):
     try:
         (tmp_path / "app/package-lock.json").symlink_to(Path("deps/production.json"))      # Windows follows its own slashes only
     except OSError:
-        pytest.skip("symbolic links are not permitted here")
+        without_links()
     status, result = gated(tmp_path, {})
     assert (status, "files_not_read" in incomplete(result)) == (3, False)
     assert [item["locations"] for item in result["components"] if item["purl"] == "pkg:npm/lodash@4.17.20"] == [["app/package-lock.json"]]
@@ -613,7 +614,7 @@ def test_a_broken_link_of_a_folder_to_what_would_be_read_was_not_read(tmp_path):
         (tmp_path / "app/lib/a-1.0.jar").symlink_to(tmp_path / "gone.jar")
         (tmp_path / "app/notes").symlink_to(tmp_path / "gone")
     except OSError:
-        pytest.skip("symbolic links are not permitted here")
+        without_links()
     status, result = gated(tmp_path, {})
     assert (status, incomplete(result)) == (4, {"files_not_read": 1})
     assert sorted(result["warnings"]) == ["app/lib/a-1.0.jar: broken symbolic link, skipped", "app/notes: broken symbolic link, skipped"]
@@ -638,6 +639,17 @@ def test_an_image_that_is_not_whole_is_not_taken_for_an_empty_one(tmp_path, imag
     walker = Walker()
     assert list(walker.walk(tmp_path / "image.tar")) == []
     assert walker.not_read == ["image.tar"] and why in " ".join(walker.warnings)
+    assert set(walker.not_opened) == {"image.tar"}      # so that no search is complete
+
+
+def test_of_two_files_of_one_path_the_one_that_an_unpacked_archive_has_comes_first(tmp_path):
+    packed = io.BytesIO()
+    with zipfile.ZipFile(packed, "w") as archive, pytest.warns(UserWarning, match="Duplicate name"):
+        for version in ("1.0", "2.0"):
+            archive.writestr("lib/one.jar", make_jar("org.example", "one", version))
+    (tmp_path / "app.zip").write_bytes(packed.getvalue())
+    first, second = [item.source for item in Walker().walk(tmp_path / "app.zip")]
+    assert (first, second) == (make_jar("org.example", "one", "2.0"), make_jar("org.example", "one", "1.0"))
 
 
 @pytest.mark.parametrize("layers", [None, [], "a", {"a": 1}, [5], ["lib.jar", None]])

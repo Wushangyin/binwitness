@@ -17,7 +17,11 @@ binwitness identifies is named in a warning.
 |---|---|
 | `--first-party-group com.acme` | Maven groupId prefix of your own code, matched on whole dot-separated segments. Both `io.net` and `io.net.` match `io.net` and `io.net.app`, excluding `io.netty`. Repeatable. Not looked up, listed separately. |
 | `--first-party-jar acme-` | jar file-name prefix of your own code. Repeatable. Any name of the same jar can match. |
-| `--first-party-npm @acme/` | npm name prefix of your own packages. Repeatable. |
+| `--first-party-npm @acme/` | npm name prefix of your own packages. Repeatable. Not looked up, no components |
+| `--first-party-pypi acme-` | the same for Python packages. `acme_`, `acme.` and `Acme-` mean the same prefix |
+| `--public-mirror HOST` | this host has public packages only, so all that a lock file or a requirements file has from it are looked up. Repeatable. Without it, [names that are not known to be public are not sent](network.md#packages-from-a-registry-of-your-own) |
+| `--public-npm NAME` | this npm package is public and is looked up wherever you have it from, such as a `.tgz` beside the project. `@acme/` means the whole scope. Repeatable |
+| `--public-pypi NAME` | the same for a Python package, by its whole name |
 | `--exclude GLOB` | skip locations, e.g. `*!/<registry/unrelated:*>` for one image of a multi-image tarball. A directory every file under which the pattern skips (`*/target/*`) is not walked at all |
 | `--class-search` | identify rebuilt jars that carry no coordinates (see [below](#rebuilt-jars-without-coordinates---class-search)). Sends one class name per such jar to Maven Central, and asks for the coordinates its name suggests |
 | `--maven-repo URL` | another Maven repository that publishes releases Maven Central does not have: milestones, a vendor's or your company's own. Checked after Central, in the order given, for checksums, jar directories and POM licenses. Repeatable |
@@ -25,9 +29,11 @@ binwitness identifies is named in a warning.
 | `--no-js` / `--no-licenses` / `--no-vulns` | do not look up vendored JavaScript files / licenses / vulnerabilities |
 | `--no-upgrades` | do not work out [upgrade advice](upgrades.md) (saves the advisory and version-list lookups of each vulnerable package) |
 | `--no-reachability` | do not search the findings' [reachability](reachability.md): every Java pair is annotated `not_analysed` (`turned_off`), class files are not parsed and no fix commit is fetched |
-| `--keep-code` | keep a local code store (`<out>/code/`) alongside the scan result for MCP code inspection (the application's classes and configuration files, its [scripts and pages](mcp.md#scripts-and-pages), the published libraries' jars up to 512 MiB, index and deterministic masking map, so it can be as large as the delivery; cannot be combined with `--no-reachability`). See [Code access](mcp.md#code-access) |
+| `--keep-code` | keep a local code store (`<out>/code/`) alongside the scan result for MCP code inspection (the application's classes, its configuration files and start scripts, its [scripts and pages](mcp.md#scripts-and-pages), the published libraries' jars up to 512 MiB, index and deterministic masking map, so it can be as large as the delivery; cannot be combined with `--no-reachability`). See [Code access](mcp.md#code-access) |
 | `--fail-on high` | exit with status 3 if anything at or above that severity is found, and with 4 if nothing is but the scan could not check everything or found nothing to check (for CI); see [below](#the-exit-status-of---fail-on) |
-| `--fail-on-ignore-dev` | with `--fail-on`: do not count findings that affect development dependencies alone. They stay in every output, marked. A malicious package counts wherever it is: it runs when it is installed. A dependency whose scope is not known counts |
+| `--fail-on-kev` | the same for findings that are known to be exploited (CISA KEV), whatever their severity; with or without `--fail-on` |
+| `--fail-on-ignore-dev` | with `--fail-on` or `--fail-on-kev`: do not count findings that affect development dependencies alone. They stay in every output, marked. A malicious package counts wherever it is: it runs when it is installed. A dependency whose scope is not known counts |
+| `--accepted FILE` | with `--fail-on` or `--fail-on-kev`: do not count the [risks that were accepted](gate.md#accepted-risks) in that file |
 | `--unpacker PROGRAM` | the rar/7z extractor to use (`unrar`, `7z` or `bsdtar`); by default the first one on `PATH` |
 | `--lookup auto\|local\|online` | where lookups are answered; see [Local datasets](datasets.md). Default `auto` |
 | `--maven-mirror URL` | fetch Maven Central files (checksums, POMs, jar directories) from a mirror of Maven Central, for machines far from it. Hash search and deps.dev still go to their own hosts. The mirror must serve Central's files unchanged and honour `Range`, or whole jars are downloaded. The result names the mirror (`options.mirrors`, `data_sources.online`) |
@@ -44,6 +50,9 @@ binwitness identifies is named in a warning.
 | 4 | nothing was, but a lookup failed, a file or a lock file could not be read, or there was nothing to check |
 
 A finding whose advisories state no severity (`UNKNOWN`) counts only with `--fail-on low`.
+
+[A gate for CI](gate.md) has the whole of it: `--fail-on-kev`, accepted risks, `gate.json`, and the same gate for
+`binwitness compare`, where only what is new or has become worse counts.
 
 Status 0 speaks of what was identified. What else is in the inputs is named on the error output and does not change
 the status, as it would fail every build of such a project: findings without a severity, project files that are [not
@@ -233,7 +242,7 @@ Applies to the `package/package.json` of a `.tgz`, `.tar.gz` or `.tar`, whatever
 and what a registry, a mirror or yarn's offline cache holds.
 
 Such a package is a component. Not listed are a `private` one, one without a version, and one that the inputs have the
-project of, which is packed from that. Your own packages go by `--first-party-npm`.
+project of, which is packed from that. Your own packages go by `--first-party-npm` or `--first-party-pypi`.
 
 ### Requirements files
 
@@ -252,8 +261,17 @@ and one whose version is yet to be filled in (`django==${DJANGO_VERSION}`) are a
 [Packages from elsewhere](#packages-from-elsewhere).
 
 What a constraints file (`-c`) states is listed whether or not a requirement asks for it: something else may have brought it
-in. A file taken in with `-r` or `-c` that is not among the inputs, or whose name is none of these, is named in a
-warning.
+in. Its ranges are no requirements.
+
+A file taken in with `-r` or `-c` is read whatever it is called, if it is among the inputs and at least half of its lines are
+requirements. Its options for the index (`--index-url` and the like) hold for all files that are taken in together, as they do
+for `pip`. It is looked for in the inputs alone: for a file in an archive in that archive, for one in an image among the files
+that the last layer leaves. An absolute path is taken from the top of the image, the archive or the directory. Nothing outside
+is read, and the scan does not say whether there is such a file. Symbolic links are followed as for every other file.
+
+A file that is not there, that is no list of requirements or that is beyond the limits is named in a warning, and the scan is
+`INCOMPLETE`. The limits are 16 MiB for one file, 64 MiB and 1,000 files together, and 20 steps from one file to the next. What
+becomes of the packages of the other files then is under [What is sent](network.md#packages-from-a-registry-of-your-own).
 
 Such a file may name only what the project itself uses. `pip` then installs what these packages need as well, in versions
 that are written nowhere. binwitness asks PyPI what the packages of the file need on every system, and lists what the project's
@@ -317,7 +335,7 @@ registry's.
 
 | Where the package is from | In the result |
 |---|---|
-| an archive at an address of its own or beside the project (`https://cdn.sheetjs.com/...tgz`, `file:lib-1.2.0.tgz`, a wheel), or attached to a GitHub release | a component like any other, looked up by the name and version stated |
+| an archive at an address of its own or beside the project (`https://cdn.sheetjs.com/...tgz`, `file:lib-1.2.0.tgz`, a wheel), or attached to a GitHub release | a component like any other, by the name and version stated. If it is from beside the project, it is looked up only if the [name is known to be public](network.md#packages-from-a-registry-of-your-own) |
 | a repository (`git+https://...`, `github:owner/lib`), or the archive that GitHub, GitLab or Bitbucket makes of one | not a component: a fork's name and version are its own saying, and the advisories of the registry's package may not hold for it. A warning names it, and `outside_registry` lists it |
 | an archive whose version is not stated (npm until 6 writes the address alone) | not a component. A warning names it, and `outside_registry` lists it |
 | a folder, a workspace or a link | not a component and no warning: it is part of the project. `from_a_folder` lists it, for [`compare`](comparing.md) |
@@ -326,7 +344,8 @@ When an installed copy or another file of the project states the version that su
 a component and no warning names the entry. `version_from_elsewhere` lists it, for [`compare`](comparing.md): the copy may
 not be the one that this file gets.
 
-A private registry or a mirror counts as a registry.
+A private registry or a mirror counts as a registry. Of what comes from a host that is not known as public, only [names that are
+known to be public](network.md#packages-from-a-registry-of-your-own) are looked up.
 
 Of the addresses, warnings show nothing, and [`introduced_by`](output.md#what-brings-a-package-in) leaves
 out the user, the password and the query.
@@ -397,7 +416,8 @@ jar is published. Each script is a request the first time, so a jar with hundred
 `--no-js` leaves all scripts out.
 
 Of the files nothing matches, bundler output (webpack, Vite, Parcel chunks) is listed in `bundled_scripts`,
-the rest in `unmatched_scripts`. `packed_scripts` has, with their SHA-256, all that other libraries may be packed into:
+the rest in `unmatched_scripts`. Those that could not be looked up, because jsDelivr did not answer or was not asked, are in
+`unmatched_scripts` too and by themselves in `scripts_not_looked_up`. `packed_scripts` has, with their SHA-256, all that other libraries may be packed into:
 these bundles, minified scripts, and those that a banner names as one library but that hold more.
 
 What is in such a script is known in full only from the lock file or the `node_modules` that it was built from; without them,

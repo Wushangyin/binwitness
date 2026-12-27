@@ -1073,8 +1073,12 @@ def project_folder(location: str) -> str:
 
 
 def without_version(result: dict) -> list[str]:
-    """What names a package that was not looked up, for want of its version or of a registry that has it. A requirement
-    is none of them where the package is in the result from the project itself or from what is above it."""
+    return list(without_version_by_field(result).values())
+
+
+def without_version_by_field(result: dict) -> dict[str, str]:
+    """What names a package that was not looked up, for want of its version or of a registry that has it, by the result's field
+    that lists it. A requirement is none of them where the package is in the result from the project itself or from what is above it."""
     known: dict[str, set[str]] = defaultdict(set)
     for component in result["components"]:
         if component["ecosystem"] == "pypi":
@@ -1086,12 +1090,12 @@ def without_version(result: dict) -> list[str]:
             count += len(missing)
             files.add(entry["file"])
     scripts, outside = ([entry["package"] for entry in result.get(kind) or []] for kind in ("scripts_without_version", "outside_registry"))
-    return [f"{number} {one if number == 1 else many}, not looked up: {first_few(names)}" for number, one, many, names in (
-        (count, "requirement without an exact version", "requirements without an exact version", nearest_first(files)),
-        (len(scripts), "script of a package whose version could not be told",
+    return {field: f"{number} {one if number == 1 else many}, not looked up: {first_few(names)}" for field, number, one, many, names in (
+        ("unpinned_requirements", count, "requirement without an exact version", "requirements without an exact version", nearest_first(files)),
+        ("scripts_without_version", len(scripts), "script of a package whose version could not be told",
          "scripts of packages whose version could not be told", sorted(set(scripts))),
-        (len(outside), "package that does not come from the registry", "packages that do not come from the registry",
-         sorted(set(outside)))) if number]
+        ("outside_registry", len(outside), "package that does not come from the registry", "packages that do not come from the registry",
+         sorted(set(outside)))) if number}
 
 
 def listed_for(location: str) -> str:

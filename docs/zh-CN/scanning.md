@@ -14,7 +14,11 @@ binwitness scan INPUT... -o OUTDIR [options]
 |---|---|
 | `--first-party-group com.acme` | 自有代码的 Maven groupId 前缀，按点号分隔的整段匹配，可重复。`io.net` 和 `io.net.` 都匹配 `io.net` 与 `io.net.app`，不匹配 `io.netty`。不做查询，单独列出。 |
 | `--first-party-jar acme-` | 自有代码的 jar 文件名前缀，可重复。同一 jar 的任一文件名匹配即可。 |
-| `--first-party-npm @acme/` | 自有 npm 包的名称前缀，可重复。 |
+| `--first-party-npm @acme/` | 自有 npm 包的名称前缀，可重复。不做查询，也不列为组件 |
+| `--first-party-pypi acme-` | 自有 Python 包的名称前缀，用法相同。`acme_`、`acme.`、`Acme-` 是同一个前缀 |
+| `--public-mirror 主机` | 这个主机上只有公开的包，锁文件和 requirements 文件里来自它的包全部查询。可重复。不写时，[不确定是否公开的名称不发送](network.md#来自自有包仓库的包) |
+| `--public-npm 包名` | 这个 npm 包是公开的，不论从哪里取得都查询，例如项目旁边的 `.tgz`。`@acme/` 指整个 scope。可重复 |
+| `--public-pypi 包名` | 用于 Python 包，写完整的包名，其余相同 |
 | `--exclude GLOB` | 跳过某些位置，例如用 `*!/<registry/unrelated:*>` 跳过多镜像 tar 包中的某一个镜像。整个目录下的文件都会被该模式跳过时（`*/target/*`），这个目录根本不进入 |
 | `--class-search` | 识别不带坐标的重新构建 jar（见[下文](#不带坐标的重新构建-jar--class-search)）。每个这样的 jar 会向 Maven Central 发送一个类名，并查询其名称提示的坐标 |
 | `--maven-repo URL` | 另一个发布了 Maven Central 没有的版本的 Maven 仓库：里程碑仓库、厂商或贵公司自己的仓库。在中央仓之后按给出的顺序查询校验和、jar 目录和 POM 许可证。可重复 |
@@ -22,9 +26,11 @@ binwitness scan INPUT... -o OUTDIR [options]
 | `--no-js` / `--no-licenses` / `--no-vulns` | 不查询随项目拷入的 JavaScript 文件 / 许可证 / 漏洞 |
 | `--no-upgrades` | 不计算[升级建议](upgrades.md)（省掉每个有漏洞的包的公告查询和版本列表查询） |
 | `--no-reachability` | 不搜索发现的[可达性](reachability.md)：每一对 Java 的都标 `not_analysed`（`turned_off`），不解析类文件，不取修复提交 |
-| `--keep-code` | 在扫描结果旁写出本地代码库（`<out>/code/`），保存应用的类和配置文件、[脚本和页面](mcp.md#脚本和页面)、已发布库的 jar（合计不超过 512 MiB）、索引和确定性脱敏映射（`names.json`），供 MCP 后续查代码，所以可能和交付物一样大（不能与 `--no-reachability` 同用）。见[代码访问](mcp.md#代码访问) |
+| `--keep-code` | 在扫描结果旁写出本地代码库（`<out>/code/`），保存应用的类、配置文件和启动脚本、[脚本和页面](mcp.md#脚本和页面)、已发布库的 jar（合计不超过 512 MiB）、索引和确定性脱敏映射（`names.json`），供 MCP 后续查代码，所以可能和交付物一样大（不能与 `--no-reachability` 同用）。见[代码访问](mcp.md#代码访问) |
 | `--fail-on high` | 发现该等级及以上的问题时以状态码 3 退出；没有发现、但扫描未能查全或什么都没找到时以状态码 4 退出（用于 CI）；见[下文](#--fail-on-的退出状态码) |
-| `--fail-on-ignore-dev` | 配合 `--fail-on`：只影响开发依赖的发现不计入。它们仍留在所有输出里，并标明。恶意包不论在哪都计入，因为它在安装时就会运行。范围不明的依赖照常计入 |
+| `--fail-on-kev` | 对已知被利用（CISA KEV）的发现同样处理，不看等级；可与 `--fail-on` 同用，也可单独用 |
+| `--fail-on-ignore-dev` | 配合 `--fail-on` 或 `--fail-on-kev`：只影响开发依赖的发现不计入。它们仍留在所有输出里，并标明。恶意包不论在哪都计入，因为它在安装时就会运行。范围不明的依赖照常计入 |
+| `--accepted 文件` | 配合 `--fail-on` 或 `--fail-on-kev`：文件里[已接受的风险](gate.md#已接受的风险)不计入 |
 | `--unpacker PROGRAM` | 指定 rar/7z 解压程序（`unrar`、`7z` 或 `bsdtar`），默认用 `PATH` 中找到的第一个 |
 | `--lookup auto\|local\|online` | 由谁回答查询，见[本地数据集](datasets.md)。默认 `auto` |
 | `--maven-mirror URL` | 从 Maven Central 的镜像获取中央仓文件（校验和、POM、jar 目录），适合离 Maven Central 较远的机器。哈希搜索和 deps.dev 仍访问各自的主机。镜像必须原样提供中央仓的文件并支持 `Range`，否则会下载整个 jar。结果会注明所用镜像（`options.mirrors`、`data_sources.online`） |
@@ -41,6 +47,8 @@ binwitness scan INPUT... -o OUTDIR [options]
 | 4 | 没有达到该等级的发现，但有查询失败、有文件或锁文件读不出来，或没有找到任何可查的内容 |
 
 公告没有给出严重等级的发现（`UNKNOWN`）只在 `--fail-on low` 时计入。
+
+完整的说明见 [CI 门禁](gate.md)：`--fail-on-kev`、已接受的风险、`gate.json`，以及 `binwitness compare` 的同一套门禁（只计入新增的和变严重的）。
 
 状态码 0 只说明识别出来的内容。输入中的其他内容在错误输出里点名，不改变状态码，否则这类项目每次构建都会失败：没有严重等级的发现、[不读取的依赖文件](#不读取的依赖文件)、没写死版本的依赖、没能识别的 jar、版本无法确定的脚本、[其他来源的包](#其他来源的包)，以及 [requirements 文件](#requirements-文件)中不知道会带来什么的包。
 
@@ -166,7 +174,7 @@ pnpm 9 起不再逐包写明范围，改为从各 importer 的依赖一路推出
 
 适用于：`.tgz`、`.tar.gz` 或 `.tar` 里的 `package/package.json`，归档叫什么名字都可以，也就是 `npm pack` 打出来的、包仓库、镜像或 yarn 离线缓存里存放的那种。
 
-这样的包列为组件。以下几种不列：标了 `private` 的；没写版本的；输入里另有它的项目的，它就是从那里打包出来的。自家的包用 `--first-party-npm` 指明。
+这样的包列为组件。以下几种不列：标了 `private` 的；没写版本的；输入里另有它的项目的，它就是从那里打包出来的。自家的包用 `--first-party-npm` 或 `--first-party-pypi` 指明。
 
 ### requirements 文件
 
@@ -174,9 +182,11 @@ pnpm 9 起不再逐包写明范围，改为从各 importer 的依赖一路推出
 
 读取写死版本（`==`）的依赖，范围不明。没写死版本的，在警告里计数，并列入 `unpinned_requirements`：装的是哪个版本无从得知，所以不当作组件；pip 不接受的写法（`django 3.2.0`，漏了 `==`）和版本留待填入的（`django==${DJANGO_VERSION}`）也在其中。写的是地址的（`name @ https://...`，或单独一个 URL、路径），按[其他来源的包](#其他来源的包)处理。
 
-约束文件（`-c`）里写明版本的包一律列出，不管有没有哪条依赖要它：它可能是别的包带进来的。
+约束文件（`-c`）里写明版本的包一律列出，不管有没有哪条依赖要它：它可能是别的包带进来的。其中写的版本范围不算依赖。
 
-用 `-r` 或 `-c` 引入、但不在输入里或文件名不符合以上写法的文件，在警告里点名。
+用 `-r` 或 `-c` 引入的文件，只要在输入里、至少一半的行是依赖写法，不论叫什么名字都读。它写的索引选项（`--index-url` 等）对一起引入的所有文件都有效，与 `pip` 相同。只在输入里找：归档里的文件引入的，在同一个归档里找；镜像里的，在最后一层留下的文件里找。绝对路径从镜像、归档或目录的顶层算起。输入以外的文件一律不读，结果里也看不出那里有没有这个文件。符号链接与其他文件一样跟随。
+
+找不到的、内容不是依赖清单的、超出上限的，在警告里点名，扫描结果为 `INCOMPLETE`。上限是单个文件 16 MiB，合计 64 MiB、1000 个文件，逐层引入最多 20 步。这时其他文件里的包怎样处理，见[来自自有包仓库的包](network.md#来自自有包仓库的包)。
 
 这类文件可能只写了项目自己直接用的包，`pip` 会把它们所需的其他包一并装上，而装的是哪个版本没有任何文件写明。binwitness 向 PyPI 查询文件中各个包在任何系统上都必需的包，把项目的文件和环境里都没有的列入 [`missing_dependencies`](#不读取的依赖文件)。要查到这些包，请扫描安装好的环境，或一份写全了的清单（`pip freeze`、`pip-compile`、`uv pip compile`）。缺少的包自己又会带来什么，不再提示。
 
@@ -221,14 +231,14 @@ Linux 发行版装在 `/usr/lib` 下的不报告：发行版给它们打补丁�
 
 | 包的来源 | 在结果里 |
 |---|---|
-| 单独地址上或项目旁边的归档（`https://cdn.sheetjs.com/...tgz`、`file:lib-1.2.0.tgz`、wheel），或附在 GitHub release 上的文件 | 和其他组件一样列出，按写明的名称和版本查询 |
+| 单独地址上或项目旁边的归档（`https://cdn.sheetjs.com/...tgz`、`file:lib-1.2.0.tgz`、wheel），或附在 GitHub release 上的文件 | 和其他组件一样，按写明的名称和版本列出。来自项目旁边的，[名称确知是公开的](network.md#来自自有包仓库的包)才查询 |
 | 代码仓库（`git+https://...`、`github:owner/lib`），或 GitHub、GitLab、Bitbucket 由仓库生成的归档 | 不列为组件：分叉的名称和版本由它自己说了算，包仓库里同名包的公告对它未必成立。在警告里点名，并列入 `outside_registry` |
 | 没写明版本的归档（npm 6 及以前只写地址） | 不列为组件，在警告里点名，并列入 `outside_registry` |
 | 文件夹、工作区或链接 | 不列为组件，也不警告：它是项目自己的一部分。只列入 `from_a_folder`，供 [`compare`](comparing.md) 使用 |
 
 这种条目没写的版本，由已安装的那份或项目的其他文件写明时，那个版本列为组件，警告里不再点名这一条，只把它列入 `version_from_elsewhere`，供 [`compare`](comparing.md) 使用：那一份未必就是这个文件会装上的。
 
-私有包仓库和镜像也算包仓库。
+私有包仓库和镜像也算包仓库。主机不确定是公共的，来自它的包里只查询[确知是公开的名称](network.md#来自自有包仓库的包)。
 
 警告里不出现任何地址；[`introduced_by`](output.md#包由谁带入) 里的地址去掉用户名、密码和查询串。
 
@@ -262,7 +272,7 @@ Linux 发行版装在 `/usr/lib` 下的不报告：发行版给它们打补丁�
 
 公开发布的 jar 里的脚本（WebJars、swagger-ui 或 druid 的页面）同样查询。在里面查到的库算作这个 jar 的一部分：`contained_in` 写明在哪个 jar 里，与合并进 jar 的库一样。WebJars 里查到的往往就是 jar 名所指的那个库，这时会列出两条，因为多数公告只写 npm 包名（写 `select2`，不写 `org.webjars:select2`）。jar 里查不到的脚本属于这个 jar 自己，计入 `summary.scripts_in_published_jars`，只列在 `unmatched_library_scripts` 里。带 `BOOT-INF` 或 `WEB-INF` 的 jar 是应用，哪怕它公开发布过，其中的脚本也按交付物自己的脚本处理。每个脚本首次都要查询一次，带几百个脚本的 jar 首次扫描会多花一两分钟；`--no-js` 不查任何脚本。
 
-查不到的文件中，打包工具产物（webpack、Vite、Parcel 的 chunk）列入 `bundled_scripts`，其余列入 `unmatched_scripts`。`packed_scripts` 列出所有可能打包进了别的库的脚本，连同各自的 SHA-256：上面这些打包产物、压缩过的脚本，以及文件头注释写着是某一个库、实际不止一个库的脚本。
+查不到的文件中，打包工具产物（webpack、Vite、Parcel 的 chunk）列入 `bundled_scripts`，其余列入 `unmatched_scripts`。没能查询的（jsDelivr 没有回应，或没有去问）也在 `unmatched_scripts` 里，另外单独列在 `scripts_not_looked_up`。`packed_scripts` 列出所有可能打包进了别的库的脚本，连同各自的 SHA-256：上面这些打包产物、压缩过的脚本，以及文件头注释写着是某一个库、实际不止一个库的脚本。
 
 这类脚本里完整有什么，只能从构建它的锁文件或 `node_modules` 得知；没有这两样时，只列得出[自己写着版本](#残留的版本号)的库。旁边和上层都没有这两样、它也不是某个库自带的，表格、SBOM 和 `--fail-on` 会写明它的内容不完全清楚。脚本在归档包里时，归档包所在的文件夹及其上层也算它的上层。
 

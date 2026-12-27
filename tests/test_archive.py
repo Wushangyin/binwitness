@@ -13,7 +13,7 @@ import pytest
 from binwitness import archive
 from binwitness.archive import Walker
 
-from helpers import make_image, make_jar, make_tar, make_zip
+from helpers import encrypted, make_image, make_jar, make_tar, make_zip, without_links
 from test_parsing import listed_twice
 
 
@@ -214,7 +214,7 @@ def test_links_in_the_named_directory_are_followed_and_each_directory_walked_onc
         (root / "b-1.jar").symlink_to(real / "a-1.jar")
         (root / "gone.jar").symlink_to(tmp_path / "missing.jar")
     except OSError:
-        pytest.skip("symbolic links are not permitted here")
+        without_links()
     walker = Walker()
     assert [i.location for i in walker.walk(root)] == ["app/b-1.jar", "app/again/a-1.jar"]
     assert walker.warnings == ["app/gone.jar: broken symbolic link, skipped"]
@@ -280,7 +280,69 @@ def test_a_jar_in_a_java_installation_is_looked_into_like_any_other(tmp_path):
     walker, items = walk(tmp_path, "image.tar", image)
     assert [(kind, at.rsplit("/", 1)[1]) for kind, at in items] == [
         ("runtime-jar", "agent.jar"), ("jar", "inner-1.jar"), ("runtime-jar", "broken.jar")]
-    assert [at.rsplit("/", 1)[1] for at in walker.not_read] == ["broken.jar"]
+    assert [at.rsplit("/", 1)[1] for at in walker.not_read] == ["broken.jar"] and list(walker.not_opened) == walker.not_read
+
+
+SELF_EXTRACTING = b"#!/bin/sh\nexit 0\n" + b"\x1f\x8b\0\0junk" * 200000
+PYTHON_PROGRAM = b"\x7fELF" + b"\0" * 2_000_000 + b"MEI\x0c\x0b\x0a\x0b\x0e" + b"\0" * 16 + b"libpython3.12.so"
+
+
+@pytest.mark.parametrize("name, data, holds", [
+    ("setup.deb", b"\x21<arch>\ndebian-binary\0", "archive"), ("install.sh", SELF_EXTRACTING, "archive"), ("part.zip", make_zip({"a": "b"})[:-9], "archive"),
+    ("part.jar", make_zip({"a": "b"})[:-9], "archive"), ("part.rar", b"no archive", "archive"), ("bundle", b"\x28\xb5\x2f\xfdjunk", "archive"),
+    ("tool", PYTHON_PROGRAM, "python-archive"), ("tool.exe", b"MZ" + PYTHON_PROGRAM[4:], "python-archive"), ("package-lock.json", b"{" + b" " * 2000 + b"}", None)])
+def test_of_what_was_not_read_it_is_known_what_may_be_in_it(tmp_path, monkeypatch, name, data, holds):
+    monkeypatch.setattr("binwitness.archive.MANIFEST_MAX_SIZE", 1000)
+    walker, _ = walk(tmp_path, "shop.tar", make_tar({f"shop/{name}": data}))
+    where = f"shop.tar!/shop/{name}"
+    assert walker.not_read == [where] and walker.not_opened == ({where: holds} if holds else {})
+
+
+def test_a_link_that_leads_nowhere_stands_for_an_archive_or_a_text(tmp_path):
+    (tmp_path / "shop").mkdir()
+    try:
+        for name in ("lib.jar", "package-lock.json"):
+            (tmp_path / "shop" / name).symlink_to(f"../gone/{name}")
+    except OSError:
+        without_links()
+    walker = Walker()
+    assert list(walker.walk(tmp_path / "shop")) == []
+    assert sorted(walker.not_read) == ["shop/lib.jar", "shop/package-lock.json"] and walker.not_opened == {"shop/lib.jar": "archive"}
+
+
+def test_a_link_in_an_archive_that_leads_nowhere_stands_for_one_or_a_text_too(tmp_path):
+    walker, items = walk(tmp_path, "shop.tar", tar_of(*((name, ("symbolic", f"../gone/{name}")) for name in ("lib.jar", "package-lock.json"))))
+    assert items == [] and sorted(walker.not_read) == ["shop.tar!/lib.jar", "shop.tar!/package-lock.json"]
+    assert walker.not_opened == {"shop.tar!/lib.jar": "archive"}
+
+
+@pytest.mark.parametrize("name, holds", [("package-lock.json", {}), ("lib.zip", {"shop.zip!/lib.zip": "archive"})])
+def test_a_list_of_packages_that_cannot_be_read_holds_no_library(tmp_path, monkeypatch, name, holds):
+    monkeypatch.setattr(archive, "SPOOL_SIZE", 10_000)
+    packed = io.BytesIO()
+    with zipfile.ZipFile(packed, "w", zipfile.ZIP_DEFLATED) as made:
+        made.writestr(name, b" " * 100_000)
+    walker, items = walk(tmp_path, "shop.zip", packed.getvalue())
+    assert items == [] and "decompression bomb" in walker.warnings[0] and walker.not_read == [f"shop.zip!/{name}"] and walker.not_opened == holds
+    walker, items = walk(tmp_path, "shop.zip", encrypted(make_zip({name: b"{}"})))
+    assert items == [] and "cannot open" in walker.warnings[0] and walker.not_read == [f"shop.zip!/{name}"] and walker.not_opened == holds
+
+
+@pytest.mark.parametrize("options, why", [({"resource_max": 60}, "larger than 60 bytes"), ({"no_room": lambda location, size: f"no room for {size}"}, "no room for 61"),
+                                          ({}, None)])
+@pytest.mark.parametrize("name, behind", [("shop.jar", make_jar()), ("shop.sh", b"")])
+def test_a_start_script_that_there_is_no_room_for_is_named(tmp_path, name, behind, options, why):
+    script = b"#!/bin/sh\n" + b"#" * 50 + b"\n"
+    walker, items = walk(tmp_path, "shop.zip", make_zip({f"bin/{name}": script + behind}), code=True, settings=lambda location: True, **options)
+    assert (("resource", f"shop.zip!/bin/{name}") in items) == (why is None)
+    assert [(at, why in said) for at, said in walker.skipped_resources] == ([(f"shop.zip!/bin/{name}", True)] if why else [])
+
+
+def test_what_a_link_in_an_archive_leads_to_is_told_of_if_it_is_a_file(tmp_path):
+    told = []
+    walk(tmp_path, "shop.tar", tar_of(("app/docs/style.css", b"a"), ("app/new.css", ("symbolic", "docs/style.css")), ("app/help", ("symbolic", "docs")),
+                                      ("app/gone.css", ("symbolic", "docs/none.css"))), code=True, told_of=lambda at, of_java: told.append((at, of_java)))
+    assert sorted(told) == [("shop.tar", False), ("shop.tar!/app/docs/style.css", False), ("shop.tar!/app/new.css", False)]
 
 
 @pytest.mark.parametrize("path", ["libs/jvm/main/core-jvm-1.0.jar", "opt/jvm/app.jar", "shared/target/jvm/lib-1.0.jar", "app/jmods-tool/a.jar"])
@@ -363,9 +425,12 @@ def test_a_virtual_environment_marked_as_a_cache_is_read(tmp_path):
 def test_an_excluded_directory_is_not_walked(tmp_path, monkeypatch):
     project = tmp_path / "app"
     (project / "target" / "debug").mkdir(parents=True)
-    (project / "target" / "debug" / "dangling").symlink_to(tmp_path / "nowhere")
     (project / "kept").mkdir()
-    (project / "kept" / "dangling").symlink_to(tmp_path / "nowhere")
+    try:
+        (project / "target" / "debug" / "dangling").symlink_to(tmp_path / "nowhere")
+        (project / "kept" / "dangling").symlink_to(tmp_path / "nowhere")
+    except OSError:
+        without_links()
     walker = Walker(exclude=("*/target/*",))
     walked = []
     original = archive.os.walk

@@ -7,6 +7,7 @@ scan on a machine that has no internet access (copy the cache directory over).
 from __future__ import annotations
 
 import base64
+import contextvars
 import hashlib
 import http.client
 import json
@@ -22,13 +23,13 @@ import urllib.request
 from collections import Counter
 from collections.abc import Callable, Iterable
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import suppress
+from contextlib import nullcontext, suppress
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import NamedTuple, NoReturn
 
-from binwitness import __version__
+from binwitness import __version__, outgoing
 
 USER_AGENT = f"binwitness/{__version__}"
 # Hash-to-coordinate answers and published POMs never change once published; advisories do.
@@ -51,13 +52,25 @@ CONNECT_TIMEOUT = 10
 # Looked-up addresses are kept for a few minutes, so a scan asks for each host about once.
 DNS_TTL = 300
 _addresses: dict[tuple[str, int], tuple[float, list]] = {}
-# Whom to tell, in the thread that makes a connection, that one was not made. A host has several addresses, each tried
-# for ten seconds: without a network it takes a minute and more until the request itself fails.
-_waiting = threading.local()
+# A host is taken to be out of reach when it answered nothing at all for this long, to two different requests at least.
+SILENT_FOR = 60
+# The same for one that says that it is busy or broken, which passes more often.
+BUSY_FOR = 120
+# From then on a single request goes there after each of these pauses, and after the last of them again and again.
+PAUSES = (15, 30, 60)
+# So many failed attempts of a request tell something of the host.
+SEVERAL = 3
+# How long such a request waits for a connection and for the answer. The usual times would add up, over all the hosts that a
+# scan asks, to minutes without a network.
+QUICK_CONNECT, QUICK_ANSWER = 4, 8
+# What the request made in this thread is about: ``tell``, whom to tell that a connection was not made (a host has several
+# addresses, each tried for ten seconds: without a network it takes long until the request itself fails), ``quick``, and
+# ``led_to``, whom to tell that it was sent on to another address.
+_request = threading.local()
 
 
 def _not_connected(why: object):
-    if tell := getattr(_waiting, "tell", None):
+    if tell := getattr(_request, "tell", None):
         tell(why)
 
 
@@ -70,8 +83,16 @@ class NetError(Exception):
         self.answer = answer        # what the service said to it, in its own words
 
 
+class CutShort(http.client.HTTPException):
+    """The host answered, and the connection ended before the answer did."""
+
+
 class OfflineMiss(NetError):
     """Offline mode and the answer is not in the cache."""
+
+
+class Withheld(NetError):
+    """The request would tell a name that is not sent out."""
 
 
 class Kind(NamedTuple):
@@ -88,8 +109,10 @@ def map_parallel(function: Callable, items: Iterable, workers: int) -> list:
     """``ThreadPoolExecutor.map`` into a list, except that an interrupt does not wait for the queue: the pool's
     own exit would run every pending lookup, each up to a timeout and its retries, before Ctrl-C took effect."""
     pool = ThreadPoolExecutor(workers)
+    # What is asked in the threads is asked for the same scan. A context can be entered by one thread at a time.
+    context = contextvars.copy_context()
     try:
-        return list(pool.map(function, items))
+        return list(pool.map(lambda item: context.copy().run(function, item), items))
     finally:
         pool.shutdown(wait=False, cancel_futures=True)
 
@@ -121,17 +144,30 @@ def resolve(host: str, port: int, timeout: float = REQUEST_TIMEOUT, lookup=socke
 
 def _connect(address, timeout=REQUEST_TIMEOUT, source_address=None, *args, **kwargs):
     host, port = address
-    failure = None
-    for *_, target in resolve(host, port, timeout):
-        try:
-            connection = socket.create_connection(target[:2], min(timeout, CONNECT_TIMEOUT), source_address)
-        except OSError as error:
-            failure = error
-            _not_connected(error)
-            continue
-        connection.settimeout(timeout)
-        return connection
+    failure, failed = None, []
+    until = time.monotonic() + timeout
+    try:
+        for found in resolve(host, port, timeout):
+            if failed and time.monotonic() >= until:
+                break       # a registry has a dozen addresses or more; the next request begins with those not tried
+            try:
+                connection = socket.create_connection(found[-1][:2], min(timeout, QUICK_CONNECT if _is_quick() else CONNECT_TIMEOUT),
+                                                      source_address)
+            except OSError as error:
+                failure = error
+                failed.append(found)
+                _not_connected(error)
+                continue
+            connection.settimeout(timeout)
+            return connection
+    finally:
+        if failed and (known := _addresses.get((host, port))):
+            _addresses[(host, port)] = (known[0], [found for found in known[1] if found not in failed] + failed)
     raise failure or OSError(f"no address for {host}")
+
+
+def _is_quick() -> bool:
+    return getattr(_request, "quick", False)
 
 
 class _HTTPConnection(http.client.HTTPConnection):
@@ -156,7 +192,15 @@ class _HTTPSHandler(urllib.request.HTTPSHandler):
         return self.do_open(_HTTPSConnection, req, context=self._context)
 
 
-_OPENER = urllib.request.build_opener(_HTTPHandler, _HTTPSHandler)
+class _RedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        following = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if following and (led_to := getattr(_request, "led_to", None)):
+            led_to(newurl)
+        return following
+
+
+_OPENER = urllib.request.build_opener(_HTTPHandler, _HTTPSHandler, _RedirectHandler)
 
 
 def open_url(request: urllib.request.Request, timeout: float = REQUEST_TIMEOUT):
@@ -167,10 +211,14 @@ def open_url(request: urllib.request.Request, timeout: float = REQUEST_TIMEOUT):
 def urllib_transport(method: str, url: str, body: bytes | None, headers: dict) -> tuple[int, bytes, dict]:
     request = urllib.request.Request(url, data=body, headers=headers, method=method)
     try:
-        with open_url(request, HOST_TIMEOUT.get(request.host, REQUEST_TIMEOUT)) as response:
-            return response.status, response.read(), dict(response.headers)
+        response = open_url(request, QUICK_ANSWER if _is_quick() else HOST_TIMEOUT.get(request.host, REQUEST_TIMEOUT))
     except urllib.error.HTTPError as error:
-        return error.code, error.read() or b"", dict(error.headers or {})
+        response = error
+    with response:
+        try:
+            return response.status, response.read() or b"", dict(response.headers or {})
+        except OSError as error:
+            raise CutShort(f"the answer broke off: {error!r}") from None
 
 
 def default_cache_dir() -> Path:
@@ -181,6 +229,56 @@ def default_cache_dir() -> Path:
 
 
 STORE_ATTEMPTS = 5
+
+
+@dataclass
+class _Failure:
+    why: str
+    is_silent: bool = False         # the host answered nothing at all
+    pause: float | None = None      # as the host asked for
+
+
+@dataclass
+class _Trouble:
+    not_before: float = 0.0             # when the host answered last
+    since: float | None = None          # when the first request was sent that failed
+    noticed: float = 0.0                # when that was known
+    failures: int = 0
+    # The requests that failed since.
+    requests: set[int] = field(default_factory=set)
+
+
+class _Host:
+    """Whether a host answers, as far as the requests to it tell."""
+
+    def __init__(self, name: str, at_a_time: int):
+        self.name = name
+        self.turns = threading.Semaphore(at_a_time)
+        self.served = False                 # an answer came from it, other than that it is busy
+        self.silent = _Trouble()            # no answer of any kind
+        self.busy = _Trouble()              # none but that it is busy
+        self.down: _Trouble | None = None   # the one for which requests are not sent as usual
+        self.why: object = None
+        self.asking: threading.Event | None = None      # set when the single request there has its outcome
+        self.asked, self.ask_at = 0, 0.0
+        self.told_by_one = False            # that it is down only one request says, which tells little of the others
+
+    def will_answer(self, trouble: _Trouble | None, heard: float | None) -> bool:
+        """Whether it is likely to answer again: it did before in this scan, or others did and none has since it is silent, so that
+        it is the network that is gone."""
+        return self.served or trouble is self.silent and heard is not None and heard < trouble.noticed
+
+    def is_waited_for(self, heard: float | None) -> bool:
+        return self.asked <= len(PAUSES) and self.will_answer(self.down, heard)
+
+    def is_silent(self, now: float, heard: float | None) -> bool:
+        """Whether it has been given up or has long been silent, and so has every other host."""
+        silent = self.silent
+        if silent.since is None or heard is not None and heard >= silent.noticed:
+            return False
+        if self.down is silent:
+            return self.asked > 0 and not self.is_waited_for(heard)
+        return heard is None and silent.since <= now - SILENT_FOR
 
 
 @dataclass
@@ -195,11 +293,15 @@ class Net:
     mirrors: dict[str, str] = field(default_factory=dict)
     # Told the host and why, once, when a connection is not made: the retries go on for a minute, for each of many lookups.
     on_unreachable: Callable[[str, str], None] | None = None
+    # Told the host and what became of it: "waited for", "given up" or "back".
+    on_change: Callable[[str, str], None] | None = None
+    clock: Callable[[], float] = time.monotonic
 
     def __post_init__(self):
         self.cache_dir = Path(self.cache_dir)
         self._lock = threading.Lock()
-        self._host_slots: dict[str, threading.Semaphore] = {}
+        self._hosts: dict[str, _Host] = {}
+        self._heard: float | None = None    # when any host last answered
         self.fetched: dict[str, list[float]] = {}  # host -> [oldest, newest] fetch time of answers used
         self.offline_misses = 0
         self.offline_missed_hosts: Counter[str] = Counter()
@@ -241,8 +343,8 @@ class Net:
         return None if body is None else self._json("GET", url, None, headers, body, kind)
 
     def post_json(self, url: str, payload, *, stable: bool = False, kind: Kind | None = None):
-        status, body = self.request("POST", url, payload, stable=stable)
-        return None if status == 404 else self._json("POST", url, payload, None, body, kind)
+        _, body = self.request("POST", url, payload, stable=stable)
+        return self._json("POST", url, payload, None, body, kind)
 
     def _json(self, method, url, payload, headers, body: bytes, kind: Kind | None = None):
         try:
@@ -256,9 +358,13 @@ class Net:
     def _refuse(self, method, url, payload, headers, expected: str) -> NoReturn:
         """A 200 that is something else (a proxy's sign-in page, an error served as a success) is a failed lookup,
         and is not kept: cached, it would fail the same way until the entry expired."""
+        self.forget(method, url, payload, headers)
+        raise NetError(f"{method} {self.route(url)}: the answer is not {expected}")
+
+    def forget(self, method: str, url: str, payload=None, headers: dict | None = None) -> None:
+        """Takes an answer that cannot be used, or not all of it, out of the cache. Offline there is no other to be had."""
         if not self.offline:
             self._path(method, self.route(url), self._body(payload), headers).unlink(missing_ok=True)
-        raise NetError(f"{method} {self.route(url)}: the answer is not {expected}")
 
     def provenance(self) -> dict:
         def iso(epoch):
@@ -279,12 +385,18 @@ class Net:
                 digest: tuple[str, Callable[[bytes], object]] | None = None,
                 cached_only: bool = False) -> tuple[int, bytes]:
         # Routed before the cache key is made, so a mirror's answers are cached and reported as the mirror's.
-        url = self.route(url)
+        meant, url = url, self.route(url)
+        record = outgoing.current()
+        question = record.question(method, meant, url, payload, (headers or {}).get("Range")) if record else None
+        if question and question.kept_in:
+            raise Withheld(f"{question.kept_in[0]} is one of the names that are not sent out, so it was not asked for")
         body = self._body(payload)
         path = self._path(method, url, body, headers, digest[0] if digest else None)
         cached = self._load(path)
         ranged = "Range" in (headers or {}) and not digest
-        if cached and cached["status"] not in (200, 404) and not ranged:
+        # What a question is posted to is there: that it is not found is a failure, and says nothing of what was asked.
+        answers = (200, 404) if method == "GET" else (200,)
+        if cached and cached["status"] not in answers and not ranged:
             # Never stored now; an earlier version kept part of a body, or its digest, which reads as all of it.
             cached = None
         # "Not there" is stable only until it is published: a release the registry had not indexed yet would
@@ -294,6 +406,8 @@ class Net:
         # One from the future was kept while the clock was wrong: how old it is, nobody can tell.
         if cached and (self.offline or cached_only or (not refresh and 0 <= time.time() - cached["fetched"] <= max_age)):
             self._note(url, cached["fetched"])
+            if question:
+                question.answered(cached["status"], outgoing.CACHE)
             return cached["status"], cached["body"]
         if cached_only and not self.offline:
             raise OfflineMiss(url)
@@ -306,7 +420,7 @@ class Net:
         if body is not None:
             sent["Content-Type"] = "application/json"
         sent.update(headers or {})
-        status, content = self._send(method, url, body, sent)
+        status, content = self._send(method, url, body, sent, question)
         now = time.time()
         if digest and status == 200:
             try:
@@ -314,10 +428,12 @@ class Net:
             except ValueError as error:
                 raise NetError(f"{method} {url}: {error}") from None
         # Part of a body that was asked for whole, or for a digest of it, is not kept in its place.
-        if status in (200, 404) or status == 206 and ranged:
+        if status in answers or status == 206 and ranged:
             self._store(path, {"url": url, "status": status, "fetched": now,
                                "body": base64.b64encode(content).decode()})
             self._note(url, now)
+            if question:
+                question.answered(status)
             return status, content
         raise NetError(f"{method} {url}: HTTP {status}", status, content[:1000])
 
@@ -334,46 +450,145 @@ class Net:
         key = hashlib.sha256(material.encode() + (body or b"")).hexdigest()
         return self.cache_dir / key[:2] / f"{key}.json"
 
-    def _send(self, method, url, body, headers):
-        host = urllib.parse.urlsplit(url).hostname or ""
+    def _send(self, method, url, body, headers, question: outgoing.Question | None) -> tuple[int, bytes]:
+        name = urllib.parse.urlsplit(url).hostname or ""
         with self._lock:
-            slot = self._host_slots.setdefault(host, threading.Semaphore(HOST_CONCURRENCY.get(host, 16)))
-        last = None
+            host = self._hosts.setdefault(name, _Host(name, HOST_CONCURRENCY.get(name, 16)))
+        request, attempts = hash((method, url, body)), 0
+        while True:
+            was_down = host.down
+            alone = self._wait_for_turn(host, request, f"{method} {url}")
+            if was_down and not alone:
+                attempts = 0        # it is back
+            try:
+                with nullcontext() if alone else host.turns:
+                    if host.down and not alone:
+                        continue        # since this one stood in line
+                    sent = self.clock()
+                    outcome = self._attempt(host, method, url, body, headers, alone, question)
+                attempts += 1
+                if isinstance(outcome, tuple):
+                    self._answered(host)
+                    return outcome
+                if self._failed(host, outcome, request, attempts, sent, alone):
+                    raise NetError(f"{method} {url}: {outcome.why} after {attempts} attempt{'' if attempts == 1 else 's'}")
+            finally:
+                if alone:
+                    with self._lock:
+                        asking, host.asking = host.asking, None
+                    asking.set()
+            if not host.down:
+                # Exponential backoff spanning about a minute: long enough to ride out a brief network drop
+                # instead of losing a scan that has already been running for many minutes.
+                self.sleep(outcome.pause if outcome.pause is not None else 2 ** min(attempts, self.retries) + random.random())
 
+    def _attempt(self, host: _Host, method, url, body, headers, alone: bool,
+                 question: outgoing.Question | None) -> tuple[int, bytes] | _Failure:
         def tell(why):
             with self._lock:
                 told, self.on_unreachable = self.on_unreachable, None
             if told:
                 why = getattr(why, "reason", why)
-                told(host, getattr(why, "strerror", None) or str(why) or type(why).__name__)
-        for attempt in range(self.retries):
-            try:
-                with slot:
-                    _waiting.tell = tell
-                    try:
-                        status, content, response_headers = self.transport(method, url, body, headers)
-                    finally:
-                        _waiting.tell = None
-                if status not in RETRY_STATUSES:
-                    return status, content
-                last = f"HTTP {status}"
-                wait = _retry_after(response_headers)
-            except (http.client.InvalidURL, ValueError) as error:
-                # Coordinates come from the files scanned: one with a space or a control character makes a URL
-                # no server can be asked for, and asking again does not change that.
-                raise NetError(f"{method} {url}: {error}") from None
-            except (urllib.error.URLError, TimeoutError, ConnectionError, OSError,
-                    http.client.HTTPException) as error:
-                # HTTPException: a body cut short of its Content-Length (IncompleteRead) is a dropped
-                # connection like any other.
-                last, wait = repr(error), None
-                if isinstance(error, OSError):
-                    tell(error)
-            if attempt + 1 < self.retries:
-                # Exponential backoff spanning about a minute: long enough to ride out a brief network drop
-                # instead of losing a scan that has already been running for many minutes.
-                self.sleep(wait if wait is not None else 2 ** (attempt + 1) + random.random())
-        raise NetError(f"{method} {url}: {last} after {self.retries} attempts")
+                told(host.name, getattr(why, "strerror", None) or str(why) or type(why).__name__)
+        since = host.silent.since
+        _request.tell = tell
+        _request.quick = alone or self._silent_hosts(host) or since is not None and self.clock() - since >= SILENT_FOR
+        if question:
+            if not outgoing.current().goes_out(question):
+                raise NetError(f"{method} {url}: not sent, for the scan has ended")
+            _request.led_to = question.led_to.append
+        try:
+            status, content, response_headers = self.transport(method, url, body, headers)
+        except (http.client.InvalidURL, ValueError) as error:
+            # Coordinates come from the files scanned: one with a space or a control character makes a URL
+            # no server can be asked for, and asking again does not change that.
+            if question:
+                question.attempts -= 1
+            raise NetError(f"{method} {url}: {error}") from None
+        except OSError as error:
+            tell(error)
+            return _Failure(repr(error), is_silent=True)
+        except http.client.HTTPException as error:
+            # A body cut short of its Content-Length (IncompleteRead) is a dropped connection like any other, but of
+            # a host that is there.
+            return _Failure(repr(error))
+        finally:
+            _request.tell, _request.quick, _request.led_to = None, False, None
+        return _Failure(f"HTTP {status}", pause=_retry_after(response_headers)) if status in RETRY_STATUSES else (status, content)
+
+    def _wait_for_turn(self, host: _Host, request: int, what: str) -> bool:
+        """Returns when the request can be sent to its host. True: as the single one that finds out whether the host answers
+        again. NetError when it is not sent, for the host does not answer."""
+        while True:
+            with self._lock:
+                if not host.down:
+                    return False
+                asking, pause = host.asking, host.ask_at - self.clock()
+                if not asking:
+                    if pause <= 0 or host.told_by_one and request not in host.down.requests:
+                        host.asking = threading.Event()
+                        return True
+                    if not host.is_waited_for(self._heard):
+                        raise NetError(f"{what}: {host.name} does not answer ({host.why})")
+            if asking:
+                asking.wait()
+            else:
+                self.sleep(pause)
+
+    def _silent_hosts(self, besides: _Host | None = None) -> int:
+        """How many hosts tell that nothing can be reached."""
+        now = self.clock()
+        return sum(host is not besides and host.is_silent(now, self._heard) for host in list(self._hosts.values()))
+
+    def _answered(self, host: _Host):
+        with self._lock:
+            was_told, had_no_network = host.down and host.asked, self._silent_hosts()
+            self._heard = now = self.clock()
+            host.served, host.down, host.asked = True, None, 0
+            host.silent, host.busy = _Trouble(now), _Trouble(now)
+            if had_no_network:
+                for other in self._hosts.values():
+                    other.ask_at = min(other.ask_at, now)
+        if was_told and self.on_change:
+            self.on_change(host.name, "back")
+
+    def _failed(self, host: _Host, failure: _Failure, request: int, attempts: int, sent: float, alone: bool) -> bool:
+        """Notes a failed attempt. Returns whether the request is not to be made again."""
+        became = None
+        with self._lock:
+            now = self.clock()
+            host.why = failure.why
+            if not failure.is_silent:
+                self._heard, host.silent = now, _Trouble(now)
+            trouble = host.silent if failure.is_silent else host.busy
+            for one in {id(trouble): trouble, id(host.busy): host.busy}.values():
+                if one.since is None:
+                    one.since, one.noticed = max(sent, one.not_before), now
+                one.failures += 1
+                one.requests.add(request)
+            lasting = now - trouble.since >= (SILENT_FOR if failure.is_silent or host.served else BUSY_FOR)
+            done = attempts >= self.retries or failure.is_silent and lasting and attempts >= SEVERAL
+            if alone:
+                host.told_by_one = host.told_by_one and trouble is host.down and len(trouble.requests) < 2
+                host.down, host.asked = trouble, host.asked + 1
+                host.ask_at = now + PAUSES[min(host.asked, len(PAUSES)) - 1]
+                done = not host.is_waited_for(self._heard)
+                if host.asked == (len(PAUSES) + 1 if host.will_answer(trouble, self._heard) else 1):
+                    became = "given up"
+                elif host.asked == 1:
+                    became = "waited for"
+            elif host.down:
+                done = False        # another one found that meanwhile, and what is to be done its turn tells
+            elif failure.is_silent and trouble.failures + (silent := self._silent_hosts(host)) > 2 and silent:
+                # Two hosts that do not answer say as much as asking this one twice.
+                host.down, host.asked, host.ask_at, host.told_by_one = trouble, len(PAUSES) + 1, now + PAUSES[0], False
+                became, done = "given up", True
+            elif done and lasting and (len(trouble.requests) > 1 or failure.is_silent and host.will_answer(trouble, self._heard)):
+                host.down, host.asked, host.ask_at, host.told_by_one = trouble, 0, now, len(trouble.requests) < 2
+                done = not host.will_answer(trouble, self._heard)
+        if became and self.on_change:
+            self.on_change(host.name, became)
+        return done
 
     def _load(self, path: Path):
         try:

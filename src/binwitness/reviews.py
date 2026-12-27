@@ -30,7 +30,8 @@ except ImportError:  # pragma: no cover (non-POSIX)
 
 from . import basis, codesearch, codestore, evidence as checks, facts, masking, pages, reachability
 from .nvd import flags_of
-from .output import _Sheet, brought_in
+from .output import _Sheet
+from .tree import brought_in
 
 REVIEWS_FORMAT = 2                  # 1, of binwitness 1.12.0 and before, has no "basis"
 WRITTEN = ("id", "time", "vuln_id", "component", "aspect", "verdict", "reason")  # in every review, as text
@@ -409,6 +410,8 @@ def validate_and_resolve_evidence(
     if verdict == "no" and nothing:
         blind = "; ".join(dict.fromkeys(f"a search of kind {item['search']['kind']} does not see "
                                         f"{codesearch.CANNOT_SEE[item['search']['kind']]}" for item in nothing))
+        for told in dict.fromkeys(codesearch.other_files_told(item.get("other_files") or {}) for item in nothing):
+            blind += f"; {told}" if told else ""
         judged.caution = f"{judged.caution}; {blind}" if judged.caution else blind
     return resolved
 
@@ -491,12 +494,12 @@ def _search_again(store: codestore.CodeStore, item: dict[str, Any], effective: s
     if answer.found != item["found"]:
         raise ReviewError(f"evidence[{idx}] says found: {str(item['found']).lower()}, and the search finds "
                           f"{'something' if answer.found else 'nothing'}")
-    if not answer.found and not answer.complete:
+    if not answer.found and not (answer.complete and (answer.classes or answer.files)):
         raise ReviewError(f"evidence[{idx}] says that nothing is found, but the search is not complete: search_code says "
                           f"what it did not read")
     return {"search": {"kind": answer.kind, "query": answer.query, **({"unit": unit} if unit else {})},
             "found": answer.found, "scope": answer.scope, "classes": answer.classes, "files": answer.files,
-            "complete": answer.complete, "access": effective, "version": codesearch.VERSION}
+            **({"other_files": answer.other_files} if answer.other_files else {}), "complete": answer.complete, "access": effective, "version": codesearch.VERSION}
 
 
 def _resolve_allowed_unit(store: codestore.CodeStore, real_internal: str, effective: str, idx: int,
@@ -509,6 +512,9 @@ def _resolve_allowed_unit(store: codestore.CodeStore, real_internal: str, effect
         )
     try:
         allowed = codesearch.copies(store, real_internal, effective, unit)
+        if unit and unit.strip() and allowed and allowed[0] == codesearch.resolve_units(store, unit, effective)[0]:
+            return allowed[0]       # the jar's own copy, and not one beside it for a later Java
+        allowed = [one for one in allowed if not store.units[one].get("shadowed")] or allowed
         if len(allowed) > 1 and len({store.read_class_bytes(u, real_internal) for u in allowed}) > 1:
             names = [masker.scrub_text(store.unit_name(u)) if masker else store.unit_name(u) for u in allowed]
             raise ReviewError(f"evidence[{idx}] class is in {len(allowed)} units and not the same in all; cite one of them "
@@ -535,7 +541,10 @@ def load_reviews(scan_dir: Path) -> list[dict[str, Any]]:
     if not path.is_file():
         return []
     lock_path = scan_dir / ".reviews.lock"
-    with _locked_file(lock_path):
+    try:
+        with _locked_file(lock_path):
+            return _read_reviews_unlocked(path)
+    except OSError:     # a result that may only be read; the file is replaced as a whole, so that no half of it is ever there
         return _read_reviews_unlocked(path)
 
 
@@ -583,16 +592,17 @@ def append_reviews(scan_dir: Path, records: list[dict[str, Any]]) -> list[dict[s
 
 
 def format_review_for_output(record: dict[str, Any], *, store: codestore.CodeStore | None, level: str, components: Iterable[str],
-                             own: bool = False, of_this_scan: bool = False) -> dict[str, Any]:
+                             without_store: masking.Masker | None = None, own: bool = False,
+                             of_this_scan: bool = False) -> dict[str, Any]:
     """A stored review as a client with ``level`` may see it. One may have been written at another access than its reader has:
-    then the names that its reason and its evidence give may not be for the reader. ``own`` is the writer's answer,
-    ``of_this_scan`` that the store has the names of the scan that was judged, and ``components`` the purls of the present one."""
+    then the names that its reason and its evidence give may not be for the reader. ``without_store`` masks what the result has
+    where there is no code store, ``own`` is the writer's answer, ``of_this_scan`` that the store has the names of the scan that was judged, and ``components`` the purls of the present one."""
     out = {key: record[key] for key in SHOWN if key in record}
     marks = [checks.UNCONFIRMED if is_unconfirmed else {} for is_unconfirmed in basis.unconfirmed(record)]
     if level == "full":
         # The text of a line stays in the local file: of a script that the code store has, it is shown.
         return {**out, "evidence": [{**_without_line_text(item), **mark} for item, mark in zip(record["evidence"], marks)]}
-    masker = store.masker if store is not None and level == "masked" else None
+    masker = None if level != "masked" else store.masker if store is not None else without_store
     for key in ("reason_resolved", "assumes_resolved"):     # the names behind tokens are what the level keeps from a client
         out.pop(key, None)
     written_at = record.get("server_access")
@@ -602,11 +612,12 @@ def format_review_for_output(record: dict[str, Any], *, store: codestore.CodeSto
     if other:
         out |= {key: f"<withheld: not written at {level!r} access>" if level == "masked" else
                 f"<withheld: written at a higher access than {level!r}>" for key in ("reason", "assumes") if key in out}
-    if masker is not None:
-        out["component"] = _component_shown(record["component"], masker, of_this_scan, components)
+    if level == "masked":
+        out["component"] = _component_shown(record["component"], masker, of_this_scan, components) if masker is not None \
+            else "<withheld: no code store>"
     if "caution" in out:    # it names packages
         out["caution"] = "<withheld: written at another access>" if other else "<withheld: no code store>" \
-            if level == "masked" and masker is None else out["caution"] if masker is None else masker.scrub_text(out["caution"]) \
+            if level == "masked" and store is None else out["caution"] if masker is None else masker.scrub_text(out["caution"]) \
             if of_this_scan else "<withheld: of an earlier scan>"
     out["evidence"] = [{**_evidence_shown(item, store, level), **mark} for item, mark in zip(record["evidence"], marks)]
     return out
@@ -647,7 +658,9 @@ def _evidence_shown(item: dict[str, Any], store: codestore.CodeStore | None, lev
         # What was asked at this level or below is a public name, a word of the masked view, or a unit's token. The scope of a
         # search in one jar is the jar's name.
         of_one = item["search"].get("unit", codesearch.LIBRARIES) != codesearch.LIBRARIES
-        return {**item, "scope": _unit_shown(item["scope"], store) if of_one else item["scope"]} if level == "masked" else item
+        if level != "masked":
+            return item
+        return {**item, "scope": _unit_shown(item["scope"], store) if of_one else item["scope"]}
     if _is_of_script(item):
         return {"withheld": "needs 'full' access"}
     if store is None:
@@ -656,6 +669,8 @@ def _evidence_shown(item: dict[str, Any], store: codestore.CodeStore | None, lev
         if level != "masked":
             return {"withheld": "needs 'masked' access or higher"}
         unit, separator, path = item["resource"].rpartition("!/")
+        if item["resource"] in store.masker.outside:
+            return {"resource": store.masker.mask_resource_path(item["resource"]), "line": item["line"]}
         return {"resource": f"{_unit_shown(unit, store)}{separator}{store.masker.mask_resource_path(path)}" if separator
                 else store.masker.mask_resource_path(path), "line": item["line"]}
     if "class" in item:
@@ -765,8 +780,9 @@ def _evidence_words(item: dict[str, Any]) -> str:
                 + (f" in {item['unit']}" if "unit" in item else ""))
     if "search" in item:
         read = " and ".join(f"{item[what]} {what}" for what in ("classes", "files") if item.get(what))
+        others = codesearch.other_files_told(item.get("other_files") or {})
         return (f"{'found' if item['found'] else 'not found'}: {item['search']['kind']} {item['search']['query']} "
-                f"in {item['scope']} ({read or 'nothing to read'})")
+                f"in {item['scope']} ({read or 'nothing to read'}{f'; {others}' if others else ''})")
     return f"fact {item.get('fact')}"
 
 

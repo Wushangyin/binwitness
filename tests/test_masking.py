@@ -1,4 +1,6 @@
 """Tests for section 5 masking rules: names, literals, instructions, annotations, resources, scrubbing."""
+import re
+
 import pytest
 
 from binwitness import classfile, disassembly
@@ -79,6 +81,10 @@ def test_5_1_kept_vs_masked_classes_and_packages():
     ):
         assert m.is_kept_class(platform)
         assert m.mask_class(platform) == platform
+    # A package that only begins as those of the platform do is somebody's own.
+    for own in ("javax/acme/Payroll", "jakarta/acme/Payroll", "com/sun/acme/Payroll", "org/w3c/acme/Payroll", "org/omg/acme/Payroll",
+                "sun/Ledger", "jdk/acme/Ledger", "javax/servletacme/Payroll"):
+        assert not m.is_kept_class(own) and re.fullmatch(r"C[0-9]+", m.mask_class(own)), own
     # Library packages kept
     assert m.is_kept_class("org/vendor/lib/Parser")
     assert m.mask_class("org/vendor/lib/Parser") == "org/vendor/lib/Parser"
@@ -95,6 +101,15 @@ def test_5_1_kept_vs_masked_classes_and_packages():
     assert "org/vendor/app" in m.packages
     assert "org/vendor" not in m.packages
     assert "org" not in m.packages
+
+
+def test_the_names_of_coordinates_learnt_later_get_no_token_that_is_taken():
+    masker = _build_basic_masker()
+    taken = {name: token for name, token in (masker.packages | masker.config_keys).items()}
+    masker.learn_purls(["pkg:maven/net.ledger/ledger-core@1.0", "pkg:maven/net.teller/teller-core@1.0"])
+    now = masker.packages | masker.config_keys
+    assert taken and taken.items() <= now.items() and len(now) > len(taken)
+    assert all(len(set(held.values())) == len(held) for held in (masker.packages, masker.config_keys))
 
 
 def test_5_1_members_callbacks_specials_and_descriptors():

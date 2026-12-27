@@ -723,6 +723,8 @@ def compute_facts(store: codestore.CodeStore, result: dict, unread: list[tuple[s
     raw_facts: list[RawFact] = []
     with store.reader() as reader:
         for unit_id, internal_name in store.iter_application_classes():
+            if store.units[unit_id].get("shadowed"):
+                continue        # Java loads another class of this name
             try:
                 if not _TELLING.search(reader.class_bytes(unit_id, internal_name)):
                     continue

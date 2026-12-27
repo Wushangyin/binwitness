@@ -14,7 +14,8 @@ import struct
 import urllib.parse
 from collections import Counter
 
-from binwitness import pom
+from binwitness import outgoing, pom
+from binwitness.dependencies import stated
 from binwitness.jar import own_stem, split_name
 from binwitness.licenses import detect, pom_licenses
 from binwitness.net import Kind, Net, NetError
@@ -473,11 +474,14 @@ def registry_licenses(net: Net, coordinate: tuple[str, str, str]) -> list[str]:
     return [e for e in found.get("licenses", []) if e and e.lower() != "non-standard"]
 
 
-def published_pom(net: Net, coordinate: tuple[str, str, str], repositories: tuple[str, ...] = ()
+def published_pom(net: Net, coordinate: tuple[str, str, str], repositories: tuple[str, ...] = (), first: str = CENTRAL
                   ) -> tuple[str, str] | None:
-    """The POM published for ``coordinate`` and the repository it came from: Maven Central, then ``repositories``."""
+    """The POM published for ``coordinate`` and the repository it came from: ``first``, then ``repositories``. ``first``: Maven
+    Central, or where the POM that names this one was: a name that only another repository has told is not for Maven Central
+    to hear, unless it has others of that group."""
     group, artifact, version = coordinate
-    for repository in (CENTRAL, *repositories):
+    central = (CENTRAL,) if first != CENTRAL and outgoing.is_public_group(group) else ()
+    for repository in dict.fromkeys((first, *repositories, *central)):
         body = net.get(f"{repository}/{group.replace('.', '/')}/{artifact}/{version}/{artifact}-{version}.pom",
                        stable=True, kind=POM)
         if body:
@@ -485,11 +489,27 @@ def published_pom(net: Net, coordinate: tuple[str, str, str], repositories: tupl
     return None
 
 
-def central_licenses(net: Net, group: str, artifact: str, version: str, depth: int = 0,
-                     repositories: tuple[str, ...] = ()) -> list[str]:
-    """``<licenses>`` of the published POM, following ``<parent>`` the way Maven inherits it (4 levels).
-    ``repositories`` are consulted after Maven Central."""
-    found = published_pom(net, (group, artifact, version), repositories)
+# Above each other: more than any project has, and an end to a line that has none.
+MOST_PARENTS = 12
+
+
+def published_poms(net: Net, coordinate: tuple[str, str, str], repositories: tuple[str, ...] = ()
+                   ) -> list[tuple[str, str]] | None:
+    """The POM published for ``coordinate`` as :func:`published_pom` gives it, then those of its parents that are published."""
+    out = []
+    while coordinate and len(out) <= MOST_PARENTS and COORDINATE.fullmatch(":".join(coordinate)) and (
+            found := published_pom(net, coordinate, repositories)):
+        out.append(found)
+        said = stated(found[0])
+        coordinate = said and said.parent
+    return out or None
+
+
+def published_licenses(net: Net, coordinate: tuple[str, str, str], repository: str = CENTRAL, depth: int = 0) -> list[str]:
+    """``<licenses>`` of the POM published in ``repository``, following ``<parent>`` the way Maven inherits it (4 levels)."""
+    if outgoing.keeps("maven", ":".join(coordinate[:2])):
+        return []
+    found = published_pom(net, coordinate, first=repository)
     if not found:
         return []
     project = pom.project(found[0])
@@ -498,7 +518,7 @@ def central_licenses(net: Net, group: str, artifact: str, version: str, depth: i
     names = detect(project.licenses)
     if names or not project.parent or depth >= 4 or not COORDINATE.fullmatch(":".join(project.parent)):
         return names
-    return central_licenses(net, *project.parent, depth + 1, repositories)
+    return published_licenses(net, project.parent, found[1], depth + 1)
 
 
 def licenses_for(net: Net, coordinate: tuple[str, str, str], hinted: list[str] | None,
@@ -508,11 +528,11 @@ def licenses_for(net: Net, coordinate: tuple[str, str, str], hinted: list[str] |
         net, coordinate)
     if expressions and any(detect(e) for e in expressions):
         return {"expressions": expressions, "source": "deps.dev"}
-    names = central_licenses(net, *coordinate)
+    names = published_licenses(net, coordinate)
     if names:
         return {"names": names, "source": "Maven Central POM"}
     for repository in repositories:
-        names = central_licenses(net, *coordinate, repositories=(repository,))
+        names = published_licenses(net, coordinate, repository)
         if names:
             return {"names": names, "source": f"POM from {repository}"}
     return None

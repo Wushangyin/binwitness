@@ -19,6 +19,7 @@ from typing import NamedTuple
 from binwitness import banners, traces
 from binwitness.net import Kind, Net, NetError, OfflineMiss
 from binwitness.npm_names import NPM_NAMES
+from binwitness.outgoing import keeps
 from binwitness.upgrades import NPM_ABBREVIATED, NPM_REGISTRY
 from binwitness.versions import compare, prerelease
 
@@ -164,11 +165,13 @@ class Releases:
         return self._hits[digest]
 
     def is_public(self, name: str) -> bool:
+        if keeps("npm", name):
+            return False
         return name.lower() in NPM_NAMES or name in self._named_by_the_index
 
     def files(self, name: str, version: str) -> dict[str, list[str]] | None:
         """A release's files by their hash; None without such a release, or without a list of them."""
-        if (name, version) not in self._told_by_the_index and version not in self.versions(name):
+        if not self.is_public(name) or (name, version) not in self._told_by_the_index and version not in self.versions(name):
             return None
         if (name, version) not in self._files:
             try:

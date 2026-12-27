@@ -60,7 +60,21 @@ binwitness compare first/ second/ -o comparison
 
 同一个项目内也同样谨慎。一个包原来出现在好几处，这次只在其中一处看到、且是不受影响的版本时，只要其他几处仍可能留着旧版本，这条发现就是 `unconfirmed`：有同名的 jar 或脚本没能识别，原来认得出带有这个包（不论哪个版本）的 jar 或脚本这次认不出内容，有依赖声明提到它却没写版本，或新扫描排除了、没读出原来带着它的文件。旁边有新版本，也抵消不了一个这次用 `--exclude` 排除或没读出来的文件。这是逐个文件夹判断的：另一个项目现在写明了版本，或不再有这样的 jar，都不能抵消。没读出来的东西只影响它可能装着的那类包，比如有 jar 没查询，不会让 npm 包变成 `unconfirmed`。
 
-组件不见了、同一漏洞却还在另一个包里（比如换了坐标），旧包那一行会在 `same_vulnerability_in` 里列出它，摘要给出这类行的数目。[NVD 候选](candidates.md)不参与对比。
+组件不见了、同一漏洞却还在另一个包里（比如换了坐标），旧包那一行会在 `same_vulnerability_in` 里列出它，摘要给出这类行的数目。
+
+仍然存在的发现还会给出旧扫描时的等级（`old_severity`），等级变了时摘要里会写明。
+
+两次扫描都查过 [NVD 候选](candidates.md)时，候选也会对比，与发现分开：摘要用一行写明新增、仍在和不再出现的数目，并列出新增候选中最严重的几条；`comparison.json` 的 `candidates` 列出全部新增的，`comparison.csv` 里是状态为 `new NVD candidate` 的行。是否新增按 CVE 和包判断，不看版本。NVD 的数据可能变过；两次扫描用的 binwitness 版本不同时，找候选的规则也可能变过。
+
+要让构建在出现新问题时失败，见 [CI 门禁](gate.md)。
+
+### 复测的步骤
+
+1. 先把第一次交付的结果原样留一份：`cp -r out first`。再扫描到同一个目录会覆盖它。
+2. 用同样的选项把新交付扫描到同一个目录：`binwitness scan second-delivery/ -o out`。第一次用了 `--keep-code` 的，这次也加上。`out/reviews.json` 里的[审阅记录](mcp.md#审阅记录)会保留。
+3. 对比：`binwitness compare first out -o comparison`。
+4. 有审阅记录时，`binwitness reviews out -o comparison --root second-delivery/` 会写明每条所引的内容[现在是否还一样](mcp.md#重新扫描之后)。标为 `changed` 的需要重新审阅，`review_queue` 会把它们排在最前面。
+5. `unconfirmed` 逐条人工确认。它既不是已修复，也不是仍然存在，而是不知道；原因一栏说明了该向对方要什么：构建产物、锁文件，或一份能读的文件。
 
 ## 核对其他扫描工具的结果
 

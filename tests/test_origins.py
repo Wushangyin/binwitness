@@ -7,7 +7,7 @@ import pytest
 
 from binwitness import npm, npmtree, pypi, upgrades, vulns
 from binwitness.net import Net
-from binwitness.origins import ARCHIVE, FOLDER, REGISTRY, REPOSITORY, of_address, without_credentials
+from binwitness.origins import ARCHIVE, FOLDER, REGISTRY, REPOSITORY, Found, host_of, of_address, without_credentials
 from binwitness.scan import Options, scan
 
 from helpers import ScriptedTransport, make_image, make_jar
@@ -50,6 +50,35 @@ LOCKS = Path(__file__).parent / "data" / "from-elsewhere"
     ("workspace:packages/a", FOLDER), ("link:../a", FOLDER)])
 def test_an_address_tells_where_a_package_comes_from(address, origin):
     assert of_address(address) == origin
+
+
+@pytest.mark.parametrize("address, host", [
+    ("https://user:password@Nexus.example:8081/x", "nexus.example"), ("//nexus.example/x", "nexus.example"),
+    ("git@git.example:team/lib.git", "git.example"), ("github:owner/lib", "github.com"), ("gist:0123", "github.com"),
+    ("$NEXUS/simple", "$nexus"), ("file:///opt/lib.whl", None), ("./lib", None)])
+def test_an_address_tells_the_host_and_nothing_of_what_is_around_it(address, host):
+    assert host_of(address) == host
+
+
+def test_the_repository_that_an_entry_states_tells_the_host_where_its_key_does_not():
+    text = ("lockfileVersion: '9.0'\npackages:\n\n  lib@1.2.0:\n"
+            "    resolution: {commit: abc, repo: https://git.corp.example/lib, type: git}\n    version: 1.2.0\n")
+    assert npm.parse("pnpm-lock.yaml", text.encode()).elsewhere == [("lib", REPOSITORY, ("git.corp.example",))]
+    text = '[[packages]]\nname = "lib"\nvcs = {type = "git", url = "https://git.corp.example/lib.git", commit-id = "a"}\n'
+    assert pypi.parse("pylock.toml", text.encode()).elsewhere == [("lib", REPOSITORY, ("git.corp.example",))]
+
+
+def test_an_address_in_the_place_of_a_name_is_kept_of_nothing_that_is_left_out():
+    found = Found()
+    for name in ("https://user:secret@example.com/lib", "lib"):
+        found.take(REPOSITORY, npm.NpmPackage(name, None, "runtime", None, "yarn.lock"))
+    found.drop_unwritable()
+    assert (found.left_out, found.elsewhere) == ([("lib", None)], [("lib", REPOSITORY, ())])
+
+
+@pytest.mark.parametrize("spec, name", [("%40scope%2Flib@^1.0", "@scope/lib"), ("@scope/lib@^1.0", "@scope/lib"), ("lib", "lib")])
+def test_a_name_that_is_written_as_in_an_address_is_the_packages(spec, name):
+    assert npm.spec_name(spec) == name
 
 
 # ---- npm ----
@@ -353,19 +382,19 @@ def test_a_package_that_now_comes_from_a_repository_is_not_fixed_by_the_upgrade_
     """The environment beside it states the version that the requirement does not, so it is not named as left out. It
     need not be the one that the requirement gets."""
     def delivery(name, asked, version):
-        files, notes = {"api/requirements.txt": asked + "\n"}, f"job/lib/python3.11/site-packages/x-{version}.dist-info/"
+        files, notes = {"api/requirements.txt": asked + "\n"}, f"job/lib/python3.11/site-packages/six-{version}.dist-info/"
         if version:
-            files[notes + "METADATA"] = f"Metadata-Version: 2.1\nName: x\nVersion: {version}\n"
+            files[notes + "METADATA"] = f"Metadata-Version: 2.1\nName: six\nVersion: {version}\n"
             if repository:
-                files[notes + "direct_url.json"] = json.dumps({"url": "https://example.com/x", "vcs_info": {"vcs": "git", "commit_id": "a" * 40}})
+                files[notes + "direct_url.json"] = json.dumps({"url": "https://example.com/six", "vcs_info": {"vcs": "git", "commit_id": "a" * 40}})
         return scanned(tmp_path / name, files)
-    address = "x @ git+https://example.com/x@main"
-    old, new = delivery("old", "x==1.0.0", copy), delivery("new", address, copy and "2.0.0")
-    assert became_of(with_finding(old, "pkg:pypi/x@1.0.0"), new) == {("CVE-2026-1", "x"): ("unconfirmed", "not-from-the-registry")}
+    address = "six @ git+https://example.com/six@main"
+    old, new = delivery("old", "six==1.0.0", copy), delivery("new", address, copy and "2.0.0")
+    assert became_of(with_finding(old, "pkg:pypi/six@1.0.0"), new) == {("CVE-2026-1", "six"): ("unconfirmed", "not-from-the-registry")}
     assert len(left_out_warnings(new)) == (not copy or repository)
     if copy and not repository:     # It was so before, and the installed copy is what changed.
-        old = with_finding(delivery("before", address, copy), "pkg:pypi/x@1.1.0")
-        assert became_of(old, new) == {("CVE-2026-1", "x"): ("fixed", "version-changed")}
+        old = with_finding(delivery("before", address, copy), "pkg:pypi/six@1.1.0")
+        assert became_of(old, new) == {("CVE-2026-1", "six"): ("fixed", "version-changed")}
 
 
 PACKAGE_LOCK = {"name": "web", "version": "1.0.0", "lockfileVersion": 3}
@@ -507,10 +536,10 @@ def test_a_patch_on_a_package_of_the_registrys_is_no_folder_of_the_project(tmp_p
 
 def test_the_projects_own_folder_and_one_that_was_there_before_say_nothing(tmp_path):
     def delivery(name, version):
-        return scanned(tmp_path / name, {"requirements.txt": f"-e .\n.\n./\n..\n-e .[more]\nx=={version}\n", "job/requirements.txt": "./vendor/x\n"})
+        return scanned(tmp_path / name, {"requirements.txt": f"-e .\n.\n./\n..\n-e .[more]\nsix=={version}\n", "job/requirements.txt": "./vendor/six\n"})
     old, new = delivery("old", "1.0.0"), delivery("new", "2.0.0")
-    assert new["from_a_folder"] == [{"ecosystem": "pypi", "package": "x", "locations": ["app/job/requirements.txt"]}]
-    assert became_of(with_finding(old, "pkg:pypi/x@1.0.0"), new) == {("CVE-2026-1", "x"): ("fixed", "version-changed")}
+    assert new["from_a_folder"] == [{"ecosystem": "pypi", "package": "six", "locations": ["app/job/requirements.txt"]}]
+    assert became_of(with_finding(old, "pkg:pypi/six@1.0.0"), new) == {("CVE-2026-1", "six"): ("fixed", "version-changed")}
 
 
 def test_a_wheel_beside_the_project_is_one_with_extras_too(tmp_path):
@@ -536,7 +565,7 @@ def test_an_installed_python_package_from_a_repository_is_named_and_one_from_a_f
     def installed(name, **direct_url):
         base = f"usr/local/lib/python3.12/site-packages/{name}-1.0.dist-info"
         return {f"{base}/METADATA": f"Metadata-Version: 2.1\nName: {name}\nVersion: 1.0\n\n", f"{base}/INSTALLER": "pip\n",
-                f"{base}/direct_url.json": json.dumps({"url": "https://user:secret@example.com/x", **direct_url})}
+                f"{base}/direct_url.json": json.dumps({"url": "https://user:secret@files.pythonhosted.org/x", **direct_url})}
     result = scanned(tmp_path, {"image.tar": make_image([{
         **installed("forked", vcs_info={"vcs": "git", "commit_id": "a"}), **installed("folder", dir_info={}),
         **installed("built", archive_info={})}])})
@@ -747,8 +776,8 @@ def test_a_version_one_project_states_is_not_said_of_anothers(tmp_path):
 
 def test_a_system_wide_copy_in_an_image_answers_for_the_application_in_it(tmp_path):
     result = scanned(tmp_path, {"image.tar": make_image([{
-        "app/requirements.txt": f"lib @ {FORK}\n", "usr/local/lib/python3.11/site-packages/lib-1.0.0.dist-info/METADATA": INSTALLED}])})
-    assert [c["name"] for c in result["components"]] == ["lib"] and result["outside_registry"] == []
+        "app/requirements.txt": f"six @ {FORK}\n", "usr/local/lib/python3.11/site-packages/six-1.0.0.dist-info/METADATA": INSTALLED.replace("lib", "six")}])})
+    assert [c["name"] for c in result["components"]] == ["six"] and result["outside_registry"] == []
 
 
 WHEEL = "https://files.pythonhosted.org/packages/aa/bb/Demo_Lib-1.0.2-py3-none-any.whl#sha256=ab"

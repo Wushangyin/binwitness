@@ -13,7 +13,8 @@ binwitness sends the following to public services:
   not have
 - component coordinates and versions, those of the packages that lie in the delivery as archives (npm's `.tgz`, wheels and
   Python source packages) and those that a jar or war states itself included. Your own are left out with
-  `--first-party-npm` and `--first-party-group`
+  `--first-party-npm`, `--first-party-pypi` and `--first-party-group`, and so are [packages from a registry of your
+  own](#packages-from-a-registry-of-your-own), or from a file beside the project, that are not known to be public
 - CVE identifiers
 - for upgrade advice, the names of vulnerable packages: to OSV for all of their advisories, and to Maven
   Central, the `--maven-repo` repositories, the npm registry or PyPI for their published versions
@@ -34,10 +35,93 @@ It never uploads file contents. First-party jars are not looked up.
 
 With `--maven-mirror`, requests for Maven Central files go to the mirror instead, so its operator sees which
 coordinates you checked. The operators of `--maven-repo` repositories see the coordinates asked of them in the
-same way.
+same way. A parent POM that only such a repository has told of is asked for there, and not at Maven Central, unless a jar of
+the delivery is known to be from Maven Central [whose groupId goes with it](output.md#dependency-graph).
 
 With `--lookup local` nothing is sent at all. `binwitness db sync` only downloads public datasets and sends
 nothing about your files.
+
+## Packages from a registry of your own
+
+A lock file or a requirements file can state the host that a package comes from. If that is a [public registry or a mirror of
+one](#hosts-that-count-as-public), every name is looked up. If it is any other host, a name is sent only if it is on the list of
+published packages that binwitness carries: those that advisories are about and those that are used most, 37,000 of npm and
+16,000 of PyPI. The name of the host is never sent.
+
+What becomes of a package that is from another host and not on the list:
+
+| | |
+|---|---|
+| nothing from that host is on the list | the host is taken for a registry of your own, and its packages for yours, as if an option had named them. They are no components. The summary has a line that counts them, with the host, and the scan counts as complete |
+| the host has packages on the list as well, or the package may come from a public registry just as well (`--extra-index-url` without another `--index-url`) | the package is a component that was not looked up. The scan is `INCOMPLETE`, and [`--fail-on`](gate.md#exit-status) ends with 4 if nothing else counts |
+| the host is one where anybody can put files, public or not: `github.com`, `gitlab.com`, `bitbucket.org` | the same |
+| the file has the package from no host, but from an archive or a repository beside the project (`file:lib-1.2.0.tgz`, `./wheels/lib-1.2.0-py3-none-any.whl`, `git+file:///srv/lib`) | the same |
+| the local advisories of that ecosystem are [installed](datasets.md) | it is looked up there, and nothing is sent |
+
+If a scan ends `INCOMPLETE` for this reason, say what the packages are:
+
+- `--first-party-npm @acme/` or `--first-party-pypi acme-`: they are your own.
+- `--public-mirror npm.acme.example`: this host has public packages only. All of them are looked up then.
+- `--public-npm NAME` or `--public-pypi NAME`: this package is public, wherever you have it from. `--public-npm @acme/` says so of
+  a whole scope.
+
+What a file says of a name holds for every copy of it in the delivery, for an installed copy does not say where it is from:
+
+- A name that one file has from a public registry is taken for a public one, and all versions of it are looked up.
+- One that a lock file or a requirements file has from a repository (`git+ssh://...`) is treated by that host as above, and one
+  without a version by the index of its file.
+- One that is from a folder of the project and not on the list is taken for yours. If another file asks a registry for it, it
+  is a component that was not looked up.
+
+A package whose file states no host is looked up like one from the public registry, and so is one that is only installed and
+that no file says more of. This holds in these cases too, where the packages are public ones as a rule. If yours are among them, name
+them with `--first-party-npm` or `--first-party-pypi`:
+
+- An installed copy whose `direct_url.json` leads to a file, as when an image was built from wheels that were copied into it.
+- A requirements file with `--no-index` or with `--find-links` and a folder, and a `uv.lock` whose registry is a folder.
+- An old `yarn.lock` with an offline mirror, which has the name of the file alone.
+- A requirements file whose own index is stated in a file that it takes in and that [was not read](scanning.md#requirements-files).
+  The scan is `INCOMPLETE` and names that file.
+- A registry that only settings name, such as `.npmrc`, `pip.conf` or a table in `pyproject.toml`. They are not read for it.
+
+If no registry has a name that was asked about, the end of the summary lists it, with the option that
+keeps it here the next time. `names_not_published` in `binwitness.json` has all of them, and `kept_back` the packages that were
+not sent.
+
+### Hosts that count as public
+
+- npm: `registry.npmjs.org`, `registry.npmjs.com`, `registry.yarnpkg.com`, `npm.jsr.io`, `registry.npmmirror.com`,
+  `cdn.npmmirror.com`, `registry.npm.taobao.org`, `registry.nlark.com`, `r.cnpmjs.org`, `registry.cnpmjs.org`,
+  `npmreg.proxy.ustclug.org`
+- Python: `pypi.org`, `files.pythonhosted.org`, `pypi.python.org`, `test.pypi.org`, `test-files.pythonhosted.org`,
+  `download.pytorch.org`, `www.piwheels.org`, `pypi.nvidia.com`, `pypi.ngc.nvidia.com`, `pypi.anaconda.org`,
+  `pypi.tuna.tsinghua.edu.cn`, `pypi.douban.com`, `pypi.doubanio.com`, `pypi.mirrors.ustc.edu.cn`
+- mirrors of both: `mirrors.tuna.tsinghua.edu.cn`, `mirrors.aliyun.com`, `mirrors.cloud.tencent.com`, `mirrors.tencentyun.com`,
+  `mirrors.huaweicloud.com`, `repo.huaweicloud.com`, `mirror.baidu.com`, `mirrors.163.com`, `mirrors.volces.com`,
+  `mirrors.ustc.edu.cn`, `mirrors.bfsu.edu.cn`, `mirror.sjtu.edu.cn`, `mirrors.zju.edu.cn`, `mirror.nju.edu.cn`,
+  `mirrors.pku.edu.cn`, `mirrors.sustech.edu.cn`, `mirrors.hust.edu.cn`, `mirrors.jlu.edu.cn`, `mirror.lzu.edu.cn`,
+  `mirrors.cqu.edu.cn`
+
+## What a scan has sent (`requests.jsonl`)
+
+Every scan writes `requests.jsonl` into its output directory: one line for each request, in JSON. The last line of the summary
+counts them (`sent out`), and `summary.requests` has the numbers.
+
+| Field | |
+|---|---|
+| `time`, `service`, `method`, `url` | when it was asked for the first time, of which host, and the address |
+| `body`, `range` | what was sent with it, if anything |
+| `names` | the packages, classes and groupIds that the request names. Empty for a hash or the number of an advisory; `null` if binwitness cannot tell |
+| `for` | what it was asked for: a file of the delivery, a component, a finding |
+| `answer` | `network`, or `cache` if an earlier scan had asked and nothing was sent now; `none` if there was no answer |
+| `status`, `attempts` | the HTTP status, and how often it was sent |
+| `redirected_to` | where the service sent the request on to |
+
+A scan that is broken off leaves `requests.unfinished.jsonl` instead, beside the result of the scan before it.
+
+Of an address with a user and a password these are left out. The file names what is in the delivery, so treat it like the
+result. What other commands send is not in it: `crosscheck` sends the CVE and GHSA numbers of the other tool's findings, and the
+groupId of a Java component that GitHub's advisories do not settle.
 
 ## The MCP server
 
@@ -53,9 +137,10 @@ disclosure of code, resources or facts is logged locally in `<scan dir>/disclosu
 ## Machines without internet access
 
 To scan a machine with no internet access, copy the dataset directory and, optionally, the response cache
-(`--cache-dir`, default `~/.cache/binwitness`) from a connected one, and scan with `--offline`. Without that option every lookup is
-tried several times, which can take many minutes in all: the first connection that is not made is told at once on the error output,
-with the host's name, and the scan goes on trying.
+(`--cache-dir`, default `~/.cache/binwitness`) from a connected one, and scan with `--offline`. Without that option the
+scan first tries to reach the services. The first connection that is not made is told at once on the error output, with the host's name;
+where none of them answers, the scan ends within about two minutes and is marked `INCOMPLETE`
+([what is waited for](limitations.md#online-services-can-be-down-or-rate-limited)).
 
 The datasets hold neither licenses nor published POMs. What an offline scan lacks of them can be looked up on another
 machine and brought back:
@@ -67,7 +152,8 @@ binwitness scan INPUT... -o result --offline --cache-dir answers   # where the s
 ```
 
 `wanted.txt` is a text file with one Maven artifact per line: `groupId:artifactId:version`, then what is missing. That is
-`license`, or `pom` for the published POM, which tells the dependencies of a jar that carries no `pom.xml`. The list names
+`license`, or `pom` for the published POM, which tells the dependencies of a jar that carries no `pom.xml`, and with its
+parents what they add to those of one that does. The list names
 only artifacts that the `maven-hashes` dataset has, the local copy of Maven Central's public index; without the dataset
 there is no list. The others are printed and left out: private ones, and a few public ones that the dataset lacks, for which
 you can add a line. Your own components are not mentioned, and there are no file names, paths, hashes or findings in it. You
@@ -87,7 +173,7 @@ covered, nor are repositories given with `--maven-repo`.
 | Service | Used for |
 |---|---|
 | [deps.dev](https://deps.dev) | jar hash to coordinates; licenses |
-| [Maven Central](https://central.sonatype.com) | hash search fallback; published checksums; POM licenses and dependencies; `--class-search`; version lists for upgrade advice; the modules of a groupId for `crosscheck`; for candidates, POMs that tell a relocation or a packaging and the file listings of other modules' jars |
+| [Maven Central](https://central.sonatype.com) | hash search fallback; published checksums; licenses and dependencies from POMs and their parents; `--class-search`; version lists for upgrade advice; the modules of a groupId for `crosscheck`; for candidates, POMs that tell a relocation or a packaging and the file listings of other modules' jars |
 | repositories given with `--maven-repo` | checksums, jar directories, POM licenses and dependencies, and version lists of releases Central does not have |
 | [OSV.dev](https://osv.dev) | vulnerabilities (GitHub Security Advisories and others); all advisories of a vulnerable package, for upgrade advice |
 | [npm registry](https://www.npmjs.com) | published versions of vulnerable npm packages, for upgrade advice, and of packages that a JavaScript file matched or is a copy of by its comment, name or path |

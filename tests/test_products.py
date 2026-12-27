@@ -347,6 +347,15 @@ def test_the_records_that_cover_the_version_are_listed_apart(tmp_path, named, wo
     assert "products" not in without and "products" not in without["options"]
 
 
+def test_a_product_that_no_record_covers_has_nothing_to_be_upgraded_for(world, monkeypatch):  # noqa: F811
+    record = world.nvd_record
+    [one] = products.look_up(world, [products.parse("lonely:solo:9")], {}, {}, {})
+    assert one["vulnerabilities"] and one["upgrade"]
+    monkeypatch.setattr(world, "nvd_record", lambda ident: {**record(ident), "matches": [{**match, "version": "0.1"} for match in record(ident)["matches"]]})
+    [one] = products.look_up(world, [products.parse("lonely:solo:9")], {}, {}, {})
+    assert (one["vulnerabilities"], one["upgrade"]) == ([], None)
+
+
 def test_the_summary_and_the_table_say_what_a_product_has(tmp_path, named):
     summary = render_summary(named)
     assert ("\nproduct      example:lib 1.0, named by the user: 5 of its 9 NVD records cover this version, not counted above: critical 1, "

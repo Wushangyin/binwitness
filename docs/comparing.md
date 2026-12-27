@@ -134,8 +134,27 @@ states a version now, or no longer has such a jar, does not make up for it. What
 the packages that it can hold, so that a jar that was not looked up leaves no npm package open.
 
 When a component went but its vulnerability is still there in another package (new coordinates, for one), the
-row of the old package lists it in `same_vulnerability_in`, and the summary counts such rows. [NVD
-candidates](candidates.md) are not compared.
+row of the old package lists it in `same_vulnerability_in`, and the summary counts such rows.
+
+A row of a finding that remains also has the severity it had in the old scan (`old_severity`), and the summary says so where it changed.
+
+[NVD candidates](candidates.md) are compared apart from the findings, when both scans looked for them. The summary has a line with
+how many are new, remaining and gone, and names the worst of the new ones. `candidates` in `comparison.json` lists the new ones, and
+`comparison.csv` has them as rows with the status `new NVD candidate`. One is new by its CVE and package, whatever the version; the
+NVD data may have changed, or the rules by which candidates are found if the scans were made by two versions of binwitness.
+
+To fail a build on what is new, see [A gate for CI](gate.md).
+
+### A retest, step by step
+
+1. Keep the result of the first delivery as it is: `cp -r out first`. A scan into the same directory replaces it.
+2. Scan the new delivery into the same directory, with the same options: `binwitness scan second-delivery/ -o out`. Add
+   `--keep-code` if the first scan had it. The [reviews](mcp.md#reviews) in `out/reviews.json` stay there.
+3. Compare: `binwitness compare first out -o comparison`.
+4. If there are reviews: `binwitness reviews out -o comparison --root second-delivery/` says of each whether what it cites is
+   [still the same](mcp.md#after-a-later-scan). What has `changed` is to be reviewed again, and `review_queue` lists it first.
+5. Go through `unconfirmed` by hand. It is neither fixed nor still there, but not known, and the reason says what to ask for: a build,
+   a lock file, a file that can be read.
 
 ## Cross-checking another scanner
 

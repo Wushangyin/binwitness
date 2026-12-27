@@ -313,7 +313,8 @@ that cannot be compared with the ranges of the records, such as `9,4,0` or `rele
 
 What is found is a group of its own, `products` in `binwitness.json`: it is not counted with the findings, does not take part
 in `--fail-on` and is not in the SBOMs, as NVD's ranges are often wider than what is affected. In `vulnerabilities.csv` its
-rows say `product named by the user` in `affects`. Each record has the ranges that cover the version and what to look at:
+rows say `product named by the user` in `affects`, and [`upgrades.csv`](upgrades.md#products-that-you-named) has a step for it,
+with the version to go to as far as NVD's ranges tell. Each record has the ranges that cover the version and what to look at:
 
 | Flag | Meaning |
 |---|---|

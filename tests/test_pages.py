@@ -5,6 +5,7 @@ import json
 import os
 import shutil
 import tarfile
+import zipfile
 import threading
 import time
 import types
@@ -18,7 +19,7 @@ from binwitness.net import Net
 from binwitness.output import write_all
 from binwitness.reviews import ReviewError
 from binwitness.scan import Options, scan
-from helpers import ScriptedTransport, make_class, make_jar, make_zip
+from helpers import ScriptedTransport, make_class, make_jar, make_zip, without_links
 from test_scripts import b64, hash_hit, versions
 
 CVE, OF_JAVA = "CVE-2099-8001", "CVE-2099-8002"
@@ -346,8 +347,8 @@ def test_whose_a_script_is_and_how_much_it_matters(at, rank, of):
 
 
 class Walked:
-    def __init__(self, skipped=(), not_read=(), runtime=0):
-        self.skipped_pages, self.not_read, self.skipped_runtime_pages = list(skipped), list(not_read), runtime
+    def __init__(self, skipped=(), not_opened=(), runtime=0):
+        self.skipped_pages, self.not_opened, self.skipped_runtime_pages = list(skipped), dict.fromkeys(not_opened, "archive"), runtime
 
 
 @pytest.fixture
@@ -357,6 +358,12 @@ def keeper(tmp_path):
 
 def unpackable(seed, size=1000):
     return b"".join(hashlib.sha256(f"{seed}{i}".encode()).digest() for i in range(size // 32))
+
+
+def test_a_second_file_of_a_path_is_not_kept_for_one_that_was_left_out(keeper):
+    keeper.add("d/js/app.js", b"x" * (pages.PAGE_MAX_SIZE + 1))
+    keeper.add("d/js/app.js", b"another one")
+    assert not keeper.kept and [left["name"] for left in keeper.left_out] == ["d/js/app.js"]
 
 
 def test_the_order_in_which_what_matters_less_is_left_out(keeper):
@@ -407,7 +414,7 @@ def test_nothing_is_read_any_more_when_all_that_matters_as_much_fills_the_store(
 
 def test_what_the_walk_did_not_read_is_accounted_for(keeper):
     keeper.add("d/js/a.js", b"a();")
-    keeper.close(1 << 20, Walked([("d/js/sound.js", "a reason")], ["d/lib/broken.jar", "d/web/package-lock.json"], runtime=3))
+    keeper.close(1 << 20, Walked([("d/js/sound.js", "a reason")], ["d/lib/broken.jar"], runtime=3))
     assert keeper.left_out == [
         {"name": "d/js/sound.js", "why": "a reason", "of": "pkg:npm/sound@1.0.0"}, {"name": "d/lib/broken.jar", "why": pages.NOT_OPENED},
         {"name": "", "why": pages.OF_JAVA, "number": 3, "of": "java"}]
@@ -490,7 +497,8 @@ def test_a_large_configuration_file_is_searched_and_one_that_is_too_large_is_a_g
                "WEB-INF/classes/too-large.properties": line * 3500 + "acme.last=qzvend\n"}, admin=False)
     answer = site.search("qzvend", kind="config")
     assert [(hit["resource"], hit["line"]) for hit in answer["hits"]] == [("large.properties", 1501)] and not answer["complete"]
-    assert answer["not_searched"] == [{"unit": "shop/shop-1.0.war", "why": f"larger than {3 << 20} bytes, not read"}]
+    assert answer["not_searched"] == [{"unit": "shop/shop-1.0.war", "why": f"larger than {3 << 20} bytes, not read",
+                                       "names": ["shop/shop-1.0.war!/WEB-INF/classes/too-large.properties"]}]
     named = site.search("too-large.properties", kind="file")        # that it is there is known all the same
     assert named["found"] and named["complete"]
 
@@ -582,7 +590,12 @@ def test_a_store_of_an_older_version_is_read_and_says_that_it_has_no_scripts(sca
         return [{**scanned.search(query, kind=kind), "scan_id": ""} for kind, query in asked]
     before = answers()
     older(scanned)
-    assert answers() == before and all(answer["found"] for answer in before)
+    after = answers()
+    for (kind, _), was, now in zip(asked, before, after):
+        if kind in ("config", "file"):      # of an older store these say that it has not the names of all files, nor all settings
+            assert was.pop("complete") and not now.pop("complete")
+            assert "new scan with --keep-code" in str(now.pop("not_searched"))
+        assert now == was and was["found"]
     with pytest.raises((Refused, codesearch.SearchRefused), match="new scan with --keep-code"):
         scanned.search("showGreeting")
     service, scan_id = scanned.server()
@@ -595,6 +608,33 @@ def test_a_store_of_an_older_version_is_read_and_says_that_it_has_no_scripts(sca
     with pytest.raises(Refused, match="is not in this scan's code store"):
         service.read_resource(scan_id, "other.properties")
     assert "scripts" not in service.get_vulnerability(scan_id, CVE)["affects"][0]
+
+
+@pytest.mark.parametrize("unopened", [b"7z\xbc\xaf\x27\x1cjunk", None])
+def test_a_store_that_does_not_tell_of_archives_leaves_a_gap_among_the_scripts(site, unopened):
+    """What was not opened may have had a page in it."""
+    site.scan(beside={"parts.7z": unopened} if unopened else {"notes.txt": "nothing"})
+    path = site.out / "code" / "index.json"
+    path.write_text(json.dumps({**json.loads(path.read_text("utf-8")), "format": 4}), "utf-8")
+    answer = site.search("nowhereAtAll")
+    assert not answer["found"] and answer["complete"] == (not unopened)
+    assert ("older version" in json.dumps(answer.get("not_searched", ()))) == bool(unopened)
+
+
+def test_what_one_script_has_is_known_whatever_a_store_does_not_tell_of_archives(site):
+    site.scan(beside={"parts.7z": b"7z\xbc\xaf\x27\x1cjunk"})
+    path = site.out / "code" / "index.json"
+    path.write_text(json.dumps({**json.loads(path.read_text("utf-8")), "format": 4}), "utf-8")
+    assert site.search("nowhereAtAll", unit=f"{AT}js/app.js")["complete"] and not site.search("nowhereAtAll")["complete"]
+
+
+def test_of_two_scripts_of_one_path_the_one_that_an_unpacked_archive_has_is_kept(site):
+    packed = io.BytesIO()
+    with zipfile.ZipFile(packed, "w") as archive, pytest.warns(UserWarning, match="Duplicate name"):
+        for word in ("earlierOne", "laterOne"):
+            archive.writestr("js/twice.js", f"function {word}() {{ return 1; }}\n")
+    site.scan(beside={"pages.zip": packed.getvalue()})
+    assert site.search("laterOne")["found"] and not site.search("earlierOne")["found"]
 
 
 @pytest.mark.parametrize("damage", [
@@ -1063,7 +1103,7 @@ def link(at, target):
     try:        # Windows follows its own slashes only, and a link to a folder has to say so there
         at.symlink_to(target.replace("/", os.sep), target_is_directory=(at.parent / target).is_dir())
     except OSError:
-        pytest.skip("no symbolic links here")
+        without_links()
 
 
 # As Yarn installs with nodeLinker: pnpm.

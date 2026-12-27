@@ -1,0 +1,332 @@
+"""What to change, in the order to do it in: one step for a component, for a release family or for the host of what is packed into
+it. The table (upgrades.csv), the summary and the MCP server's upgrade_plan are all made of these steps."""
+from __future__ import annotations
+
+from collections.abc import Iterable
+from urllib.parse import unquote
+
+from binwitness import upgrades
+from binwitness.tree import brought_in
+from binwitness.versions import compare
+from binwitness.vulns import SEVERITIES
+
+HOST = "change the host"
+LEFT_BEHIND = "left-behind"
+LEFT_BEHIND_TEXT = ("the other artifacts of its release family go on without it: see whether what it does went into another of them, "
+                    "and replace or remove it")
+PRODUCT_TEXT = {
+    "upgrade": "a later version on the same line is outside every version range that NVD has of this product",
+    "upgrade-across-major": "only a version on a later line is outside more of the version ranges that NVD has of this product",
+    "partial": "the best version that NVD's ranges tell of on this line is still inside some of them, and no later line does better",
+    "not-known": "NVD's version ranges name no later version that fewer of them cover: ask who publishes the product",
+}
+PRODUCT_CAVEAT = ("read from NVD's version ranges alone: whether such a version was published, and for this edition of the product, was "
+                  "not checked")
+ITSELF_CAVEAT = ("{count} of the records name{s} this very version and no range: a patch that leaves the version number as it is may have "
+                 "the fix, which NVD does not say")
+LATER_CAVEAT = "NVD names the last version that is affected and none that has the fix: take the first release after it that there is"
+_ACTIONS = {"remove-malicious": "remove", "no-published-fix": "replace or remove", LEFT_BEHIND: "replace or remove",
+            "not-known": "ask the publisher"}
+_KEPT = ("same_line", "alternatives", "target_package", "same_coordinates", "osv_fixed", "via_alias", "fix_versions_not_published",
+         "fixed_elsewhere")
+
+
+def rank(severity: str | None) -> int:
+    return SEVERITIES.index(severity) if severity in SEVERITIES else len(SEVERITIES)
+
+
+def families_of(result: dict) -> dict[str, dict]:
+    return {f["family"]: f for f in result.get("upgrade_families") or []}
+
+
+def target_text(upgrade: dict) -> str:
+    """The target, and the variant builds that do equally well (33.7.2-android or 33.7.2-jre)."""
+    if upgrade.get("later_than"):       # of a product that NVD's ranges are read for
+        return f"a version later than {upgrade['later_than']}"
+    return " or ".join([upgrade["target"], *upgrade.get("alternatives", [])])
+
+
+def _outcome(block: dict) -> str:
+    text = block["verdict"]
+    if block.get("target"):
+        text += (f" {block['target_package']}" if block.get("target_package") else "") + f" {target_text(block)}"
+        text += f" ({len(block['remaining'])} remain)" if block["remaining"] else ""
+    return text
+
+
+def upgrade_text(upgrade: dict) -> str:
+    """upgrade-across-major 6.2.19 (2 remain); of a component that its release family leaves behind, that too."""
+    behind = next((c for c in upgrade["caveats"] if c["code"] == LEFT_BEHIND), None)
+    return _outcome(upgrade) + (f" (left behind by {behind['family']})" if behind else "")
+
+
+def family_text(family: dict) -> str:
+    """org.springframework@5.3.4 (9 artifacts): upgrade-across-major 6.2.19"""
+    many = len(family["members"])
+    return f"{family['family']} ({many} artifact{'' if many == 1 else 's'}): {_outcome(family)}"
+
+
+def advice_text(component: dict, family: dict | None) -> str:
+    """A family member moves with its family: the family's advice comes first, so that a reader of this
+    alone does not upgrade spring-web and spring-core to different versions."""
+    own = upgrade_text(component["upgrade"]) if component.get("upgrade") else ""
+    if not family:
+        return own
+    return f"{_outcome(family)} with its family" + (f" (alone: {own})" if own else "")
+
+
+def crossing(ecosystem: str, version: str, target: str | None) -> dict | None:
+    """The release lines that a target is on another one of, and how many major versions later it is: the next one after a
+    package's 10.x may be 12.x, and a 0.21 of npm's goes to 0.30 without any."""
+    if not target:
+        return None
+    lines = [upgrades.line_of(ecosystem, v) for v in (version, target)]
+    if lines[0] == lines[1]:
+        return None
+    first, last = (line[0] if isinstance(line, tuple) and isinstance(line[0], int) else None for line in lines)
+    return {"from": _line_text(lines[0]), "to": _line_text(lines[1]),
+            "majors": last - first if first is not None and last is not None and last >= first else None}
+
+
+def _line_text(line) -> str:
+    if not isinstance(line, tuple):
+        return "calendar versions"
+    if isinstance(line[0], str):        # a Python epoch, and the line within it
+        return line[0] + _line_text(line[1])
+    return ".".join(map(str, line)) + ".x"
+
+
+def crossing_text(crossed: dict | None) -> str:
+    """5.x to 7.x, 2 major versions later"""
+    if not crossed:
+        return ""
+    many = crossed["majors"]
+    return f"{crossed['from']} to {crossed['to']}" + (f", {many} major version{'' if many == 1 else 's'} later" if many else "")
+
+
+def _why_remaining(ids: list[str], members: list[dict], table: dict, block: dict) -> list[dict]:
+    """The findings left at the target, by why no version that could be the target is without them."""
+    passed_over = {ident for c in block["caveats"] if c["code"] == "line-not-named" for ident in c["ids"].split(", ")}
+    unread = {ident for c in block["caveats"] if c["code"] == "range-unreadable" for ident in c["ids"].split(", ")}
+    absent = {(x["id"], x["fixed"]) for c in members for x in (c.get("upgrade") or {}).get("fix_versions_not_published") or ()}
+    why: dict[str, list[str]] = {}
+    for ident in ids:
+        affects = (table.get(ident) or {}).get("affects") or {}
+        named = list(dict.fromkeys(f for c in members for f in (affects.get(c["purl"]) or {}).get("fixed") or ()
+                                   if compare(c["ecosystem"], f, c["version"]) > 0))
+        published = [f for f in named if (ident, f) not in absent]
+        if ident in unread:
+            reason = "its version range could not be read"
+        elif ident in passed_over:
+            reason = "nothing says that the target has the fix"
+        elif published:
+            reason = f"fixed in {', '.join(published)}, and no version that could be taken leaves out more in all"
+        elif named:
+            reason = f"the fixed version named, {', '.join(named)}, was not published"
+        else:
+            reason = "no fixed version is named"
+        why.setdefault(reason, []).append(ident)
+    return [{"reason": reason, "ids": found} for reason, found in why.items()]
+
+
+def _with_a_path(ids: Iterable[str], members: list[dict], table: dict) -> int | None:
+    """How many of the findings have a potential path from the application; None where none was looked for."""
+    found = {}
+    for ident in ids:
+        for c in members:
+            of_it = (((table.get(ident) or {}).get("affects") or {}).get(c["purl"]) or {}).get("reachability") or {}
+            if of_it.get("finding") in ("potential_path", "no_path_found"):
+                found[ident] = found.get(ident, False) or of_it["finding"] == "potential_path"
+    return sum(found.values()) if found else None
+
+
+def _findings(ids: list[str], members: list[dict], table: dict) -> dict:
+    known = [table[k] for k in ids if k in table]
+    return {"worst_severity": min((x["severity"] for x in known), key=rank, default=None),
+            # KEV may have the CVE without the day it was added.
+            "known_exploited": any(x["kev_date_added"] is not None for x in known),
+            "with_potential_path": _with_a_path(ids, members, table)}
+
+
+def plan(result: dict, threshold: int = len(SEVERITIES)) -> tuple[list[dict], list[dict]]:
+    """The steps in the order to take them, and what no advice could be worked out for. ``threshold``: the rank of the least
+    severity that a step has to have a finding of."""
+    if not result["options"].get("upgrades"):
+        return [], []
+    table, families = result["vulnerabilities"], families_of(result)
+    named = {c["purl"]: c for c in result["components"]}
+    placed: list[tuple[tuple, dict]] = []
+    hosts: dict[str, list[tuple[dict, dict]]] = {}
+    unchecked_in: dict[str, list[tuple[dict, list[str]]]] = {}
+    not_checked: list[dict] = []
+
+    def enough(found: dict) -> bool:
+        return threshold >= len(SEVERITIES) or rank(found["worst_severity"]) <= threshold
+
+    def place(step: dict, name: str, after: tuple = ()) -> tuple:
+        key = after or (step["action"] != "remove", not step["known_exploited"], rank(step["worst_severity"]), name)
+        placed.append(((*key, name) if after else key, step))
+        return key
+
+    for family in families.values():
+        members = [named[purl] for purl in family["members"] if purl in named]
+        # What only another coordinate of a member's file has advisories for is in neither, and is a finding like the rest.
+        via = [x for c in members for x in (c.get("upgrade") or {}).get("via_alias") or ()]
+        elsewhere = {"via_alias": via} if via else {}
+        ids = list(dict.fromkeys([*family["clears"], *family["remaining"], *(x["id"] for x in via)]))
+        found = _findings(ids, members, table)
+        if not enough(found):
+            continue
+        if family["verdict"] == "unverified":
+            not_checked.append({"family": family["family"], "reason": family.get("reason"), "findings": ids, **found, **elsewhere})
+            continue
+        step = {"action": _ACTIONS.get(family["verdict"], "upgrade"), "family": family["family"],
+                "members": family["members"], "version": family["version"], "verdict": family["verdict"],
+                "meaning": upgrades.meaning_of(family["verdict"], "maven", family["version"], family["target"]), "target": family["target"],
+                "clears": family["clears"], "remaining": family["remaining"],
+                "introduced": family["introduced"], **found,
+                "caveats": [x["text"] for x in family["caveats"]],
+                # A member with no target of its own and nothing left at the family's target adds only bulk.
+                "per_member": [m for m in family["per_member"] if m["own_target"] or m["remaining"] or m["introduced"]], **elsewhere}
+        step |= {key: family[key] for key in ("same_line", "alternatives", "left_behind", "with_all_members") if family.get(key)}
+        if crossed := crossing("maven", family["version"], family["target"]):
+            step["crosses"] = crossed
+        if family["remaining"]:
+            step["why_remaining"] = _why_remaining(family["remaining"], members, table, family)
+        if builds := [{"component": c["purl"], "in": found_in} for c in members if (found_in := upgrades.hosts_of(c, named)[1])]:
+            step["merged_into"] = builds
+            hosts_named = ", ".join(dict.fromkeys(host for one in builds for host in one["in"]))
+            step["caveats"].insert(0, upgrades.CAVEATS["merged-into-a-build"].format(hosts=hosts_named))
+        key = place(step, family["family"])
+        for entry in family.get("left_behind") or ():
+            left = named.get(entry["component"])
+            if left and not left.get("upgrade"):
+                place({"action": _ACTIONS[LEFT_BEHIND], "component": left["purl"], "ecosystem": left["ecosystem"], "version": left["version"],
+                       "confidence": left["confidence"], "verdict": LEFT_BEHIND, "meaning": LEFT_BEHIND_TEXT, "target": None, "clears": [],
+                       "remaining": [], "introduced": [], "worst_severity": None, "known_exploited": False, "with_potential_path": None,
+                       "caveats": [upgrades.caveat(LEFT_BEHIND, family=family["family"], target=family["target"],
+                                                   last=entry["last_version"])["text"]]}, left["purl"], key)
+    for c in sorted(result["components"], key=lambda c: c["purl"]):
+        block = c.get("upgrade")
+        published, builds = upgrades.hosts_of(c, named)
+        # What moves with its family is a step of its own only in what somebody else packed it into.
+        with_family = c.get("upgrade_family") in families
+        if not block or with_family and not published:
+            continue
+        # What only another coordinate of the file has advisories for is in neither, and is a finding like the rest.
+        ids = list(dict.fromkeys([*block["clears"], *block["remaining"], *(x["id"] for x in block.get("via_alias") or [])]))
+        found = _findings(ids, [c], table)
+        if not enough(found):
+            continue
+        if block["verdict"] == "unverified":
+            not_checked.append({"component": c["purl"], "confidence": c["confidence"], "reason": block.get("reason"),
+                                "osv_fixed": block.get("osv_fixed"), "findings": ids, **found,
+                                **({"via_alias": block["via_alias"]} if block.get("via_alias") else {})})
+            for host in published:
+                unchecked_in.setdefault(host, []).append((c, ids))
+            continue
+        step = {"component": c["purl"], "ecosystem": c["ecosystem"], "version": c["version"], "confidence": c["confidence"],
+                "verdict": block["verdict"], "meaning": upgrades.meaning_of(block["verdict"], c["ecosystem"], c["version"], block["target"]),
+                "target": block["target"], "clears": block["clears"], "remaining": block["remaining"],
+                "introduced": block["introduced"], **found, "caveats": [x["text"] for x in block["caveats"]],
+                **{key: block[key] for key in _KEPT if block.get(key)}}
+        if crossed := crossing(c["ecosystem"], c["version"], block["target"]):
+            step["crosses"] = crossed
+        if block["remaining"] and block["verdict"] != "remove-malicious":
+            step["why_remaining"] = _why_remaining(block["remaining"], [c], table, block)
+        if (ways := brought_in(c))["paths"]:
+            # A path of one is the project's own requirement, which "direct" says.
+            longer = [way for way in ways["paths"] if len(way) > 1]
+            step["brought_in_by"] = {"direct": ways["direct"], "paths": [" > ".join(way) for way in longer[:3]],
+                                     "total": ways["total"] - len(ways["paths"]) + len(longer)}
+        for host in published:
+            hosts.setdefault(host, []).append((c, step))
+        if not published or builds and not with_family:
+            place({"action": _ACTIONS.get(block["verdict"], "upgrade"), **step, **({"merged_into": [{"component": c["purl"], "in": builds}]} if builds else {})}, c["purl"])
+    for host, bundled in hosts.items():
+        own, unchecked = named.get(host) or {}, unchecked_in.get(host, ())
+        ids = dict.fromkeys([*(ident for c, _ in bundled for ident in c["vulnerabilities"]), *(ident for _, found in unchecked for ident in found)])
+        # One of them may keep, or bring in, what another is rid of; and what one without advice has is not known to go.
+        after = dict.fromkeys([*(ident for key in ("remaining", "introduced") for _, step in bundled for ident in step[key]),
+                               *(ident for _, found in unchecked for ident in found)])
+        place({"action": HOST, "host": host, "bundled": [step for _, step in bundled],
+               # What a release of the host with each of them at its target would bring.
+               "clears": [ident for ident in dict.fromkeys(i for _, step in bundled for i in step["clears"]) if ident not in after],
+               "remaining": [ident for ident in after if ident in ids], "introduced": [ident for ident in after if ident not in ids],
+               "host_upgrade": advice_text(own, families.get(own.get("upgrade_family"))) or None if own else None,
+               **_findings(list(ids), [c for c, _ in (*bundled, *unchecked)], table),
+               **({"why_remaining": [{"reason": f"no version of {name_of(c['purl'])}, which is inside as well, could be checked", "ids": found}
+                                     for c, found in unchecked]} if unchecked else {}),
+               "meaning": upgrades.CAVEATS["embedded-in-host"].format(hosts=host)}, host)
+    for one in result.get("products") or ():
+        if step := _of_a_product(one):
+            if enough(step):
+                place(step, step["product"])
+    return [step for _, step in sorted(placed, key=lambda pair: pair[0])], not_checked
+
+
+def _of_a_product(one: dict) -> dict | None:
+    """A step for what the user named as a product of NVD's, whose version is weighed by NVD's ranges."""
+    block = one.get("upgrade")      # not in the results of versions before 1.17.0
+    if not block:
+        return None
+    entries = {entry["id"]: entry for entry in one["vulnerabilities"]}
+    caveats = [LATER_CAVEAT] if block.get("later_than") else []
+    if itself := block.get("named_by_itself"):
+        caveats.append(ITSELF_CAVEAT.format(count=itself, s="s" if itself == 1 else ""))
+    if block["verdict"] != "not-known":
+        caveats.append(PRODUCT_CAVEAT)
+    step = {"action": _ACTIONS.get(block["verdict"], "upgrade"), "product": one["product"], "version": one["version"],
+            "verdict": block["verdict"], "meaning": PRODUCT_TEXT[block["verdict"]], "target": block["target"],
+            "clears": block["clears"], "remaining": block["remaining"], "introduced": block["introduced"],
+            **_findings(list(entries), [], entries), "caveats": caveats,
+            **{key: block[key] for key in ("later_than", "same_line", "why_remaining") if block.get(key)}}
+    if crossed := crossing("", one["version"], block["target"] or block.get("later_than")):
+        step["crosses"] = crossed
+    return step
+
+
+def name_of(label: str) -> str:
+    """org.springframework:spring-web 5.3.4, of its purl; what is none is left as it is."""
+    if not label.startswith("pkg:"):
+        return label
+    name, _, version = label.partition("/")[2].rpartition("@")
+    return unquote(name.replace("/", ":", 1) if label.startswith("pkg:maven/") else name) + f" {unquote(version)}"
+
+
+def subject(step: dict) -> str:
+    """What a step changes, or what no advice could be worked out for."""
+    if "family" in step:
+        many = len(step.get("members") or ())
+        return step["family"] + (f" ({many} artifact{'' if many == 1 else 's'})" if many else "")
+    if "product" in step:
+        return f"{step['product']} {step['version']}"
+    return name_of(step.get("host") or step["component"])
+
+
+def _where(step: dict) -> str:
+    many = list(dict.fromkeys(host for one in step.get("merged_into") or () for host in one["in"]))
+    return f" in {name_of(many[0])}" + (f" and {len(many) - 1} more" if len(many) > 1 else "") if many else ""
+
+
+def headline(step: dict) -> str:
+    """upgrade org.springframework@5.3.4 (9 artifacts) to 6.2.19 (5.x to 6.x, 1 major version later)"""
+    text = f"{step['action']} {subject(step)}{_where(step)}"
+    if step["action"] == HOST:
+        text = f"{HOST} {subject(step)}: {', '.join(subject(one) for one in step['bundled'][:3])}"
+        text += (f" and {len(step['bundled']) - 3} more" if len(step["bundled"]) > 3 else "") + " inside"
+    elif step["target"] or step.get("later_than"):
+        text += " to" + (f" {step['target_package']}" if step.get("target_package") else "") + f" {target_text(step)}"
+        text += f" ({crossing_text(step['crosses'])})" if step.get("crosses") else ""
+    return text
+
+
+def step_text(step: dict) -> str:
+    """One line on a step: what to change, what that does to its findings, and how bad these are."""
+    counts = [f"{verb} {len(step[key])}" for key, verb in (("clears", "clears"), ("introduced", "brings in")) if step[key]]
+    if step["remaining"]:
+        counts.append(f"{len(step['remaining'])} remain{'s' if len(step['remaining']) == 1 else ''}")
+    flags = [step["worst_severity"].lower()] if step["worst_severity"] else []
+    flags += ["known exploited"] if step["known_exploited"] else []
+    flags += [f"{step['with_potential_path']} with a potential path"] if step["with_potential_path"] else []
+    return headline(step) + "".join(f"; {', '.join(part)}" for part in (counts, flags) if part)

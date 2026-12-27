@@ -5,14 +5,16 @@ products that a component could be linked with. What an application is called th
 from __future__ import annotations
 
 import difflib
+import functools
 import posixpath
 import re
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass
 
-from binwitness import nvd
+from binwitness import nvd, upgrades
 from binwitness.archive import APPLICATIONS_OWN
 from binwitness.uncovered import first_few
+from binwitness.versions import compare, prerelease
 from binwitness.vulns import SEVERITIES
 
 HINT = "if NVD has it as a product, --product vendor:product:version checks that (binwitness products TEXT finds the name)"
@@ -270,10 +272,12 @@ def look_up(store, named: Iterable[Product], kev_dates: dict, vulnerabilities: d
     out = []
     for one in named:
         records, entries, without_version = store.nvd_ids_of(one.vendor, one.product), [], []
+        ranges: dict[str, tuple[str, list[nvd.Match]]] = {}
         for ident in records:
             record = store.nvd_record(ident)
             of_it = [match for match in map(nvd.match_of, record["matches"]) if (match.vendor, match.product) == (one.vendor, one.product)]
             covering = [match for match in of_it if match.covers("", one.version)]
+            ranges[ident] = (nvd.severity_of(record), of_it)
             if not covering:
                 if of_it and all(match.version == "-" for match in of_it):
                     without_version.append(ident)
@@ -288,8 +292,104 @@ def look_up(store, named: Iterable[Product], kev_dates: dict, vulnerabilities: d
             entries.append(entry)
         entries.sort(key=lambda entry: (SEVERITIES.index(entry["severity"]), entry["id"]))
         out.append({"product": one.named, "version": one.version, "basis": "NVD's version ranges", "nvd_records": len(records),
-                    "data_as_of": store.data_as_of("nvd"), "vulnerabilities": entries, "records_without_version": without_version})
+                    "data_as_of": store.data_as_of("nvd"), "vulnerabilities": entries, "records_without_version": without_version,
+                    "upgrade": _upgrade(one.version, ranges) if entries else None})
     return out
+
+
+AFTER = "> "
+
+
+def _upgrade(version: str, ranges: dict[str, tuple[str, list[nvd.Match]]]) -> dict:
+    """The version to go to, of those that NVD's ranges end before, or else the one that they end with, of which any later one is
+    outside of them. Which versions were published NVD does not know. ``ranges``: by CVE, its severity and what of the product it
+    covers."""
+    severity_of = {ident: severity for ident, (severity, _) in ranges.items()}
+    everything = [match for _, matches in ranges.values() for match in matches]
+    order = functools.cmp_to_key(functools.partial(compare, ""))
+
+    def final(end: str) -> bool:
+        return prerelease("", version) or not prerelease("", end)
+
+    def covers(match: nvd.Match, candidate: str) -> bool:
+        if not candidate.startswith(AFTER):
+            return match.covers("", candidate)
+        last = candidate[len(AFTER):]
+        # The first release after a range's last version is in what goes on past that, and in no other.
+        ends = match.end_including or match.end_excluding
+        goes_on = match.version in ("*", "") and not (ends and compare("", ends, last) <= 0)
+        return goes_on and (match.covers("", last) or bool(match.start_excluding) and compare("", match.start_excluding, last) == 0)
+
+    # Most records of a product with thousands of them, as of a browser, state the same few hundred ranges.
+    alike: dict[tuple[nvd.Match, ...], list[str]] = {}
+    for ident, (_, matches) in ranges.items():
+        alike.setdefault(tuple(matches), []).append(ident)
+
+    @functools.cache
+    def hits(candidate: str) -> frozenset[str]:
+        return frozenset(ident for matches, idents in alike.items() if any(covers(match, candidate) for match in matches)
+                         or (candidate != version and _passed_over(version, candidate.removeprefix(AFTER), matches))
+                         or _begins_again(version, candidate, matches) for ident in idents)
+
+    def ordered(idents: Iterable[str]) -> list[str]:
+        return sorted(idents, key=lambda ident: (SEVERITIES.index(severity_of[ident]), ident))
+
+    def outcome(candidate: str) -> dict:
+        now, then = hits(version), hits(candidate)
+        named = {"target": None, "later_than": candidate[len(AFTER):]} if candidate.startswith(AFTER) else {"target": candidate}
+        return {**named, "clears": ordered(now - then), "remaining": ordered(now & then), "introduced": ordered(then - now)}
+
+    named = sorted({end for match in everything if (end := match.end_excluding) and compare("", end, version) > 0 and final(end)}, key=order)
+    after = {AFTER + end for match in everything if (end := match.end_including) and compare("", end, version) >= 0 and final(end)}
+    pools = [named, sorted([*named, *after], key=lambda v: (order(v.removeprefix(AFTER)), v.startswith(AFTER)))]
+    # A version that is named is taken before one that is not, where that is not better.
+    verdict, target, same_line = min((upgrades.choose("", version, pool, hits, severity_of) for pool in pools), key=lambda found: (
+        upgrades.VERDICTS.index(found[0]), upgrades.weigh(hits(found[1] or version), severity_of)))
+    block = {"verdict": verdict, **outcome(target or version)}
+    if by_itself := sum(any(match.version not in ("*", "") and match.covers("", version) for match in ranges[ident][1]) for ident in hits(version)):
+        block["named_by_itself"] = by_itself
+    if not target:
+        block.update(verdict="not-known", target=None)
+    elif verdict == "upgrade-across-major" and same_line and (nearer := outcome(same_line[0]))["clears"]:
+        block["same_line"] = nearer
+    why: dict[str, list[str]] = {}
+    for ident in block["remaining"]:
+        covering = [match for match in ranges[ident][1] if covers(match, target or version)]
+        if fixed := list(dict.fromkeys(match.end_excluding for match in covering if match.end_excluding)):
+            reason = f"NVD's range ends before {', '.join(fixed)}, and no version that it names is in fewer of them in all"
+        elif last := list(dict.fromkeys(match.end_including for match in covering if match.end_including)):
+            reason = f"NVD's range ends with {', '.join(last)}, and which version has the fix is not said"
+        elif target and _begins_again(version, target, ranges[ident][1]):
+            reason = "another of NVD's ranges begins later on the same release line, and which version has the fix is not said"
+        elif not covering:
+            reason = "NVD's ranges name nothing on the release line of the target, and do before and after it"
+        else:
+            reason = "NVD names no version that has the fix"
+        why.setdefault(reason, []).append(ident)
+    if why:
+        block["why_remaining"] = [{"reason": reason, "ids": idents} for reason, idents in why.items()]
+    return block
+
+
+def _begins_again(version: str, candidate: str, matches: Sequence[nvd.Match]) -> bool:
+    """Whether a record of ``version`` has more after the last version that the candidate is to be later than, on its line: the first
+    release after that may be in it already."""
+    if not candidate.startswith(AFTER) or not any(match.covers("", version) for match in matches):
+        return False
+    last = candidate[len(AFTER):]
+    return any(match.start and compare("", match.start, last) > 0 and upgrades.major("", match.start) == upgrades.major("", last)
+               for match in matches)
+
+
+def _passed_over(version: str, candidate: str, matches: Sequence[nvd.Match]) -> bool:
+    """Whether ranges that cover ``version`` name releases before and after the candidate's line and none on it: a line that had
+    ended, which nobody examined (as in the advice for a package)."""
+    line = upgrades.major("", candidate)
+    if line == upgrades.major("", version) or not any(match.covers("", version) for match in matches):
+        return False
+    bounds = [bound for match in matches for bound in (match.start, match.end_including, match.end_excluding) if bound]
+    return any(compare("", bound, candidate) > 0 for bound in bounds) and not any(
+        compare("", bound, candidate) <= 0 and upgrades.major("", bound) == line for bound in bounds)
 
 
 FLAGS = {"no_first_version": "NVD's range states no first version, so whether the flaw was in this version already is not said",

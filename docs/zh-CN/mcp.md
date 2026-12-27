@@ -44,7 +44,7 @@ Claude Desktop、Cursor 等用 `mcpServers` JSON 文件配置的客户端填同�
 
 | 工具 | 作用 | 发送 |
 |---|---|---|
-| `start_scan` | 在单独的 `binwitness scan` 进程中扫描 root 下的文件，立即返回扫描编号；同一时间只跑一个。`products` 指定应用在 NVD 里是哪个产品，同 [`--product`](candidates.md#应用本身--product) | 按所选查询方式，与 `scan` 相同 |
+| `start_scan` | 在单独的 `binwitness scan` 进程中扫描 root 下的文件，立即返回扫描编号；同一时间只跑一个。`products` 指定应用在 NVD 里是哪个产品，同 [`--product`](candidates.md#应用本身--product)。`first_party_groups`、`first_party_npm`、`first_party_pypi`、`public_mirrors`、`public_npm` 和 `public_pypi` 指明哪些是自有的、哪些主机和包是公共的，同 [`scan` 的选项](scanning.md#选项) | 按所选查询方式，与 `scan` 相同 |
 | `scan_status` | 运行中（已用时间、最后一行进度）、已完成、失败（日志末尾），或 `unreadable`（附 `job.json` 读取错误） | 无 |
 | `open_result` | 登记一个之前生成的 `binwitness.json` 并给出概览 | 无 |
 | `list_scans` | 结果目录中的扫描，以及本次会话打开的结果。`job.json` 损坏时只将对应扫描标为 `unreadable` | 无 |
@@ -53,7 +53,7 @@ Claude Desktop、Cursor 等用 `mcpServers` JSON 文件配置的客户端填同�
 | `list_unidentified` | 未能识别的 jar、原因、清单提示 `hint`（同时写入 `declared`）、`embedded_coordinates` 及已有的 `same_content_as` 匹配；`scripts_that_tell_of_themselves`：没有匹配上的脚本在开头注释里怎么说自己 | 无 |
 | `get_component` | 按 purl 或完整名称查一个组件：证据、文件、带修复版本和建议的发现、升级建议、npm 包和 Python 包由谁带入；出现位置按需给出。只给名称的一部分时，列出包含它的名称，不会把其中某个当作答案 | 无 |
 | `get_vulnerability` | 一条发现及其 OSV 记录：详情、受影响范围、参考链接；已有审阅记录时一并附带 `reviews`；也可以是用户指定的产品的一条 CVE，附 NVD 的记录。`full` 级别下，`scripts` 给出以脚本文件形式存在的库在哪里、[哪些页面引用了它](#脚本和页面) | 本地数据集没有该记录且允许联网时，向 OSV 发送公告编号 |
-| `upgrade_plan` | 按严重程度排列的步骤：移除、升级、替换，或为内嵌组件更换宿主；每一步写明能消除什么、还剩什么及注意事项，npm 包和 Python 包还写明由谁带入。一个发布族是一步，`per_member` 只列有自己的目标或还剩发现的成员 | 无 |
+| `upgrade_plan` | [`upgrades.csv`](upgrades.md#按顺序列出upgradescsv) 里的步骤，次序相同：移除、升级、替换，或为内嵌组件更换宿主，用户指定的产品也在内；每一步写明能消除什么、还剩什么及原因、跨几条版本线，以及注意事项，npm 包和 Python 包还写明由谁带入。一个发布族是一步，`per_member` 只列有自己的目标或还剩发现的成员 | 无 |
 | `list_candidates` | 本次扫描的 [NVD 候选](candidates.md)，有未标记组件的排在前面，再按严重程度排列，可按文本（组件、CPE 或 CNA 记录写的产品名）、严重度筛选，或去掉有争议的 | 无 |
 | `get_candidate` | 一条候选：截至上次同步的 NVD 记录，NVD 还没配 CPE 时则是 CNA 的记录（状态、描述、CVSS、CWE、参考链接、CNA 及其日期）、它落到的组件及版本范围和由谁判定、每个组件的标记、每个 CPE 是怎么学到的，以及把它当作发现之前要核对什么 | 无 |
 | `crosscheck` | 拿另一个扫描工具的导出结果与某次扫描核对归类，完整报告存盘 | 与 `crosscheck` 相同；`--lookup local` 时不提供 |
@@ -95,22 +95,24 @@ Claude Desktop、Cursor 等用 `mcpServers` JSON 文件配置的客户端填同�
 
 `masked` 的代号有 `C<n>`、`m<n>`、`f<n>`、`P<n>`、`J<n>.ext`、`R<n>.ext`、`K<n>`、`<folder<n>>`、`<file<n>>.ext`、`<string:KIND>`、`<number>` 和 `<bytes:N>`。所有既有工具的输出也用同一张映射表清洗，代号可以直接用在下一次提问里。`<name>` 代表没有单独编号的名称，例如警告里的；`<mirror<n>>` 代表软件包镜像的主机名。
 
-`masked` 级别下原样显示的，只有别人已经公开的名称：类名要在 Java 平台或交付物里某个已发布的库中确有其类；配置项、标签、配置节和文件名要在 binwitness 收录的常见框架与格式名单里。其余一律当作应用自己的名称替换，因此不太常见的库的配置项也可能被替换，在 `full` 级别可以看到。`web.xml` 给已发布库的 servlet 或 filter 设的参数，只要这个库自己的代码里有这个名称，就显示参数名，值仍然替换；如果不能确定某个 servlet 或 filter 的类属于谁，这个文件里的参数名就一个都不显示。binwitness 自己的说明文字、公告和 CVE 记录的原文不替换。如果应用的顶层包恰好与 binwitness 给出的某个取值同名（如 `file`、`bytecode`），这个取值也会被替换，从代号出现的位置可以猜出它代表什么。
+`masked` 级别下原样显示的，只有别人已经公开的名称：类名要在 Java 平台或交付物里某个已发布的库中确有其类，只是开头与平台的包相同的（`javax.acme`）不算；配置项、标签、配置节和文件名要在 binwitness 收录的常见框架与格式名单里。其余一律当作应用自己的名称替换，因此不太常见的库的配置项也可能被替换，在 `full` 级别可以看到。`web.xml` 给已发布库的 servlet 或 filter 设的参数，只要这个库自己的代码里有这个名称，就显示参数名，值仍然替换；如果不能确定某个 servlet 或 filter 的类属于谁，这个文件里的参数名就一个都不显示。binwitness 自己的说明文字、公告和 CVE 记录的原文不替换。如果应用的顶层包恰好与 binwitness 给出的某个取值同名（如 `file`、`bytecode`），这个取值也会被替换，从代号出现的位置可以猜出它代表什么。
 
-文件位置、警告和 jar 声明的依赖坐标也是同样的规则，只有确知是公开的名称才显示：每份交付物都有的文件夹（`WEB-INF`、`lib`、`node_modules`），框架或包管理器规定的文件名（`web.xml`、`pom.xml`、`package-lock.json`），以及与扫描认出的已发布软件包同名的 jar、脚本和包。有两类名称仍然原样显示：
+文件位置、警告和 jar 声明的依赖坐标也是同样的规则，只有确知是公开的名称才显示：每份交付物都有的文件夹（`WEB-INF`、`lib`、`node_modules`），框架或包管理器规定的文件名（`web.xml`、`pom.xml`、`package-lock.json`），以及与扫描认出的已发布软件包同名的 jar、脚本和包。因此，不在 jar 里的文件显示成 `<folder1>/<folder2>/package-lock.json` 这样。这类文件如果不是框架规定的，凡是含有非公开内容的行都整行替换，因为启动脚本里一行的第一个词也可能是名称。有两类名称仍然原样显示：
 
-- 项目文件、锁文件或已安装的包写明的 npm 和 Python 包名。交付物里没有任何东西说明其中哪些来自私有仓库。自己的 npm 包请在扫描时用 `--first-party-npm`（`start_scan` 的 `first_party_npm`）指明，它们就不会出现在结果里；Python 包没有这样的选项。
+- 项目文件、锁文件或已安装的包写明的 npm 和 Python 包名。文件写明包来自[不确定是公共的主机](network.md#来自自有包仓库的包)，或项目旁边的归档、代码仓库，名称也不确定是公开的，则换成代号。自己的包请在扫描时用 `--first-party-npm` 和 `--first-party-pypi`（`start_scan` 的 `first_party_npm` 和 `first_party_pypi`）指明：它们不列为组件，由它们带入别的包时，名称换成代号。
 - 客户端自己说过的内容，以及 `list_scans` 和 `start_scan` 里服务的 `--results` 和 `--root` 目录，客户端要靠它们发起扫描。请不要用客户的名称给这些目录命名。
 
-代码检查读取的是 `binwitness scan --keep-code` 写出的 `<scan dir>/code/`（服务以非 `none` 级别运行时，`start_scan` 会自动开启 `--keep-code`）。其中有应用的类和配置文件（包括程序旁边 `conf`、`config`、`etc` 目录里的），整个保存的已发布库（jar 合计以 512 MiB 为限），以及[脚本和页面](#脚本和页面)。单个配置文件最大存 8 MiB。没存下的会记录在案，搜索时会说明。旧版本写的代码库仍可打开：1.16.0 之前的没有脚本和页面；1.12.0 之前的只有发现所涉及的库类，所以在其中的搜索都不算完整。
+代码检查读取的是 `binwitness scan --keep-code` 写出的 `<scan dir>/code/`（服务以非 `none` 级别运行时，`start_scan` 会自动开启 `--keep-code`）。其中有应用的类（同一个 jar 里有几份同名类时每份都存）、交付物里任何位置的[配置文件和启动脚本](#配置)、整个保存的已发布库（jar 合计以 512 MiB 为限），以及[脚本和页面](#脚本和页面)。单个配置文件最大存 8 MiB。没存下的会记录在案，搜索时会说明。
+
+旧版本写的代码库仍可打开。1.17.0 之前的没有存程序目录以外的配置文件和启动脚本，所以搜索配置没有结果时不算完整，在 jar 为较新 Java 准备的类里按名称找类也不算完整；那次扫描有压缩包没读到时，它也没有记下来，所以任何搜索都不算完整。1.16.0 之前的没有脚本和页面；1.12.0 之前的只有发现所涉及的库类，所以在其中的搜索都不算完整。1.17.0 写的代码库，旧版 binwitness 打不开。
 
 代码访问仅在 jar 的字节与已发布产物匹配（`identical`、`repackaged` 或 `same-artifact`）时，才将其视为公开库代码；未能核对的扫描（`--offline`、未同步数据集时的 `--lookup=local` 或查询失败）会在 `masked` 级别对这类 jar 脱敏并在 `library` 级别拒绝读取，而不是将其当作公开库暴露。合并进应用自己 jar 里的库也是如此：它们与应用自有模块只能靠名称区分，所以名称同样脱敏，除非交付物里某个已发布的 jar 有同一个类。1.10.0 及更早版本为这类 jar 写的代码库按没有处理，请用 `--keep-code` 重新扫描。
 
 如果应用自己的模块也发布在 Maven Central 上，扫描会把它们当作第三方库：这样就没有自有代码，没有从自有代码出发的调用链，`masked` 也不会替换其中任何名称。扫描时请用 `--first-party-group`（`start_scan` 的 `first_party_groups`）指明哪些是自己的。
 
-在 `--code-access masked` 下打开没有代码库的旧扫描结果时，服务会隐去调用链和入口类名，避免未脱敏的名称外泄。坐标、jar、文件夹和文件名在这里同样换成代号。
+在 `--code-access masked` 下打开没有代码库的旧扫描结果时，服务会隐去调用链和入口类名，避免未脱敏的名称外泄。坐标、jar、文件夹和文件名在这里同样换成代号，审阅记录里的也是。
 
-在 `masked` 级别，客户端拿名称去猜，从回答里得不到任何信息：猜对和猜错的回答一样。
+在 `masked` 级别，客户端拿名称去猜，从回答里得不到任何信息：猜对和猜错的回答一样，把猜的名称接在代号后面（`C1.guess`）也是如此。
 
 ## 搜索代码
 
@@ -120,9 +122,9 @@ Claude Desktop、Cursor 等用 `mcpServers` JSON 文件配置的客户端填同�
 |---|---|---|
 | `call` | 方法的调用，包括通过它的子类、父类或接口发起的，`through` 写明是哪一种 | `org.example.Foo.bar`；只查一个重载时写 `org.example.Foo.bar(java.lang.String, int)` 或 `org.example.Foo.bar(Ljava/lang/String;I)V`；构造方法写 `org.example.Foo(int)` 或 `org.example.Foo.<init>` |
 | `type` | 对一个类的所有引用：创建、继承、调用、用作注解、写在字符串或配置文件里 | `org.example.Foo`，内部类写 `org.example.Foo$Bar` 或 `org.example.Foo.Bar` |
-| `string` | 代码里的字符串常量 | 文本的一部分 |
-| `class` | 按名称找类，库里的也找 | 名称的一部分 |
-| `config` | 应用配置文件里的行；`max-http-size` 和 `maxHttpSize` 算同一个名称 | 一行的一部分 |
+| `string` | 代码里的字符串常量；查类或包请用 `type`，代码里它们不是字符串 | 文本的一部分 |
+| `class` | 按名称找类，库里的也找；低于 `full` 时只找已发布库里的 | 名称的一部分 |
+| `config` | 应用的[配置文件和启动脚本](#配置)里的行；`max-http-size` 和 `maxHttpSize` 算同一个名称 | 一行的一部分 |
 | `file` | 按名称找文件 | 名称的一部分 |
 | `script` | [脚本和页面](#脚本和页面)里的文本，仅 `full` 可用 | 照文件里的原样写 |
 
@@ -133,17 +135,32 @@ Claude Desktop、Cursor 等用 `mcpServers` JSON 文件配置的客户端填同�
 每个回答都写明搜到了什么程度：
 
 - `searched`：读了多少个类和文件
-- `not_searched`：哪些没读、为什么（太大、损坏、不在代码库里、超过 60 秒）。指定了 `unit` 的 `call`、`type`、`string` 搜索一次只做一个，排队的时间不计入
-- `complete`：范围内是否全部读过。对 `call` 来说，还要知道各个类继承了什么：同名方法如果是在父类不在交付物里的类上调用的，会列在 `may_be_related`
+- `not_searched`：哪些没读、为什么（太大、损坏、不在代码库里、超过 60 秒），各有多少个；`names` 列出前 20 个的名称，低于 `full` 时只列已发布库里的。没打开或没读完整的压缩包（安装包、损坏的 zip、没有解压工具的 `.7z`）对所有搜索都算，只搜一个 jar 时除外，因为要找的东西可能就在里面。指定了 `unit` 的 `call`、`type`、`string` 搜索一次只做一个，排队的时间不计入
+- `complete`：范围内是否全部读过。什么都没读到时一定不是完整的：只有页面的 jar 里搜不到某个字符串，说明不了什么。对 `call` 来说，还要知道各个类继承了什么：同名方法如果是在父类不在交付物里的类上调用的，会列在 `may_be_related`
 - `cannot_see`：读代码看不出来的，例如反射调用
 
 因此 `found: false` 只有和 `complete: true` 一起才有意义，而且只对那个范围成立。
 
-多版本 jar（multi-release）为较新 Java 准备的类也会搜索，它们的 `unit` 以所在目录结尾，例如 `example-1.0.jar!/META-INF/versions/17`，`get_class` 和 `get_method` 可以直接使用。同一个 jar 里有两个路径相同、内容不同的文件时，搜索 Java 实际读取的那一个，并把结果标为不完整。
+多版本 jar（multi-release）为较新 Java 准备的类也会搜索，它们的 `unit` 以所在目录结尾，例如 `example-1.0.jar!/META-INF/versions/17`，`get_class` 和 `get_method` 可以直接使用。被排在前面的同名类挡住、Java 不会加载的那一份类也会搜索，命中时由 `shadowed` 写明，它不能说明代码会运行。同一个 jar 里有两个路径相同、内容不同的配置文件时，搜索 Java 实际读取的那一个，并把结果标为不完整。
 
 Spring Boot 的 jar 里负责启动的类（`org.springframework.boot.loader`）与库一起搜索。1.15.0 之前的版本没有把它们存入代码库，对这样的扫描结果，`notes` 会说明这一点。
 
-低于 `full` 时，`call` 和 `type` 只接受已发布库和 Java 平台的类，`config` 搜索的是 `read_resource` 所展示的内容，`file` 只接受框架规定的文件名（`web.xml`、`logback.xml`），`class` 只找已发布库的类，`string` 只用于库。命中处如果在调用链以外的应用代码里，同样算搜到，由 `hits_not_shown` 给出所在的 jar，不给位置。`library` 级别只搜索库。
+低于 `full` 时，`call` 和 `type` 只接受已发布库和 Java 平台的类，`config` 搜索的是 `read_resource` 所展示的内容，`file` 只接受框架规定的文件名（`web.xml`、`logback.xml`），`class` 只找已发布库的类，`string` 只用于库。因此在这两档不写 `unit` 查 `class` 而没找到时，回答不算完整：`not_searched` 写明应用自己的类没有看，`record_review` 也不接受把它当作“没有这个类”的证据。命中处如果在调用链以外的应用代码里，同样算搜到，由 `hits_not_shown` 给出所在的 jar，不给位置。`library` 级别只搜索库。
+
+### 配置
+
+`config` 搜索读的是应用自己的、以及交付物里不在任何 jar 中的下列文件：
+
+- 以 `.xml`、`.properties`、`.yml`、`.yaml`、`.json`、`.conf`、`.cfg`、`.cnf`、`.config`、`.ini`、`.toml`、`.env` 结尾的文件，`.env.production` 这类文件，以及 Java 和 Spring 要读的 `MANIFEST.MF`、`META-INF/services` 里的服务声明、`.factories` 和 `.imports`
+- 启动程序用的文件：`.sh`、`.bash`、`.bat`、`.cmd`、`.ps1`、`.service`、`.options`、`.vmoptions`、`.policy`、`Dockerfile`、`Procfile`，以 `#!` 开头、没有扩展名的文件，以及可以直接运行的 jar 开头的那段脚本
+- 上述文件的样例和旧版，例如 `application.yml.example`、`log4j2.xml.bak`
+- `etc/default`、`etc/sysconfig`、`etc/conf.d` 下的所有文件，不论叫什么名字：系统服务的启动参数就写在这些地方
+
+不在 jar 里的合计最多存 16 MiB，先存程序自己的，再从小到大存其余的，镜像里 `/etc` 下的最后存。总量超过 32 MiB 时，只在扫描先遇到的 32 MiB 里挑选。放不下、太大或读不了的列在 `not_searched` 里，打不开的压缩包也列在那里。符号链接如果叫这类名称，就读它指向的文件；交付物里没有那个文件时，链接列在 `not_searched` 里。
+
+有两类文件没读但不算缺口，搜不到结果时由 `notes` 写明数量：一类是其他种类的文件，先列可能含有配置的，再列通常不含配置的（`.css`、`.md`）；另一类属于交付物里安装好的东西，即镜像里系统自带的文件（`/etc` 除外，那里的会读）、Java 运行时的文件、npm 和 Python 包的文件。以这种搜索为依据的审阅会把这两个数量一起存下来。
+
+`kind: "file"` 能找到交付物里所有文件的名称，没有保存内容的也在内。命中带 `resource` 的，才能用 `read_resource` 打开。
 
 ### 脚本和页面
 
@@ -153,7 +170,7 @@ jQuery 这类库的缺陷要不要紧，取决于调用它的页面和脚本。`
 - `search_code` 用 `kind: "script"` 搜索一段文本，不支持通配符或正则。每个命中给出行号 `line`（从 1 数起）、行内位置 `character`（从 0 数起），以及同一行里前后各至多 200 个字符，因此压成一行的文件也能看。没有完全一致的文本时，只有大小写、空格或引号不同的也会列出，并在 `notes` 里说明。不写 `unit` 时搜索应用自己的文件，写 `"libraries"` 搜索认出来的公开库的文件；也可以把某个文件、目录或压缩包写成 `unit`，写法与命中里给出的位置相同。
 - `read_resource` 用 `line` 和 `character` 从那个位置读起。
 
-文件按它在交付物里的完整位置区分：`shop.war!/js/a.js` 和 `shop.war!/WEB-INF/classes/js/a.js` 是两个文件。提问时只写结尾一段（如 `js/a.js`）也可以，前提是只有一个文件以它结尾。
+文件按它在交付物里的完整位置区分：`shop.war!/js/a.js` 和 `shop.war!/WEB-INF/classes/js/a.js` 是两个文件。提问时只写结尾一段（如 `js/a.js`）也可以，前提是只有一个文件以它结尾。zip 里有两个路径相同的文件时，存后一个，与解压的结果一致。
 
 单个文件最大存 8 MiB。交付物里有 Java 代码时，这些文件合计不超过代码库其余部分的二十分之一，不足 8 MiB 的按 8 MiB 算，而且不超过交付物本身的大小；没有 Java 代码时以 64 MiB 为限。放不下时，先存有漏洞的库的文件，再存应用自己的，然后是与有漏洞的库放在一起的，其他公开库的最后存。已安装的 npm 包如果没有已知漏洞，也没有依赖有漏洞的包，就完全不存。没存下的列在 `not_searched` 里；搜索只要可能漏掉内容，就不会标为 `complete`。
 
@@ -179,13 +196,15 @@ jQuery 这类库的缺陷要不要紧，取决于调用它的页面和脚本。`
 | `configuration` | 配置是否允许？ |
 | `applies` | 这条记录说的到底是不是这个组件的这个版本？候选要回答的就是它 |
 
+`call` 在什么情况下可以答 `no`：在应用里和 `unit: "libraries"` 里，把有缺陷的方法的调用方一层层往上查，每一次搜索都是 `complete`，查到头既没有应用自己的类，也没有配置里点名的类。搜索看不到反射，把它写进 `assumes`，不必因此答 `unsure`。经由 JDK 转手的不算查到头，例如服务声明（`META-INF/services`）、SPI 和反序列化。
+
 `yes` 和 `no` 必须引用证据，binwitness 逐条核对后才保存：
 
 | 证据 | 核对什么 |
 |---|---|
 | `{class, method[, descriptor, at, unit]}`、`{fact}`、`{resource, line}` | 在本次扫描的代码库里，且在本次调用的访问级别允许范围内；该级别不显示的行不能引用。几个 jar 里的同名类内容不同时，要用 `unit` 指明是哪一个 |
 | `{resource, line, text}` | `text` 是代码库里某个[脚本或页面](#脚本和页面)这一行的一部分，与文件里一字不差，16 到 1000 个字符。同样的文本在文件里出现多次时，会要求引用更长的一段，直到整行。仅 `full` 可用 |
-| `{search: {kind, query[, unit]}, found}` | 重新执行一次 `search_code`，结果必须相同。`found: false` 只有在搜索完整时才接受。审阅里会记下搜索范围和读了多少 |
+| `{search: {kind, query[, unit]}, found}` | 重新执行一次 `search_code`，结果必须相同。`found: false` 只有在搜索完整、而且确实读过内容时才接受。审阅里会记下搜索范围和读了多少，`config` 搜索还会记下有多少文件没读 |
 | `{file, line, text}` | `text` 是被扫描目录中该文件这一行的全部内容（空白多少不计），超过 1000 个字符的行可以只引用其中一字不差的一段，而且这个文件[跟扫描时一样](#跟扫描时一样的文件)。`file` 从该目录的名字写起（`app/src/find.js`），或写完整路径。`node_modules` 和 `site-packages` 下的文件也可以引用 |
 | `{absent[, in]}` | 没有任何文件以完整单词的形式出现这个名字，出现在注释或构建产物里也算出现。不搜的有：依赖目录、锁文件、`package.json` 的依赖表、`pyproject.toml` / `setup.cfg` / `pom.xml` 一类文件的全部内容、二进制文件和超过 20 MB 的文件，审阅里会记下各有多少。`in` 把搜索限定在某个目录。扫描在该范围内读过的文件必须全都[跟扫描时一样](#跟扫描时一样的文件) |
 | `{record, text}` | 公告或 CVE 记录里确有这句原文 |

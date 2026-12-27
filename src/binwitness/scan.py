@@ -11,18 +11,19 @@ import secrets
 import sys
 import urllib.parse
 from collections import Counter, defaultdict
-from collections.abc import Callable, Iterable
-from contextlib import closing
+from collections.abc import Callable, Collection, Iterable, Iterator
+from contextlib import closing, suppress
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from functools import cache
 from pathlib import Path
 from types import MappingProxyType
+from typing import NamedTuple
 
-from binwitness import (__version__, codestore, dependencies, maven, npmtree, nvd, origins, products, pypi, pypitree, reachability,
-                        scanned_files, staticjs, traces, uncovered, upgrades, vulns)
-from binwitness.archive import APPLICATIONS_OWN, Walker, printable
-from binwitness.dependencies import containers, declared as declared_dependencies
+from binwitness import (__version__, codestore, dependencies, maven, npmtree, nvd, origins, outgoing, products, pypi, pypitree,
+                        reachability, registries, scanned_files, staticjs, traces, uncovered, upgrades, vulns)
+from binwitness.archive import APPLICATIONS_OWN, UNREADABLE, Walker, printable
+from binwitness.dependencies import OWN_POM, Stated, containers, names as names_needed, stated as stated_in
 from binwitness.jar import (JarFacts, coordinates, entries, file_digests, filename_match, jar_facts, name_hints,
                            representative_class, split_name, version_hints)
 from binwitness.licenses import FAMILIES, UNKNOWN, expression_family, family
@@ -30,6 +31,7 @@ from binwitness.localdb import CANDIDATE_DATASETS, OSV_DATASET
 from binwitness.net import Net, NetError, OfflineMiss, map_parallel
 from binwitness.npm import NpmPackage, names_in, pnpm_projects
 from binwitness.npm import parse as parse_npm
+from binwitness.outgoing import in_groups
 from binwitness.products import STATED_OF_ITSELF
 from binwitness.versions import identity
 # The local index lacks some public jars (it keeps one coordinate per file, and Google's repository is not
@@ -55,6 +57,12 @@ class Options:
     first_party_groups: tuple[str, ...] = ()
     first_party_jars: tuple[str, ...] = ()
     first_party_npm: tuple[str, ...] = ()
+    first_party_pypi: tuple[str, ...] = ()
+    # Hosts that pass on a public registry and nothing else, so that what comes from them may be asked about.
+    public_mirrors: tuple[str, ...] = ()
+    # Packages that are public though no list has them, wherever a file has them from.
+    public_npm: tuple[str, ...] = ()
+    public_pypi: tuple[str, ...] = ()
     exclude: tuple[str, ...] = ()
     scan_js: bool = True
     licenses: bool = True
@@ -104,12 +112,6 @@ def purl(ecosystem: str, name: str, version: str) -> str:
 
 def _where(repository: str | None) -> str:
     return "Maven Central" if repository in (None, maven.CENTRAL) else repository
-
-
-def in_groups(group: str, prefixes: Iterable[str]) -> bool:
-    """Whether a groupId is one of ``prefixes`` or below one."""
-    prefixes = [prefix.rstrip(".") for prefix in prefixes]
-    return any(prefix and (group == prefix or group.startswith(prefix + ".")) for prefix in prefixes)
 
 
 def _is_one_release(version: str, other: str) -> bool:
@@ -443,7 +445,8 @@ def _identify_scripts(releases: staticjs.Releases, entries: list[dict], projects
 
     def ask(entry):
         try:
-            return staticjs.ask_the_index(releases, entry["script"])
+            with outgoing.about(entry["locations"][0]):
+                return staticjs.ask_the_index(releases, entry["script"])
         except NetError as error:
             return error
     hits = map_parallel(ask, entries, workers)
@@ -468,10 +471,11 @@ def _identify_scripts(releases: staticjs.Releases, entries: list[dict], projects
                 return not beside.get(name, set()).isdisjoint(around.get(name, ()))
             place = staticjs.Place(at, projects.around(at), stated_above(posixpath.dirname(at)), everywhere)
             try:
-                verdict = staticjs.identify(releases, entry["script"], place, has_others)
-                if verdict and verdict["name"] and staticjs.is_project_s_own(
-                        releases, verdict, place.project, posixpath.basename(at), entry["script"].head):
-                    verdict["is_own"] = True
+                with outgoing.about(at):
+                    verdict = staticjs.identify(releases, entry["script"], place, has_others)
+                    if verdict and verdict["name"] and staticjs.is_project_s_own(
+                            releases, verdict, place.project, posixpath.basename(at), entry["script"].head):
+                        verdict["is_own"] = True
             except NetError as error:
                 verdict = error
             key = str(verdict) if isinstance(verdict, NetError) else json.dumps(verdict, sort_keys=True)
@@ -602,6 +606,11 @@ def _is_named_for(folder: str, package: pypi.PythonPackage) -> bool:
     return version is not None and identity("pypi", version) == identity("pypi", package.version)
 
 
+# Of the files that requirements files take in by other names than a list has: how many, how much, and how many steps from one
+# to the next.
+LISTS_MAX_COUNT, LISTS_MAX_SIZE, LISTS_MAX_STEPS = 1000, 64 << 20, 20
+
+
 class _PythonFiles:
     """The Python packages of the inputs' files. What :meth:`take` is given in passing is put together by
     :meth:`settle`: who installed a package is in a file beside its metadata, which may come before or after it."""
@@ -610,6 +619,8 @@ class _PythonFiles:
         self.packages: list[tuple[pypi.PythonPackage, str]] = []
         self.left_out: list[tuple[str, str | None, str]] = []       # (name, version if stated, where)
         self.folders: list[tuple[str, str]] = []        # (name, where) of what is from a folder of the project
+        # (name, origin, hosts, where) of what a file says is from somewhere, and makes no component
+        self.elsewhere: list[tuple[str, str, tuple[str, ...], str]] = []
         self.unpinned: list[dict] = []
         self.distribution: list[dict] = []      # installed by the Linux distribution, which patches them itself
         self.read: set[str] = set()         # every Python file seen, one not readable included
@@ -629,6 +640,8 @@ class _PythonFiles:
         self._environments: dict[str, list[uncovered.Environment]] = {}
         self._own: set[str] = set()     # the names of the projects
         self._limits: set[tuple[str, str]] = set()      # (requirements file, one that only says for it in which versions)
+        self._indexes: dict[str, list[tuple[str, str]]] = {}        # by requirements file, its options that say where to look
+        self.lists_by_other_names: set[str] = set()
 
     def take(self, kind: str, location: str, data: bytes) -> bool:
         """Whether it says anything of packages."""
@@ -644,6 +657,10 @@ class _PythonFiles:
             return True
         if kind == "python-lock" and pypi.is_prose(location, data):
             return False
+        return self._read(kind, location, data)
+
+    def _read(self, kind: str, location: str, data: bytes) -> bool:
+        folder, name = posixpath.split(location)
         self.read.add(location)
         found = pypi.parse(name, data)
         if found.problem:
@@ -658,22 +675,41 @@ class _PythonFiles:
         self.packages += [(package, location) for package in found.packages]
         self.left_out += [(*stated, location) for stated in found.left_out]
         self.folders += [(name, location) for name in found.folders]
+        self.elsewhere += [(*stated, location) for stated in found.elsewhere]
         if found.unpinned:
             self.unpinned.append({"file": location, "requirements": found.unpinned})
+        self._take_options(location, found)
+        return True
+
+    def _take_options(self, location: str, found: pypi.Found) -> None:
+        """Where a requirements file says to look, and which others it takes in."""
+        folder = posixpath.dirname(location)
+        archive = re.match(r"(?:.*[!>](?=/))?", location).group()
+        self._indexes[location] = found.indexes
         for named in found.includes:
-            if "://" in named:
+            path = re.sub(r"^file:/{0,2}(?=/)", "", named, flags=re.I).replace("\\", "/")
+            if "://" in path:
                 self._includes.append((location, origins.without_credentials(named)))
                 continue
-            at = posixpath.normpath(posixpath.join(folder, named.replace("\\", "/")))
+            if path.startswith("/"):
+                # From the top of the image or the archive that the file is in.
+                path = re.match(r".*(?:!|>)(?=/)|[^/]*", location).group() + path
+            else:
+                path = posixpath.join(folder, path)
+            at = posixpath.normpath(path)
+            if archive and not at.startswith(f"{archive}/"):
+                at = named      # beside the archive, which is not what whoever packed it meant
             self._includes.append((location, at))
             self.projects.taken_in[location, named] = at
             if named in found.limits:
                 self._limits.add((location, at))
-        return True
 
-    def settle(self, not_covered: dict[str, list[str]], folders: Iterable[str] = ()) -> list[str]:
+    def settle(self, not_covered: dict[str, list[str]], folders: Iterable[str] = (),
+               read_at: Callable[[Collection[str]], Iterator[tuple[str, bytes]]] = lambda places: iter(())) -> list[str]:
         """Adds the installed packages, drops from ``not_covered`` the project files a lock beside them speaks for,
-        adds to it the packages of the ``folders`` that came without their metadata, and returns the warnings."""
+        adds to it the packages of the ``folders`` that came without their metadata, and returns the warnings.
+        ``read_at``: gives the files of the inputs that are at some places, with these."""
+        self._read_what_is_taken_in(read_at)
         told = [(package.name, at) for packages in self._installed.values() for package, at in packages] + [
             (None, at) for at in self.installed_not_read]
         for folder, packages in self._installed.items():
@@ -690,11 +726,17 @@ class _PythonFiles:
                                             origin == origins.FOLDER)
                 if origin == origins.REPOSITORY:
                     self.left_out.append((package.name, package.version, location))
+                    self.elsewhere.append((package.name, origin, pypi.hosts_installed_from(notes), location))
                 elif origin == origins.FOLDER:
                     self.folders.append((package.name, location))
                 else:
                     package.archive = True if origin == origins.ARCHIVE else None
+                    package.hosts = pypi.hosts_installed_from(notes)
                     self.packages.append((package, location))
+        self._settle_hosts()
+        # That a version would not do is no requirement. What has the name of a list is taken at its name.
+        only_limits = self._only_limits() & self.lists_by_other_names
+        self.unpinned = [entry for entry in self.unpinned if entry["file"] not in only_limits]
         self._settle_spellings()
         not_covered["Python"], self.covered_from_elsewhere, self.taken_for_covered = self._not_covered(not_covered.pop("Python", []))
         # A folder that a link makes an environment has the metadata under its own name, and the notes under both.
@@ -715,14 +757,36 @@ class _PythonFiles:
         missing = sorted({f"{at} takes in {wanted}" for at, wanted in self._includes if wanted not in self.read})
         if missing:
             self.locks_not_read |= {at for at, wanted in self._includes if wanted not in self.read}
-            warnings.append(f"requirements files not read, for their name or because they are not in the inputs: "
-                            f"{_first_few(missing)}")
+            warnings.append("requirements files not read, because they are not in the inputs, are no lists of requirements, or are "
+                            f"too many or too large: {_first_few(missing)}")
         if self.distribution:
             self.distribution.sort(key=lambda entry: entry["location"])
             warnings.append(f"{len(self.distribution)} Python package{'' if len(self.distribution) == 1 else 's'} of the Linux "
                             f"distribution not reported ({_first_few([entry['location'] for entry in self.distribution])}): it patches them without "
                             "changing the version advisories go by, so its own security tracker is what covers them")
         return warnings
+
+    def _read_what_is_taken_in(self, read_at: Callable[[Collection[str]], Iterator[tuple[str, bytes]]]) -> None:
+        """Whatever a requirements file is called that another one takes in, pip reads it. The inputs are gone through once more
+        for each step from one to the next, and no further than the limits: what is beyond them is told of as not read."""
+        asked: set[str] = set()
+        room = LISTS_MAX_SIZE
+        for _ in range(LISTS_MAX_STEPS):
+            wanted = sorted({at for _, at in self._includes if "://" not in at} - self.read - asked)[:LISTS_MAX_COUNT - len(asked)]
+            if not wanted:
+                return
+            asked.update(wanted)
+            with closing(read_at(wanted)) as found:
+                for at, data in found:
+                    room -= len(data)
+                    if room < 0:
+                        return
+                    if pypi.is_mostly_required(data):
+                        self.lists_by_other_names.add(at)
+                        self._read("python-lock", at, data)
+                    else:
+                        # An index that it names all the same is believed: it keeps names of one's own from being sent.
+                        self._take_options(at, pypi.parse(posixpath.basename(at), data))
 
     def _not_covered(self, project_files: list[str]) -> tuple[list[str], list[str], list[str]]:
         """Those whose dependencies are not in the result, and those whose are there only for another folder's lock file
@@ -781,8 +845,7 @@ class _PythonFiles:
         """Adds to what is missing what the packages of the requirements files bring in, as far as the registry tells, and
         none of the files names. Returns of how many packages it did not tell. ``looked_up``: the packages that may be asked
         about, and ``ask``, as for :meth:`_PythonProjects.attach`."""
-        only_limits = {at for _, at in self._limits} - {
-            at for (by, _), at in self.projects.taken_in.items() if (by, at) not in self._limits}
+        only_limits = self._only_limits()
         texts = {}
         for at in sorted(self._named.keys() & self.projects.locks.keys() - only_limits):
             if not pypi.is_lock(posixpath.basename(at).lower()) and uncovered.lists_what_is_used(at):
@@ -809,6 +872,9 @@ class _PythonFiles:
         self.missing |= uncovered.lists(brought, together, self._named, self._environments, self._own)
         return len({_python_key(*package) for of_file in packages.values() for package in of_file} - answers.keys())
 
+    def _only_limits(self) -> set[str]:
+        return {at for _, at in self._limits} - {at for (by, _), at in self.projects.taken_in.items() if (by, at) not in self._limits}
+
     def _asked_of_sources(self, sources: set[str]) -> dict[str, tuple[dict[str, str | None], dict[str, str | None]]]:
         """What the metadata in each source package says that it cannot do without, and all that it names."""
         of_package = {posixpath.dirname(at): package.name for packages in self._installed.values() for package, at in packages}
@@ -819,6 +885,33 @@ class _PythonFiles:
             if source and pypi.normalized(re.sub(r"\.egg-info$", "", name, flags=re.I)) == of_package[source]:
                 found[source] = pypitree.asked_in_metadata(pypi.text_of(notes.get(pypi.ASKED_FOR, b"")))
         return found
+
+    def _settle_hosts(self) -> None:
+        """Pip looks for everything in a run where any of the files says that it reads for it."""
+        named_by: dict[str, set[str]] = {}
+        for (at, _), taken_in in self.projects.taken_in.items():
+            named_by.setdefault(at, set()).add(taken_in)
+
+        def read_for(at: str) -> set[str]:
+            found, left = {at}, [at]
+            while left:
+                more = named_by.get(left.pop(), set()) & self._indexes.keys() - found
+                found |= more
+                left += more
+            return found
+        runs = {at: read_for(at) for at in self._indexes}
+        hosts: dict[str, dict[str, None]] = {}
+        for at, files in runs.items():
+            # One that another takes in is not given to pip itself, unless each takes in the other.
+            if not any(at in others and by not in files for by, others in runs.items()):
+                found = registries.hosts_of_indexes(option for file in sorted(files) for option in self._indexes[file])
+                for file in files:
+                    hosts.setdefault(file, {}).update(dict.fromkeys(found))
+        for package, at in self.packages:
+            # No index was asked for what lies in a file beside the project.
+            package.hosts = package.hosts or (() if package.archive else tuple(hosts.get(at, ())))
+        self.elsewhere += [(name, origins.REGISTRY, tuple(hosts.get(one["file"], ())), one["file"])
+                           for one in self.unpinned for name in map(pypi.requirement_name, one["requirements"]) if name]
 
     def _settle_spellings(self) -> None:
         """One version in two spellings (0.14 and 0.14.0) is one component, written as the installed package has it,
@@ -910,22 +1003,55 @@ def _input_labels(inputs: list[Path]) -> list[str]:
     return labels
 
 
+_OF_A_HOST = {
+    "waited for": "{host} has stopped answering: waiting for it, for two minutes at most",
+    "given up": "{host} does not answer: what is still to be asked there is left out and counted as not checked, but for a "
+                "request now and then that finds out whether it answers again",
+    "back": "{host} answers again"}
+
+
 def scan(inputs: list[Path], net: Net, options: Options, log=None, db=None, candidates_db=None,
          code_dir: Path | None = None, files_dir: Path | None = None) -> dict:
     """``db``: a :class:`binwitness.localdb.LocalDb`; installed datasets answer before the network.
     ``candidates_db``: the store NVD candidates come from when it is not ``db`` (an online scan, whose
     findings come from the online services, can still have its candidates from local datasets).
     ``code_dir``: when set with ``options.keep_code``, writes the code store atomically there after scanning.
-    ``files_dir``: where the result will lie; what tells the scanned directories from others is written there."""
+    ``files_dir``: where the result will lie; what tells the scanned directories from others is written there, and
+    what the scan asked of services."""
+    log = log or (lambda message: print(message, file=sys.stderr, flush=True))
+    record = outgoing.Record(outgoing.Own(options.first_party_groups, options.first_party_npm, options.first_party_pypi),
+                             options.maven_repos)
+    try:
+        with outgoing.recorded(record):
+            result = _scan(inputs, net, options, record, log, db, candidates_db, code_dir, files_dir)
+    except BaseException:
+        record.close()
+        if files_dir is not None and record.questions():
+            unfinished = files_dir / outgoing.UNFINISHED_FILE_NAME
+            try:
+                record.write(unfinished)
+            except OSError as error:
+                log(f"what this scan asked of services could not be written to {unfinished}: {error}")
+            else:
+                log(f"what this scan asked of services before it ended is in {unfinished}")
+        raise
+    if files_dir is not None:
+        record.write(files_dir / outgoing.FILE_NAME)
+        (files_dir / outgoing.UNFINISHED_FILE_NAME).unlink(missing_ok=True)
+    return result
+
+
+def _scan(inputs: list[Path], net: Net, options: Options, record: outgoing.Record, log, db, candidates_db,
+          code_dir: Path | None, files_dir: Path | None) -> dict:
     if options.keep_code and not options.reachability:
         raise ValueError("--keep-code needs reachability analysis")
     if options.products and not options.vulnerabilities:
         raise ValueError("--product needs the vulnerability lookup")
     named_products = products.of_the_store(candidates_db or db, options.products)
-    log = log or (lambda message: print(message, file=sys.stderr, flush=True))
     net.on_unreachable = lambda host, why: log(
         f"cannot connect to {host} ({why}), trying again; without a network, stop this and add --offline: it uses "
         "what earlier scans looked up and the local datasets")
+    net.on_change = lambda host, what: log(_OF_A_HOST[what].format(host=host))
     started = datetime.now(timezone.utc)
     reach = options.reachability and options.vulnerabilities
     read_code = reach or options.keep_code
@@ -942,7 +1068,7 @@ def scan(inputs: list[Path], net: Net, options: Options, log=None, db=None, cand
             loose[scope] = reachability.Unit(scope or "files outside any jar")
         return loose[scope]
     npm_sightings = []
-    npm_left_out, npm_folders = [], []
+    npm_left_out, npm_folders, npm_elsewhere = [], [], []
     npm_requires: dict[str, list[str]] = {}
     npm_projects = _NpmProjects()
     java_builds: dict[str, bytes] = {}
@@ -994,6 +1120,7 @@ def scan(inputs: list[Path], net: Net, options: Options, log=None, db=None, cand
                     packages = stated.packages
                     npm_left_out += [(*named, item.location) for named in stated.left_out]
                     npm_folders += [(name, item.location) for name in stated.folders]
+                    npm_elsewhere += [(*named, item.location) for named in stated.elsewhere]
                     problem = stated.problem
                     # A lockfile of a project without dependencies is a few hundred bytes.
                     if item.kind == "lockfile" and not packages and not stated.left_out and len(data) > 2048:
@@ -1048,7 +1175,18 @@ def scan(inputs: list[Path], net: Net, options: Options, log=None, db=None, cand
         loose_unit(location).unreadable[location] = why
     for location, why in walker.skipped_resources:
         loose_unit(location).unreadable_resources[location] = why
-    python_warnings = python.settle(walker.not_covered, walker.python_folders)
+
+    def read_at(places: Collection[str]) -> Iterator[tuple[str, bytes]]:
+        again = Walker(exclude=options.exclude, unpacker=options.unpacker, lists=places, images=walker.images)
+        for path, label in zip(inputs, labels):
+            if again.leads_nowhere(label):
+                continue
+            # What was there a moment ago may be gone, or be something else.
+            with suppress(*UNREADABLE), closing(again.walk(path, label)) as items:
+                yield from ((item.location, item.read()) for item in items if item.kind == "python-list")
+    python_warnings = python.settle(walker.not_covered, walker.python_folders, read_at)
+    # An input that is nothing but the file that a list in another one takes in.
+    nothing_in = [label for label in nothing_in if not any(f"{at}/".startswith((f"{label}/", f"{label}!/")) for at in python.lists_by_other_names)]
     npm_projects.settle_yarn(npm_sightings)
     packed = npm_projects.settle_packed()
     npm_not_covered, npm_from_elsewhere, npm_taken, npm_missing, npm_unread_for = npm_projects.not_covered(
@@ -1072,6 +1210,24 @@ def scan(inputs: list[Path], net: Net, options: Options, log=None, db=None, cand
         f"{len(python.packages)} Python package entries, "
         f"{len(scripts)} distinct scripts")
 
+    kept_back = registries.KeptBack(
+        [registries.Sighting(ecosystem, package.name, package.version, package.hosts, at, None if package.scope is None
+                             else origins.ARCHIVE if package.archive else origins.REGISTRY)
+         for ecosystem, packages in (("npm", npm_sightings), ("pypi", python.packages)) for package, at in packages
+         if not record.own.has(ecosystem, package.name)], options.public_mirrors,
+        [registries.Sighting(ecosystem, name, "", hosts, at, origin)
+         for ecosystem, elsewhere, project_folders in (("npm", npm_elsewhere, npm_folders), ("pypi", python.elsewhere, python.folders))
+         for name, origin, hosts, at in [*elsewhere, *((name, origins.FOLDER, (), at) for name, at in project_folders)]],
+        registries.Named(options.public_npm, options.public_pypi))
+    record.withheld |= kept_back.names
+
+    def is_checked_locally(ecosystem: str) -> bool:
+        return options.vulnerabilities and db is not None and db.has(OSV_DATASET[ecosystem])
+
+    def is_left_out(ecosystem: str, name: str) -> bool:
+        """Whether a package is the deliverer's own, and so none of the result."""
+        return record.own.has(ecosystem, name) or (ecosystem, name) in kept_back.own and not is_checked_locally(ecosystem)
+
     warnings = walker.warnings + damaged + python_warnings
     components = _Components()
     first_party, unidentified = [], []
@@ -1094,6 +1250,10 @@ def scan(inputs: list[Path], net: Net, options: Options, log=None, db=None, cand
             unanswered.get(facts.sha1, {}).pop(question, None)
 
     def identify(jar: _Jar):
+        with outgoing.about(jar.locations[0]):
+            return identified(jar)
+
+    def identified(jar: _Jar):
         facts = jar.facts
         if is_first_party_jar(facts):
             if facts.coordinate and not facts.named_by_file and not first_party_group(facts.coordinate[0]):
@@ -1207,7 +1367,7 @@ def scan(inputs: list[Path], net: Net, options: Options, log=None, db=None, cand
         jar's entries. A renamed woodstox carries its own and those of the schema libraries it shades."""
         hint = " ".join(facts.manifest.values())
         # The manifest only orders the checks; a candidate counts only if its published entries match.
-        candidates = sorted(facts.embedded, key=lambda c: c[1] not in hint)[:CONTENT_CANDIDATES]
+        candidates = sorted((c for c in facts.embedded if not first_party_group(c[0])), key=lambda c: c[1] not in hint)[:CONTENT_CANDIDATES]
         return first_match(facts, candidates, "named by one of the jar's pom.properties")
 
     def check_published(facts: JarFacts, coordinate, filename):
@@ -1228,7 +1388,11 @@ def scan(inputs: list[Path], net: Net, options: Options, log=None, db=None, cand
             published = "repackaged"
         return published, comparison, repository
 
-    def find_by_content(facts: JarFacts):
+    def find_by_content(jar: _Jar):
+        with outgoing.about(jar.locations[0]):
+            return found_by_content(jar.facts)
+
+    def found_by_content(facts: JarFacts):
         local = entries(facts)
         class_name = representative_class(local or {})
         versions = version_hints(facts)
@@ -1273,7 +1437,7 @@ def scan(inputs: list[Path], net: Net, options: Options, log=None, db=None, cand
         guesses = []
         for artifact in name_hints(facts):
             siblings = [g for g, _ in families.get(artifact.split("-")[0], Counter()).most_common(3)]
-            groups = sorted(dict.fromkeys(from_package + siblings),
+            groups = sorted((g for g in dict.fromkeys(from_package + siblings) if not first_party_group(g)),
                             key=lambda g: (not (g in siblings and g in from_package), g not in from_package))
             guesses += [(g, artifact, v) for g in groups for v in versions[:2]]
         return guesses
@@ -1347,7 +1511,7 @@ def scan(inputs: list[Path], net: Net, options: Options, log=None, db=None, cand
                 families.setdefault(artifact.split("-")[0], Counter())[group] += 1
         # After the copies, so that a class name leaves the machine only for a jar nothing else identifies.
         pending = [sha1 for sha1, v in verdicts.items() if not v.get("coordinate") and not v.get("first_party")]
-        found = map_parallel(lambda sha1: find_by_content(jars[sha1].facts), pending, options.workers)
+        found = map_parallel(lambda sha1: find_by_content(jars[sha1]), pending, options.workers)
         for sha1, hit in zip(pending, found):
             if hit:
                 verdicts[sha1] = {**hit, "demoted": verdicts[sha1].get("demoted"), "licenses": None}
@@ -1401,6 +1565,8 @@ def scan(inputs: list[Path], net: Net, options: Options, log=None, db=None, cand
             package in (_project_of(verdicts[sha1]["coordinate"][0]), _project_of(_package(jars[sha1].facts)))
             for parent, sha1 in third_party_jar_locations.items() if loc.startswith(parent + "!/")) for loc in locations)
 
+    record.public_groups = {verdict["coordinate"][0] for verdict in verdicts.values()
+                            if verdict.get("published") == "identical" and verdict.get("repository") in (None, maven.CENTRAL)}
     published_jar_locations = {loc for sha1, jar in jars.items() if verdicts[sha1].get("published") == "identical"
                                for loc in jar.locations}
 
@@ -1417,6 +1583,7 @@ def scan(inputs: list[Path], net: Net, options: Options, log=None, db=None, cand
     merged_twice: dict[tuple[str, str, str], dict] = {}
     also_published, namesakes = {}, {}
     resources_of_third_party = 0
+    poms_in_jars: dict[tuple[str, tuple[str, str, str]], Stated | None] = {}
     own_jars = set()        # those of the deliverer's own that say what they are shipped with
     for stated in java_applications.values():
         for coordinate, found_at in stated.items():
@@ -1430,10 +1597,13 @@ def scan(inputs: list[Path], net: Net, options: Options, log=None, db=None, cand
         embedded = [x for x in facts.embedded + facts.hidden if x != coordinate] + (
             [demoted] if demoted and demoted != coordinate else [])
         # A license read from the embedded pom.xml is the shaded library's, not this jar's.
-        own_licenses = facts.licenses if not (demoted and facts.license_source == "jar: pom.xml") else []
+        own_licenses = facts.licenses if not (demoted and facts.license_source == OWN_POM) else []
         # So are the dependencies it declares.
-        own_dependencies = ({"source": "jar: pom.xml", "declared": facts.dependencies}
-                            if facts.dependencies is not None and not demoted else None)
+        needed = None if demoted else facts.dependencies
+        if needed is None and coordinate:
+            # Its own is one of many, and its file is not called after it.
+            needed = facts.pom_dependencies.get(tuple(coordinate))
+        own_dependencies = {"source": OWN_POM, "declared": names_needed(needed)} if needed is not None else None
         parent_label = None
         if not (coordinate or verdict.get("first_party") or verdict.get("lookup_failure")) \
                 and inside_third_party(jar.locations) and of_its_host(facts, jar.locations):
@@ -1461,6 +1631,7 @@ def scan(inputs: list[Path], net: Net, options: Options, log=None, db=None, cand
                 file["same_entries_as"] = verdict["copy_of"]
             if own_dependencies:
                 file["dependencies"] = own_dependencies
+                poms_in_jars[sha1, tuple(coordinate)] = needed
                 # Offline the index tells whether anybody publishes it. A snapshot is never there, but its releases can be.
                 if file["published"] == "not-on-central" or file["published"] in ("unchecked", "snapshot") and (
                         not db.maven_versions(*coordinate[:2]) if db is not None and db.has("maven-hashes") else file["published"] == "snapshot"):
@@ -1556,7 +1727,7 @@ def scan(inputs: list[Path], net: Net, options: Options, log=None, db=None, cand
         not_covered_asks["Java"].update({at: dict.fromkeys(names) for at, names in alone.items()})
 
     for package, location in npm_sightings:
-        if options.first_party_npm and package.name.startswith(options.first_party_npm):
+        if is_left_out("npm", package.name):
             continue
         components.add("npm", package.name, package.version, method=f"listed in {package.source}",
                        confidence="declared", location=location, scope=package.scope,
@@ -1564,21 +1735,22 @@ def scan(inputs: list[Path], net: Net, options: Options, log=None, db=None, cand
                        if package.license else None)
 
     for package, location in python.packages:
+        if is_left_out("pypi", package.name):
+            continue
         components.add("pypi", package.name, package.version, method=package.source, confidence="declared",
                        location=location, scope=package.scope, license_=package.license)
     listed = [("npm", package) for package, _ in npm_sightings] + [("pypi", package) for package, _ in python.packages]
     outside_registry, version_from_elsewhere = [], []
     for ecosystem, left_out, packages in (
-            ("npm", [named for named in npm_left_out if not named[0].startswith(options.first_party_npm)], npm_sightings),
-            ("pypi", python.left_out, python.packages)):
-        found, stated, told = _left_out(ecosystem, left_out, packages)
+            ("npm", npm_left_out, npm_sightings), ("pypi", python.left_out, python.packages)):
+        found, stated, told = _left_out(ecosystem, [named for named in left_out if not record.own.has(ecosystem, named[0])], packages)
         outside_registry += found
         version_from_elsewhere += stated
         warnings += told
     from_a_folder: dict[tuple[str, str], set[str]] = {}
-    for ecosystem, name, at in [("npm", *named) for named in npm_folders if not named[0].startswith(options.first_party_npm)] + [
-            ("pypi", *named) for named in python.folders]:
-        from_a_folder.setdefault((ecosystem, name), set()).add(at)
+    for ecosystem, name, at in [("npm", *named) for named in npm_folders] + [("pypi", *named) for named in python.folders]:
+        if not record.own.has(ecosystem, name):
+            from_a_folder.setdefault((ecosystem, name), set()).add(at)
     archives = frozenset({purl(e, p.name, p.version) for e, p in listed if p.archive}
                          - {purl(e, p.name, p.version) for e, p in listed if p.archive is False})
 
@@ -1604,13 +1776,15 @@ def scan(inputs: list[Path], net: Net, options: Options, log=None, db=None, cand
     released_as: dict[tuple[str, str], dict] = {}       # digest and location -> the npm release that a script was found to be of
     script_hints: dict[str, dict] = {}
     packed_scripts: dict[str, str] = {}
-    scripts_not_looked_up = matched_scripts = matched_in_libraries = 0
+    scripts_not_looked_up: list[list[str]] = []         # for each of them, where it is
+    matched_scripts = matched_in_libraries = 0
     if script_list:
         releases = staticjs.Releases(net)
         found = _identify_scripts(releases, script_list, npm_projects, npm_sightings, options.workers)
         for entry, verdicts_of in zip(script_list, found):
             digest = entry["script"].digests[0].hex()
-            scripts_not_looked_up += any(isinstance(hit, NetError) for hit, _ in verdicts_of)
+            if unanswered := [at for hit, locations in verdicts_of if isinstance(hit, NetError) for at in locations]:
+                scripts_not_looked_up.append(unanswered)
             for hit, locations in verdicts_of:
                 if isinstance(hit, NetError):
                     unmatched_in_libraries += [at for at in locations if at in in_libraries]
@@ -1640,7 +1814,7 @@ def scan(inputs: list[Path], net: Net, options: Options, log=None, db=None, cand
                     if hit:
                         script_hints |= dict.fromkeys(locations, {key: hit[key] for key in ("says", "same_as") if hit[key]})
                     continue
-                if known.get("is_own"):
+                if known.get("is_own") or record.own.has("npm", known["name"]):
                     own_scripts += locations
                     locations = []
                 if not (locations := of_libraries + locations):
@@ -1671,7 +1845,7 @@ def scan(inputs: list[Path], net: Net, options: Options, log=None, db=None, cand
     for digest, left, locations in [*((digest, entry["script"].traces, entry["locations"]) for digest, entry in scripts.items()),
                                     *(("", entry["traces"], entry["locations"]) for entry in in_packages.values())]:
         for name, version in sorted(left):
-            if options.first_party_npm and name.startswith(options.first_party_npm):
+            if record.own.has("npm", name):
                 continue
             for location in locations:
                 hit = released_as.get((digest, location)) or {}
@@ -1698,7 +1872,13 @@ def scan(inputs: list[Path], net: Net, options: Options, log=None, db=None, cand
     if options.licenses:
         licenses_not_looked_up = _attach_licenses(net, items, jar_hints, options.workers, warnings,
                                                   options.maven_repos, merged_licenses)
-    dependencies_not_read = _attach_published_dependencies(net, items, options.workers, warnings,
+    for item in items:
+        if merged := [{"jar": sha1, **({"dependencies": {"source": OWN_POM, "declared": names_needed(needed)}} if needed is not None else {})}
+                      for sha1 in sorted(components.hosts.get(item["purl"], ()))
+                      for coordinate in [(*item["name"].split(":", 1), item["version"])]
+                      for needed in [poms_in_jars.setdefault((sha1, coordinate), jars[sha1].facts.pom_dependencies.get(coordinate))]]:
+            item["merged_copies"] = merged
+    dependencies_not_read = _attach_published_dependencies(net, items, poms_in_jars, options.workers, warnings,
                                                            options.maven_repos)
     kev_dates = {}
     vulnerabilities = {}
@@ -1755,12 +1935,13 @@ def scan(inputs: list[Path], net: Net, options: Options, log=None, db=None, cand
                 return pypitree.published_requirements(net, *package)
             except NetError as error:
                 return error
-        new = [package for package in packages if package not in required]
+        new = [package for package in packages if package not in required and not outgoing.keeps("pypi", package[0])]
         required.update(zip(new, map_parallel(ask, new, options.workers)))
-        return {_python_key(*package): required[package] for package in packages if isinstance(required[package], tuple)}
+        return {_python_key(*package): required[package] for package in packages if isinstance(required.get(package), tuple)}
     python.projects.attach(items, python_requirements if options.vulnerabilities and options.upgrades else lambda packages: {})
     requirements_not_looked_up = python.note_what_lists_leave_out(
-        {_python_key(item["name"], item["version"]) for item in items if item["ecosystem"] == "pypi"}, python_requirements) if options.vulnerabilities else 0
+        {_python_key(item["name"], item["version"]) for item in items
+         if item["ecosystem"] == "pypi" and not record.keeps("pypi", item["name"])}, python_requirements) if options.vulnerabilities else 0
     if failed := [error for error in required.values() if isinstance(error, NetError) and not isinstance(error, OfflineMiss)]:
         warnings.append(f"what {len(failed)} Python package{' requires' if len(failed) == 1 else 's require'} could not be read from PyPI, so what "
                         f"brings in the vulnerable ones, and what the requirements files leave out, may be incomplete: {failed[0]}")
@@ -1796,7 +1977,9 @@ def scan(inputs: list[Path], net: Net, options: Options, log=None, db=None, cand
         "inputs": [_describe_input(Path(path), label) for path, label in zip(inputs, labels)],
         "options": {"first_party_groups": list(options.first_party_groups),
                     "first_party_jars": list(options.first_party_jars),
-                    "first_party_npm": list(options.first_party_npm), "exclude": list(options.exclude),
+                    "first_party_npm": list(options.first_party_npm), "first_party_pypi": list(options.first_party_pypi),
+                    "public_mirrors": list(options.public_mirrors), "public_npm": list(options.public_npm),
+                    "public_pypi": list(options.public_pypi), "exclude": list(options.exclude),
                     "scan_js": options.scan_js, "licenses": options.licenses,
                     "vulnerabilities": options.vulnerabilities,
                     "upgrades": options.vulnerabilities and options.upgrades, "class_search": options.class_search,
@@ -1814,6 +1997,7 @@ def scan(inputs: list[Path], net: Net, options: Options, log=None, db=None, cand
         "first_party": sorted(first_party, key=lambda x: x["filename"]),
         "unidentified": sorted(unidentified, key=lambda x: x["filename"]),
         "unmatched_scripts": sorted(set(unmatched_scripts)),
+        "scripts_not_looked_up": sorted({at for locations in scripts_not_looked_up for at in locations}),
         "bundled_scripts": sorted(set(bundled_scripts)),
         # What nothing matches in a published library is the library's own: listed for compare only.
         "unmatched_library_scripts": sorted(set(unmatched_in_libraries)),
@@ -1840,6 +2024,7 @@ def scan(inputs: list[Path], net: Net, options: Options, log=None, db=None, cand
             ("Java", java_taken), ("Python", python.taken_for_covered), ("npm", npm_taken)) if found_at},
         "unpinned_requirements": python.unpinned,
         "outside_registry": outside_registry,
+        "kept_back": kept_back.listed(is_checked_locally),
         # For compare as well: the copy that states the version may not be the one that this file gets.
         "version_from_elsewhere": version_from_elsewhere,
         "from_a_folder": [{"ecosystem": ecosystem, "package": name, "locations": sorted(found_at)}
@@ -1880,13 +2065,16 @@ def scan(inputs: list[Path], net: Net, options: Options, log=None, db=None, cand
         result["summary"]["scripts_in_published_jars"] = {
             "matched": matched_in_libraries, "version_not_determined": without_version,
             "unmatched": len(result["unmatched_library_scripts"])}
+    unchecked = [c for c in items if c.get("vulnerabilities_checked") is False]
+    names_not_sent = sum(record.keeps(c["ecosystem"], c["name"]) and not is_checked_locally(c["ecosystem"]) for c in unchecked)
     incomplete = {
         "jars_not_looked_up": sum(1 for u in result["unidentified"] if lookup_failed(u)),
-        "scripts_not_looked_up": scripts_not_looked_up,
+        "scripts_not_looked_up": len(scripts_not_looked_up),
         "files_not_read": len(unread),
         "lockfiles_not_read": lockfiles_not_read + len(python.locks_not_read),
         "jar_files_not_compared": sum(1 for c in items for f in c["files"] if f["published"] == "unchecked"),
-        "vulnerabilities_not_checked": sum(1 for c in items if c.get("vulnerabilities_checked") is False),
+        "vulnerabilities_not_checked": len(unchecked) - names_not_sent,
+        "names_not_sent": names_not_sent,
         "licenses_not_looked_up": licenses_not_looked_up,
         "kev_catalog_unavailable": options.vulnerabilities and not kev_available,
         "upgrade_versions_not_checked": upgrades_not_checked,
@@ -1899,6 +2087,10 @@ def scan(inputs: list[Path], net: Net, options: Options, log=None, db=None, cand
     }
     result["summary"]["incomplete"] = {k: v for k, v in incomplete.items() if v}
     result["summary"]["candidates"] = candidate_summary
+    not_published = record.not_published() - {(c["ecosystem"], c["name"]) for c in items if c["vulnerabilities"]}
+    result["names_not_published"] = registries.own_looking(
+        not_published, {(c["ecosystem"], c["name"]) for c in items} - not_published)
+    result["summary"]["requests"] = record.summary()
     if named_products:
         result["summary"]["products"] = products.summarize(result["products"])
     if application := products.told(result):
@@ -2264,6 +2456,8 @@ def _attach_licenses(net, items, jar_hints, workers, warnings, repositories=(), 
         try:
             if declared and (declared.get("names") or declared.get("expressions")):
                 return declared
+            if outgoing.keeps(item["ecosystem"], item["name"]):
+                return None
             return _declared_license(net, item["ecosystem"], item["name"], item["version"],
                                      jar_hints.get(item["purl"]), repositories) or stated(item)
         except OfflineMiss:
@@ -2294,59 +2488,130 @@ def _attach_licenses(net, items, jar_hints, workers, warnings, repositories=(), 
 
 def _license_of_published_pom(net, item) -> dict | None:
     try:
-        names = maven.central_licenses(net, *item["name"].split(":", 1), item["version"])
+        names = maven.published_licenses(net, (*item["name"].split(":", 1), item["version"]))
     except NetError:
         return None
     return {"names": names, "source": "Maven Central POM"} if names else None
 
 
-def awaits_published_pom(file: dict) -> bool:
+def _awaits_published_pom(file: dict) -> bool:
     """Whether what a component's file depends on is only told by the POM published with it."""
     return "dependencies" not in file and file["confidence"] in ("exact", "content")
 
 
-def _attach_published_dependencies(net, items, workers, warnings, repositories=()) -> int:
-    """What a jar without a pom.xml of its own depends on, from the POM published for it (Gradle builds carry
-    none: Spring's jars). Only for files the registry has: a POM is published with them. Returns how many
-    such files could not be read."""
-    pending = {}
+def lacks_published_pom(component: dict) -> bool:
+    """Whether a POM that is published for a component of a result, or one of its parents, was not there to tell what the
+    component depends on."""
+    return any(map(_awaits_published_pom, component["files"])) or any(
+        (copy.get("dependencies") or {}).get("parent_not_read") for copy in (*component["files"], *component.get("merged_copies", ())))
+
+
+class _Needy(NamedTuple):
+    """A jar, or a copy of a library in one, of whose dependencies published POMs tell something."""
+    coordinate: tuple[str, str, str]
+    entry: dict             # of the result
+    own: Stated | None      # what the pom.xml in the jar states
+    asked: tuple[str, str, str]
+    repository: str = maven.CENTRAL     # where that is looked for first
+
+
+def _attach_published_dependencies(net, items, poms_in_jars, workers, warnings, repositories=()) -> int:
+    """What a jar without a pom.xml of its own depends on, from the POM published for it (Gradle builds carry none: Spring's
+    jars; only for files the registry has: a POM is published with them), and what the parents declare that a POM names.
+    ``poms_in_jars``: what a pom.xml states, by the SHA-1 of the jar that it is in and its coordinate. Returns how many such
+    files could not be read."""
+    needy = []
     for item in items:
         if item["ecosystem"] != "maven":
             continue
+        coordinate = (*item["name"].split(":", 1), item["version"])
         for file in item["files"]:
-            if awaits_published_pom(file):
-                group, artifact = item["name"].split(":", 1)
-                pending.setdefault((group, artifact, item["version"]), []).append(file)
+            own, repository = poms_in_jars.get((file["sha1"], coordinate)), file.get("repository", maven.CENTRAL)
+            if _awaits_published_pom(file):
+                needy.append(_Needy(coordinate, file, None, coordinate, repository))
+            elif own and own.parent:
+                # Of the file that is published the parent is published too. Any other pom.xml may have been changed, and
+                # its parent be one that nobody else is to hear of.
+                published = file["confidence"] == "exact" and "${" not in "".join(own.parent)
+                needy.append(_Needy(coordinate, file, own, own.parent if published else coordinate, repository))
+        needy += [_Needy(coordinate, copy, own, coordinate) for copy in item.get("merged_copies") or ()
+                  if (own := poms_in_jars.get((copy["jar"], coordinate))) and own.parent]
 
-    def read(coordinate):
-        try:
-            found = maven.published_pom(net, coordinate, repositories)
-        except OfflineMiss:
-            return "offline"
-        except NetError as error:
-            return error
-        if not found:
+    def read(asked):
+        coordinate, first = asked
+        if not maven.COORDINATE.fullmatch(":".join(coordinate)) or outgoing.keeps("maven", ":".join(coordinate[:2])):
             return None
-        text, repository = found
-        return {"source": "Maven Central POM" if repository == maven.CENTRAL else f"POM from {repository}",
-                "declared": declared_dependencies(text)}
+        try:
+            found = maven.published_pom(net, coordinate, repositories, first)
+        except NetError as error:       # an OfflineMiss among them
+            return error
+        return found and (stated_in(found[0]), found[1])
 
-    offline, failed = 0, []
-    for coordinate, answer in zip(pending, map_parallel(read, list(pending), workers)):
-        if isinstance(answer, dict):
-            for file in pending[coordinate]:
-                file["dependencies"] = answer
-        elif answer == "offline":
-            offline += len(pending[coordinate])
-        elif answer is not None:
-            failed += [(coordinate, answer)] * len(pending[coordinate])
-    if failed:
-        warnings.append(f"dependencies not known for {len(failed)} jar{'' if len(failed) == 1 else 's'}: the "
-                        f"published POM could not be read ({':'.join(failed[0][0])}: {failed[0][1]})")
-    if offline:
-        warnings.append(f"dependencies not known for {offline} jar{'' if offline == 1 else 's'} without a pom.xml "
-                        "of their own: the published POM is not in the cache, and this scan does not go online" + _CARRIED)
-    return offline + len(failed)
+    # A parent is looked for first where the POM that names it was, and two repositories may have different ones of one name.
+    answers, waiting = {}, [(one.asked, one.repository) for one in needy]
+    for _ in range(maven.MOST_PARENTS):
+        if not (waiting := sorted(set(waiting).difference(answers))):
+            break
+        answers.update(zip(waiting, map_parallel(read, waiting, workers)))
+        waiting = [(answer[0].parent, answer[1]) for asked in waiting
+                   if isinstance(answer := answers[asked], tuple) and answer[0] and answer[0].parent]
+
+    def above(coordinate, first) -> tuple[dict, NetError | None, bool]:
+        """What is stated by the POMs from this one up, the error that ended it, and whether it is all."""
+        found = {}
+        while coordinate and coordinate not in found:
+            answer = answers.get((coordinate, first))
+            if not isinstance(answer, tuple) or not answer[0]:
+                return found, answer if isinstance(answer, NetError) else None, False
+            found[coordinate], first = answer
+            coordinate = answer[0].parent
+        return found, None, True
+
+    unread = {"file": [], "parent": []}
+    for one in needy:
+        parents, error, whole = above(one.asked, one.repository)
+        published = parents.pop(one.asked, None) if one.asked == one.coordinate else None
+        if one.own is None:
+            if published is None:
+                if error:
+                    unread["file"].append((one, error))
+                continue
+            repository = answers[one.asked, one.repository][1]
+            one.entry["dependencies"] = {"source": "Maven Central POM" if repository == maven.CENTRAL else f"POM from {repository}"}
+        elif published:
+            # It is what a build goes by, and says more than the one in the jar where the parent's part was written into it.
+            parents = {one.coordinate: published, **parents}
+            whole = whole and _same_parent(one.own.parent, published.parent or one.own.parent)
+        one.entry["dependencies"] |= {
+            "declared": names_needed(one.own or published, [*parents.values()]),
+            **({"also_from": [":".join(coordinate) for coordinate in parents]} if parents else {}),
+            **({} if whole else {"parent_not_read": True})}
+        if error:
+            unread["parent"].append((one, error))
+    return _told_of_unread(unread, warnings)
+
+
+def _same_parent(stated: tuple[str, str, str], published: tuple[str, str, str]) -> bool:
+    return all("${" in part or part == other for part, other in zip(stated, published))
+
+
+def _told_of_unread(unread: dict[str, list[tuple[_Needy, NetError]]], warnings: list[str]) -> int:
+    count = 0
+    for kind, (what, reason) in {
+            "file": ("dependencies not known for {} jar{}", "the published POM"),
+            "parent": ("the dependencies that only a parent POM declares are not known for {} jar{} or merged librar{}", "a published POM")}.items():
+        failed = [(one, error) for one, error in unread[kind] if not isinstance(error, OfflineMiss)]
+        offline = len(unread[kind]) - len(failed)
+        said = lambda number: what.format(number, "" if number == 1 else "s", "y" if number == 1 else "ies")
+        if failed:
+            one, error = failed[0]
+            warnings.append(f"{said(len(failed))}: {reason} could not be read ({':'.join(one.coordinate)}: {error})")
+        if offline:
+            warnings.append(f"{said(offline)}{' without a pom.xml of their own' if kind == 'file' else ''}: {reason} is not in the cache, "
+                            "and this scan does not go online" + _CARRIED)
+        # Offline there is no more to be had, and what the library's own POM declares is known.
+        count += len(failed) + (offline if kind == "file" else 0)
+    return count
 
 
 def _declared_license(net, ecosystem, name, version, hint=None, repositories=()) -> dict | None:
@@ -2383,8 +2648,10 @@ def _attach_vulnerabilities(net, db, items, also_published, workers, warnings, l
     packages = sorted({(c["ecosystem"], c["name"], c["version"]) for c in items}
                       | {other for others in (*also_published.values(), *namesakes.values()) for other in others})
     local = [p for p in packages if db is not None and db.has(OSV_DATASET[p[0]])]
-    found, failures, incomplete = vulns.query(net, [p for p in packages if p not in local],
+    kept = {p for p in packages if p not in local and outgoing.keeps(*p[:2])}
+    found, failures, incomplete = vulns.query(net, [p for p in packages if p not in local and p not in kept],
                                               workers=max(workers, 8))
+    incomplete |= kept
     found_locally, unread = vulns.query_local(db, local) if local else ({}, set())
     found.update(found_locally)
     warnings += failures
@@ -2454,7 +2721,8 @@ def _attach_vulnerabilities(net, db, items, also_published, workers, warnings, l
     # The catalog is a megabyte; without findings there is nothing to look up in it.
     if table:
         try:
-            kev_dates = db.kev() if db is not None and db.has("kev") else vulns.kev(net)
+            with outgoing.about(*sorted(table)):
+                kev_dates = db.kev() if db is not None and db.has("kev") else vulns.kev(net)
         except NetError as error:
             kev_available = False
             warnings.append(f"CISA KEV catalog unavailable: {error}")

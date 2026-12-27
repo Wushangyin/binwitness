@@ -56,7 +56,7 @@ licenses     permissive 34
 
 CycloneDX 1.5 SBOM，含漏洞、识别证据、出现位置和[依赖关系图](#依赖关系图)。
 
-同一组件出现在几个不同文件里的，每个文件一条，各带哈希；自有 jar 和未识别 jar 作为 `file` 组件列出，带哈希。
+同一组件出现在几个不同文件里的，每个文件一条，各带哈希；如果还合并进了其他 jar，另有一条不带哈希的（`bom-ref` 以 `#merged` 结尾）。自有 jar 和未识别 jar 作为 `file` 组件列出，带哈希。
 
 可识别的 SPDX 表达式写入 `expression`，其他声明的原文保存在 `license.name` 中。按名称识别出的许可证有 SPDX 编号时，写入 `license.id`。`metadata.component` 描述被扫描的对象。
 
@@ -66,7 +66,7 @@ CycloneDX 1.5 SBOM，含漏洞、识别证据、出现位置和[依赖关系图]
 
 ### `sbom.spdx.json`
 
-SPDX 2.3 SBOM，包与 CycloneDX 相同：每个输入、每个文件一个，各带校验和、purl 和声明的许可证。
+SPDX 2.3 SBOM，包与 CycloneDX 相同：每个输入、每个文件各一个，合并进其他 jar 的组件也有一个；都带 purl 和声明的许可证，文件另带校验和。
 
 `CONTAINS` 按各自的发现位置给出（war 里的 jar、shade 进某个 jar 的库），`DEPENDS_ON` 即依赖关系图。漏洞写成受影响包上指向 OSV 的 `SECURITY` 引用。
 
@@ -82,11 +82,15 @@ SPDX 2.3 SBOM，包与 CycloneDX 相同：每个输入、每个文件一个，�
 
 [你指定的产品](candidates.md#应用本身--product)的记录也是 `vulnerabilities.csv` 里的行，`affects` 写有 `product named by the user`。
 
-`vulnerabilities.csv` 的最后两列是每个受影响组件的可达性（一行写完），以及该发现是否只影响开发依赖。
+`vulnerabilities.csv` 的最后几列里有：每个受影响组件的可达性（一行写完），该发现是否只影响开发依赖，以及 `accepted`，即[门禁](gate.md#已接受的风险)得知的接受情况，没用 `--accepted` 时为空。
 
 组件的漏洞没有查询时，`components.csv` 里的计数留空，不写 0。扫描没有查全时，`vulnerabilities.csv` 的最后一行 id 为 `INCOMPLETE`，在 `summary` 列写明哪些没查，免得把没有发现的表格当成没有问题。
 
 会被表格软件当成公式执行的单元格（如文件名以 `=` 开头）前面加一个撇号。
+
+### `upgrades.csv`
+
+按先后顺序列出要改什么：目标版本、能消除什么、还剩什么及原因。各列见[升级建议](upgrades.md#按顺序列出upgradescsv)。写法与上面两张表相同：UTF-8 带字节顺序标记，不含公式，有内容没查时加一行 `INCOMPLETE`。
 
 ### `candidates.csv`
 
@@ -96,13 +100,38 @@ SPDX 2.3 SBOM，包与 CycloneDX 相同：每个输入、每个文件一个，�
 
 扫描目录时才写。里面是文件的摘要，[审阅引用项目的文件](mcp.md#跟扫描时一样的文件)时，binwitness 靠它认出是不是当时扫描的那些。请跟 `binwitness.json` 放在一起，缺了它，这类证据会标成 `unconfirmed`。文件里没有明文的名称和路径，但[名称可以靠猜测来验证](limitations.md#引用项目文件的证据只对这些文件负责)，请跟扫描结果一样保管。
 
+### `requests.jsonl`
+
+扫描向网络上的服务询问了什么、为哪一项询问，每个请求一行。各字段见[一次扫描发送了什么](network.md#一次扫描发送了什么requestsjsonl)。
+
+### `gate.json`
+
+用了 `--fail-on` 或 `--fail-on-kev` 才写：退出状态码，以及[它的依据](gate.md#gatejson)。
+
+### `report.html`
+
+扫描不写这个文件。`binwitness report out` 用 `out` 里的 `binwitness.json` 生成它，不查询任何服务；加 `-o DIR` 写到别处。它是单独一个文件，不引用外部资源，黑白，可以在浏览器里看、打印或转交。开头几行是各项数字，以及漏洞数据最早和最晚的日期。之后按读者要做的事排列：
+
+1. 不知道的：失败的和关掉的查询，应用自身的情况（有没有用 `--product` 查过它自己的产品公告），没能查询的脚本，名称或版本不明的文件，依赖不在结果里的项目，以及扫描的警告。
+2. 要改什么：`upgrades.csv` 里的各步，顺序相同，写明每一步能消除什么、还剩什么及原因。后面是没能核对任何版本的组件，以及已接受的风险。同一条漏洞涉及几个组件时，会在几步里各消除一次，所以各步的数字相加可能多于漏洞总数。
+3. 各条漏洞：涉及哪些组件、在哪里、组件是怎样认出来的、哪个版本修复，以及路径搜索的结果。可能与某个组件有关、没有人确认过的记录另列一张表：最严重的 20 条，并写明还有多少条，其余在 `candidates.csv`。它们不算进漏洞数。
+4. 全部组件及许可证，各数据源及日期，所用选项，以及扫描向服务询问了什么。
+
+文件和名称的长列表只列前 20 项，同一个组件的位置只列前 3 处，并写明还有多少项、完整的在 `binwitness.json` 的哪个字段。漏洞、步骤和组件不会截断。
+
+目录里有 `gate.json`、而且说的正是这次扫描时，报告会写上退出状态，并在对应的漏洞旁写明由谁接受、到哪天、理由是什么。助手的[审阅记录](mcp.md#审阅记录)只写有几条、在哪个文件，不写结论。
+
+文件名、包名和公告里的文字无论含有什么，都只当文字显示。看不见的字符和会改变文字方向的字符写成 `\u202e` 这样的形式。页面里没有脚本，页面自带的策略也不让浏览器加载或运行任何内容。
+
+报告是英文的，措辞和版式在任何版本中都可能调整。供程序读取的是 `binwitness.json`。
+
 ### `reviews.json` 和 `reviews.csv`
 
 扫描不写这两个文件。助手的[审阅记录](mcp.md#审阅记录)保存在 `binwitness.json` 旁边的 `reviews.json` 里，`binwitness reviews out -o DIR` 把它们做成表格。再次扫描到同一个目录时，审阅会保留，表格里会写明每条[所引的内容现在是否还一样](mcp.md#重新扫描之后)。
 
 ## 结果不完整时
 
-查询失败时（服务宕机，或 `--offline` 时缓存里没有），或有文件读不出来时，摘要中会有一行 `INCOMPLETE` 说明哪些没查，`binwitness.json` 的 `summary.incomplete` 给出计数，没查漏洞的组件标有 `vulnerabilities_checked: false`。这些组件漏洞为零的意思是「没查」，不是「没有」。SBOM 和表格也会按上文所述的方式写明。
+查询失败时（服务宕机，或 `--offline` 时缓存里没有），有文件读不出来时，或有包因[名字可能不公开](network.md#来自自有包仓库的包)而没有查询时，摘要中会有一行 `INCOMPLETE` 说明哪些没查，`binwitness.json` 的 `summary.incomplete` 给出计数，没查漏洞的组件标有 `vulnerabilities_checked: false`。这些组件漏洞为零的意思是「没查」，不是「没有」。SBOM 和表格也会按上文所述的方式写明。
 
 答非所问的回答不论状态码是什么，都算查询失败，例如该返回版本列表却返回了代理的登录页，或记录只有半截。这样的回答不进缓存。
 
@@ -142,13 +171,23 @@ OSV 重复返回翻页令牌时，扫描保留已读到的发现，并标记查�
 
 ## 依赖关系图
 
-每个 jar 的依赖取自它自带的 POM（`META-INF/maven/.../pom.xml`）所声明的依赖。不带 POM 的 jar（如 Gradle 构建的），只要文件与已发布的一致，就取随它发布的 POM。声明的依赖连到与声明方一起交付的 jar：同在最内层的归档里（war、发行版 zip）、同在一个容器镜像或同一个被扫描的目录里，或者装在声明方内部（Spring Boot jar 的 `BOOT-INF/lib`）。
+每个 jar 的依赖取自它自带的 POM（`META-INF/maven/.../pom.xml`）所声明的依赖，加上各级父 POM 里声明的。不带 POM 的 jar（如 Gradle 构建的），只要文件与已发布的一致，就取随它发布的 POM。声明的依赖连到与声明方一起交付的 jar：同在最内层的归档里（war、发行版 zip）、同在一个容器镜像或同一个被扫描的目录里，或者装在声明方内部（Spring Boot jar 的 `BOOT-INF/lib`）。
 
 按 groupId 和 artifactId 匹配，不比较版本，因为交付的版本就是构建选定的版本。test 范围的依赖不算；provided 和 optional 的依赖，交付物里实际带了就算。
 
-`binwitness.json` 中，每个组件、每个自有 jar 和未识别 jar 上的 `depends_on` 列出它依赖的对象，用 purl 表示（没有 purl 的 jar 写作 `file:<sha1>`）。`[]` 表示它的依赖一个都没随交付，`null` 表示不知道它依赖什么。
+合并进某个 jar 的库，依赖取自它在这个 jar 里自带的那份 `pom.xml`。先在合并进同一个 jar 的库里找，找不到再找旁边一起交付的 jar。jar 自己的 `pom.xml` 和这些库的 `pom.xml` 靠各自写明的坐标区分；写明的坐标跟库对不上的 `pom.xml` 不采用。
 
-`summary.dependencies` 统计各依赖取自何处。两份 SBOM 带的是同一张图：CycloneDX 的 `dependencies`，SPDX 的 `DEPENDS_ON`。不知道依赖的 jar 在图中没有条目；每个输入依赖于其中没有被其他 jar 依赖的那些 jar。
+已发布的 POM 可能在合并时改写过，去掉了现在已经装在里面的依赖。所以这类 jar 的依赖如果只能从已发布的 POM 里读，而读到的又一个都没随交付，就写作不知道。
+
+父 POM 读的是已发布的那份。jar 与已发布的文件一致时，按它的 `pom.xml` 写明的父 POM 去取。其他 jar 以及合并进来的库，`pom.xml` 可能改过，写的父 POM 也可能是你自己的，所以改为取同一坐标已发布的 POM，把它和它的父 POM 声明的依赖加进来。POM 里的 profile，只算对某个 Java 版本及以后全部版本生效的（`[9,)`）；一个都没有时，算默认启用的。自有的 jar（`--first-party-group`），以及扫描没有得出坐标的 jar，不取父 POM。只从 `--maven-repo` 仓库得知的父 POM，就在这些仓库里找；只有交付物里已有出自 Maven Central 的 jar，且其 groupId 与父 POM 的相同或互为上下级时，才向 Maven Central 查。
+
+有四种依赖看不到：artifactId 写成属性、而各级 POM 都没定义这个属性的；由属性、文件或操作系统决定是否启用的 profile 里的；合并进来时没带 `pom.xml` 的库的依赖（Gradle 构建的库多数如此）；没有公开发布的父 POM 里声明的。
+
+`binwitness.json` 中，每个组件、每个自有 jar 和未识别 jar 上的 `depends_on` 列出它依赖的对象，用 purl 表示（没有 purl 的 jar 写作 `file:<sha1>`）。`[]` 表示它的依赖一个都没随交付，`null` 表示不知道它依赖什么。同一个组件有多份时，写的是各份依赖的总和。组件上的 `merged_copies` 列出它合并进了哪些 jar（`jar`，SHA-1），以及它在那个 jar 里的 `pom.xml` 声明了哪些依赖（`dependencies`，没带 `pom.xml` 时没有这一项）。
+
+文件和合并进来的库上的 `dependencies` 写明：声明了哪些依赖（`declared`）、取自哪份 POM（`source`）、另外读了哪些已发布的 POM（`also_from`）。有父 POM 没读到时带 `parent_not_read`，这时依赖可能不止这些。
+
+`summary.dependencies` 统计各依赖取自何处，`parents_not_read` 是父 POM 没读全的文件数，其中 `merged_libraries` 单独统计合并进 jar 的库。两份 SBOM 带的是同一张图：CycloneDX 的 `dependencies`，SPDX 的 `DEPENDS_ON`。不知道依赖的 jar 在图中没有条目；每个输入依赖于其中没有被其他 jar 依赖的那些 jar。
 
 <a id="npm-包由谁带入"></a>
 

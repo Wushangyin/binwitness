@@ -9,7 +9,7 @@ import pytest
 from binwitness import cli, evidence, reviews, scanned_files
 from binwitness.mcp_server import Config, Refused, Service
 from binwitness.net import Net
-from helpers import ScriptedTransport
+from helpers import ScriptedTransport, without_links
 from test_cli import npm_scan
 
 GLOB, TOOL = "pkg:npm/globber@1.0.0", "pkg:npm/bundler@1.0.0"
@@ -119,7 +119,10 @@ def test_a_file_outside_what_was_scanned_is_not_evidence(project):
     (project / "other").mkdir()
     (project / "other" / "find.js").write_text(CODE)
     (project / "secret.js").write_text(CODE)
-    (project / "app" / "link.js").symlink_to(project / "secret.js")
+    try:
+        (project / "app" / "link.js").symlink_to(project / "secret.js")
+    except OSError:
+        without_links()
     served = serve(project, roots=(project / "app",))
     line = {"line": 3, "text": "export const find = (p) => glob(p)"}
     record(served, [{"file": "app/src/find.js", **line}])

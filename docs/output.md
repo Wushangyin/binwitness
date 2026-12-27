@@ -72,8 +72,9 @@ recognised in.
 CycloneDX 1.5 SBOM with vulnerabilities, identity evidence, occurrences and the [dependency
 graph](#dependency-graph).
 
-A component found in several different files has one entry per file, each with its hashes; first-party and
-unidentified jars are `file` components with their hashes.
+A component found in several different files has one entry per file, each with its hashes. If it is merged into other jars as
+well, it has one more for that, without hashes (`#merged` at the end of its `bom-ref`). First-party and unidentified jars are
+`file` components with their hashes.
 
 Recognized SPDX expressions go in `expression`. Other declarations retain their text in `license.name`.
 Licenses identified by name use `license.id` when available. `metadata.component` describes what was scanned.
@@ -87,8 +88,8 @@ What the scan did not check is a `binwitness:incomplete` property of `metadata`,
 
 ### `sbom.spdx.json`
 
-SPDX 2.3 SBOM with the same packages, one per input and per file, each with its checksums, purl and declared
-license.
+SPDX 2.3 SBOM with the same packages: one per input, per file, and per component that is merged into other jars, each with its
+purl and declared license, and a file with its checksums.
 
 `CONTAINS` follows where each was found (a jar in a war, a library shaded into the jar it is in), `DEPENDS_ON`
 the dependency graph. Vulnerabilities are `SECURITY` references to OSV on the packages they affect.
@@ -113,8 +114,9 @@ its own for that, with the ecosystem `APPLICATION`.
 The records of a [product that you named](candidates.md#the-application-itself---product) are rows of `vulnerabilities.csv` too,
 with `product named by the user` in `affects`.
 
-The last two columns of `vulnerabilities.csv` are the reachability of each affected component, in one line,
-and whether the finding affects development dependencies alone.
+Among the last columns of `vulnerabilities.csv` are the reachability of each affected component, in one line,
+whether the finding affects development dependencies alone, and `accepted`: what a [gate](gate.md#accepted-risks) was told of an
+accepted risk, empty without `--accepted`.
 
 Where the vulnerabilities of a component were not looked up, a count in `components.csv` is blank instead of 0. When
 the scan did not check everything, the last row of `vulnerabilities.csv` has the id `INCOMPLETE` and names in `summary`
@@ -122,6 +124,12 @@ what was not checked, so that a table without findings is not taken for a clean 
 
 A cell that a spreadsheet would run as a formula (a file named `=cmd…jar`) is written with a leading
 apostrophe.
+
+### `upgrades.csv`
+
+What to change, in the order to take it, with the target version, what that clears and what remains, and why. [Upgrade
+advice](upgrades.md#in-order-upgradescsv) explains the columns. The same rules hold for it: UTF-8 with a byte order mark, no
+formulas, and an `INCOMPLETE` row when something was not checked.
 
 ### `candidates.csv`
 
@@ -136,6 +144,47 @@ marked `unconfirmed`. It holds no name and no path in plain text, but [names can
 guessed](limitations.md#evidence-from-project-files-vouches-for-those-files-alone) from it, so treat it like the
 result.
 
+### `requests.jsonl`
+
+What the scan asked of services on the network, one request to a line, and what for. [What a scan has
+sent](network.md#what-a-scan-has-sent-requestsjsonl) explains the fields.
+
+### `gate.json`
+
+Written only with `--fail-on` or `--fail-on-kev`: the exit status, and [what it rests on](gate.md#gatejson).
+
+### `report.html`
+
+A scan does not write it: `binwitness report out` makes it from the `binwitness.json` in `out`, without asking any service, and
+`-o DIR` writes it elsewhere. It is one file with nothing outside it, in black and white, to be read in a browser, printed or
+handed on. The first lines have the numbers and the oldest and the newest date of the vulnerability data. The order after that is
+that of what a reader has to do:
+
+1. What is not known: lookups that failed or were turned off, what became of the application itself (whether its own product was
+   looked up, with `--product`), scripts that could not be looked up, files without a known name or version, projects whose
+   dependencies are not in the result, and the scan's warnings.
+2. What to change: the steps of `upgrades.csv`, in its order, with what each clears, what remains and why. Components for which
+   no version could be checked follow, and the risks that were accepted. A vulnerability that is in several components is
+   cleared in several steps, so the numbers of the steps can add up to more than there are.
+3. The vulnerabilities, each with the components it is in, where they are, how each is known, the version that has the fix and what
+   the search for a path found. Records that may concern a component, and that nobody has confirmed, are in a table of their own:
+   the 20 most severe, with the number of the rest, which `candidates.csv` has. They do not count as vulnerabilities.
+4. All components with licenses, the data sources with their dates, the options, and what the scan asked of services.
+
+Long lists of files and names stop after 20, the places of one component after 3, with the number of the rest and the field of
+`binwitness.json` that has them all.
+Vulnerabilities, steps and components are never cut.
+
+A `gate.json` in the directory is taken up if it is about this very scan: the exit status, and beside each vulnerability who
+accepted it, until when and why. Of an assistant's [reviews](mcp.md#reviews) it gives the number and the file they are in, not what
+they conclude.
+
+File names, package names and the text of advisories are shown as text whatever is in them. Characters that cannot be seen, or that
+turn the order of others around, are written as their code, like `\u202e`. The page has no script, and its own policy keeps a browser from loading or
+running anything.
+
+It is in English, and its wording and layout may change in any version. For a program there is `binwitness.json`.
+
 ### `reviews.json` and `reviews.csv`
 
 A scan does not write these. An assistant's [reviews](mcp.md#reviews) are kept in `reviews.json` beside
@@ -144,8 +193,8 @@ there; the table then says of each whether [what it cites is still the same](mcp
 
 ## Incomplete results
 
-When a lookup fails (a service is down, or `--offline` finds nothing cached) or a file cannot be read, the summary has
-an `INCOMPLETE` line saying what was not checked, `summary.incomplete` in `binwitness.json` counts it, and each
+When a lookup fails (a service is down, or `--offline` finds nothing cached), a file cannot be read, or a package is not looked
+up because [its name may not be public](network.md#packages-from-a-registry-of-your-own), the summary has an `INCOMPLETE` line saying what was not checked, `summary.incomplete` in `binwitness.json` counts it, and each
 component whose vulnerabilities were not looked up has `vulnerabilities_checked: false`. No vulnerabilities there means
 "not checked", not "none". The SBOMs and the tables say so as well, each in the way described above.
 
@@ -224,8 +273,8 @@ a bare `BSD`, is kept as it is. A GPL text that says neither "only" nor "or late
 
 ## Dependency graph
 
-Each jar's dependencies are those its own POM declares (`META-INF/maven/.../pom.xml`). A jar that carries
-none, such as a Gradle build, takes those of the POM published with it, if the file is the published one. A
+Each jar's dependencies are those its own POM declares (`META-INF/maven/.../pom.xml`), with those that its parent POMs add. A
+jar that carries none, such as a Gradle build, takes those of the POM published with it, if the file is the published one. A
 dependency is linked to a jar delivered with the one that declares it: in the same innermost archive (a war, a
 distribution zip), the same container image or the same scanned directory, or carried inside it (a Spring Boot
 jar's `BOOT-INF/lib`).
@@ -234,11 +283,39 @@ It is matched by groupId and artifactId; versions are not compared, since the ve
 build chose. Test dependencies are left out; provided and optional ones count when the delivery carries them
 anyway.
 
+A library merged into a jar has the dependencies that its own `pom.xml` in that jar declares. They are looked for among the
+libraries merged into the same jar first, and only when they are not there in the jars delivered beside it. The jar's own
+`pom.xml` is told from those of the libraries by the coordinate it states. A `pom.xml` that states another coordinate than the
+library's is not used.
+
+A published POM can have been rewritten when the libraries were merged, without the dependencies that are inside now. So when
+the dependencies of such a jar could only be read from there and none of them is delivered, they are given as not known.
+
+Parent POMs are read as published. For a jar that is the published file, they are those that its `pom.xml` names. The
+`pom.xml` of any other jar, and of a merged library, may have been changed, and its parent may be one of your own. So the
+published POM of the same coordinate is asked for instead, and what it and its parents declare is added. Of the profiles in a
+POM, those count that are for all Java versions from one on (`[9,)`), and if there are none, those that are active by default.
+Parents are not asked for when the jar is one of your own (`--first-party-group`) or the scan has no coordinate for it. A
+parent that only a `--maven-repo` repository has told of is looked for in these repositories. Maven Central is asked for it
+only if a jar of the delivery is known to be from there whose groupId is the same, or above or below that of the parent.
+
+Four things are not seen: dependencies whose artifactId is a property that no POM defines, those of a profile that depends on
+a property, a file or an operating system, those of a merged library that came without its `pom.xml`, as many Gradle builds
+do, and what a parent POM adds that is not published.
+
 In `binwitness.json`, `depends_on` on each component and first-party or unidentified jar lists what it depends
 on, by purl (`file:<sha1>` for a jar without one). `[]` means none of its dependencies is delivered, `null`
-that they are not known.
+that they are not known. A component that is there more than once has what all its copies depend on. `merged_copies` on a
+component lists the jars it is merged into (`jar`, their SHA-1), each with what its `pom.xml` in there declares
+(`dependencies`, absent when it has none there).
 
-`summary.dependencies` counts where they were read from. The SBOMs carry the same graph: `dependencies` in
+`dependencies` on a file or a merged copy has the names declared (`declared`), the POM they are from (`source`), the published
+POMs that were read in addition (`also_from`), and `parent_not_read` when one of the parents could not be read: there may be
+more dependencies then.
+
+`summary.dependencies` counts where they were read from, and in `parents_not_read` the files whose parents could not all be
+read; `merged_libraries` in it does so for the libraries merged into jars.
+The SBOMs carry the same graph: `dependencies` in
 CycloneDX, `DEPENDS_ON` in SPDX. A jar whose dependencies are not known has no entry there, and each input
 depends on the jars in it that no other jar there depends on.
 

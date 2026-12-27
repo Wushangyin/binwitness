@@ -160,6 +160,9 @@ def test_keep_code_preserves_binwitness_json_and_writes_expected_store(tmp_path)
     plain_cmp = {k: v for k, v in res_plain.items() if k not in ("identity", "started", "finished")}
     keep_cmp = {k: v for k, v in res_keep.items() if k not in ("identity", "started", "finished")}
     keep_cmp["options"] = {k: v for k, v in keep_cmp["options"].items() if k != "keep_code"}
+    # The second is answered from the cache.
+    for one in (plain_cmp, keep_cmp):
+        one["summary"] = {k: v for k, v in one["summary"].items() if k != "requests"}
     assert plain_cmp == keep_cmp
 
     # No leftover temporary directories beside code/.

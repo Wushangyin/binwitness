@@ -128,8 +128,8 @@ is no option for your own packages: a private one listed like any other is looke
 
 ### The dependency graph is what the POMs declare
 
-Dependencies a parent POM or a profile adds are not followed, nor what a build resolved beyond its POM (Gradle
-module metadata, shading). A groupId left to a property the POM does not define is matched by artifactId only
+Parent POMs are followed as far as they are published, and of the profiles only [those that a build with a current Java
+has](output.md#dependency-graph). What a build resolved beyond its POM (Gradle module metadata, shading) is not seen. A groupId left to a property the POM does not define is matched by artifactId only
 when one jar delivered with it has that artifactId. Jars loose in a scanned directory are delivered together,
 so a directory holding several applications is linked across them.
 
@@ -200,9 +200,19 @@ seconds, and common libraries looked up for one delivery are already cached for 
 
 ### Online services can be down or rate-limited
 
-Failed lookups are retried with backoff for about a minute and then recorded as warnings, so a scan does not
+A failed lookup is retried with backoff for about a minute and then recorded as a warning, so a scan does not
 fail outright. The result is then marked `INCOMPLETE`, and `--fail-on` exits with status 4 rather than 0 when it
-finds nothing.
+finds nothing. A failure is never kept in the cache.
+
+A host that answers nothing for a minute, or for two minutes nothing but that it is busy (HTTP 429, 5xx), is not asked for the rest one
+lookup after the other. What happens is told on the error output:
+
+- A host that has not answered in this scan is left out. A single request finds out now and then whether it answers again, and if so
+  the lookups go on; what was left out until then stays left out.
+- One that had answered is waited for, up to about 100 seconds more, and so is every host when others had answered and all are
+  silent now. An interruption of the network of two and a half minutes therefore changes nothing in the result.
+- Where one or two hosts have been given up and nothing has been heard from any since, the next ones are given up after one or two
+  attempts, as there is no network then.
 
 ## MCP code access and reviews
 

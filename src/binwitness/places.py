@@ -13,7 +13,7 @@ from collections.abc import Iterable
 from typing import TYPE_CHECKING, Any
 
 from binwitness.archive import (BUILD_FILES, FOREIGN_MANIFESTS, GRADLE_PROPERTIES, JAR_SUFFIXES, LOCKFILES, TAR_SUFFIXES,
-                                ZIP_SUFFIXES)
+                                ZIP_SUFFIXES, as_written)
 from binwitness.localdb import DATASETS
 from binwitness.nvd import LEFT_OUT
 from binwitness.pypi import LOCKS
@@ -28,21 +28,22 @@ ARCHIVE_TOKEN = rf"J[0-9]+\.(?:{_SUFFIX})"
 PLACE_TOKEN = r"<(?:folder|file)[0-9]+>(?:\.[a-z0-9]+)?"
 
 PUBLIC_FOLDERS = frozenset("""
-    agent app app-inf application applications apps assets bin boot-inf build bundles classes client cn com common conf config
-    configuration css data db deploy deployments dist dist-packages doc docs endorsed etc example examples ext extensions fonts home
-    images img io jar jars java js layers lib lib64 libs license licenses local log logs main maven meta-inf modules net node_modules
+    agent app app-inf application applications apps assets bin boot-inf build bundles classes client cn com common conf conf.d config
+    configuration css data db default deploy deployments dist dist-packages doc docs endorsed etc example examples ext extensions fonts home
+    images img init.d io jar jars java js layers lib lib64 libs license licenses local log logs main maven meta-inf modules net node_modules
     opt org plugin plugins public resources root sbin scripts server services share shared site-packages sql src standalone static
-    system target test tests tmp tools usr var vendor versions war web web-inf webapp webapps webjars www
+    sysconfig system systemd target test tests tmp tools usr var vendor versions war web web-inf webapp webapps webjars www
 """.split())
 _PROJECT_FILES = frozenset({
     *BUILD_FILES, *FOREIGN_MANIFESTS, *LOCKFILES, *LOCKS, GRADLE_PROPERTIES, "settings.gradle", "settings.gradle.kts", "go.sum",
     "package.json", "bower.json", "requirements.txt", "requirements.in", "constraints.txt", "installed.json", "pom.properties",
-    "metadata", "pkg-info", "record", "dockerfile", "license", "license.txt", "license.md", "notice", "notice.txt", "readme",
+    "metadata", "pkg-info", "record", "dockerfile", "containerfile", "procfile", ".env", "jvm.options", "license", "license.txt", "license.md", "notice", "notice.txt", "readme",
     "readme.txt", "readme.md", "index.html", "index.js", "__init__.py", "spring-autoconfigure-metadata.properties",
     "spring-configuration-metadata.json", "additional-spring-configuration-metadata.json", "spring.components",
 })
 _FILE_SUFFIXES = frozenset("""
-    asar bat bin cer cfg class conf config crt css csproj csv dat db deb dll dylib env exe fsproj gradle groovy gz htm html imports
+    asar bash bat bin cer cfg class cmd cnf conf config crt css csproj csv dat db deb dll dylib env exe fsproj gradle groovy gz htm html
+    imports options policy service vmoptions
     factories ini jks java js json jsp jsx key kt kts less lock log map md mjs cjs p12 pem php properties ps1 py rb rpm scss sh so
     sql svg toml ts tsx txt vbproj vue whl wsdl xml xsd xsl xslt yaml yml
 """.split())
@@ -331,7 +332,10 @@ class Places:
         return False
 
     def _is_known_file(self, lower: str) -> bool:
-        return lower in _PROJECT_FILES or self._masker.is_public_file_name(lower)
+        lower = as_written(lower)
+        name, _, added = lower.rpartition(".")
+        return (lower in _PROJECT_FILES or self._masker.is_public_file_name(lower)
+                or name in (".env", "dockerfile") and self._masker.is_public_addition(added))
 
     def _new(self, name: str, kind: str, suffix: str = "") -> str:
         if not self._learning:
@@ -354,6 +358,8 @@ class Places:
             if token is None:
                 return match.group(0)
             source, begin, end = match.string, match.start(), match.end()
+            if name.startswith(".") and source[begin - 1:begin] == ">":
+                return match.group(0)       # the end of a token: <file3>.config is not a folder called .config
             if token.startswith("<file") and "." in name:
                 return token + match.group(0)[len(name):]
             if source[begin - 1:begin] != "/" and not source.startswith(("/", "!/"), end):

@@ -24,7 +24,7 @@ from pathlib import Path
 from urllib.parse import unquote
 from typing import Any
 
-from binwitness import (__version__, basis, codesearch, codestore, disassembly, evidence as checks, facts, licenses, masking, pages, products, reachability,
+from binwitness import (__version__, basis, codesearch, codestore, disassembly, evidence as checks, facts, licenses, masking, pages, products, reachability, registries,
                         reviews, uncovered, upgrades, vulns)
 from binwitness.archive import PAGES
 from binwitness.crosscheck import CLASSES, crosscheck, load_other
@@ -32,10 +32,11 @@ from binwitness.localdb import LocalDb
 from binwitness.maven import CENTRAL
 from binwitness.net import Net, NetError, default_cache_dir
 from binwitness.nvd import flags_of
-from binwitness.output import (INCOMPLETE, brought_in, families_of, family_text, finding_advice, reach_across, shown_component,
-                               upgrade_text, worst_findings)
+from binwitness.output import INCOMPLETE, finding_advice, reach_across, shown_component, worst_findings
 from binwitness.places import public_sources
+from binwitness.plan import families_of, family_text, plan, rank, upgrade_text
 from binwitness.scan import dev_only, known_by_a_trace, scopes_of, trace_only
+from binwitness.tree import brought_in
 from binwitness.vulns import SEVERITIES
 
 # In the order of what leaves the machine: nothing, what the local datasets lack, everything.
@@ -83,6 +84,11 @@ STATEMENT = ("Findings are the advisories OSV attributes to the components that 
 MATCHED_BY = ("The scan matched a package and version against OSV's affected data. Naming a product or platform does not by "
               "itself limit the issue to it. Check the code or any available fix for scope, and verify any required conditions "
               "against the delivery. If the evidence is inconclusive, answer unsure.")
+CALL_IS_NO = (
+    "call is no when the flawed method's callers were searched level by level (search_code with kind call, in the application and "
+    "with unit libraries), every search was complete, and at the end there is neither a class of the application's own nor one that "
+    "its configuration names. Reflection is not seen by a search: that goes into assumes, and is no reason to answer unsure. It is "
+    "not the end where the JDK passes the call on: through a service declaration (META-INF/services), an SPI or deserialization.")
 CANDIDATE_NOTE = ("Candidates are CVE records that no advisory in the local OSV data attributes to a package. Each "
                   "reaches a component through a CPE (an NVD product name) learned from the CVEs OSV does attribute "
                   "to it, and NVD's version range for that CPE; or, for a record NVD has given no CPE yet, through "
@@ -207,6 +213,7 @@ QUEUE_JUDGING = [
     "and Python projects: read the project's own files with your own tools, find what imports the package, and compare with what "
     "the advisory names. A package that others bring in (brought_in_by) is called by them: that the project does not name "
     "it settles nothing.",
+    CALL_IS_NO,
     "applies: is the record about this component at this version? The question for a candidate (get_candidate has "
     "the points to check), and for a finding whose advisory gives no upper bound.",
     "A review whose evidence_now is changed was given on something else than what is there now: answer it again. unchanged "
@@ -397,10 +404,6 @@ def _script_hits_shown(store: codestore.CodeStore, hits: list[dict], length: int
     return shown
 
 
-def _rank(severity: str | None) -> int:
-    return SEVERITIES.index(severity) if severity in SEVERITIES else len(SEVERITIES)
-
-
 def _existing(path: str | Path) -> Path | None:
     try:
         return Path(path).expanduser().resolve(strict=True)
@@ -432,7 +435,7 @@ def _named_as_shown(component: dict, masker: masking.Masker | None) -> dict:
     if shown is None:
         return component
     name, _, version = shown.partition("/")[2].partition("@")
-    return {**component, "purl": shown, "name": ":".join(name.rsplit("/", 1)), "version": version}
+    return {**component, "purl": shown, "name": ":".join(name.rsplit("/", 1)) if component["ecosystem"] == "maven" else name, "version": version}
 
 
 def _is_called(component: dict, text: str, masker: masking.Masker | None = None) -> bool:
@@ -476,7 +479,9 @@ class Service:
                    class_search: bool = False, first_party_groups: list[str] | None = None,
                    first_party_jars: list[str] | None = None, first_party_npm: list[str] | None = None,
                    exclude: list[str] | None = None, reachability_analysis: bool = True,
-                   named_products: list[str] | None = None) -> dict:
+                   named_products: list[str] | None = None, first_party_pypi: list[str] | None = None,
+                   public_mirrors: list[str] | None = None, public_npm: list[str] | None = None,
+                   public_pypi: list[str] | None = None) -> dict:
         lookup = self._lookup(lookup)
         if named_products:
             if not vulnerabilities:
@@ -507,7 +512,9 @@ class Service:
                     command.append(f"{flag}={value}")
             for flag, values in (("--maven-repo", self.config.maven_repos),
                                  ("--first-party-group", first_party_groups), ("--first-party-jar", first_party_jars),
-                                 ("--first-party-npm", first_party_npm), ("--exclude", exclude),
+                                 ("--first-party-npm", first_party_npm), ("--first-party-pypi", first_party_pypi),
+                                 ("--public-mirror", public_mirrors), ("--public-npm", public_npm),
+                                 ("--public-pypi", public_pypi), ("--exclude", exclude),
                                  ("--product", named_products)):
                 for value in values or ():
                     command.append(f"{flag}={value}")
@@ -681,7 +688,7 @@ class Service:
             if verdict and (c.get("upgrade") or {}).get("verdict") != verdict:
                 continue
             severities = [table[k]["severity"] for k in c["vulnerabilities"]]
-            if min_severity and not any(_rank(x) <= threshold for x in severities):
+            if min_severity and not any(rank(x) <= threshold for x in severities):
                 continue
             chosen.append(c)
         shown, paging = _page(chosen, offset, limit)
@@ -742,9 +749,11 @@ class Service:
         component = self._find(result, purl or "", masker)
         family = families_of(result).get(component.get("upgrade_family"))
         out = {k: v for k, v in component.items()
-               if k not in ("locations", "files", "vulnerabilities", "upgrade", "upgrade_family")}
+               if k not in ("locations", "files", "merged_copies", "vulnerabilities", "upgrade", "upgrade_family")}
         if masker and component["purl"] in masker.purls:
-            if isinstance(out.get("name"), str):
+            if component["ecosystem"] != "maven":
+                out["name"] = _named_as_shown(component, masker)["name"]
+            elif isinstance(out.get("name"), str):
                 parts = out["name"].split(":")
                 out["name"] = ":".join(
                     masker.packages.get(p.replace(".", "/"), masker.config_keys.get(p, masker.scrub_text(p)))
@@ -772,10 +781,12 @@ class Service:
                         for f in component["files"]]
         if masker:
             for file in out["files"]:
-                if declared := (file.get("dependencies") or {}).get("declared"):
-                    file["dependencies"] = {**file["dependencies"], "declared": [*map(masker.places.coordinate, declared)]}
+                if needed := file.get("dependencies"):
+                    # Without the parents: those of a library from a repository of its owner's are the owner's too.
+                    file["dependencies"] = {**{key: said for key, said in needed.items() if key != "also_from"},
+                                            "declared": [*map(masker.places.coordinate, needed["declared"])]}
         findings = []
-        for key in sorted(component["vulnerabilities"], key=lambda k: (_rank(table[k]["severity"]), k)):
+        for key in sorted(component["vulnerabilities"], key=lambda k: (rank(table[k]["severity"]), k)):
             entry, affected = table[key], table[key]["affects"].get(component["purl"], {"fixed": []})
             findings.append({"id": key, "aliases": entry["aliases"], "severity": entry["severity"],
                              "summary": entry["summary"], "known_exploited_since": entry["kev_date_added"],
@@ -793,14 +804,15 @@ class Service:
                 "OSV has no advisory for this version as of the dates in data_sources")
         if component.get("upgrade"):
             out["upgrade"] = {**component["upgrade"],
-                              "meaning": upgrades.VERDICT_TEXT[component["upgrade"]["verdict"]]}
+                              "meaning": upgrades.meaning_of(component["upgrade"]["verdict"], component["ecosystem"], component["version"],
+                                                             component["upgrade"].get("target"))}
         if family:
             out["upgrade_family"] = {**family, "meaning": PLAN_NOTES["family"]}
         state = self._candidate_state(result)
         if state.get("checked"):
             ref = component["purl"]
             mine = sorted((c for c in result["candidates"].values() if ref in c["affects"]),
-                          key=lambda c: (_rank(c["severity"]), c["id"]))
+                          key=lambda c: (rank(c["severity"]), c["id"]))
             out["candidates"] = [{"id": c["id"], "severity": c["severity"], "disputed": c["disputed"],
                                   **{k: c["affects"][ref].get(k) for k in ("cpe", "versions", "versions_from",
                                                                            "conditional", "basis", "single_cve_link",
@@ -876,7 +888,7 @@ class Service:
         called = {c["purl"]: c for c in result["components"]}
         chosen = []
         for c in result["candidates"].values():
-            if (c["disputed"] and not include_disputed) or (min_severity and _rank(c["severity"]) > threshold):
+            if (c["disputed"] and not include_disputed) or (min_severity and rank(c["severity"]) > threshold):
                 continue
             refs = [ref for ref, a in c["affects"].items()
                     if wanted in a["cpe"].lower() or wanted in c["id"].lower()
@@ -885,7 +897,7 @@ class Service:
             if refs:
                 chosen.append((c, refs))
         # Leads without a flag first: a flag is a reason to look twice before spending time on one.
-        chosen.sort(key=lambda x: (all(flags_of(x[0]["affects"][ref]) for ref in x[1]), _rank(x[0]["severity"]),
+        chosen.sort(key=lambda x: (all(flags_of(x[0]["affects"][ref]) for ref in x[1]), rank(x[0]["severity"]),
                                    x[0]["id"]))
         shown, paging = _page(chosen, offset, limit)
         listed = []
@@ -956,16 +968,17 @@ class Service:
         if not stored:
             return payload
         seen = self._seen(scan_id, basis.SECONDS)
-        return {**payload, **self._reviews_shown(seen, stored, basis.compare_all(seen, stored), reviews.latest_answers(stored))}
+        return {**payload, **self._reviews_shown(scan_id, seen, stored, basis.compare_all(seen, stored), reviews.latest_answers(stored))}
 
-    def _reviews_shown(self, seen: basis.Seen, stored: list[dict], compared: list[tuple[str, str | None]],
+    def _reviews_shown(self, scan_id: str, seen: basis.Seen, stored: list[dict], compared: list[tuple[str, str | None]],
                        latest: dict[tuple, str]) -> dict:
         level = self.config.code_access
         store = seen.store if level != "full" else None
+        without_store = self._masker_without_store(scan_id) if level == "masked" and store is None else None
         shown = []
         for record, (state, because) in zip(stored, compared):
             shown.append({**reviews.format_review_for_output(record, store=store, level=level, components=seen.components,
-                                                             of_this_scan=basis.recorded_in(record) == seen.scan),
+                                                             without_store=without_store, of_this_scan=basis.recorded_in(record) == seen.scan),
                           **({"superseded_by": by} if (by := latest[reviews.question(record)]) != record["id"] else {}),
                           "evidence_now": state, **({"evidence_now_because": because} if because else {})})
         return {"reviews": shown, **({"evidence_now_means": basis.ONLY_CITED} if shown else {}), **_late(compared)}
@@ -994,85 +1007,17 @@ class Service:
         if not result["options"].get("upgrades"):
             payload = {"coverage": self._coverage(result, path, masker), "plan": [], "note": self._no_upgrades(result)}
             return masker.scrub_value(payload) if masker else payload
-        table, threshold = result["vulnerabilities"], _threshold(min_severity)
-        steps, hosts, not_checked = [], {}, []
-        families = families_of(result)
-        for family in families.values():
-            ids = [*family["clears"], *family["remaining"]]
-            worst = min((table[k]["severity"] for k in ids if k in table), key=_rank, default=None)
-            if min_severity and _rank(worst) > threshold:
-                continue
-            if family["verdict"] == "unverified":
-                not_checked.append({"family": family["family"], "reason": family.get("reason")})
-                continue
-            step = {"action": self._action(family["verdict"]), "family": family["family"],
-                    "members": family["members"], "verdict": family["verdict"],
-                    "meaning": upgrades.VERDICT_TEXT[family["verdict"]], "target": family["target"],
-                    "clears": family["clears"], "remaining": family["remaining"],
-                    "introduced": family["introduced"], "worst_severity": worst,
-                    "known_exploited": any(table[k]["kev_date_added"] for k in ids if k in table),
-                    "caveats": [x["text"] for x in family["caveats"]],
-                    # A member with no target of its own and nothing left at the family's target adds only bulk.
-                    "per_member": [m for m in family["per_member"]
-                                   if m["own_target"] or m["remaining"] or m["introduced"]]}
-            for extra in ("same_line", "alternatives"):
-                if family.get(extra):
-                    step[extra] = family[extra]
-            steps.append(step)
-        for c in sorted(result["components"], key=lambda c: c["purl"]):
-            block = c.get("upgrade")
-            if not block or c.get("upgrade_family") in families:
-                continue
-            # What only another coordinate of the file has advisories for is in neither, and is a finding like the rest.
-            ids = [*block["clears"], *block["remaining"], *(x["id"] for x in block.get("via_alias") or [])]
-            worst = min((table[k]["severity"] for k in ids if k in table), key=_rank, default=None)
-            if min_severity and _rank(worst) > threshold:
-                continue
-            if block["verdict"] == "unverified":
-                not_checked.append({"component": c["purl"], "confidence": c["confidence"], "reason": block.get("reason"),
-                                    "osv_fixed": block.get("osv_fixed"),
-                                    **({"via_alias": block["via_alias"]} if block.get("via_alias") else {})})
-                continue
-            step = {"component": c["purl"], "ecosystem": c["ecosystem"], "version": c["version"], "confidence": c["confidence"],
-                    "verdict": block["verdict"], "meaning": upgrades.VERDICT_TEXT[block["verdict"]],
-                    "target": block["target"], "clears": block["clears"], "remaining": block["remaining"],
-                    "introduced": block["introduced"], "worst_severity": worst,
-                    "known_exploited": any(table[k]["kev_date_added"] for k in ids if k in table),
-                    "caveats": [x["text"] for x in block["caveats"]]}
-            for extra in ("same_line", "alternatives", "target_package", "same_coordinates", "osv_fixed", "via_alias",
-                          "fix_versions_not_published"):
-                if block.get(extra):
-                    step[extra] = block[extra]
-            if (found := brought_in(c))["paths"]:
-                # A path of one is the project's own requirement, which "direct" says.
-                ways = [way for way in found["paths"] if len(way) > 1]
-                step["brought_in_by"] = {"direct": found["direct"], "paths": [" > ".join(way) for way in ways[:3]],
-                                         "total": found["total"] - len(found["paths"]) + len(ways)}
-            if upgrades.only_in_hosts(c):
-                for host in c["contained_in"]:
-                    hosts.setdefault(host, []).append(step)
-            else:
-                steps.append({"action": self._action(block["verdict"]), **step})
-        named = {c["purl"]: c for c in result["components"]}
-        for host, bundled in hosts.items():
-            own = (named.get(host) or {}).get("upgrade")
-            steps.append({"action": "change the host", "host": host, "bundled": bundled,
-                          "host_upgrade": upgrade_text(own) if own else None,
-                          "worst_severity": min((b["worst_severity"] for b in bundled), key=_rank),
-                          "known_exploited": any(b["known_exploited"] for b in bundled),
-                          "meaning": upgrades.CAVEATS["embedded-in-host"].format(hosts=host)})
-        order = {"remove": 0}
-        steps.sort(key=lambda x: (order.get(x["action"], 1), not x["known_exploited"], _rank(x["worst_severity"]),
-                                  x.get("component") or x.get("family") or x.get("host")))
+        steps, not_checked = plan(result, _threshold(min_severity))
         shown, paging = _page(steps, offset, limit)
         ecosystems = {c["ecosystem"] for c in result["components"] if c.get("upgrade")}
         notes = [PLAN_NOTES["compatibility"]] + [PLAN_NOTES[k] for k, e in (("bom-managed", "maven"),
                                                                              ("transitive-npm", "npm"), ("transitive-pypi", "pypi"))
-                                                 if e in ecosystems] + ([PLAN_NOTES["family"]] if families else [])
+                                                 if e in ecosystems] + ([PLAN_NOTES["family"]] if families_of(result) else [])
         payload = {"coverage": self._coverage(result, path, masker), **paging, "plan": shown, "notes": notes,
                    "not_checked": {"total": len(not_checked), "first": not_checked[:PAGE]},
                    "by_verdict": result["summary"].get("upgrades", {}).get("by_verdict", {})}
-        return masker.scrub_value(payload) if masker else payload
+        # What the user named is a name of NVD's.
+        return masker.scrub_value(payload, _texts([step for step in shown if "product" in step])) if masker else payload
 
     def crosscheck(self, scan_id: str, other_path: str, limit: int = PAGE) -> dict:
         if self.config.lookup == "local":
@@ -1571,9 +1516,16 @@ class Service:
                 # That a name is not held repeats the name asked for, which is masked like the query is.
                 return masker.places.sentence(why) if masker and not why.endswith(codesearch.NOT_HELD) else why
 
+            def names_shown(uid: str, why: str) -> dict:
+                names = sorted(answer.names.get((uid, why), ()))
+                if not names or not (effective == "full" and masker is None or store.units.get(uid, {}).get("published")):
+                    return {}
+                return {"names": names[:codesearch.NAMES_SHOWN],
+                        **({"names_not_shown": len(names) - codesearch.NAMES_SHOWN} if len(names) > codesearch.NAMES_SHOWN else {})}
+
             payload["not_searched"] = [
                 {**({"place" if kind == "script" else "unit": unit_shown(uid)} if uid else {}), "why": why_shown(why),
-                 **({"number": number} if number > 1 else {})}
+                 **({"number": number} if number > 1 else {}), **names_shown(uid, why)}
                 for (uid, why), number in sorted(answer.gaps.items())[:codesearch.NAMES_SHOWN]]
             if len(answer.gaps) > codesearch.NAMES_SHOWN:
                 payload["not_searched_not_shown"] = len(answer.gaps) - codesearch.NAMES_SHOWN
@@ -1623,8 +1575,10 @@ class Service:
                 f"{masker.mask_class(owner, dotted=True)}.{masker.mask_method_name(owner, member)}{masker.mask_descriptor(descriptor)}"
         if between := hit.get("overridden_in"):
             shown["overridden_in"] = masker.mask_class(between, dotted=True) if masker else between.replace("/", ".")
-        shown |= {key: hit[key] for key in ("at", "opcode", "through", "made_into", "as", "line", "text", "key", "entry")
+        shown |= {key: hit[key] for key in ("at", "opcode", "through", "made_into", "as", "line", "text", "key", "shadowed")
                   if hit.get(key) is not None}
+        if hit.get("entry") and (masker is None or store.units[hit["unit"]].get("published")):
+            shown["entry"] = hit["entry"]
         if hit.get("times", 1) > 1:
             shown["times"] = hit["times"]
         if hit.get("application") is False:
@@ -1713,7 +1667,7 @@ class Service:
         seen = self._seen(scan_id)      # what is checked is what is kept: another scan may be written meanwhile
         if seen.result is not result or seen.store is not store:
             raise Refused(MEANWHILE)
-        masker = store.masker if (scrub and store is not None) else None
+        masker = (store.masker if store is not None else self._masker_without_store(scan_id)) if scrub else None
 
         asked = [vuln_id] if isinstance(vuln_id, str) else vuln_id
         if not isinstance(asked, list) or not asked or len(asked) > MAX_PAGE or not all(isinstance(v, str) for v in asked):
@@ -1785,7 +1739,7 @@ class Service:
 
         hint = {"hint": reviews.HINT} if verdict == "unsure" and not missing else {}
         shown = [{**reviews.format_review_for_output(r, store=store, level=effective, components=seen.components, own=True,
-                                                     of_this_scan=True), **hint} for r in stored]
+                                                     without_store=masker, of_this_scan=True), **hint} for r in stored]
         return {"scan_id": scan_id, **({"review": shown[0]} if isinstance(vuln_id, str) else {"reviews": shown})}
 
     def list_reviews(self, scan_id: str, vuln_id: str | None = None, offset: int = 0, limit: int = PAGE,
@@ -1824,7 +1778,7 @@ class Service:
             all_reviews = [r for r in all_reviews if r["id"] in wanted]
         if evidence_now is None:
             shown, paging = _page(all_reviews, offset, limit)
-            return {"scan_id": scan_id, **paging, **self._reviews_shown(seen, shown, basis.compare_all(seen, shown), latest)}
+            return {"scan_id": scan_id, **paging, **self._reviews_shown(scan_id, seen, shown, basis.compare_all(seen, shown), latest)}
         if evidence_now not in basis.STATES:
             raise Refused(f"evidence_now is one of {', '.join(basis.STATES)}")
         # Those that review_queue counts: an answer that a later one replaced is not judged again for it.
@@ -1832,7 +1786,7 @@ class Service:
         compared = list(zip(answers, basis.compare_all(seen, answers)))
         shown, paging = _page([(r, told) for r, told in compared if told[0] == evidence_now], offset, limit)
         return {"scan_id": scan_id, **paging,
-                **self._reviews_shown(seen, [r for r, _ in shown], [told for _, told in shown], latest),
+                **self._reviews_shown(scan_id, seen, [r for r, _ in shown], [told for _, told in shown], latest),
                 **_late([told for _, told in compared])}
 
     def review_queue(self, scan_id: str, kind: str | None = None, text: str | None = None,
@@ -1869,7 +1823,7 @@ class Service:
                         continue
                     asked_for = of != "no_path_found" or pair_id in again
                     nothing_left = nothing_left and not asked_for
-                    if (of == kind if kind else asked_for) and (min_severity is None or _rank(entry["severity"]) <= threshold) \
+                    if (of == kind if kind else asked_for) and (min_severity is None or rank(entry["severity"]) <= threshold) \
                             and (_is_called(named[ref], text, masker) or any(text in name.lower() for name in
                                  (key, *(entry.get("aliases") or []), *(entry.get("osv_ids") or [])))):
                         groups.setdefault((ref, of), []).append((entry, pair))
@@ -1879,14 +1833,14 @@ class Service:
             urgent = any(e["kev_date_added"] or e.get("malicious") for e, _ in found)
             flagged = of == "candidate" and all(flags_of(p) for _, p in found)
             return (of == "candidate", flagged, named[ref]["scope"] == "dev", not urgent,
-                    min(_rank(e["severity"]) for e, _ in found), named[ref]["confidence"] == "trace", QUEUE_KINDS.index(of), ref)
+                    min(rank(e["severity"]) for e, _ in found), named[ref]["confidence"] == "trace", QUEUE_KINDS.index(of), ref)
         shown, paging = _page(sorted(groups.items(), key=order), offset, limit)
         queue, store = [], self._store_of_scripts(scan_id)
         for (ref, of), found in shown:
             component = named[ref]
             what = "candidate" if of == "candidate" else "finding"
             found.sort(key=lambda x: ((x[0]["id"], ref, what) not in again, not (x[0]["kev_date_added"] or x[0].get("malicious")),
-                                      _rank(x[0]["severity"]), x[0]["id"]))
+                                      rank(x[0]["severity"]), x[0]["id"]))
             listed = []
             for entry, pair in found[:max(QUEUE_FINDINGS_SHOWN, sum((e["id"], ref, what) in again for e, _ in found))]:
                 row = {"id": entry["id"], "severity": entry["severity"]}
@@ -2058,13 +2012,14 @@ class Service:
     def _typed(self, scan_id: str | None, access: str | None) -> masking.Typed | None:
         if not self._scrub_needed(access):
             return None
-        store = None
+        masker = None
         if scan_id:
             try:
                 store = self._try_store(scan_id)
+                masker = store.masker if store else self._masker_without_store(scan_id)
             except Refused:
                 pass            # the call itself says so
-        return masking.Typed(store.masker if store else None)
+        return masking.Typed(masker)
 
     def _scrub_error_message(
         self,
@@ -2092,8 +2047,8 @@ class Service:
                 _, result = self._result(scan_id)
             except Exception:  # noqa: BLE001
                 result = None
-            if isinstance(result, dict):
-                return _scrub_withheld_error(message, result)
+            if isinstance(result, dict) and (masker := self._masker_without_store(scan_id)) is not None:
+                return masker.scrub_error_text(_scrub_withheld_error(message, result), masker.collect_unscrubbed_pairs((args, kwargs or {})))
             return message
         # No scan_id (e.g. open_result/start_scan/list_scans): scrub with any cached scan maskers.
         with self._lock:
@@ -2386,6 +2341,8 @@ class Service:
                                "requirements_without_version": sum(
                                    len(entry["requirements"]) for entry in result.get("unpinned_requirements") or []),
                                "packages_outside_registries": len(result.get("outside_registry") or []),
+                               "packages_taken_for_the_deliverers_own": sum(
+                                   entry["status"] == registries.OWN for entry in result.get("kept_back") or []),
                                "linux_distribution_python_packages": len(result.get("distribution_packages") or []),
                                "first_party_jars": len(result["first_party"])},
             # Projects whose dependencies are absent, by ecosystem: one binwitness does not read, or a project that
@@ -2529,10 +2486,6 @@ class Service:
         return "upgrade advice was not computed (no vulnerability lookup, or turned off)"
 
     @staticmethod
-    def _action(verdict: str) -> str:
-        return {"remove-malicious": "remove", "no-published-fix": "replace or remove"}.get(verdict, "upgrade")
-
-    @staticmethod
     def _brief(c: dict, table: dict) -> dict:
         counts: dict[str, int] = {}
         for key in c["vulnerabilities"]:
@@ -2540,7 +2493,7 @@ class Service:
         return {"purl": c["purl"], "scope": c["scope"], "confidence": c["confidence"],
                 "license": (c.get("license") or {}).get("family", "unknown"),
                 "findings": {k: counts[k] for k in SEVERITIES if k in counts},
-                "known_exploited": any(table[k]["kev_date_added"] for k in c["vulnerabilities"]),
+                "known_exploited": any(table[k]["kev_date_added"] is not None for k in c["vulnerabilities"]),
                 "vulnerabilities_checked": c.get("vulnerabilities_checked"),
                 "upgrade": upgrade_text(c["upgrade"]) if c.get("upgrade") else None,
                 "upgrade_family": c.get("upgrade_family"),
@@ -2603,7 +2556,7 @@ class Service:
                         break
         if record is None and self.config.lookup != "local":
             try:
-                record = self.net.get_json(f"{vulns.OSV}/vulns/{osv_id}", kind=vulns.RECORD)
+                record = self.net.get_json(f"{vulns.OSV}/vulns/{osv_id}", kind=vulns.record_of(osv_id))
                 source = "api.osv.dev"
             except NetError as error:
                 return {"id": osv_id, "note": f"the OSV record could not be fetched: {error}"}
@@ -2928,9 +2881,18 @@ def build_server(service: Service):
                                                                     "vendor:product:version. Its CVEs are listed apart "
                                                                     "from the findings. A name that NVD does not have is "
                                                                     "refused with similar ones")] = None,
+            first_party_pypi: Annotated[list[str] | None, Field(description="Python package name prefixes of the user's "
+                                                                            "own code, e.g. acme-")] = None,
+            public_mirrors: Annotated[list[str] | None, Field(description="hosts in the lock files or requirements that the "
+                                                                          "user says have public packages only")] = None,
+            public_npm: Annotated[list[str] | None, Field(description="npm packages that the user says are public, of those that "
+                                                                      "a scan did not look up because no list has their names. "
+                                                                      "@acme/ for a whole scope")] = None,
+            public_pypi: Annotated[list[str] | None, Field(description="the same for Python packages")] = None,
     ) -> dict[str, Any]:
         return await call(service.start_scan, paths, lookup, vulnerabilities, licenses, upgrade_advice, javascript,
-                          class_search, first_party_groups, first_party_jars, first_party_npm, exclude, reachability, products)
+                          class_search, first_party_groups, first_party_jars, first_party_npm, exclude, reachability, products, first_party_pypi, public_mirrors,
+                          public_npm, public_pypi)
 
     @server.tool(title="Scan status", structured_output=True, annotations=reading,
                  description="State of a scan started with start_scan: running (with elapsed time and the last "
@@ -3037,8 +2999,9 @@ def build_server(service: Service):
                  description="What to change, worst first: remove malicious packages, upgrade to the nearest "
                              "published version outside the advisories (one step and one target for the artifacts "
                              "of a release family), move to the new coordinates of a relocated artifact, replace "
-                             "what has no published fix, or change the host jar of bundled components. Each step "
-                             "lists what it clears, what remains and its caveats. Sends nothing.")
+                             "what has no published fix, or change the host jar of bundled components. Products that "
+                             "the user named are steps too. Each step lists what it clears, what remains and why, and "
+                             "its caveats. The order and the content are those of upgrades.csv. Sends nothing.")
     async def upgrade_plan(scan_id: ScanId, min_severity: Severity = None, offset: Offset = 0,
                            limit: Limit = PAGE) -> dict[str, Any]:
         return await call(service.upgrade_plan, scan_id, min_severity, offset, limit)
@@ -3140,7 +3103,8 @@ def build_server(service: Service):
                              "in a string or a configuration file), string (string constants in code), class (class "
                              "names), config (lines of configuration files), file (names of files), script (a text in the "
                              "scripts and pages: .js, .html, .jsp and others; each hit with what its line has around it). Searches the "
-                             "application's own code and files, or with unit the libraries; kind class searches all. "
+                             "application's own code and files, or with unit the libraries; kind class searches all, "
+                             "below full access published libraries alone. "
                              "The answer says what was searched; found false with complete true means that no reading of "
                              "the scope shows one, and cannot_see what no reading shows. Below full access call and type "
                              "take classes of published libraries and of the Java platform, config searches what "
@@ -3195,7 +3159,9 @@ def build_server(service: Service):
             component: Annotated[str, Field(description="affected component purl or name")],
             aspect: Annotated[Literal["call", "input", "configuration", "applies"],
                               Field(description="which question the review judges: call (is the flawed code called, in the way "
-                                                "the advisory describes: with the arguments it names), "
+                                                "the advisory describes: with the arguments it names; no when its callers, searched "
+                                                "level by level with complete answers, end without a class of the application's or one "
+                                                "that its configuration names, and assumes says that reflection is not seen), "
                                                 "input (does an attacker's input reach it), configuration (does the "
                                                 "configuration allow it), applies (does the record cover this component "
                                                 "at this version? For findings, a different product name alone does not "

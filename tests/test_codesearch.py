@@ -351,8 +351,8 @@ ODD = {
     "com/acme/odd/Uses.class": make_class("com/acme/odd/Uses", new=("com/acme/odd/lower$Part",)),
     "com/acme/odd/box/Row.class": make_class("com/acme/odd/box/Row"), "com/acme/odd/Box$Row.class": make_class("com/acme/odd/Box$Row"),
     "javax/acme/Tool.class": make_class("javax/acme/Tool", declares=("work",)),
-    "com/acme/odd/Names.class": make_class("com/acme/odd/Names", "java/util/ArrayList", declares=("ForName",), new=("Sun/Ledger",)),
-    "Sun/Ledger.class": make_class("Sun/Ledger"),
+    "com/acme/odd/Names.class": make_class("com/acme/odd/Names", "java/util/ArrayList", declares=("ForName",), new=("Sun/Ledger", "Sun/misc/Ledger")),
+    "Sun/Ledger.class": make_class("Sun/Ledger"), "Sun/misc/Ledger.class": make_class("Sun/misc/Ledger"),
     "com/acme/odd/Asks.class": make_class("com/acme/odd/Asks", virtual=(
         ("com/acme/odd/Names", "ForName"), ("net/gone/Link", "getUrl"), ("net/gone/Link", "getURL"))),
 }
@@ -386,7 +386,7 @@ def test_two_methods_that_differ_in_capital_letters_only_are_both_found(odd_shop
 def test_what_the_application_has_in_other_capitals_is_not_told_where_its_names_are_not(odd_shop, tmp_path):
     """A library calls forName, so anybody may ask for it; that a list of the application's has a ForName is its own affair.
     So is a package that is called nearly as one of the platform's."""
-    queries = [("call", "java.util.ArrayList.forName", "ForName"), ("type", "sun.Ledger", "Sun.Ledger")]
+    queries = [("call", "java.util.ArrayList.forName", "ForName"), ("type", "sun.misc.Ledger", "Sun.misc.Ledger")]
     service, scan_id = _server(odd_shop, tmp_path, "full")
     for kind, query, there in queries:
         with pytest.raises(Refused, match=f"is written .*{there}"):
@@ -394,6 +394,13 @@ def test_what_the_application_has_in_other_capitals_is_not_told_where_its_names_
     service, scan_id = _server(odd_shop, tmp_path / "2", "masked")
     for kind, query, there in queries:
         assert not service.search_code(scan_id, kind, query)["found"]
+    # The platform has no class right in the folder sun: one that is asked about there is refused, whatever the delivery has.
+    refused = set()
+    for query in ("sun.Ledger", "sun.Gone"):
+        with pytest.raises(Refused) as refusal:
+            service.search_code(scan_id, "type", query)
+        refused.add(str(refusal.value))
+    assert len(refused) == 1
 
 
 def test_what_a_library_refers_to_is_told_in_a_search_of_the_libraries(tmp_path):
@@ -429,7 +436,7 @@ def test_what_the_calls_through_other_classes_have_for_parameters_is_told_as_wel
     ("*.yml", {"conf/shop.yml"}), ("conf\\shop.yml", {"conf/shop.yml"}), ("./conf/shop.yml", {"conf/shop.yml"}),
     ("/shop.yml", {"conf/shop.yml"}), ("shop/conf/shop.yml", {"conf/shop.yml"}), ("shop-1.0.zip!/shop/conf/shop.yml", {"conf/shop.yml"}),
     ("lib/shop-app-1.0.jar!/application.properties", {"application.properties"}), ("shap/conf/shop.yml", set()),
-    ("shop-app-1.0.jar", set())])
+    ("shop-app-1.0.jar", {"shop-1.0.zip!/shop/lib/shop-app-1.0.jar"})])
 def test_a_file_is_found_as_a_path_or_a_pattern_of_its_end(full, query, files):
     assert {hit["file"] for hit in full("file", query)["hits"]} == files
 
@@ -494,6 +501,39 @@ def test_below_full_access_a_search_takes_public_names_only_and_tells_no_place_o
         if kind != "class":
             with pytest.raises(Refused):
                 masked(kind, query)
+
+
+@pytest.mark.parametrize("access", ["library", "masked"])
+def test_that_no_library_has_a_class_says_nothing_of_the_applications_own(shop, tmp_path, access):
+    service, scan_id = _server(shop, tmp_path, access)
+    for query in ("NoSuchClass", "com.acme.hidden.NightJob"):
+        answer = service.search_code(scan_id, "class", query)
+        assert (answer["found"], answer["complete"]) == (False, False)
+        assert [left["why"] for left in answer["not_searched"]] == [codesearch._OWN_CLASSES] and "NightJob" not in json.dumps(answer["not_searched"])
+        with pytest.raises(Refused, match="complete"):
+            service.record_review(scan_id, CVE, "pkg:maven/org.vulnlib/vulnlib@1.0.0", "call", "no", "not there",
+                                  [{"search": {"kind": "class", "query": query}, "found": False}])
+    # What was asked about was looked at whole, and what is found is there whatever else is.
+    for unit in ("libraries", "vulnlib-1.0.0.jar"):
+        answer = service.search_code(scan_id, "class", "NoSuchClass", unit)
+        assert (answer["found"], answer["complete"]) == (False, True) and not answer.get("not_searched")
+    answer = service.search_code(scan_id, "class", "StrictParser")
+    assert answer["found"] and not answer.get("not_searched")
+
+
+def test_with_every_class_open_to_it_a_search_for_one_is_complete(full):
+    assert full("class", "NoSuchClass")["complete"] and full("class", "NightJob")["found"]
+
+
+@pytest.mark.parametrize("access", ["library", "masked"])
+def test_a_delivery_with_nothing_but_published_libraries_has_no_classes_that_were_passed_over(tmp_path, access):
+    for name, more, is_complete in (("alone", {}, True), ("another", {"shop/lib/inner-1.0.jar": make_jar("com.acme", "inner", "1.0", extra=MERGED)}, False)):
+        service, scan_id = _server(_scan(tmp_path / name, more), tmp_path / name, access)
+        answer = service.search_code(scan_id, "class", "NoSuchClass")
+        assert not answer["found"] and answer["complete"] is is_complete and "inner" not in json.dumps(answer)
+        # Whoever names the libraries is told of which.
+        answer = service.search_code(scan_id, "class", "NoSuchClass", "libraries")
+        assert (answer["found"], answer["complete"], answer["scope"]) == (False, True, "the libraries verified as published")
 
 
 GUESSES = [
@@ -588,6 +628,42 @@ def test_a_guess_that_is_right_gets_the_answer_of_one_that_is_wrong(merged_shop,
 
     for (tool, asked), (_, other) in zip(_asked(scan_id, right), _asked(scan_id, wrong), strict=True):
         assert ask(tool, asked) == _as_the_other(ask(tool, other), right, wrong), (tool, asked)
+
+
+@pytest.mark.parametrize("right, wrong", _guesses("masked"))
+def test_a_guess_gets_the_answer_of_one_that_is_wrong_where_no_code_is_kept_too(merged_shop, tmp_path, right, wrong):
+    shutil.copytree(merged_shop, tmp_path / "bare")
+    shutil.rmtree(tmp_path / "bare/code")
+    service, scan_id = _server(tmp_path / "bare", tmp_path, "masked")
+
+    def ask(tool, arguments):
+        try:
+            return json.dumps(getattr(service, tool)(**arguments), sort_keys=True)
+        except Refused as refusal:
+            return f"refused: {refusal}"
+
+    for (tool, asked), (_, other) in zip(_asked(scan_id, right), _asked(scan_id, wrong), strict=True):
+        assert ask(tool, asked) == _as_the_other(ask(tool, other), right, wrong), (tool, asked)
+
+
+@pytest.mark.parametrize("guesses", [
+    ("{}.sweepLedger", "{}.sweepLodger"), ("{}/acme.ledger.secret", "{}/acme.lodger.secret"), ("{}#sweepLedger", "{}#sweepLodger"),
+    ("{}/shop.yml", "{}/shap.yml"), ("{}.NightJob", "{}.NightJab"), ("{}.run(Entry)", "{}.run(Entri)")])
+def test_a_guess_beside_a_token_gets_the_answer_of_one_that_is_wrong(merged_shop, tmp_path, guesses):
+    """A token that is known must not be the way to try what goes with it."""
+    service, scan_id = _server(merged_shop, tmp_path, "masked")
+    masker = codestore.CodeStore.open(merged_shop).masker
+    known = [masker.mask_class("com/acme/web/Entry"), masker.packages["com/acme/web"], *sorted(masker.jars.values())[:1]]
+    for token in known:
+        right, wrong = (guess.format(token) for guess in guesses)
+        for (tool, asked), (_, other) in zip(_asked(scan_id, right), _asked(scan_id, wrong), strict=True):
+            answers = []
+            for arguments in (asked, other):
+                try:
+                    answers.append(json.dumps(getattr(service, tool)(**arguments), sort_keys=True))
+                except Refused as refusal:
+                    answers.append(f"refused: {refusal}")
+            assert answers[0] == _as_the_other(answers[1], right, wrong), (tool, asked)
 
 
 def through_a_client(server, steps):
@@ -1034,7 +1110,18 @@ def test_the_class_that_a_newer_java_runs_is_searched_too(tmp_path, monkeypatch)
     assert _review(service, scan_id, cited)["review"]["evidence"][0]["unit"] == hit["unit"]
 
 
-def test_a_second_file_of_one_path_in_a_jar_is_named(tmp_path):
+def test_a_class_that_is_the_same_for_a_later_java_is_searched_once_there(tmp_path):
+    """It is the application's, in a jar that is kept whole for the library merged into it."""
+    shared = make_class("com/acme/web/Shared", strings=("rare-word",))
+    out = _scan(tmp_path, _delivery(**{"shop/lib/shop-app-1.0.jar": make_jar("com.acme", "shop-app", "1.0", extra={
+        **APPLICATION, **MERGED, "com/acme/web/Shared.class": shared, "META-INF/versions/17/com/acme/web/Shared.class": shared,
+        "META-INF/maven/org.mergedlib/mergedlib/pom.properties": "groupId=org.mergedlib\nartifactId=mergedlib\nversion=3.0\n"})}))
+    service, scan_id = _server(out, tmp_path, "full")
+    there = "shop-app-1.0.jar!/META-INF/versions/17"
+    assert [hit["unit"] for hit in service.search_code(scan_id, "string", "rare-word", unit=there)["hits"]] == [there]
+
+
+def test_a_second_file_of_one_path_in_a_jar_is_named_and_a_second_class_is_searched(tmp_path):
     archive = io.BytesIO(make_jar(extra={**APPLICATION, "application.properties": "rate=first\n",
                                          "com/acme/web/Cost.class": make_class("com/acme/web/Cost", strings=("winter",))}))
     with warnings.catch_warnings(), zipfile.ZipFile(archive, "a") as jar:
@@ -1042,15 +1129,18 @@ def test_a_second_file_of_one_path_in_a_jar_is_named(tmp_path):
         jar.writestr("application.properties", "rate=second\n")
         jar.writestr("com/acme/web/Cost.class", make_class("com/acme/web/Cost", strings=("summer",)))
     service, scan_id = _server(_scan(tmp_path, {"shop/lib/shop-app-1.0.jar": archive.getvalue()}), tmp_path, "full")
-    for kind, one, other in (("config", "first", "second"), ("string", "winter", "summer")):
-        answers = [service.search_code(scan_id, kind, query) for query in (one, other)]
-        assert sorted(answer["found"] for answer in answers) == [False, True]     # Java reads one of the two
-        assert not any(answer["complete"] for answer in answers)
-        assert all("same path" in json.dumps(answer["not_searched"]) for answer in answers)
-        for query, answer in zip((one, other), answers):
-            if not answer["found"]:
-                with pytest.raises(Refused, match="not complete"):
-                    _review(service, scan_id, _nothing(kind, query), ADVISORY_TEXT, verdict="no")
+    answers = [service.search_code(scan_id, "config", query) for query in ("first", "second")]
+    assert sorted(answer["found"] for answer in answers) == [False, True]     # Java reads one of the two
+    for query, answer in zip(("first", "second"), answers):
+        assert not answer["complete"] and "same path" in json.dumps(answer["not_searched"])
+        assert answer["not_searched"][0]["names"] == ["application.properties"]
+        if not answer["found"]:
+            with pytest.raises(Refused, match="not complete"):
+                _review(service, scan_id, _nothing("config", query), ADVISORY_TEXT, verdict="no")
+    # Of a class both are searched, and which of them Java does not load is told.
+    answers = [service.search_code(scan_id, "string", query) for query in ("winter", "summer")]
+    assert all(answer["complete"] for answer in answers)
+    assert sorted("shadowed" in hit for answer in answers for hit in answer["hits"]) == [False, True]
 
 
 def test_a_static_call_on_a_class_that_is_not_there_may_run_an_inherited_method(tmp_path):

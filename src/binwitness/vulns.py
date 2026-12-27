@@ -7,6 +7,7 @@ import re
 from collections.abc import Iterator
 
 from binwitness.net import Kind, Net, NetError, map_parallel
+from binwitness.outgoing import about
 from binwitness.versions import compare, java_build, pypi_key, without_variant
 
 OSV = "https://api.osv.dev/v1"
@@ -16,6 +17,14 @@ OSV_ECOSYSTEM = {"maven": "Maven", "npm": "npm", "pypi": "PyPI"}
 # A record a mirror garbled still has some of its fields; the JSON of an error has none.
 RECORD = Kind("an OSV record", lambda d: isinstance(d, dict)
               and not d.keys().isdisjoint({"id", "modified", "affected", "aliases", "schema_version"}))
+
+
+def record_of(vuln_id: str) -> Kind:
+    """What the address of an advisory answers with: a record that says it is another one's is no answer for this one."""
+    return Kind(f"the OSV record {vuln_id}", lambda d: RECORD.holds(d) and (
+        not isinstance(d.get("id"), str) or d["id"] == vuln_id))
+
+
 # {} for a package with none.
 FINDINGS = Kind("a list of vulnerabilities", lambda d: isinstance(d, dict)
                 and (not d or not d.keys().isdisjoint({"vulns", "next_page_token"})))
@@ -44,15 +53,13 @@ def query(net: Net, packages: list[tuple[str, str, str]], workers: int = 16) -> 
         covering = Kind("one for every package asked", lambda d: isinstance(d, dict)
                         and isinstance(d.get("results"), list) and len(d["results"]) == len(bodies))
         try:
-            answer = net.post_json(f"{OSV}/querybatch", {"queries": bodies}, kind=covering)
-            if answer is None:
-                raise NetError("the service is not there")
-            results = answer["results"]
+            results = net.post_json(f"{OSV}/querybatch", {"queries": bodies}, kind=covering)["results"]
         except NetError as error:
             failures.append(f"OSV: vulnerabilities of {len(chunk)} package{'' if len(chunk) == 1 else 's'} "
                             f"not checked: {error}")
             incomplete.update(chunk)
             continue
+        unread = len(incomplete)
         for package, body, result in zip(chunk, bodies, results):
             if not FINDINGS.holds(result):
                 # OSV answers {} for a package with none: anything else is no answer, not "none found".
@@ -74,21 +81,32 @@ def query(net: Net, packages: list[tuple[str, str, str]], workers: int = 16) -> 
                                 f"{'y' if unnamed == 1 else 'ies'} listed without an id that can be read")
                 incomplete.add(package)
             wanted[package] = hits
+        if len(incomplete) > unread:
+            # Kept, it would leave the same packages unchecked in every scan until the entry expires.
+            net.forget("POST", f"{OSV}/querybatch", {"queries": bodies})
 
     def fetch(hit):
+        with about(*asked_for[hit[0]]):
+            return fetched(hit)
+
+    def fetched(hit):
         vuln_id, modified = hit
         url = f"{OSV}/vulns/{vuln_id}"
-        record = net.get_json(url, stable=True, kind=RECORD)
+        record = net.get_json(url, stable=True, kind=record_of(vuln_id))
         if isinstance(record, dict) and modified and _instant(record.get("modified")) < _instant(modified):
             if net.offline:
                 outdated.add(hit)
             else:
-                record = net.get_json(url, stable=True, refresh=True, kind=RECORD)
+                record = net.get_json(url, stable=True, refresh=True, kind=record_of(vuln_id))
         if record is not None and not isinstance(record.get("id"), str):
             # Fetched by its id: a record that leaves it out or garbles it is still that one.
             record = {**record, "id": vuln_id}
         return record
 
+    asked_for: dict[str, list[str]] = {}
+    for (_, name, version), hits in wanted.items():
+        for vuln_id, _ in hits:
+            asked_for.setdefault(vuln_id, []).append(f"{name}@{version}")
     unique = sorted({hit for hits in wanted.values() for hit in hits})
     # Those the cache holds older than OSV has listed them since: what they say is given, and may no longer be so.
     outdated: set[tuple[str, str]] = set()
@@ -114,14 +132,14 @@ def query(net: Net, packages: list[tuple[str, str, str]], workers: int = 16) -> 
 
 
 def later_pages(net: Net, body: dict, page: dict) -> Iterator[dict]:
-    seen = set()
+    seen = []
     while token := page.get("next_page_token"):
         if not isinstance(token, str) or token in seen:
+            if seen:
+                net.forget("POST", f"{OSV}/query", body | {"page_token": seen[-1]})
             raise NetError("invalid or repeated page token")
-        seen.add(token)
+        seen.append(token)
         page = net.post_json(f"{OSV}/query", body | {"page_token": token}, kind=FINDINGS)
-        if page is None:
-            raise NetError("the page is not there")
         yield page
 
 
@@ -442,6 +460,12 @@ def severity(record: dict) -> tuple[str, str, str | None, float | None]:
         return rating(score), "CVSS v3 base score", vector, score
     vector4 = next((s["score"] for s in record.get("severity", []) if s.get("type") == "CVSS_V4"), None)
     return "UNKNOWN", "none", vector4, None
+
+
+def packages_of(record: dict, ecosystem: str) -> list[str]:
+    """The packages of the ecosystem that the record names, each once."""
+    return list(dict.fromkeys(name for affected in _affected(record) if affected["package"].get("ecosystem") == OSV_ECOSYSTEM[ecosystem]
+                              and isinstance(name := affected["package"].get("name"), str)))
 
 
 def fixed_versions(record: dict, ecosystem: str, name: str) -> list[str]:

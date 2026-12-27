@@ -386,9 +386,10 @@ def test_a_project_file_without_versions_is_named_unless_what_locks_it_was_read(
 
 def test_an_included_file_that_was_not_read_is_named(tmp_path):
     result = scanned(tmp_path, {"requirements.txt": "-r base.txt\n-r requirements-more.txt\na==1.0\n",
-                                "requirements-more.txt": "b==1.0\n", "base.txt": "c==1.0\n"})
+                                "requirements-more.txt": "b==1.0\n", "docs/base.txt": "c==1.0\n"})
     warned = [w for w in result["warnings"] if "base.txt" in w]
     assert len(warned) == 1 and "requirements-more.txt" not in warned[0]
+    assert result["summary"]["incomplete"]["lockfiles_not_read"] == 1 and {item["name"] for item in result["components"]} == {"a", "b"}
 
 
 def test_the_packages_of_an_image_and_not_those_of_its_distribution(tmp_path):

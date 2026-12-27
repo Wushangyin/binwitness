@@ -86,9 +86,11 @@ The options used most:
 
 | Option | Purpose |
 |---|---|
-| `--first-party-group com.acme` | your own code, by Maven groupId: never looked up, listed apart |
+| `--first-party-group com.acme` | your own code, by Maven groupId: never looked up, listed apart. `--first-party-npm @acme/` and `--first-party-pypi acme-` do the same for packages |
 | `--fail-on high` | exit with status 3 on findings of this severity or above, and with 4 when there are none but the scan was incomplete or found nothing at all (for CI); [what 0 means](https://github.com/Wushangyin/binwitness/blob/main/docs/scanning.md#the-exit-status-of---fail-on) |
-| `--fail-on-ignore-dev` | with `--fail-on`: do not count findings that affect development dependencies alone, malicious packages excepted |
+| `--fail-on-kev` | the same for findings that are known to be exploited, whatever their severity |
+| `--fail-on-ignore-dev` | with either: do not count findings that affect development dependencies alone, malicious packages excepted |
+| `--accepted FILE` | with either: do not count the [risks that were accepted](https://github.com/Wushangyin/binwitness/blob/main/docs/gate.md#accepted-risks) in that file |
 | `--lookup auto\|local\|online` | whether [local datasets](#local-datasets) or online services answer lookups |
 | `--offline` | no network: local datasets and the response cache only |
 | `--class-search` | try to identify rebuilt jars that carry no coordinates; sends one class name per such jar to Maven Central |
@@ -104,6 +106,7 @@ each kind of file is identified.
 | `binwitness.json` | everything: components with their evidence and locations, findings, upgrade advice, unidentified files, warnings, data sources and their dates |
 | `sbom.cdx.json`, `sbom.spdx.json` | CycloneDX 1.5 and SPDX 2.3 SBOMs |
 | `components.csv`, `vulnerabilities.csv` | the components and the vulnerabilities, for spreadsheets |
+| `upgrades.csv` | [what to upgrade](#upgrade-advice), in order, with what each step clears and what remains |
 | `candidates.csv` | [NVD candidates](#nvd-candidates) |
 | `project-files.json` | for a scanned directory: salted digests of its files, by which a [review's evidence](https://github.com/Wushangyin/binwitness/blob/main/docs/mcp.md#files-that-are-as-they-were-scanned) is checked |
 
@@ -141,6 +144,7 @@ For every vulnerable component binwitness reads all advisories of its package an
 actually published, and names the nearest later version outside them, on the same major line where there is
 one. It says so when only another major line helps, when no published version does, or when the artifact moved
 to new coordinates. Artifacts released together, such as the Spring modules, get one common target.
+`upgrades.csv` lists the steps in the order to take them; the summary shows the first 20.
 Compatibility with the application is not assessed. See [Upgrade
 advice](https://github.com/Wushangyin/binwitness/blob/main/docs/upgrades.md).
 
@@ -185,6 +189,19 @@ tell why) or `no-longer-reported` (the advisory changed, not the delivery), with
 asked. See [Comparing two
 scans](https://github.com/Wushangyin/binwitness/blob/main/docs/comparing.md#comparing-two-scans).
 
+`compare` takes the `--fail-on` options as well, and then counts only what is new or has become worse. [A gate for
+CI](https://github.com/Wushangyin/binwitness/blob/main/docs/gate.md) says what counts, how a risk is accepted until a day, and has an example for GitHub Actions.
+
+## A report to hand on
+
+```
+binwitness report out
+```
+
+This makes `out/report.html` from a scan's result: one page for the browser or the printer, without scripts or anything to load. What
+was not looked up comes first, then what to change, then each vulnerability with what it rests on. See
+[`report.html`](https://github.com/Wushangyin/binwitness/blob/main/docs/output.md#reporthtml).
+
 ## Cross-checking another scanner
 
 ```
@@ -217,8 +234,9 @@ access levels.
 
 No file content is uploaded. An online scan sends SHA-1 hashes of jars, SHA-256 hashes of JavaScript files
 that may be copied libraries, the names of published packages that those files are of or say they are, component
-coordinates and versions, and CVE ids; for reachability it fetches the fix commits that advisories cite. First-party jars are not looked up. A class name is sent only with
-`--class-search`. With `--lookup local` nothing is sent.
+coordinates and versions, and CVE ids; for reachability it fetches the fix commits that advisories cite. First-party jars are not looked up, nor are
+packages from a registry of your own whose names are not known to be public. A class name is sent only with
+`--class-search`. With `--lookup local` nothing is sent. Every scan writes what it sent, and what for, into `requests.jsonl`.
 
 What the MCP server returns goes to the client connected to it, and from there possibly to a model provider.
 [What leaves your machine](https://github.com/Wushangyin/binwitness/blob/main/docs/network.md) has the full
@@ -250,7 +268,8 @@ before relying on a result.
 | [Upgrade advice](https://github.com/Wushangyin/binwitness/blob/main/docs/upgrades.md) | the verdicts, how a target is chosen, caveats |
 | [Reachability](https://github.com/Wushangyin/binwitness/blob/main/docs/reachability.md) | the three answers, how the search works, what it does not follow |
 | [Local datasets](https://github.com/Wushangyin/binwitness/blob/main/docs/datasets.md) | contents and sizes, lookup modes, updates, sources and terms |
-| [Comparing results](https://github.com/Wushangyin/binwitness/blob/main/docs/comparing.md) | two scans of a delivery, another scanner's report |
+| [Comparing results](https://github.com/Wushangyin/binwitness/blob/main/docs/comparing.md) | two scans of a delivery, a retest step by step, another scanner's report |
+| [A gate for CI](https://github.com/Wushangyin/binwitness/blob/main/docs/gate.md) | exit statuses, what counts, accepted risks, an example |
 | [MCP server](https://github.com/Wushangyin/binwitness/blob/main/docs/mcp.md) | client setup, tools, code access, reviews, disclosure log |
 | [What leaves your machine](https://github.com/Wushangyin/binwitness/blob/main/docs/network.md) | what is sent, to which service |
 | [Limitations](https://github.com/Wushangyin/binwitness/blob/main/docs/limitations.md) | what the results cannot tell |
