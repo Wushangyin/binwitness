@@ -1,6 +1,7 @@
 """The command line: argument checks made before a scan starts, and exit statuses. Offline throughout."""
 import csv
 import json
+import re
 import threading
 
 import pytest
@@ -150,8 +151,9 @@ def test_a_gate_that_passes_names_what_it_says_nothing_about(tmp_path, capsys):
     assert cli.main(arguments) == 0
     told = capsys.readouterr().err
     assert "--fail-on: nothing at that severity was found in what was identified; that leaves out " \
-           "what the Go project files ask for, 2 requirements without an exact version, " \
-           "1 package that does not come from the registry" in told
+           "NOT KNOWN: 2 requirements without an exact version, such as app/requirements.txt (unpinned_requirements); " \
+           "OUT OF SCOPE: what 1 Go project file asks for: app/go.mod (not_covered), " \
+           "1 package that does not come from the registry: own (outside_registry)" in told
 
 
 @pytest.fixture
@@ -217,7 +219,10 @@ def test_every_output_names_the_projects_that_are_not_read(tmp_path):
 def told_by_every_output(out) -> list[str]:
     """What the outputs name as not checked, which is the same in each."""
     told = [p["value"] for p in json.loads((out / "sbom.cdx.json").read_text())["metadata"].get("properties", [])]
-    assert [row["summary"] for row in rows(out / "vulnerabilities.csv") if row["id"] == "INCOMPLETE"] == ["; ".join(told)] * bool(told)
+    # The table has the same in sections by kind.
+    summary = [row["summary"] for row in rows(out / "vulnerabilities.csv") if row["id"] == "INCOMPLETE"]
+    assert len(summary) == bool(told)
+    assert sorted(re.split("; |[.] ", re.sub(r"(^|[.] )(INCOMPLETE, [^:]*|NOT KNOWN|OUT OF SCOPE): ", r"\1", "".join(summary)))) == sorted(told or [""])
     assert json.loads((out / "sbom.spdx.json").read_text()).get("comment", "") == ("Not complete: " + "; ".join(told) if told else "")
     return told
 
@@ -239,7 +244,8 @@ def test_every_output_names_the_packages_that_have_no_version(tmp_path, capsys):
     told = ["3 requirements without an exact version, not looked up: app/requirements.txt, app/api/requirements.txt",
             "1 package that does not come from the registry, not looked up: own"]
     assert told_by_every_output(tmp_path / "out") == told
-    assert "NO VERSION   " + "; ".join(told) + " (see binwitness.json)" in capsys.readouterr().out.splitlines()
+    assert ("NO VERSION   3 requirements without an exact version, not looked up: app/requirements.txt and 1 more; 1 package that does not come from "
+            "the registry, not looked up: own (see unpinned_requirements, outside_registry in binwitness.json)") in capsys.readouterr().out.splitlines()
 
 
 def test_every_output_names_the_jars_that_were_not_identified():
@@ -255,11 +261,30 @@ def test_every_output_names_what_a_project_asks_for_and_nothing_has(tmp_path, ca
         "node_modules/x/package.json": '{"name": "x", "version": "1.0.0"}',
         "api/pyproject.toml": '[project]\nname = "api"\ndependencies = ["idna", "flask"]\n',
         "api/poetry.lock": '[[package]]\nname = "idna"\nversion = "2.7"\n\n[metadata]\nlock-version = "2.0"\n'}) + ["--fail-on", "critical"]) == 0
-    told = ["1 Python package asked for and not found: flask", "2 npm packages asked for and not found: axios, left-pad"]
-    assert told_by_every_output(tmp_path / "out") == told
+    one, more = "neither the version asked for nor its vulnerabilities are in this result", (
+        "neither the versions asked for nor their vulnerabilities are in this result")
+    assert told_by_every_output(tmp_path / "out") == [
+        f"1 Python package asked for and not found: flask ({one})", f"2 npm packages asked for and not found: axios, left-pad ({more})"]
     shown = capsys.readouterr()
-    assert "MISSING      " + "; ".join(told) + " (not in this result; see warnings)" in shown.out.splitlines()
-    assert all(text in shown.err.rpartition("--fail-on")[2] for text in told)
+    assert (f"MISSING      1 Python package asked for and not found: flask; 2 npm packages asked for and not found: axios and 1 more ({more}; "
+            "see warnings, and missing_dependencies in binwitness.json)") in shown.out.splitlines()
+    in_the_gate = [gap["text"] for gap in json.loads((tmp_path / "out/gate.json").read_text("utf-8"))["gaps"] if gap["name"] == "missing_dependencies"]
+    assert in_the_gate == [f"1 Python package asked for and not found: flask (missing_dependencies; {one})",
+                           f"2 npm packages asked for and not found, such as axios (missing_dependencies; {more})"]
+    assert all(text in shown.err.rpartition("--fail-on")[2] for text in in_the_gate)
+
+
+def test_one_package_that_nothing_has_and_none(tmp_path, capsys):
+    """The other lines say what they always said, and nothing says it of a project that has what it asks for."""
+    project = {f"{at}node_modules/x/package.json": '{"name": "x", "version": "1.0.0"}' for at in ("", "other/")}
+    for asked, said in (('"x": "1", "axios": "1"', ["MISSING      1 npm package asked for and not found: axios (neither the version asked for nor its "
+                         "vulnerabilities are in this result; see warnings, and missing_dependencies in binwitness.json)"]), ('"x": "1"', [])):
+        folder = tmp_path / str(len(said))
+        folder.mkdir()
+        assert cli.main(with_python(folder, {f"{at}package.json": f'{{"dependencies": {{{asked}}}}}' for at in ("", "other/")} | project) + ["--fail-on", "critical"]) == 0
+        shown, outputs = capsys.readouterr(), [file.read_text("utf-8-sig") for file in (folder / "out").iterdir() if file.is_file()]
+        assert [line for line in shown.out.splitlines() if line.startswith("MISSING")] == said
+        assert any("asked for nor" in text for text in [shown.err, *outputs]) == bool(said)
 
 
 FLASK = "Metadata-Version: 2.1\nName: Flask\nVersion: 2.0.0\n"

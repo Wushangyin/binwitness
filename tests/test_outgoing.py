@@ -1,4 +1,7 @@
 """What a scan sends out: the record of it, and the names that stay here."""
+import base64
+import csv
+import hashlib
 import io
 import json
 import sys
@@ -9,15 +12,15 @@ import zipfile
 
 import pytest
 
-from binwitness import archive, comparison, gate, outgoing, pypi, registries
+from binwitness import archive, comparison, gate, maven, outgoing, pypi, registries, upgrades
 from binwitness.localdb import LocalDb
 from binwitness.net import Net, NetError
 from binwitness.outgoing import Named, Own, names_in
-from binwitness.output import render_summary
+from binwitness.output import render_summary, why_no_license, write_all
 from binwitness.registries import KeptBack, Sighting
 from binwitness.scan import Options, scan
 
-from helpers import ScriptedTransport, make_class, make_image, make_jar, make_tar, make_zip
+from helpers import ScriptedTransport, Served, make_class, make_image, make_jar, make_tar, make_zip
 from test_localdb import fetcher
 from test_not_read import asar_of_links, folder_of_links, image_of_links, tar_of_links, zip_of_links
 
@@ -989,6 +992,30 @@ def test_every_request_is_in_the_record_with_what_it_was_for(tmp_path):
     assert f"{requests['questions']} requests" in render_summary(result)
 
 
+def unreachable(method, url, body):
+    raise OSError("no route to host")
+
+
+@pytest.mark.parametrize("routes, said", [
+    (osv(), ""), ({"": unreachable}, ", all of them without a usable answer"), ({"": (503, b"")}, ", all of them without a usable answer"),
+    ({**osv(), "querybatch": (403, b"by order of the proxy")}, ", 1 of them without a usable answer")], ids=["all", "none", "errors", "one-not"])
+def test_the_line_on_what_was_sent_says_how_much_of_it_got_no_answer(tmp_path, routes, said):
+    """That a package is not there is an answer. What got none may have arrived: the line does not say that it was not sent."""
+    out = tmp_path / "out"
+    result, sent = scanned(tmp_path, {"package-lock.json": lock([("lodash", "4.17.20")])}, routes=routes, out=out)
+    requests = result["summary"]["requests"]
+    told = [json.loads(line) for line in (out / outgoing.FILE_NAME).read_text("utf-8").splitlines()]
+    assert sent and requests["without_an_answer"] == sum(entry["answer"] == "none" for entry in told)
+    [line] = [line for line in render_summary(result).splitlines() if line.startswith("sent out ")]
+    assert f" in {requests['questions']} requests{said}; 0 answers from the cache (" in line
+
+
+def test_a_single_request_without_an_answer_and_a_result_that_does_not_say():
+    numbers = {"services": 1, "names": 1, "questions": 1, "from_cache": 0}
+    assert outgoing.unanswered(numbers | {"without_an_answer": 1}) == ", without a usable answer"
+    assert outgoing.unanswered(numbers) == outgoing.unanswered(numbers | {"without_an_answer": 0}) == ""     # one of 1.17.0 has no such number
+
+
 def test_an_answer_from_the_cache_is_told_from_one_of_the_network(tmp_path):
     files, out = {"package-lock.json": lock([("lodash", "4.17.20")])}, tmp_path / "out"
     first, _ = scanned(tmp_path, files, out=out)
@@ -996,7 +1023,7 @@ def test_an_answer_from_the_cache_is_told_from_one_of_the_network(tmp_path):
     told = [json.loads(line) for line in (out / outgoing.FILE_NAME).read_text("utf-8").splitlines()]
     assert {entry["answer"] for entry in told} == {"cache"} and not sent and not any(entry["attempts"] for entry in told)
     assert first["summary"]["requests"]["questions"] == len(told) and second["summary"]["requests"] == {
-        "services": 0, "names": 0, "questions": 0, "from_cache": len(told)}
+        "services": 0, "names": 0, "questions": 0, "without_an_answer": 0, "from_cache": len(told)}
     assert "sent out     nothing" in render_summary(second)
 
 
@@ -1117,7 +1144,7 @@ def test_a_package_that_one_registry_has_is_published():
     asked("https://api.osv.dev/v1/query", 200, {"package": {"ecosystem": "npm", "name": "corp-gone"}, "version": "1"})
     asked("https://api.osv.dev/v1/querybatch", 404, {"queries": [{"package": {"ecosystem": "npm", "name": name}, "version": "1"} for name in ("one", "two")]})
     assert record.not_published() == {("maven", "org.example:gone"), ("npm", "corp-gone")}
-    assert record.summary() == {"services": 4, "names": 5, "questions": 6, "from_cache": 0}
+    assert record.summary() == {"services": 4, "names": 5, "questions": 6, "without_an_answer": 0, "from_cache": 0}
 
 
 def test_the_versions_of_a_package_are_one_name():
@@ -1181,3 +1208,125 @@ def test_a_scan_that_is_broken_off_closes_its_record_before_it_is_written(tmp_pa
     with pytest.raises(KeyboardInterrupt):
         scanned(tmp_path, {"package-lock.json": lock([("lodash", "4.17.20")])}, routes={"querybatch": batch}, out=tmp_path / "out")
     assert len(kept) == 1
+
+
+# ---- what a public answer names ----
+
+def pom_of(group, artifact, parent=None, relocated_to=None, licenses=""):
+    above = f"<parent><groupId>{parent[0]}</groupId><artifactId>{parent[1]}</artifactId><version>1</version></parent>" if parent else ""
+    moved = f"<distributionManagement><relocation><groupId>{relocated_to}</groupId></relocation></distributionManagement>" if relocated_to else ""
+    return (f"<project><modelVersion>4.0.0</modelVersion>{above}<groupId>{group}</groupId><artifactId>{artifact}</artifactId>"
+            f"<version>1.0</version>{licenses}{moved}</project>").encode()
+
+
+def test_a_name_that_a_published_pom_gives_is_not_taken_for_one_of_your_own(tmp_path):
+    """The parent of a published artifact that was never published itself: whoever asks for the one is led to the other."""
+    jar = make_jar("org.example", "lib", "1.0", {"org/example/Parser.class": make_class("org/example/Parser")})
+    routes = {"org/example/lib/1.0/lib-1.0.pom": pom_of("org.example", "lib", ("org.hidden", "parent")), **osv([])}
+    result, sent = scanned(tmp_path, {"lib-1.0.jar": jar}, routes=routes)
+    assert mentions(sent, "org/hidden/parent")
+    assert result["names_not_published"] == []
+    # The same name in a file of the delivery alone is one that nobody but the deliverer knows of.
+    own = make_jar("org.hidden", "parent", "1", {"org/hidden/Billing.class": make_class("org/hidden/Billing")})
+    result, _ = scanned(tmp_path / "own", {"parent-1.jar": own}, routes=osv([]))
+    assert [entry["prefix"] for entry in result["names_not_published"]] == ["org.hidden"]
+
+
+@pytest.mark.parametrize("is_published", [True, False])
+def test_what_a_published_jar_has_inside_is_no_name_of_your_own(tmp_path, is_published):
+    """A library that was merged into a published one and never published by itself. In a jar that no registry has, it can be the deliverer's."""
+    host = make_zip({f"META-INF/maven/{group}/{name}/pom.properties": f"groupId={group}\nartifactId={name}\nversion=1.0\n"
+                     for group, name in (("org.example", "host"), ("org.hidden", "part"))}
+                    | {"org/example/Parser.class": make_class("org/example/Parser"), "org/hidden/Part.class": make_class("org/hidden/Part")})
+    digest = urllib.parse.quote(base64.b64encode(hashlib.sha1(host).digest()).decode(), safe="")
+    known = {f"hash.value={digest}": {"results": [{"version": {"versionKey": {
+        "system": "MAVEN", "name": "org.example:host", "version": "1.0"}}}]}} if is_published else {}
+    result, _ = scanned(tmp_path, {"host-1.0.jar": host}, routes={**known, **osv([])})
+    assert {c["name"] for c in result["components"]} == {"org.example:host", "org.hidden:part"}
+    assert "org.hidden" in str(result["names_not_published"]) or is_published
+    assert not (is_published and result["names_not_published"])
+
+
+def test_that_a_registry_names_one_package_does_not_clear_the_others_of_its_group(tmp_path):
+    """A published jar has one of the group inside. Another that only the delivery has may still be the deliverer's, and its name was sent."""
+    inside = {f"META-INF/maven/{group}/{name}/pom.properties": f"groupId={group}\nartifactId={name}\nversion=1.0\n"
+              for group, name in (("org.example", "host"), ("org.hidden", "part"))}
+    host = make_zip(inside | {"org/example/Parser.class": make_class("org/example/Parser"), "org/hidden/Part.class": make_class("org/hidden/Part")})
+    alone = make_zip({"META-INF/maven/org.hidden/billing/pom.properties": "groupId=org.hidden\nartifactId=billing\nversion=1.0\n",
+                      "org/hidden/Billing.class": make_class("org/hidden/Billing")})
+    digest = urllib.parse.quote(base64.b64encode(hashlib.sha1(host).digest()).decode(), safe="")
+    result, _ = scanned(tmp_path, {"host-1.0.jar": host, "billing-1.0.jar": alone}, routes={f"hash.value={digest}": {
+        "results": [{"version": {"versionKey": {"system": "MAVEN", "name": "org.example:host", "version": "1.0"}}}]}, **osv([])})
+    assert [entry["names"] for entry in result["names_not_published"]] == [["org.hidden:billing"]]
+
+
+def test_a_changed_copy_of_a_published_jar_does_not_make_public_what_is_in_it(tmp_path):
+    """One copy is the published file. The other has a part more, which came from whoever changed it."""
+    own = {"META-INF/maven/org.example/host/pom.properties": "groupId=org.example\nartifactId=host\nversion=1.0\n",
+           "org/example/Parser.class": make_class("org/example/Parser")}
+    published = make_zip(own)
+    changed = make_zip(own | {"org/hidden/Part.class": make_class("org/hidden/Part"),
+                              "META-INF/maven/org.hidden/part/pom.properties": "groupId=org.hidden\nartifactId=part\nversion=1.0\n"})
+    digest = urllib.parse.quote(base64.b64encode(hashlib.sha1(published).digest()).decode(), safe="")
+    routes = {f"hash.value={digest}": {"results": [{"version": {"versionKey": {"system": "MAVEN", "name": "org.example:host", "version": "1.0"}}}]}, **osv([])}
+    result, _ = scanned(tmp_path, {"a/host-1.0.jar": published, "b/host-1.0.jar": changed}, routes=routes)
+    [host] = [item for item in result["components"] if item["name"] == "org.example:host"]
+    assert sorted(file["confidence"] for file in host["files"]) == ["declared", "exact"]
+    assert [entry["names"] for entry in result["names_not_published"]] == [["org.hidden:part"]]
+
+
+def test_where_a_pom_of_the_public_repository_says_that_an_artifact_moved_is_public(tmp_path):
+    routes = {"lib-1.0.pom": pom_of("org.example", "lib", relocated_to="org.moved")}
+    for repositories, there, expected in (((), "repo1.maven.org", {("maven", "org.moved:lib")}), (("https://nexus.corp.example/maven",), "nexus.corp.example", set())):
+        record = outgoing.Record()
+        net = Net(tmp_path / there, transport=ScriptedTransport({f"{there}{path}": body for path, body in (
+            (("/maven2" if not repositories else "/maven") + "/org/example/lib/1.0/lib-1.0.pom", routes["lib-1.0.pom"]),)}), sleep=lambda s: None)
+        with outgoing.recorded(record):
+            assert upgrades.relocation(net, "org.example:lib", "1.0", repositories)[0] == "org.moved:lib"
+        assert record.told_by_registries == expected
+
+
+def test_what_a_repository_of_ones_own_names_is_not_public(tmp_path):
+    record = outgoing.Record()
+    net = Net(tmp_path, transport=ScriptedTransport({"nexus.corp.example": pom_of("com.corp", "lib", ("com.corp", "parent"))}), sleep=lambda s: None)
+    with outgoing.recorded(record):
+        maven.published_licenses(net, ("com.corp", "lib", "1.0"), "https://nexus.corp.example/maven")
+        assert maven.published_poms(net, ("com.corp", "lib", "1.0"), ("https://nexus.corp.example/maven",))
+    assert record.told_by_registries == set()
+    net = Net(tmp_path / "b", transport=ScriptedTransport({"lib-1.0.pom": pom_of("org.example", "lib", ("org.hidden", "parent"))}), sleep=lambda s: None)
+    with outgoing.recorded(record):
+        maven.published_licenses(net, ("org.example", "lib", "1.0"))
+    assert record.told_by_registries == {("maven", "org.hidden:parent")}
+    with outgoing.recorded(record := outgoing.Record()):
+        maven.published_poms(net, ("org.example", "lib", "1.0"))
+    assert record.told_by_registries == {("maven", "org.hidden:parent")}
+
+
+# ---- the license that a component has none of ----
+
+def test_a_license_that_was_not_looked_up_is_apart_from_one_that_nobody_states(tmp_path):
+    files = {"package-lock.json": lock([("corp-gone", "1.0.0"), ("lodash", "4.17.20"), ("express", "4.0.0")])}
+    routes = {"npm/packages/lodash": {"licenses": ["MIT"]}, "npm/packages/express": {"licenses": []}, **osv([])}
+    result, _ = scanned(tmp_path, files, routes=routes, first_party_npm=("corp-",))
+    rows = {item["name"]: item for item in result["components"]}
+    assert "looked_up" not in rows["lodash"]["license"] and rows["express"]["license"]["looked_up"] is True
+    assert [why_no_license(rows[name], result) for name in ("express",)] == ["looked up, none found"]
+    offline = scan([tmp_path / "app"], Net(tmp_path / "empty", transport=ScriptedTransport({}), offline=True), Options(), log=lambda m: None)
+    assert {item["license"]["looked_up"] for item in offline["components"]} == {False}
+    # Nor where the registry failed, or where the name was not sent to it.
+    files = {"package-lock.json": lock([("corp-billing", "1.0.0"), ("express", "4.0.0"), ("lodash", "4.17.20")], CORP)}
+    failed, _ = scanned(tmp_path / "failed", files, routes={**routes, "npm/packages/lodash": Served(b"", 500)})
+    assert {item["name"]: item["license"].get("looked_up") for item in failed["components"]} == {"corp-billing": False, "express": True, "lodash": False}
+    assert offline["summary"]["incomplete"]["licenses_not_looked_up"] == len(offline["components"])
+    write_all(result, tmp_path / "out")
+    with (tmp_path / "out" / "components.csv").open(encoding="utf-8-sig", newline="") as handle:
+        assert {row["name"]: row["why no license"] for row in csv.DictReader(handle) if row["ecosystem"] == "npm"} == {
+            "lodash": "", "express": "looked up, none found"}
+
+
+@pytest.mark.parametrize("license_, licenses, said", [
+    ({"family": "unknown", "looked_up": False}, True, "not looked up"), ({"family": "unknown", "looked_up": True}, True, "looked up, none found"),
+    ({"family": "unknown"}, True, "not known"), ({"family": "unknown"}, False, "not looked up"), (None, False, "not looked up")])
+def test_why_a_component_has_no_license(license_, licenses, said):
+    """Results of earlier versions do not tell what was asked."""
+    assert why_no_license({"license": license_}, {"options": {"licenses": licenses}}) == said

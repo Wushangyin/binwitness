@@ -62,13 +62,13 @@ class Npm:
         """Before all else that is known."""
         self.routes = {at: with_what, **{each: answer for each, answer in self.routes.items() if each != at}}
 
-    def scan(self, folder, files: dict[str, bytes], **options):
+    def scan(self, folder, files: dict[str, bytes], log=lambda line: None, **options):
         for at, data in files.items():
             (folder / "app" / at).parent.mkdir(parents=True, exist_ok=True)
             (folder / "app" / at).write_bytes(data)
         self.transport = ScriptedTransport(self.routes)
         net = Net(cache_dir=folder / "cache", transport=self.transport, sleep=lambda seconds: None, **options)
-        return scan([folder / "app"], net, Options(licenses=False, vulnerabilities=False), log=lambda line: None)
+        return scan([folder / "app"], net, Options(licenses=False, vulnerabilities=False), log=log)
 
 
 def found(result) -> dict[str, set[str]]:
@@ -916,7 +916,10 @@ def test_a_lookup_that_fails_for_one_copy_leaves_what_was_found_of_the_others(tm
 def test_the_scripts_that_were_not_looked_up_are_in_the_order_of_where_they_are(tmp_path):
     npm = Npm({})
     npm.routes = {"/lookup/hash/": _fails}
-    result = npm.scan(tmp_path, {"js/a.js": PLAIN, "js/b.js": GRID, "js/c.js": PLAIN}, retries=1)
+    said = []
+    result = npm.scan(tmp_path, {"js/a.js": PLAIN, "js/b.js": GRID, "js/c.js": PLAIN}, log=said.append, retries=1)
+    [line] = [line for line in said if line.startswith("scripts matched to npm releases: ")]
+    assert line.startswith("scripts matched to npm releases: 0 of 0 looked up; 2 could not be looked up; ")
     assert result["scripts_not_looked_up"] == ["app/js/a.js", "app/js/b.js", "app/js/c.js"] and result["summary"]["incomplete"]["scripts_not_looked_up"] == 2
 
 

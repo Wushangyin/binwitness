@@ -160,6 +160,7 @@ class Record:
         self.withheld: set[tuple[str, str]] = set()
         self.kept_in: list[Named] = []      # that something asked for all the same
         self.public_groups: set[str] = set()        # of Maven Central, by the files of the delivery that it has
+        self.told_by_registries: set[tuple[str, str]] = set()       # what a published file names, whether or not it is published itself
         self._questions: dict[tuple, Question] = {}
         self._is_closed = False
         self._lock = threading.Lock()
@@ -215,11 +216,20 @@ class Record:
         sent = [question for question in self.questions() if question.attempts]
         return {"services": len({urllib.parse.urlsplit(question.url).hostname for question in sent}),
                 "names": len({named[:2] for question in sent for named in question.names or ()}),
-                "questions": len(sent), "from_cache": len(self.questions()) - len(sent)}
+                "questions": len(sent), "without_an_answer": sum(question.answer == NONE for question in sent),
+                "from_cache": len(self.questions()) - len(sent)}
 
     def write(self, path: Path) -> None:
         path.write_text("".join(json.dumps(printable(question.written()), ensure_ascii=False) + "\n" for question in self.questions()),
                         "utf-8")
+
+
+def unanswered(summary: dict) -> str:
+    """To go after the number of requests. Not that nothing was sent: what got no answer may have arrived."""
+    number, questions = summary.get("without_an_answer", 0), summary["questions"]
+    if not number:
+        return ""
+    return ", without a usable answer" if questions == 1 else f", {'all' if number == questions else number} of them without a usable answer"
 
 
 _record: ContextVar[Record | None] = ContextVar("record", default=None)
@@ -234,6 +244,12 @@ def keeps(ecosystem: str, name: str) -> bool:
     """Whether the scan that runs keeps a name to itself."""
     record = _record.get()
     return record is not None and record.keeps(ecosystem, name)
+
+
+def is_told_by_a_registry(ecosystem: str, name: str) -> None:
+    """A public registry's file names it, so whoever has the delivery has no secret in it."""
+    if record := _record.get():
+        record.told_by_registries.add((ecosystem, name))
 
 
 def is_public_group(group: str) -> bool:

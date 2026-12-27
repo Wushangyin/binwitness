@@ -1,0 +1,232 @@
+"""What a result says nothing about, sorted by what that means. A lookup that was due and came to nothing makes a scan
+INCOMPLETE, and some of these keep a gate from passing; what was looked at and could not be told is NOT KNOWN; what a scan
+does not look at, or was told not to, is OUT OF SCOPE. The tables, the gate, the report and the manual have the same words for it.
+
+A number of one kind is never added to one of another: the same file can be in both."""
+from __future__ import annotations
+
+from collections.abc import Iterable, Sequence
+from dataclasses import dataclass
+
+from binwitness import registries, uncovered
+from binwitness.scan import lookup_failed
+from binwitness.uncovered import counted, shortened
+
+STOPS_A_GATE, INCOMPLETE_ALONE, NOT_KNOWN, OUT_OF_SCOPE = "stops-a-gate", "incomplete", "not-known", "out-of-scope"
+TITLES = {
+    STOPS_A_GATE: "INCOMPLETE, and a gate exits with 4 instead of 0",
+    INCOMPLETE_ALONE: "INCOMPLETE, with no effect on a gate",
+    NOT_KNOWN: "NOT KNOWN",
+    OUT_OF_SCOPE: "OUT OF SCOPE",
+}
+INCOMPLETE = {
+    "jars_not_looked_up": "{n} jars not looked up",
+    "scripts_not_looked_up": "{n} scripts not looked up",
+    "files_not_read": "{n} file(s) not read",
+    "lockfiles_not_read": "{n} lock file(s) not read",
+    "jar_files_not_compared": "{n} jars not compared with the published artifact",
+    "vulnerabilities_not_checked": "vulnerabilities not checked for {n} components",
+    "names_not_sent": "{n} packages not looked up: they are from hosts that are not known as public registries, or from files beside the "
+                      "project, and their names are on no public list, so they were not sent (--public-npm or --public-pypi "
+                      "NAME: it is public; --public-mirror HOST: it has public packages only; --first-party-npm or "
+                      "--first-party-pypi PREFIX: they are your own)",
+    "licenses_not_looked_up": "licenses not looked up for {n} components",
+    "kev_catalog_unavailable": "CISA KEV catalog unavailable",
+    "upgrade_versions_not_checked": "upgrade targets not checked for {n} components",
+    "upgrade_advisories_not_read": "upgrade advisories not read for {n} components marked for removal",
+    "dependencies_not_read": "dependencies not read for {n} jars",
+    "requirements_not_looked_up": "what {n} package(s) of the requirements files bring in not looked up",
+}
+# What a gate cannot vouch for: components that the scan could not name, or could not look up.
+UNCHECKED = ("jars_not_looked_up", "scripts_not_looked_up", "files_not_read", "lockfiles_not_read", "vulnerabilities_not_checked",
+             "names_not_sent")
+# The field of binwitness.json that lists them; the warnings say of the others what went wrong.
+_FIELDS = {"jars_not_looked_up": "unidentified", "scripts_not_looked_up": "scripts_not_looked_up", "files_not_read": "not_read",
+           "lockfiles_not_read": "not_read", "vulnerabilities_not_checked": "components", "names_not_sent": "kept_back",
+           "licenses_not_looked_up": "components", "jar_files_not_compared": "components"}
+
+
+@dataclass(frozen=True)
+class Gap:
+    kind: str
+    name: str           # a key of INCOMPLETE, or what else it is
+    text: str           # with a few of them
+    count: int = 0
+    what: str = ""      # the same with its number alone
+    example: str = ""
+    field: str = "warnings"         # of binwitness.json
+    follows: str = ""   # what of it a reader would not take from the kind
+
+    @property
+    def in_short(self) -> str:
+        """For a line of a log: how many, one of them, and where all of them are."""
+        such_as = f"{': ' if self.count == 1 else ', such as '}{shortened(self.example)}" if self.example else ""
+        return f"{self.what or self.text}{such_as} ({self.field}{f'; {self.follows}' if self.follows else ''})"
+
+    def told(self) -> dict:
+        return {"kind": self.kind, "name": self.name, "count": self.count, "text": self.in_short, "field": self.field}
+
+
+# ---- what goes after a number that may be too small ----
+
+def unchecked(result: dict) -> int:
+    """The components whose vulnerabilities could not be looked up, or not all of them. Every version's results say it of each."""
+    return sum(1 for item in result["components"] if item.get("vulnerabilities_checked") is False)
+
+
+def not_checked(result: dict) -> str:
+    """After a number of vulnerabilities. Nothing when all of it was looked up."""
+    return "".join(f"; {part}" for part in missing_from(unchecked(result), len(result["components"]), _counts(result)))
+
+
+def missing_from(number: int, components: int, incomplete: dict) -> list[str]:
+    """What a number of vulnerabilities leaves out, of a result or of what a comparison kept of it."""
+    out = [f"not checked for {number} of {counted(components, 'component')}"] if number else []
+    return out + [text.removeprefix("; ")] if (text := uncovered.not_opened(incomplete)) else out
+
+
+def without_a_target(result: dict) -> str:
+    """After a number of steps or targets: what was not checked has none, nor has that whose advice could not be worked out."""
+    apart = {purl for family in result.get("upgrade_families") or () if family["verdict"] == "unverified" for purl in family["members"]}
+    number = sum(1 for item in result["components"] if item.get("vulnerabilities_checked") is False or item["purl"] in apart
+                 or (item.get("upgrade") or {}).get("verdict") == "unverified")
+    return (f"; not known for {_of_components(result, number)}" if number else "") + not_opened(result)
+
+
+def not_opened(result: dict) -> str:
+    return uncovered.not_opened(_counts(result))
+
+
+def without_exploit_data(result: dict) -> bool:
+    """A catalog without entries says as little of the findings as one that could not be read."""
+    return bool(_counts(result).get("kev_catalog_unavailable")
+                or (result.get("summary") or {}).get("kev_catalog_entries") == 0 and result["vulnerabilities"])
+
+
+def without_a_license(result: dict) -> str:
+    """After the numbers of licenses: a name that was not sent has none looked up either, and is a gap of its own."""
+    counts, components = _counts(result), result["components"]
+    # Results of versions before 1.18.0 do not say of each whether it was looked up.
+    number = max(sum((item.get("license") or {}).get("looked_up") is False for item in components), counts.get("licenses_not_looked_up", 0))
+    return f"; not looked up for {_of_components(result, number)}" if number else ""
+
+
+def _counts(result: dict) -> dict:
+    return (result.get("summary") or {}).get("incomplete") or {}
+
+
+def _of_components(result: dict, number: int) -> str:
+    return f"{number} of {counted(len(result['components']), 'component')}"
+
+
+# ---- each of them ----
+
+def gaps(result: dict) -> list[Gap]:
+    """Lookups that failed or were not asked for, projects binwitness does not read, packages it has no version of, and jars it has no
+    name for: with any of these, a table of the result ends in a row that says so."""
+    out = [] if result["options"].get("vulnerabilities", True) else [
+        Gap(OUT_OF_SCOPE, "vulnerabilities_turned_off", text := "vulnerabilities not looked up (--no-vulns)", what=text, field="options")]
+    out += incomplete(result)
+    files, folders = uncovered.projects_and_packages(result.get("not_covered") or {})
+    for ecosystem, found_at in files.items():
+        out.append(Gap(OUT_OF_SCOPE, "project_files",
+                       f"{ecosystem} project files found, whose components are not in this result: {uncovered.first_few(found_at)}", len(found_at),
+                       f"what {counted(len(found_at), f'{ecosystem} project file')} ask{'s' if len(found_at) == 1 else ''} for", found_at[0], "not_covered"))
+    if folders:
+        names = uncovered.names_without_metadata(folders)
+        out.append(Gap(NOT_KNOWN, "packages_without_metadata", uncovered.without_metadata(folders), len(names),
+                       f"{counted(len(names), 'Python package')} without metadata", names[0], "not_covered"))
+    for (ecosystem, asks), text in zip((result.get("missing_dependencies") or {}).items(), uncovered.missing_dependencies(result)):
+        if not (names := sorted({name for asked in asks.values() for name in asked})):
+            continue
+        follows = uncovered.not_in_it(len(names))
+        out.append(Gap(OUT_OF_SCOPE, "missing_dependencies", f"{text} ({follows})", len(names),
+                       f"{counted(len(names), f'{ecosystem} package')} asked for and not found", names[0], "missing_dependencies", follows))
+    for field, (number, what, names) in uncovered.nameless(result).items():
+        out.append(Gap(OUT_OF_SCOPE if field == "outside_registry" else NOT_KNOWN, field, f"{number} {what}, not looked up: {uncovered.first_few(names)}",
+                       number, f"{number} {what}", names[0], field))
+    if scripts := uncovered.packed_alone(result):
+        out.append(_at(scripts, NOT_KNOWN, "packed_scripts", f"{counted(len(scripts), 'packed script')} whose contents are not known"))
+    out += [Gap(OUT_OF_SCOPE, "taken_for_your_own", text, len(names), what, names[0], "kept_back")
+            for text, what, names in registries.told_apart(result, registries.OWN)]
+    if unknown := [jar["locations"][0] for jar in result.get("unidentified") or [] if not lookup_failed(jar)]:
+        out.append(_at(unknown, NOT_KNOWN, "unidentified", f"{counted(len(unknown), 'jar')} that could not be identified"))
+    return out
+
+
+def incomplete(result: dict) -> list[Gap]:
+    """What its line of the summary names, in the same order."""
+    out, counts = [], (result.get("summary") or {}).get("incomplete")
+    if counts is None and (number := unchecked(result)):
+        counts = {"vulnerabilities_not_checked": number}
+    if without_exploit_data(result):
+        counts = {**(counts or {}), "kev_catalog_unavailable": 1}
+    for name, number in (counts or {}).items():
+        if not number:
+            continue
+        text = INCOMPLETE.get(name, name.replace("_", " ") + ": {n}").format(n=number)
+        out.append(Gap(STOPS_A_GATE if name in UNCHECKED else INCOMPLETE_ALONE, name, text, int(number), text, field=_FIELDS.get(name, "warnings")))
+    return out
+
+
+def others(result: dict) -> list[Gap]:
+    """What the lines of the scripts and jars tell of as well. A result with nothing but these has always been one whose tables have no
+    such row, which a program may go by."""
+    out = [_at(there, NOT_KNOWN, field, f"{counted(len(there), what)} {of_them}") for field, what, of_them in (
+        ("unmatched_scripts", "script", "that no published package was found to have"),
+        ("unmatched_library_scripts", "script", "in published jars that no npm package was found to have, taken for the jars' own"),
+        ("bundled_scripts", "script", "packed from several libraries, not all of them known")) if (there := after_a_look(result, field))]
+    known = (result.get("summary") or {}).get("dependencies") or {}
+    if number := known.get("not_known", 0) + (known.get("merged_libraries") or {}).get("not_known", 0):
+        out.append(Gap(NOT_KNOWN, "dependencies", what := f"what {counted(number, 'jar')} depend{'s' if number == 1 else ''} on", number, what, field="components"))
+    return out
+
+
+def after_a_look(result: dict, field: str) -> list[str]:
+    """The scripts that a field lists, without those that nobody could be asked about."""
+    not_asked = {*(result.get("scripts_not_looked_up") or ())}
+    return [at for at in result.get(field) or () if at not in not_asked]
+
+
+# What a comparison counts in the old scan and in the new one, by the field of a result that has it.
+_COUNTED = {
+    "unidentified": "jars that could not be identified",
+    "packed_scripts": "packed scripts whose contents are not known",
+    "unmatched_scripts": "scripts that no published package was found to have",
+    "bundled_scripts": "scripts packed from several libraries, not all of them known",
+    "scripts_without_version": "scripts of packages whose version could not be told",
+    "unpinned_requirements": "requirements without an exact version",
+    "packages_without_metadata": "Python packages without metadata",
+}
+
+
+def not_recognised(old: dict, new: dict) -> list[dict]:
+    """How many of each kind neither registry nor file gives a name or contents to, before and now. None: that result is of a version
+    that did not list them."""
+    before, now = ({gap.name: gap.count for gap in [*gaps(result), *others(result)]} for result in (old, new))
+    return [{"kind": name, "what": what, "old": before.get(name, 0) if _lists(old, name) else None, "new": now.get(name, 0) if _lists(new, name) else None}
+            for name, what in _COUNTED.items() if name in before or name in now]
+
+
+def _lists(result: dict, name: str) -> bool:
+    return ("not_covered" if name == "packages_without_metadata" else name) in result
+
+
+def remark(gap: Gap) -> str:
+    """What a gate makes of it that the kind does not say."""
+    return " (a gate with --fail-on-kev exits with 4 for it)" if gap.name == "kev_catalog_unavailable" else ""
+
+
+def _at(found_at: Sequence[str], kind: str, field: str, what: str) -> Gap:
+    return Gap(kind, field, f"{what}: {uncovered.first_few(list(found_at))}", len(found_at), what, found_at[0], field)
+
+
+def in_sections(found: Sequence[Gap], more: Iterable[str] = ()) -> str:
+    """For the one cell that a table has for it. ``more``: what else the scan was told not to look for."""
+    sections = []
+    for kind, title in TITLES.items():
+        texts = [gap.text + remark(gap) for gap in found if gap.kind == kind]
+        texts += more if kind == OUT_OF_SCOPE else []
+        if texts:
+            sections.append(f"{title}: {'; '.join(texts)}")
+    return ". ".join(sections)

@@ -246,7 +246,9 @@ def test_every_output_names_the_packed_scripts_that_nothing_tells_the_contents_o
     assert said == ([f"{len(told)} packed script{'' if len(told) == 1 else 's'} whose contents are not known: {', '.join(told)}"] if told else [])
     assert [text for text in _not_looked_at(result) if "packed script" in text] == said
     # A plugin of Grafana's is one minified file: "0 distinct" vulnerabilities, and "unmatched 1" was all that was said.
-    assert [line for line in render_summary(result).splitlines() if "packed script" in line] == [f"NOT KNOWN    {text} (see binwitness.json)" for text in said]
+    in_short = [text.replace(", app/dist/chart.min.js", " and 1 more") for text in said]
+    assert [line for line in render_summary(result).splitlines() if "packed script" in line] == [
+        f"NOT KNOWN    {text} (see packed_scripts in binwitness.json)" for text in in_short]
 
 
 MANIFEST = b'{"name": "left-pad", "version": "1.3.0"}'

@@ -30,7 +30,7 @@ def result(components, findings=(), finished="2026-06-01T00:00:00+00:00", uniden
             "inputs": [{"name": "release", "type": "directory"}],
             "options": {"vulnerabilities": True, "exclude": [], "offline": False, "lookup": "auto", **options},
             "summary": {"incomplete": incomplete or {}}, "components": listed, "vulnerabilities": table,
-            "unidentified": [{"filename": name} for name in unidentified], "warnings": []}
+            "unidentified": [{"filename": name, "locations": [f"release/{name}"], "reason": "no registry has this file"} for name in unidentified], "warnings": []}
 
 
 def told(old, new):
@@ -81,6 +81,42 @@ def test_several_versions_of_a_package_are_told_apart_in_the_summary():
     new = result(["npm:a@1.2.0", "npm:a@1.3.0"], [("CVE-2026-1", "HIGH", ["npm:a@1.2.0", "npm:a@1.3.0"])])
     assert "a 1.0.0, 1.1.0 -> 1.2.0, 1.3.0\n" in render(compare_results(old, new)) + "\n"
 
+
+def test_what_to_do_is_told_of_each_version_that_still_has_a_finding(tmp_path):
+    found = [("CVE-2026-1", "HIGH", ["npm:a@1.2.0", "npm:a@1.3.0"]), ("CVE-2026-2", "HIGH", ["npm:a@1.3.0"])]
+    compared = compare_results(result(["npm:a@1.0.0"], [("CVE-2026-1", "HIGH", ["npm:a@1.0.0"])]), result(["npm:a@1.2.0", "npm:a@1.3.0"], found))
+    rows = {row["id"]: row for row in compared["findings"]}
+    assert {ident: (row["status"], [entry["component"] for entry in row["what_to_do"]]) for ident, row in rows.items()} == {
+        "CVE-2026-1": ("remaining", ["pkg:npm/a@1.2.0", "pkg:npm/a@1.3.0"]), "CVE-2026-2": ("new", ["pkg:npm/a@1.3.0"])}
+    comparison.write(compared, tmp_path)
+    with (tmp_path / "comparison.csv").open(encoding="utf-8-sig", newline="") as handle:
+        cells = {row["id"]: row["what to do"] for row in csv.DictReader(handle)}
+    # Of one version there is nothing to tell apart.
+    assert [cells["CVE-2026-1"].count(f"pkg:npm/a@{version}: ") for version in ("1.2.0", "1.3.0")] == [1, 1] and "pkg:npm" not in cells["CVE-2026-2"]
+
+
+def test_each_scan_says_what_its_numbers_are_without():
+    """What was not opened may hold components as well; what was not checked is of the findings alone."""
+    old = result(["npm:a@1.0.0", "npm:b@1.0.0?"], [("CVE-2026-1", "HIGH", ["npm:a@1.0.0"])], incomplete={"vulnerabilities_not_checked": 1})
+    new = result(["npm:a@1.0.0"], [("CVE-2026-1", "HIGH", ["npm:a@1.0.0"])], incomplete={"jars_not_looked_up": 2})
+    lines = {line[:12].rstrip(): line for line in render(compare_results(old, new)).splitlines()}
+    assert lines["old scan"].endswith("; not checked for 1 of 2 components") and lines["new scan"].endswith("; not looked up or read: 2 jars")
+    assert lines["components"].endswith("0 added; in the new scan not looked up or read: 2 jars")
+    assert lines["remaining"].endswith("; in the old scan not checked for 1 of 2 components; in the new scan not looked up or read: 2 jars")
+
+
+def test_how_many_have_no_name_is_told_before_and_now():
+    def said(old, new):
+        lines = render(compare_results(result([]) | old, result([]) | new)).splitlines()
+        return [line for line in lines if line.startswith("not known") or "a build that splits its files" in line]
+    scripts, jars = "scripts that no published package was found to have ", "jars that could not be identified "
+    [line, why] = said({"unmatched_scripts": ["a.js"]}, {"unmatched_scripts": ["a.js", "b.js"]})
+    assert line == f"not known    {scripts}1 -> 2" and why.startswith("             scripts are counted by where they are")
+    assert said({"unmatched_scripts": ["a.js"]}, {"unmatched_scripts": ["b.js"]}) == [f"not known    {scripts}1 -> 1"]
+    # A version that did not list them did not count none.
+    assert said({}, {"unmatched_scripts": ["b.js"]})[0] == f"not known    {scripts}? -> 1"
+    jar = {"filename": "x.jar", "locations": ["x.jar"], "reason": "no registry has this file"}
+    assert said({}, {"unidentified": [jar]}) == [f"not known    {jars}0 -> 1"] and said({}, {}) == []
 
 def test_one_of_two_affected_versions_gone_is_not_fixed():
     old = result(["npm:a@1.0.0", "npm:a@2.0.0"], [("CVE-2026-1", "HIGH", ["npm:a@1.0.0", "npm:a@2.0.0"])])
@@ -1601,6 +1637,10 @@ def test_the_same_vulnerability_under_another_package_is_pointed_out():
     assert (found["a-next"]["status"], found["a-next"]["same_vulnerability_in"]) == ("new", [])
     assert "1 of them still in the delivery in another package" in render(compare_results(old, new))
     assert "in another package" not in render(compare_results(old, result([])))
+    # The advisory was taken back from a component that is there as before: that it is told of another is nothing left in the delivery.
+    moved = compare_results(old, result(["npm:a@1.0.0", "npm:a-next@1.0.0"], [("CVE-2026-1", "HIGH", ["npm:a-next@1.0.0"])]))
+    assert {(f["package"], f["status"], len(f["same_vulnerability_in"])) for f in moved["findings"]} == {("a", "no-longer-reported", 1), ("a-next", "new", 0)}
+    assert "in another package" not in render(moved)
 
 
 def test_scans_run_differently_are_said_to_be():
@@ -1626,9 +1666,9 @@ def test_the_command_reads_two_results_and_writes_both_tables(tmp_path, capsys):
     capsys.readouterr()
     assert cli.main(["compare", str(folders[0]), str(folders[1] / "binwitness.json"), "-o", str(tmp_path / "compared")]) == 0
     lines = capsys.readouterr().out.splitlines()
-    assert [line for line in lines if line.startswith("fixed")] == ["fixed        1: low 1 (component removed 1)"]
-    assert [line for line in lines if line.startswith("remaining")] == ["remaining    1: critical 1 (same version 1)"]
-    assert [line for line in lines if line.startswith("new")][-1] == "new          1: high 1 (new component 1)"
+    assert [line for line in lines if line.startswith("fixed")] == ["fixed        1: low 1 (component removed 1), each a vulnerability in a package"]
+    assert [line for line in lines if line.startswith("remaining")] == ["remaining    1: critical 1 (same version 1), each a vulnerability in a package"]
+    assert [line for line in lines if line.startswith("new")][-1] == "new          1: high 1 (new component 1), each a vulnerability in a package"
     assert "  critical GHSA-a               server 1.0.0" in lines
     written = json.loads((tmp_path / "compared" / "comparison.json").read_text("utf-8"))
     assert written["summary"]["remaining"]["total"] == 1
@@ -1947,3 +1987,36 @@ def test_the_summary_says_where_a_severity_rose_or_fell():
                                                   result(["npm:a@1.0.0"], [("CVE-2026-1", after, ["npm:a@1.0.0"])])))
         return next(line for line in shown.splitlines() if "CVE-2026-1" in line)
     assert "(was medium)" in line("MEDIUM", "HIGH") and "(was high)" in line("HIGH", "LOW") and "(was" not in line("HIGH", "HIGH")
+
+
+# ---- what is not shown, and where it is ----
+
+def test_the_rest_of_a_long_list_is_where_the_files_were_written(tmp_path):
+    many = [(f"CVE-2026-{number}", "HIGH", ["npm:a@1.0.0"]) for number in range(1000, 1025)]
+    compared = compare_results(result([], []), result(["npm:a@1.0.0"], many))
+    assert "  ... 5 more (-o DIR writes all of them)" in render(compared)
+    assert f"  ... 5 more (all of them are in {tmp_path / 'comparison.csv'})" in render(compared, tmp_path)
+
+
+@pytest.mark.parametrize("old, new, status, shown", [
+    (["1.0.0", "3.0.0"], result(["npm:a@3.0.0"], incomplete={"lockfiles_not_read": 1}), "unconfirmed", "1.0.0 (delivered now: 3.0.0)"),
+    (["1.0.0"], result(["npm:a@2.0.0?"]), "unconfirmed", "1.0.0 (delivered now: 2.0.0)"),
+    (["1.0.0"], result(["npm:a@1.0.0?"]), "unconfirmed", "1.0.0"),
+    (["1.0.0"], result([], unidentified=["a.jar"]), "unconfirmed", "1.0.0"),
+    (["1.0.0"], result(["npm:a@1.0.0"]), "no-longer-reported", "1.0.0"),
+    (["1.0.0"], result(["npm:a@1.0.0", "npm:a@3.0.0"]), "no-longer-reported", "1.0.0 (delivered now: 1.0.0, 3.0.0)")],
+    ids=["another-that-stays", "upgraded-not-checked", "same-not-checked", "gone", "not-reported", "not-reported-beside-another"])
+def test_what_is_not_found_again_is_told_with_the_version_that_had_it(old, new, status, shown):
+    """3.0.0 has never been said to have it: beside the finding it would read as if it had."""
+    compared = compare_results(result([f"npm:a@{version}" for version in old], [("CVE-2026-1", "HIGH", ["npm:a@1.0.0"])]), new)
+    assert [found["status"] for found in compared["findings"]] == [status]
+    [line] = [line for line in render(compared).splitlines() if "CVE-2026-1" in line]
+    assert line == f"  high     {'CVE-2026-1':20} a {shown}"
+
+
+def test_a_difference_says_which_scan_did_not_check_everything():
+    whole, less = result(["npm:a@1.0.0"]), result(["npm:a@1.0.0", "npm:b@1.0.0?"])
+    lines = {line[:12].strip(): line for line in render(compare_results(whole, less)).splitlines()}
+    for status in ("fixed", "remaining", "new"):
+        assert lines[status].endswith("; in the new scan not checked for 1 of 2 components") and "in the old scan" not in lines[status]
+    assert "not checked" not in render(compare_results(whole, whole))

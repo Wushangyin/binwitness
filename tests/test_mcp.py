@@ -725,3 +725,28 @@ def test_start_scan_accepts_dash_prefixed_values(tmp_path):
     assert options["exclude"] == ["-generated/*"] and options["first_party_npm"] == ["--no-js"]
     assert options["public_npm"] == ["corp-pay"] and options["public_pypi"] == ["corp-billing"]
     assert options["scan_js"]
+
+
+def test_the_lower_versions_of_a_step_are_told_in_a_few_words(tmp_path, result_dir):
+    """All that each of forty has would be more than the rest of the answer."""
+    lower = [{"version": f"4.1.{n}", "named_for": ["CVE-2026-1"], "why": [{"code": "still-has", "ids": [f"CVE-2026-{i}" for i in range(2, 60)]}]} for n in range(40)]
+    path = result_dir / "binwitness.json"
+    document = json.loads(path.read_text("utf-8"))
+    advised = [c for c in document["components"] if (c.get("upgrade") or {}).get("target")]
+    for component in advised:
+        component["upgrade"]["lower_fixed_versions"] = lower
+    path.write_text(json.dumps(document), "utf-8")
+    served = service(tmp_path)
+    scan_id = served.open_result(str(result_dir))["scan_id"]
+    told = served.get_component(scan_id, advised[0]["purl"])["component"]["upgrade"]["lower_fixed_versions"]
+    assert told[-2:] == ["4.1.39: still has CVE-2026-2, CVE-2026-3, CVE-2026-4 and 55 more",
+                         "and 35 more, lower than these (lower_fixed_versions in binwitness.json)"] and len(told) == 6
+
+    def every(found):
+        if isinstance(found, dict):
+            yield from ([found["lower_fixed_versions"]] if "lower_fixed_versions" in found else [])
+            found = list(found.values())
+        if isinstance(found, list):
+            for one in found:
+                yield from every(one)
+    assert (steps := list(every(served.upgrade_plan(scan_id)["plan"]))) and all(one == told for one in steps)

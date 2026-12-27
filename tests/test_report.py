@@ -11,12 +11,12 @@ from urllib.parse import quote
 import pytest
 
 from binwitness import cli, gate, report, upgrades
-from binwitness.output import INCOMPLETE
+from binwitness.coverage import INCOMPLETE, TITLES, UNCHECKED
 from binwitness.plan import HOST, plan
 import test_comparison
 from test_masked_names import scanned, with_candidate, written
 from test_upgrade import advisory
-from test_plan import BUILD, OUTER, delivery, flaw, lib, outer
+from test_plan import BUILD, OUTER, delivery, flaw, lib, outer, solr
 
 HOSTILE = "<script>alert(1)</script>\"'><img src=x onerror=alert(1)>&lt;b&gt;</style></title>--><!--=1+1"
 TAGS = {"html", "head", "meta", "title", "style", "body", "h1", "h2", "h3", "h4", "p", "table", "thead", "tbody", "tr", "th", "td", "ul", "li", "dl", "dt", "dd",
@@ -68,6 +68,11 @@ class Page(HTMLParser):
     def under(self, heading):
         """The text below the headings that start so."""
         return " ".join("".join(" ".join(parts).split("\n")) for name, parts in self.said.items() if name.startswith(heading))
+
+    @property
+    def not_looked_up(self):
+        """The first section up to what it says of the application: its opening and the kinds of what is missing."""
+        return " ".join(self.under(heading) for heading in ("1. ", *TITLES.values()))
 
     @property
     def figures(self):
@@ -202,7 +207,7 @@ def test_what_was_not_looked_up_comes_first_and_is_never_called_none():
     assert page.figures["Vulnerabilities"] == "not looked up"
     assert not {"Changes to make", "Known to be exploited", "Malicious packages"} & set(page.figures)
     for switch in ("--no-vulns", "--no-upgrades", "--no-licenses", "--no-js"):
-        assert switch in page.under("Not looked up")
+        assert switch in page.under("OUT OF SCOPE")
     assert "Not known: vulnerabilities were not looked up." in page.under("2. ") and "They were not looked up." in page.under("3. ")
     assert [row[1:] for _, row in page.rows if len(row) == 5][1:] == [["not looked up", "declared", "lib-1.0.0.tgz", "not looked up"]]
     assert "None was found" not in page.text and "Every lookup" not in page.text
@@ -219,21 +224,58 @@ def test_every_kind_of_failed_lookup_is_said_at_the_top_and_in_the_first_section
     page = page_of(small(["npm:lib@1.0.0?"], incomplete={name: 3}))
     text = INCOMPLETE[name].format(n=3)
     assert page.figures["Not looked up or not known"].startswith("INCOMPLETE")
-    assert text[1:] in page.under("Not looked up")
+    [title] = [title for title in TITLES.values() if page.under(title)]
+    assert text[1:] in page.under(title) and title == TITLES["stops-a-gate" if name in UNCHECKED else "incomplete"]
     assert "Every lookup" not in page.text
     assert ("could not be read" in page.figures["Known to be exploited"]) is (name == "kev_catalog_unavailable")
 
 
+@pytest.mark.parametrize("asked, said", [
+    ({"axios": "^1.0.0"}, "1 npm package that a project asks for was not found in it: neither the version asked for nor its vulnerabilities are in this "
+                          "result."),
+    ({"axios": "^1.0.0", "vue": "3"}, "2 npm packages that a project asks for were not found in it: neither the versions asked for nor their "
+                                      "vulnerabilities are in this result."),
+    ({}, "")])
+def test_the_vulnerabilities_of_a_package_that_nothing_has_are_said_to_be_missing_too(asked, said):
+    held = small(["npm:lib@1.0.0"], [("CVE-1", "HIGH", ["npm:lib@1.0.0"])])
+    page = page_of(held | ({"missing_dependencies": {"npm": {"release/package.json": asked}}} if asked else {}))
+    assert said in page.under(TITLES["out-of-scope"]) if asked else page.text == page_of(held).text and "asked for nor" not in page.text
+
+
+def test_what_has_no_name_is_listed_and_does_not_say_that_a_lookup_failed():
+    held = small(["npm:lib@1.0.0"], [("CVE-1", "HIGH", ["npm:lib@1.0.0"])], unidentified=["own.jar"])
+    held |= {"unmatched_scripts": ["release/app.js"], "not_covered": {"PHP": ["release/composer.json"]}}
+    page = page_of(held)
+    assert "own.jar" in page.under(TITLES["not-known"]) and "no registry has this file" in page.under(TITLES["not-known"])
+    assert "What 1 PHP project file asks for is not in this result" in page.under(TITLES["out-of-scope"]) and "release/composer.json" in page.under(TITLES["out-of-scope"])
+    assert "Every lookup" not in page.text
+    del held["not_covered"]
+    assert "Every lookup that the scan made was answered" in page_of(held).not_looked_up and "release/app.js" in page_of(held).under(TITLES["not-known"])
+
+
+def test_what_only_one_switch_of_a_gate_asks_for_is_said_with_it():
+    page = page_of(small(["npm:lib@1.0.0"], incomplete={"kev_catalog_unavailable": 1}))
+    assert "CISA KEV catalog unavailable (a gate with --fail-on-kev exits with 4 for it)." in page.under(TITLES["incomplete"])
+
+
+def test_a_component_for_development_says_so_beside_the_finding():
+    held = small(["npm:lib@1.0.0", "npm:other@1.0.0"], [("CVE-1", "HIGH", ["npm:lib@1.0.0"]), ("CVE-2", "LOW", ["npm:other@1.0.0"])])
+    held["components"][0]["scope"] = "dev"
+    page = page_of(held)
+    assert "(for development)" in page.under("CVE-1") and "(for development)" not in page.under("CVE-2")
+
+
 def test_a_component_whose_vulnerabilities_were_not_checked_is_named_and_not_called_clean():
     page = page_of(small(["npm:lib@1.0.0?", "npm:other@2.0.0"], incomplete={"vulnerabilities_not_checked": 1}))
-    assert page.figures["Vulnerabilities"] == "0; not checked for 1 component"
-    assert "lib 1.0.0" in page.under("Not looked up") and "other" not in page.under("Not looked up")
+    assert page.figures["Vulnerabilities"] == "0; not checked for 1 of 2 components"
+    assert "lib 1.0.0" in page.not_looked_up and "other" not in page.not_looked_up
     assert {row[0]: row[4] for _, row in page.rows if len(row) == 5} == {"Component": "Vulnerabilities", "lib 1.0.0": "not looked up", "other 2.0.0": "0"}
 
 
 def test_nothing_missing_is_said_only_when_nothing_is():
     page = page_of(small(["npm:lib@1.0.0"], upgrades=True))
-    assert "Every lookup that the scan made was answered, and none was turned off." in page.under("Not looked up")
+    assert "Every lookup that the scan made was answered, and none was turned off." in page.not_looked_up
+    assert not any(page.under(title) for title in TITLES.values())
     assert not page.figures["Not looked up or not known"].startswith("INCOMPLETE")
     assert "None was found in what was looked up. Section 1 says what was not." in page.under("3. ")
 
@@ -242,12 +284,12 @@ def test_where_no_lookup_came_to_anything_no_number_says_that_there_is_nothing()
     unchecked = small([LIB + "?", "npm:other@2.0.0?"], upgrades=True)
     page = page_of(unchecked)
     for row in ("Vulnerabilities", "Known to be exploited", "Malicious packages", "Changes to make"):
-        assert page.figures[row] == "not known: no component could be checked"
+        assert page.figures[row] == "not known; not checked for 2 of 2 components"
     assert "Not known: no component could be checked" in page.under("2. ") and "Not known: no component could be checked" in page.under("3. ")
     assert "was found" not in page.under("2. ") + page.under("3. ")
     partly = page_of(small([LIB, "npm:other@2.0.0?"], upgrades=True))
     for row in ("Vulnerabilities", "Known to be exploited", "Malicious packages"):
-        assert partly.figures[row] == "0; not checked for 1 component"
+        assert partly.figures[row] == "0; not checked for 1 of 2 components"
 
 
 def test_a_finding_that_needed_no_lookup_is_counted_where_none_came_to_anything():
@@ -271,10 +313,21 @@ def test_an_answer_from_the_cache_is_not_said_to_have_been_asked_for():
     assert "The scan sent nothing to services on the network." in text and "answers from api.osv.dev of 2026-05-01" in text and "asked online" not in text
 
 
+@pytest.mark.parametrize("without, said", [
+    (None, "3 names to 2 services on the network; "), (0, "3 names to 2 services on the network; "),
+    (4, "3 names to 2 services on the network in 9 requests, 4 of them without a usable answer; "),
+    (9, "3 names to 2 services on the network in 9 requests, all of them without a usable answer; ")])
+def test_the_page_says_how_many_requests_got_no_answer(without, said):
+    result = small([LIB])
+    result["summary"]["requests"] = {"services": 2, "names": 3, "questions": 9, "from_cache": 0} | (
+        {} if without is None else {"without_an_answer": without})
+    assert f"The scan sent {said}requests.jsonl has each request." in " ".join(page_of(result).text.split())
+
+
 def test_a_long_list_says_how_many_there_are_and_where_the_rest_is():
     held = small([])
     held["unmatched_scripts"] = [f"app/{number}.js" for number in range(25)]
-    said = page_of(held).under("Files without a known name or version")
+    said = page_of(held).under("NOT KNOWN")
     assert "25 scripts that no published package was found to have." in said and "app/19.js" in said and "app/20.js" not in said
     assert "and 5 more, in unmatched_scripts" in " ".join(said.split())
 
@@ -302,7 +355,7 @@ def test_every_step_of_the_plan_is_in_it_in_its_order(tmp_path):
         lib("three", "CVE-6", inside=[BUILD]), lib("unlisted", "CVE-5", version="9.0")], known={"CVE-2": "2026-01-02"}))
     (steps, without_advice), page = plan(held), page_of(held)
     assert len(steps) == 4 and len(without_advice) == 1
-    assert page.figures["Changes to make"] == "4 steps; not known for 1 component"
+    assert page.figures["Changes to make"] == "4 steps; not known for 1 of 7 components"
     headings = [name for name in page.said if re.match(r"\d+\. ", name)]
     begin = headings.index("2. What to change") + 1
     for number, (step, heading) in enumerate(zip(steps, headings[begin:]), 1):
@@ -331,7 +384,7 @@ def test_what_remains_beside_that_which_could_not_be_checked_is_named_too(tmp_pa
 def test_that_no_version_could_be_checked_is_not_said_to_be_nothing_to_change(tmp_path):
     held = whole(delivery(tmp_path, [flaw("CVE-5", "unlisted", "9.1")], {}, [lib("unlisted", "CVE-5", version="9.0")]))
     page = page_of(held)
-    assert page.figures["Changes to make"] == "not known for 1 component" and "no version was checked" in page.under("Without advice")
+    assert page.figures["Changes to make"] == "not known for 1 of 1 component" and "no version was checked" in page.under("Without advice")
     nothing = page_of(whole(delivery(tmp_path, [], {}, [lib("clean")])))
     assert nothing.figures["Changes to make"] == "0 steps" and "Section 1 says where nobody looked" in nothing.under("2. ")
 
@@ -364,6 +417,29 @@ def test_what_a_gate_said_of_this_scan_is_in_it(beside):
     page = beside.page()
     assert page.figures["Gate"] == "passed on 2026-06-15 (--fail-on high --fail-on-kev): 0 findings counted, 1 accepted"
     assert "by Security <team> until 2099-01-01: never given input" in page.under(CVE)
+
+
+def test_what_a_gate_of_the_version_before_said_still_belongs_to_the_scan(beside):
+    """It wrote less of the scan that it was about."""
+    outcome = decided(beside.result)
+    del outcome["scan"]["components_not_checked"], outcome["scan"]["incomplete"]
+    (beside.folder / "gate.json").write_text(json.dumps(outcome), "utf-8")
+    assert "Gate" in beside.page().figures
+    outcome["scan"]["finished"] = "2020-01-01T00:00:00+00:00"
+    (beside.folder / "gate.json").write_text(json.dumps(outcome), "utf-8")
+    assert "Gate" not in beside.page().figures
+
+
+def test_what_may_hold_more_is_said_beside_the_components_and_the_changes():
+    page = page_of(small([LIB], incomplete={"lockfiles_not_read": 1}, upgrades=True))
+    assert page.figures["Components"].endswith("; not looked up or read: 1 lock file")
+    assert page.figures["Changes to make"] == "0 steps; not looked up or read: 1 lock file"
+    assert page_of(small([LIB, "npm:other@2.0.0?"], upgrades=True)).figures["Changes to make"] == "0 steps; not known for 1 of 2 components"
+
+
+def test_a_catalog_without_entries_is_no_answer(beside):
+    beside.result["summary"]["kev_catalog_entries"] = 0
+    assert beside.page().figures["Known to be exploited"].startswith("not known")
 
 
 def test_the_gate_is_named_with_all_that_it_was_asked(beside):
@@ -461,16 +537,16 @@ def test_the_scripts_that_were_not_looked_up_are_named_and_are_not_said_to_have_
     held = small([], incomplete={"scripts_not_looked_up": 2})
     held |= {"scripts_not_looked_up": ["app/a.js", "app/b.js", "app/old/b.js"], "unmatched_scripts": ["app/a.js", "app/b.js", "app/c.js", "app/old/b.js"]}
     page = page_of(held)
-    said = page.under("Not looked up")
+    said = page.under(TITLES["stops-a-gate"])
     assert "2 scripts not looked up, in 3 places." in said and all(at in said for at in held["scripts_not_looked_up"])
-    nameless = page.under("Files without a known name or version")
+    nameless = page.under("NOT KNOWN")
     assert "1 script that no published package was found to have" in nameless and "app/c.js" in nameless and "app/a.js" not in nameless
     held["scripts_not_looked_up"] = [f"app/{number:02}.js" for number in range(25)]
     held["summary"]["incomplete"]["scripts_not_looked_up"] = 25
-    said = page_of(held).under("Not looked up")
+    said = page_of(held).under(TITLES["stops-a-gate"])
     assert "25 scripts not looked up." in said and "app/19.js" in said and "app/20.js" not in said and "and 5 more, in  scripts_not_looked_up" in said
     del held["scripts_not_looked_up"]       # of a version before 1.17.0
-    assert "25 scripts not looked up." in page_of(held).under("Not looked up")
+    assert "25 scripts not looked up." in page_of(held).under(TITLES["stops-a-gate"])
 
 
 def candidate(ident, severity, *purls, exploited=None):
@@ -566,3 +642,85 @@ def test_the_mirror_of_a_source_is_the_source():
     held["options"]["mirrors"] = {"https://api.osv.dev": "https://mirror.corp.example/osv", "https://registry.npmjs.org": "https://npm.corp.example"}
     held["data_sources"] = {"online": {"mirror.corp.example": {"oldest": "2026-12-20"}, "npm.corp.example": {"oldest": "2025-01-01"}}}
     assert page_of(held).figures["Vulnerability data"].startswith("of 2026-12-20:")
+
+
+# --- why not the lower version, and what follows from a step -----------------------------------------------------
+
+def section(page, start):
+    [heading] = [name for name in page.said if name.startswith(start)]
+    return " ".join(page.under(heading).split())
+
+
+def test_a_step_says_why_no_lower_version_that_an_advisory_names_was_taken(tmp_path):
+    held = whole(delivery(tmp_path, [flaw("CVE-1", "one", "1.1"), flaw("CVE-2", "one", "1.3")], {"one": ["1.0", "1.1", "1.3"]}, [lib("one", "CVE-1", "CVE-2")]))
+    page = page_of(held)
+    assert "Not lower 1.1: still has CVE-2" in section(page, "1. Upgrade org.example:one") and "“Not lower” says" in page.under("2. ")
+    # And beside the finding that names it, for whoever looks up only that.
+    assert "Why later step 1 goes past 1.1: still has CVE-2" in section(page, "CVE-1") and "Why later" not in section(page, "CVE-2")
+    # A result of an earlier version does not have the reasons, and none are made up for it.
+    for component in held["components"]:
+        del component["upgrade"]["lower_fixed_versions"]
+    assert "Not lower" not in page_of(held).text
+
+
+def test_why_later_is_said_of_each_member_of_a_family_and_of_what_is_in_a_host(tmp_path):
+    shared = flaw("CVE-1", "core", "1.1")
+    shared["affected"] += flaw("CVE-1", "web", "1.1")["affected"]
+    held = whole(delivery(tmp_path, [shared, flaw("CVE-2", "web", "1.3"), flaw("CVE-3", "one", "1.1"), flaw("CVE-4", "one", "1.3")],
+                          {"core": ["1.0", "1.1", "1.3"], "web": ["1.0", "1.1", "1.3"], "one": ["1.0", "1.1", "1.3"]},
+                          [lib("core", "CVE-1"), lib("web", "CVE-1", "CVE-2"), lib("one", "CVE-3", "CVE-4", inside=[OUTER]), outer()]))
+    page = page_of(held)
+    assert section(page, "CVE-1").count("goes past 1.1: still has CVE-2") == 2
+    assert section(page, "CVE-3").count("goes past 1.1: still has CVE-4") == 1
+
+
+def test_what_an_advisory_names_for_other_coordinates_is_beside_the_finding(tmp_path):
+    both = flaw("CVE-1", "core", "1.1")
+    both["affected"] += flaw("CVE-1", "web")["affected"]
+    held = whole(delivery(tmp_path, [both], {"core": ["1.0", "1.1"], "web": ["1.0", "1.1"]}, [lib("web", "CVE-1")]))
+    assert "no fixed version is named for these coordinates, but one for others (org.example:core 1.1)" in section(page_of(held), "CVE-1")
+
+
+def test_the_smaller_choices_are_in_the_step_too(tmp_path):
+    said = section(page_of(whole(solr(tmp_path))), "1. Upgrade")
+    assert "As one family 1.1 for all 3 artifacts, with the 1 that would be left behind: clears 1, 1 remains (CVE-2)" in said
+
+
+def test_a_step_that_only_another_one_calls_for_is_indented_below_it(tmp_path):
+    held = whole(solr(tmp_path, lib("aaa", "CVE-8", version="7.0"), versions={"aaa": ["7.0", "7.1"]}, records=[flaw("CVE-8", "aaa", "7.1")]))
+    page = page_of(held)
+    assert [bool(step.get("only_if")) for step in plan(held)[0]] == [False, True, False]
+    assert ["within" in attributes["class"].split() for _, attributes in page.tags if "entry" in (attributes.get("class") or "").split()][:3] == [False, True, False]
+    # Its number is still its own, so that the table and the page are of the same steps.
+    [heading] = [name for name in page.said if name.startswith("2. ") and "org.example:old" in name]
+    assert "only if step 1 goes to 1.3" in " ".join([heading, page.under(heading)])
+
+
+def test_a_component_without_a_license_says_whether_anybody_was_asked():
+    held = small(["npm:asked@1.0.0", "npm:unasked@1.0.0", "npm:older@1.0.0", "npm:has@1.0.0"])
+    held["options"]["licenses"] = True
+    for component, license_ in zip(held["components"], ({"family": "unknown", "source": None, "looked_up": True}, {"family": "unknown", "source": None, "looked_up": False},
+                                                        {"family": "unknown", "source": None}, {"names": ["MIT"], "source": "deps.dev", "family": "permissive"})):
+        component["license"] = license_
+    rows = {row[0].split()[0].removeprefix("npm:"): " ".join(row) for _, row in page_of(held).rows if row and "1.0.0" in " ".join(row)}
+    assert "looked up, none found" in rows["asked"] and "not looked up" in rows["unasked"] and "not known" in rows["older"] and "MIT" in rows["has"]
+
+
+@pytest.mark.parametrize("partly", [0, 1, 2])
+def test_no_path_found_says_how_many_were_only_partly_searched(partly):
+    held = small(["npm:a@1.0.0", "npm:b@1.0.0"], [("CVE-1", "HIGH", ["npm:a@1.0.0", "npm:b@1.0.0"])])
+    [found] = held["vulnerabilities"].values()
+    for number, affected in enumerate(found["affects"].values()):
+        affected["reachability"] = {"finding": "no_path_found", "reason_code": None, "targets_total": 2, "targets_searched": 1 if number < partly else 2,
+                                    "searched": {"applications": 1, "entry_classes": 1, "classes_reached": 1, "classes": 1}, "targets_from": ["the fix commit"]}
+    held["options"]["reachability"] = True
+    held["summary"]["reachability"] = {"pairs": 2, "potential_path": 0, "no_path_found": 2, "not_analysed": 0, "not_analysed_by_reason": {}}
+    said = page_of(held).text
+    assert ("only partly searched" in said) == bool(partly)
+    if partly:
+        assert f"Of those without a path, {partly} {'was' if partly == 1 else 'were'} only partly searched" in " ".join(said.split())
+    # A pair with another answer is none of those, whatever could not be read for it.
+    list(found["affects"].values())[1]["reachability"] |= {"finding": "not_analysed", "reason": "no fix could be read", "fix_incomplete": True}
+    assert ("only partly searched" in page_of(held).text) is (partly > 0)
+    if partly:
+        assert "Of those without a path, 1 was" in " ".join(page_of(held).text.split())

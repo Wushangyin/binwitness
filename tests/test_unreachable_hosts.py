@@ -27,6 +27,7 @@ class World:
         self.answers, self.workers = answers, workers
         self.sent: list[tuple[float, str, bool]] = []
         self.told: list[tuple[float, str, str]] = []
+        self.nobody: list[tuple[float, bool]] = []
         monkeypatch.setattr(net.random, "random", lambda: 0.5)
         world = self
 
@@ -42,7 +43,8 @@ class World:
                     world.sleep(0.25)
         monkeypatch.setattr(net, "threading", types.SimpleNamespace(**{**vars(threading), "Event": Event, "Semaphore": Semaphore}))
         self.net = Net(tmp_path / "cache", transport=self.transport, sleep=self.sleep, clock=lambda: self.now,
-                       on_change=lambda host, what: self.told.append((self.now, host, what)))
+                       on_change=lambda host, what: self.told.append((self.now, host, what)),
+                       on_no_answer=lambda at_the_end: self.nobody.append((self.now, at_the_end)))
 
     def sleep(self, seconds):
         with self.lock:
@@ -116,6 +118,10 @@ def test_a_host_that_never_answers_is_given_up_after_about_a_minute(world, failu
     assert [(host, what) for _, host, what in there.told] == [("a.example", "given up")]
     assert there.now - there.told[0][0] <= 0.25 and len(there.sent) < 60
     assert "a.example does not answer" in str(answers[-1]) and not list(there.net.cache_dir.rglob("*.json"))
+    # Of one host alone it is not known whether it is the network, until nothing more is to be asked.
+    assert there.nobody == []
+    there.net.tell_if_nobody_answered()
+    assert there.nobody == [(there.now, True)]
 
 
 @pytest.mark.parametrize("failure, longest", [(NO_NAME, 80), (REFUSED, 80), (NO_CONNECTION, 110), (SILENT, 130)])
@@ -126,9 +132,54 @@ def test_without_a_network_every_other_host_is_given_up_soon(world, failure, lon
         [answer] = there.ask(f"https://{host}.example/1")
         assert isinstance(answer, NetError)
     assert there.now < longest
+    # What to do without a network is said once, when none of several is waited for any more.
+    assert len(there.nobody) == 1 and there.nobody[0][1] is False and 0 < there.nobody[0][0] <= there.now
     # That a single request got no answer is not enough for the first. The second is asked twice, and with two that are silent once is enough.
     assert [host for _, host, what in there.told] == [f"{host}.example" for host in "bcdef"]
     assert [len(there.to(f"{host}.example")) for host in "bcdef"] == [2, 1, 1, 1, 1]
+
+
+def test_that_there_is_no_network_is_not_said_while_a_host_is_still_tried(world):
+    def answers(now, url):
+        if "unsent" not in url:
+            return REFUSED
+        there.sleep(50)
+        return ValueError("no such URL")
+    there = world(answers)
+    # The first one keeps its thread for 50 seconds, so that the last host is asked for the first time shortly before the other is given up.
+    there.ask("https://unsent.example/1", *urls("a.example", 7), "https://late.example/1")
+    (first, *one), (second, *other) = there.told
+    assert one == ["a.example", "given up"] and other == ["late.example", "given up"] and first < second
+    assert there.nobody == [(second, False)]
+
+
+def test_who_was_told_of_a_host_that_was_not_there_is_told_that_it_is(world):
+    calls, said = itertools.count(), []
+    there = world(lambda now, url: REFUSED if next(calls) % 2 == 0 else fine(url))
+    there.net.on_unreachable = lambda host, why: said.append((host, why))
+    there.ask("https://a.example/1")
+    assert said == [("a.example", "Connection refused")]
+    assert [(host, what) for _, host, what in there.told] == [("a.example", "reached")]
+    # Of what nobody was told there is nothing to take back.
+    there.ask("https://a.example/2"), there.ask("https://b.example/1")
+    assert len(said) == len(there.told) == 1 and next(calls) == 6
+
+
+def test_a_host_that_answers_shows_that_there_is_a_network(world):
+    there = world(lambda now, url: fine(url) if "there" in url else REFUSED)
+    there.ask(*urls("there.example", 3), *urls("a.example", 40), *urls("b.example", 40))
+    assert {host for _, host, what in there.told if what == "given up"} == {"a.example", "b.example"} and there.nobody == []
+
+
+def test_a_network_that_goes_away_during_the_scan_was_one(world):
+    """Advice for a machine without a network would be wrong: a host has answered, and may again."""
+    there = world(lambda now, url: fine(url) if now < 1 else REFUSED)
+    there.ask(*urls("a.example", 3))
+    there.now = 100
+    there.ask(*urls("a.example", 40), *urls("b.example", 40))
+    assert {host for _, host, what in there.told if what == "given up"} == {"a.example", "b.example"} and there.nobody == []
+    there.net.tell_if_nobody_answered()
+    assert there.nobody == []
 
 
 @pytest.mark.parametrize("failure", [NO_NAME, NO_CONNECTION, SILENT, (503, b""), (429, b"", {"Retry-After": "20"})], ids=str)

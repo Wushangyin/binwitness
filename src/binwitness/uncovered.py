@@ -14,7 +14,7 @@ import itertools
 import posixpath
 import re
 from collections import Counter, defaultdict
-from collections.abc import Callable, Collection, Iterable
+from collections.abc import Callable, Collection, Iterable, Sequence
 from dataclasses import dataclass, field
 from functools import cached_property, lru_cache
 
@@ -1077,8 +1077,13 @@ def without_version(result: dict) -> list[str]:
 
 
 def without_version_by_field(result: dict) -> dict[str, str]:
+    return {field: f"{number} {what}, not looked up: {first_few(names)}" for field, (number, what, names) in nameless(result).items()}
+
+
+def nameless(result: dict) -> dict[str, tuple[int, str, list[str]]]:
     """What names a package that was not looked up, for want of its version or of a registry that has it, by the result's field
-    that lists it. A requirement is none of them where the package is in the result from the project itself or from what is above it."""
+    that lists it: how many, what they are, and their names or files. A requirement is none of them where the package is in the
+    result from the project itself or from what is above it."""
     known: dict[str, set[str]] = defaultdict(set)
     for component in result["components"]:
         if component["ecosystem"] == "pypi":
@@ -1089,8 +1094,10 @@ def without_version_by_field(result: dict) -> dict[str, str]:
         if missing := [text for text in entry["requirements"] if known[requirement_name(text) or ""].isdisjoint(above)]:
             count += len(missing)
             files.add(entry["file"])
-    scripts, outside = ([entry["package"] for entry in result.get(kind) or []] for kind in ("scripts_without_version", "outside_registry"))
-    return {field: f"{number} {one if number == 1 else many}, not looked up: {first_few(names)}" for field, number, one, many, names in (
+    # A package is listed once with all its scripts, which the other numbers of scripts count one by one.
+    scripts = [entry["package"] for entry in result.get("scripts_without_version") or [] for _ in entry["locations"]]
+    outside = [entry["package"] for entry in result.get("outside_registry") or []]
+    return {field: (number, one if number == 1 else many, names) for field, number, one, many, names in (
         ("unpinned_requirements", count, "requirement without an exact version", "requirements without an exact version", nearest_first(files)),
         ("scripts_without_version", len(scripts), "script of a package whose version could not be told",
          "scripts of packages whose version could not be told", sorted(set(scripts))),
@@ -1189,17 +1196,57 @@ def told_by_scripts(result: dict) -> list[str]:
             *told(same_as, "the same as a file that a package has only among its examples, its tests or what it carries of others")]
 
 
+LONGEST_PATH = 60
+
+
+def counted(number: int, one: str) -> str:
+    return f"{number} {one}{'' if number == 1 else 's'}"
+
+
+def not_opened(incomplete: dict) -> str:
+    """After a number of components or of what is known of them: what may hold more of them."""
+    parts = [counted(number, one) for name, one in (("jars_not_looked_up", "jar"), ("scripts_not_looked_up", "script"), ("files_not_read", "file"),
+                                                    ("lockfiles_not_read", "lock file")) if (number := incomplete.get(name))]
+    if number := incomplete.get("requirements_not_looked_up"):
+        parts.append(f"what {counted(number, 'package')} of the requirements files bring{'s' if number == 1 else ''} in")
+    return f"; not looked up or read: {', '.join(parts)}" if parts else ""
+
+
+def shortened(path: str, limit: int = LONGEST_PATH) -> str:
+    """A path by its end, which names the file: what is above that mostly says where the delivery was put."""
+    if len(path) <= limit:
+        return path
+    *above, kept = path.split("/")
+    while above and len(f".../{above[-1]}/{kept}") <= limit:
+        kept = f"{above.pop()}/{kept}"
+    if len(f".../{kept}") > limit:      # a name by itself can be longer than that
+        half = (limit - 3) // 2
+        return f"{kept[:half]}...{kept[-half:]}"
+    return f".../{kept}"
+
+
+def one_of(names: Sequence[str]) -> str:
+    """For a line of a terminal or a log, where the name of a field that has all of them follows."""
+    return shortened(names[0]) + (f" and {len(names) - 1} more" if len(names) > 1 else "")
+
+
 def first_few(found_at: list[str]) -> str:
     return ", ".join(found_at[:3]) + (f" and {len(found_at) - 3} more" if len(found_at) > 3 else "")
 
 
-def missing_dependencies(result: dict) -> list[str]:
+def missing_dependencies(result: dict, listed: Callable[[list[str]], str] = first_few) -> list[str]:
     """What the projects that have a lock file or installed packages ask for and these do not have, by ecosystem."""
     said = []
     for ecosystem, files in (result.get("missing_dependencies") or {}).items():
         names = {name for asks in files.values() for name in asks}
-        said.append(f"{len(names)} {ecosystem} package{'' if len(names) == 1 else 's'} asked for and not found: {first_few(sorted(names))}")
+        said.append(f"{len(names)} {ecosystem} package{'' if len(names) == 1 else 's'} asked for and not found: {listed(sorted(names))}")
     return said
+
+
+def not_in_it(number: int) -> str:
+    """What follows from a package that was asked for and not found. The result may well have it in another version."""
+    return "neither the version asked for nor its vulnerabilities are in this result" if number == 1 else (
+        "neither the versions asked for nor their vulnerabilities are in this result")
 
 
 def missing_warning(ecosystem: str, files: dict[str, dict[str, str | None]]) -> str:
@@ -1218,11 +1265,15 @@ def projects_and_packages(not_covered: dict[str, list[str]]) -> tuple[dict[str, 
     return files, [at for at in not_covered.get("Python", ()) if at[-1:] == "/"]
 
 
-def without_metadata(folders: list[str]) -> str:
+def names_without_metadata(folders: list[str]) -> list[str]:
+    return sorted({posixpath.basename(at[:-1]) for at in folders})
+
+
+def without_metadata(folders: list[str], listed: Callable[[list[str]], str] = first_few) -> str:
     """Python packages that came without their metadata, by the names they are imported by."""
     sites = list(dict.fromkeys(posixpath.dirname(at[:-1]) for at in folders))
-    names = sorted({posixpath.basename(at[:-1]) for at in folders})
-    return f"{len(names)} Python package{'' if len(names) == 1 else 's'} without metadata in {first_few(sites)}: {first_few(names)}"
+    names = names_without_metadata(folders)
+    return f"{len(names)} Python package{'' if len(names) == 1 else 's'} without metadata in {listed(sites)}: {listed(names)}"
 
 
 def warnings(not_covered: dict[str, list[str]]) -> list[str]:

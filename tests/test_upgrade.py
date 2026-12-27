@@ -439,6 +439,14 @@ def family_scan(tmp_path, jdbc_versions):
     return {i["name"]: i for i in items}, families
 
 
+def test_nothing_is_said_of_a_search_when_no_component_has_findings(tmp_path):
+    said, items = [], [item("org.example:core", "1.0"), item("org.example:web", "1.0", ["CVE-2026-0002"])]
+    for given in (items[:1], items):
+        upgrades.attach(Net(cache_dir=tmp_path, transport=ScriptedTransport({"": (404, b"")})), Store(FAMILY_RECORDS, {
+            "org.example:core": ["1.0"], "org.example:web": ["1.0", "1.3"]}), given, table_for(given), log=said.append)
+    assert [line for line in said if "looking for" in line] == ["upgrade advice: looking for versions to move 1 component(s) with findings to"]
+
+
 def test_artifacts_of_one_release_get_one_target_that_suits_them_all(tmp_path):
     named, families = family_scan(tmp_path, ["1.0", "1.1", "1.2", "1.3", "1.4", "1.5"])
     # Each alone: core 1.1, web 1.3; 1.3 puts jdbc inside an advisory of its own, so together it is 1.4.
@@ -1188,3 +1196,213 @@ def test_unchecked_move_distinguishes_known_destination(tmp_path):
         note = next(c for c in block["caveats"] if c["code"] == "relocation-unchecked")
         assert "upgrade" in note["text"] and note["reason"] in note["text"]
         assert ("org.moved:connector, where it moved" in note["text"]) == (block is known)
+
+
+# ---- why the target is a later version than the one that an advisory names as fixed ----
+
+def lower(block):
+    """By lower version that an advisory names as fixed: for which findings, and why it is not the target."""
+    return {one["version"]: (one["named_for"], {why["code"]: why.get("ids") or why.get("components") for why in one["why"]})
+            for one in block["lower_fixed_versions"]}
+
+
+def one_of(records, versions, version="1.0", name="org.example:lib", ecosystem="maven", deprecated=(), **source):
+    return advise(ecosystem, name, version, records, Listing(versions, frozenset(deprecated), source))
+
+
+def test_each_finding_that_a_lower_fixed_version_still_has_or_brings_in_is_named():
+    records = [advisory("CVE-1", "0", "1.1"), advisory("CVE-2", "0", "1.2"), advisory("CVE-3", "0", "1.2", "LOW"), advisory("CVE-4", "1.2", "1.3")]
+    block = one_of(records, ["1.0", "1.1", "1.2", "1.3"])
+    assert block["target"] == "1.3" and lower(block) == {
+        "1.1": (["CVE-1"], {"still-has": ["CVE-2", "CVE-3"]}), "1.2": (["CVE-2", "CVE-3"], {"brings-in": ["CVE-4"]})}
+    # The one that is the target is no lower one, nor is any where nothing is lower.
+    assert lower(one_of(records[:1], ["1.0", "1.1"])) == {}
+    # What the target has itself is no reason against another version.
+    everywhere = [advisory("CVE-1", "0", "1.1"), advisory("CVE-2", "0", "1.2"), advisory("CVE-9", "0", "9.0", "LOW")]
+    assert lower(one_of(everywhere, ["1.0", "1.1", "1.2"])) == {"1.1": (["CVE-1"], {"still-has": ["CVE-2"]})}
+
+
+def test_several_reasons_at_once_are_all_told():
+    records = [advisory("CVE-1", "0", "1.1"), advisory("CVE-2", "0", "1.2"), advisory("CVE-3", "1.1", "1.2")]
+    assert lower(one_of(records, ["1.0", "1.1", "1.2"], deprecated=["1.1"])) == {
+        "1.1": (["CVE-1"], {"deprecated": None, "still-has": ["CVE-2"], "brings-in": ["CVE-3"]})}
+    # What was never published has nothing that it could still have.
+    assert lower(one_of(records, ["1.0", "1.2"])) == {"1.1": (["CVE-1"], {"not-published": None})}
+
+
+@pytest.mark.parametrize("fixed, listed, more, code", [
+    ("1.1", ["1.0", "1.2"], {}, "not-published"),
+    ("1.1", ["1.0", "1.2"], {"as_of": "2026-10-01"}, "not-in-the-local-index"),
+    ("1.1", ["1.0", "1.1", "1.2"], {"deprecated": ["1.1"]}, "deprecated"),
+    ("1.1", ["1.0", "1.1-rc.1", "1.2"], {}, "not-published"),
+    ("1.1-rc.1", ["1.0", "1.1-rc.1", "1.2"], {}, "pre-release"),
+])
+def test_what_became_of_a_lower_fixed_version(fixed, listed, more, code):
+    for ecosystem, name in (("npm", "lib"), ("maven", "org.example:lib")):
+        told = {"npm": "npm", "maven": "Maven"}[ecosystem]
+        block = one_of([advisory("CVE-1", "0", fixed, name=name, ecosystem=told)], listed, name=name, ecosystem=ecosystem, **more)
+        assert (block["target"], lower(block)) == ("1.2", {fixed: (["CVE-1"], {code: None})}), ecosystem
+
+
+def test_a_release_that_pypi_has_withdrawn_is_told_so():
+    block = one_of([advisory("CVE-1", "0", "1.1", name="lib", ecosystem="PyPI")], ["1.0", "1.1", "1.2"], name="lib", ecosystem="pypi", deprecated=["1.1"])
+    assert (block["target"], lower(block)) == ("1.2", {"1.1": (["CVE-1"], {"withdrawn": None})})
+
+
+def test_a_lower_fixed_version_in_another_build_alone():
+    block = one_of([advisory("CVE-1", "0", "1.1")], ["1.0-jre", "1.1-android", "1.2-jre", "1.2-android"], version="1.0-jre")
+    assert (block["target"], lower(block)) == ("1.2-jre", {"1.1": (["CVE-1"], {"other-build": None})})
+    # Where there is one like that in use, it is what is told of.
+    other = {**advisory("CVE-2", "0", "9"), "affected": [{"package": {"ecosystem": "Maven", "name": "org.example:lib"}, "versions": ["1.0-jre", "1.1-android"]}]}
+    block = one_of([advisory("CVE-1", "0", "1.1"), other, advisory("CVE-3", "0", "1.2")], ["1.0-jre", "1.1-android", "1.1-jre", "1.2-jre"], version="1.0-jre")
+    assert (block["target"], lower(block)) == ("1.2-jre", {"1.1": (["CVE-1"], {"still-has": ["CVE-3"]})})
+
+
+def test_a_line_that_the_advisory_does_not_name():
+    """CVE-2 is told of 1.x and 3.x; whether 2.x has it nobody said."""
+    records = [advisory("CVE-1", "0", "2.1"), record("CVE-2", "org.example:lib", [
+        {"introduced": "0"}, {"fixed": "1.9"}, {"introduced": "3.0"}, {"fixed": "3.1"}])]
+    block = one_of(records, ["1.0", "2.1", "3.1"])
+    assert block["target"] == "3.1" and lower(block)["2.1"] == (["CVE-1"], {"line-not-named": ["CVE-2"]})
+    # Of the target's own line nothing is said either, which is no reason against a lower version of it.
+    block = one_of([*records, advisory("CVE-3", "0", "2.2")], ["1.0", "2.1", "2.2"])
+    assert block["target"] == "2.2" and lower(block)["2.1"] == (["CVE-1"], {"still-has": ["CVE-3"]})
+    # What one artifact still has at that version is not said to be unknown, though it is of another.
+    members = [(name, upgrades._Advisories("maven", f"org.example:{name}", "1.0", found, {}, False), Listing(["1.0", "2.1", "3.1"], frozenset(), {}))
+               for name, found in (("lib", records), ("web", [advisory("CVE-2", "0", "3.1", name="org.example:web")]))]
+    told = upgrades.lower_fixed_versions("maven", "1.0", "3.1", members, ["2.1", "3.1"], frozenset(), sorted)
+    assert [one["why"] for one in told if one["version"] == "2.1"] == [[{"code": "still-has", "ids": ["CVE-2"]}]]
+
+
+def test_a_family_names_the_members_that_a_lower_version_was_not_published_of(tmp_path):
+    _, [family] = family_scan(tmp_path, ["1.0", "1.1", "1.2", "1.4", "1.5"])
+    assert family["target"] == "1.4" and lower(family) == {
+        "1.1": (["CVE-2026-0001"], {"still-has": ["CVE-2026-0002"]}),
+        # Offline the versions are those of the index, which proves nothing of the others. What jdbc 1.3 would have brought in is no reason, as
+        # there is none.
+        "1.3": (["CVE-2026-0002"], {"not-in-the-local-index": ["pkg:maven/org.example/jdbc@1.0"]})}
+
+
+def test_a_number_that_the_members_have_in_different_builds_is_no_version_in_common():
+    records = [advisory("CVE-1", "0", "1.1", name="org.example:one"), advisory("CVE-1", "0", "1.1", name="org.example:two")]
+    members = [(name, upgrades._Advisories("maven", f"org.example:{name}", "1.0", [record], {}, False), Listing(["1.0", f"1.1.{name}", "1.2"], frozenset(), {}))
+               for name, record in zip(("one", "two"), records)]
+    [told] = upgrades.lower_fixed_versions("maven", "1.0", "1.2", members, ["1.2"], frozenset(), sorted)
+    assert (told["version"], [why["code"] for why in told["why"]]) == ("1.1", ["no-version-in-common"])
+
+
+def test_a_number_is_read_at_the_build_of_it_that_all_members_have():
+    """One of them has a build of 1.1 for another platform too, which has a flaw that the build in common has not."""
+    other = {**advisory("CVE-2", "0", "9"), "affected": [{"package": {"ecosystem": "Maven", "name": "org.example:one"}, "versions": ["1.0", "1.1-android"]}]}
+    members = [(name, upgrades._Advisories("maven", f"org.example:{name}", "1.0", records, {}, False), Listing(versions, frozenset(), {}))
+               for name, records, versions in (("one", [advisory("CVE-1", "0", "1.1", name="org.example:one"), other], ["1.0", "1.1-android", "1.1-jre", "1.2"]),
+                                               ("two", [], ["1.0", "1.1-jre", "1.2"]))]
+    [told] = upgrades.lower_fixed_versions("maven", "1.0", "1.2", members, ["1.2"], frozenset(), sorted)
+    assert told["why"] == [{"code": "other-build"}]
+
+
+def test_a_finding_is_told_of_the_versions_that_there_are():
+    """Two builds of 1.1, and no 1.1: that number alone is in a range that neither build is in. Of three artifacts one has no release of it."""
+    exact = {**advisory("CVE-2", "0", "9"), "affected": [{"package": {"ecosystem": "Maven", "name": "org.example:one"}, "versions": ["1.0", "1.1"]}]}
+    third = {**advisory("CVE-3", "0", "9"), "affected": [{"package": {"ecosystem": "Maven", "name": "org.example:three"}, "versions": ["1.0", "1.1-jre"]}]}
+    members = [(name, upgrades._Advisories("maven", f"org.example:{name}", "1.0", records, {}, False), Listing(versions, frozenset(), {}))
+               for name, records, versions in (("one", [advisory("CVE-1", "0", "1.1", name="org.example:one"), exact], ["1.0", "1.1-android", "1.2"]),
+                                               ("two", [], ["1.0", "1.1-jre", "1.2"]), ("three", [third], ["1.0", "1.2"]))]
+    [told] = upgrades.lower_fixed_versions("maven", "1.0", "1.2", members, ["1.2"], frozenset(), sorted)
+    assert told["why"] == [{"code": "not-published", "components": ["three"]}, {"code": "no-version-in-common"}]
+
+
+def test_a_later_release_of_the_same_number_is_not_that_release():
+    """PyPI's 1.1.post1 came after 1.1, which was passed over for a reason of its own."""
+    records = [{**advisory("CVE-1", "0", "1.1", name="lib"), "affected": [
+                    {"package": {"ecosystem": "PyPI", "name": "lib"}, "ranges": [{"type": "ECOSYSTEM", "events": [{"introduced": "0"}, {"fixed": "1.1"}]}]}]},
+               {**advisory("CVE-2", "0", "1.1", name="lib"), "affected": [
+                    {"package": {"ecosystem": "PyPI", "name": "lib"}, "ranges": [{"type": "ECOSYSTEM", "events": [{"introduced": "0"}, {"fixed": "1.1.post1"}]}]}]}]
+
+    def told(versions):
+        return upgrades.advise("pypi", "lib", "1.0", records, Listing(versions, frozenset(), {}))
+
+    block = told(["1.0", "1.1", "1.1.post1"])
+    assert block["target"] == "1.1.post1" and [(one["version"], one["why"]) for one in block["lower_fixed_versions"]] == [
+        ("1.1", [{"code": "still-has", "ids": ["CVE-2"]}])]
+    # Where nothing was released under the number itself, that is the one meant.
+    assert told(["1.0", "1.1.post1"])["lower_fixed_versions"] == []
+    # Of Maven the builds of a number are that release, beside the one that has the number alone.
+    assert upgrades._meant_by("1.1", "maven", ["1.0", "1.1", "1.1-jre"]) == {"1.1", "1.1-jre"}
+
+
+def test_what_kept_a_version_from_being_the_target_is_not_made_up():
+    """No reason is found, and none is invented."""
+    package = upgrades._Advisories("maven", "org.example:lib", "1.0", [advisory("CVE-1", "0", "1.1")], {}, False)
+    listing = Listing(["1.0", "1.1", "1.2"], frozenset(), {})
+    [told] = upgrades.lower_fixed_versions("maven", "1.0", "1.2", [("lib", package, listing)], ["1.1", "1.2"], frozenset(), sorted)
+    assert told["why"] == [{"code": "not-known"}] and upgrades.lower_reason(told["why"][0], str) == "why it is not the target is not known"
+
+
+def test_new_coordinates_are_beside_what_the_old_ones_have(tmp_path):
+    block = relocation_scan(tmp_path, "org.moved")
+    assert block["target_package"] == "org.moved:connector" and lower(block) == {"1.1": (["CVE-2026-0010"], {"still-has": ["CVE-2026-0011"]})}
+
+
+def test_the_old_coordinates_are_read_as_the_advice_for_them_was(tmp_path):
+    """1.1 is in the repository's list and was never put there, which was found out before the way to the new coordinates."""
+    records = [record("CVE-1", "org.example:connector", [{"introduced": "0"}, {"fixed": "1.1"}]), record("CVE-2", "org.example:connector", [{"introduced": "0"}]),
+               record("CVE-2", "org.moved:connector", [{"introduced": "0"}, {"fixed": "1.3"}])]
+    transport = ScriptedTransport({"org/example/connector/maven-metadata.xml": metadata("1.0", "1.1", "1.2"), "org/example/connector/1.2/connector-1.2.pom": pom("org.moved")})
+    items = [item("org.example:connector", "1.0", ["CVE-1", "CVE-2"])]
+    upgrades.attach(Net(cache_dir=tmp_path, transport=transport, sleep=lambda seconds: None),
+                    Store(records, {"org.example:connector": ["1.0"], "org.moved:connector": ["1.2", "1.3"]}), items, table_for(items))
+    block = items[0]["upgrade"]
+    assert (block["verdict"], block["target"]) == ("relocated", "1.3") and block["fix_versions_not_published"] == [{"id": "CVE-1", "fixed": "1.1"}]
+    # Of the new coordinates' version, not of the one of the old that would have been the best.
+    assert (block["remaining"], block["worst_severity_left"], block["unrated_left"]) == ([], None, 0)
+    assert lower(block) == {"1.1": (["CVE-1"], {"not-published": None})}
+
+
+def test_a_version_before_its_release_is_no_other_build_of_the_next():
+    records = [advisory("CVE-1", "0", "2.0-RC2"), advisory("CVE-2", "0", "9.0")]
+    listing, moved = Listing(["2.0-RC1", "2.0-RC2"], frozenset(), {}), Listing(["2.0-RC1", "3.0"], frozenset(), {})
+    old = upgrades._Advisories("maven", "org.example:lib", "2.0-RC1", records, {}, False)
+    block = upgrades.relocated("maven", "2.0-RC1", upgrades.advise("maven", "org.example:lib", "2.0-RC1", records, listing), old, "org.moved:lib",
+                               [advisory("CVE-2", "0", "3.0", name="org.moved:lib"), advisory("CVE-1", "0", "3.0", name="org.moved:lib")], moved, "its POM", listing)
+    assert block["target"] == "3.0" and lower(block) == {"2.0-RC2": (["CVE-1"], {"still-has": ["CVE-2"]})}
+
+
+def test_what_only_the_index_does_not_have_is_not_said_to_be_unpublished():
+    records = [advisory("CVE-1", "0", "1.1"), advisory("CVE-2", "0", "1.5")]
+    of_the_index = one_of(records, ["1.0", "1.1"], source="local Maven Central hash index", as_of="2026-10-01")
+    assert upgrades.by_the_index(of_the_index) and not upgrades.by_the_index(one_of(records, ["1.0", "1.1"]))
+    # The advice that is not given for want of the fixed version names the index too.
+    assert upgrades.by_the_index(one_of(records[1:], ["1.0"], source="local Maven Central hash index", as_of="2026-10-01"))
+    # The list that relocated advice names is that of the new coordinates, and what was not published is of the old.
+    assert not upgrades.by_the_index({"verdict": "relocated", "caveats": [], "versions_source": {"as_of": "2026-10-01"}})
+
+
+def test_the_lower_versions_in_words():
+    found = [{"version": f"1.{n}", "named_for": ["CVE-1"], "why": [{"code": "not-published"}, {"code": "still-has", "ids": ["CVE-2", "CVE-3"]}]} for n in range(8)]
+    said = upgrades.lower_texts(found, " and ".join)
+    assert said[-1] == "and 3 more, lower than these (lower_fixed_versions in binwitness.json)" and len(said) == 1 + upgrades.LOWER_SHOWN
+    assert said[0].startswith("1.3: ") and said[-2] == "1.7: not published; still has CVE-2 and CVE-3"
+    assert upgrades.lower_texts(found[:1], " and ".join) == ["1.0: not published; still has CVE-2 and CVE-3"]
+    assert upgrades.lower_texts(found[:6], str)[-1].startswith("and 1 more, lower than these (") and len(upgrades.lower_texts(found[:5], str)) == 5
+    some = {"code": "not-in-the-local-index", "components": ["a"]}
+    assert upgrades.lower_reason(some, ", ".join) == "not in the local hash index, which does not tell whether it was published (of a)"
+
+
+def test_the_worst_that_is_left_is_told_of_every_choice():
+    records = [advisory("CVE-1", "0", "2.0", "CRITICAL"), advisory("CVE-2", "0", "1.1"), advisory("CVE-3", "0", "9.0", "LOW")]
+    block = one_of(records, ["1.0", "1.1", "2.0"])
+    assert (block["target"], block["remaining"], block["worst_severity_left"]) == ("2.0", ["CVE-3"], "LOW")
+    assert (block["same_line"]["target"], block["same_line"]["worst_severity_left"]) == ("1.1", "CRITICAL")
+    assert one_of(records[1:2], ["1.0", "1.1"])["worst_severity_left"] is None
+
+
+def test_the_worst_is_the_most_severe_and_not_the_first_by_name():
+    assert upgrades.severity_left(["LOW", "MEDIUM", "UNKNOWN"]) == {"worst_severity_left": "MEDIUM", "unrated_left": 1}
+
+
+def test_what_has_no_rating_is_not_said_to_be_mild():
+    unrated = advisory("CVE-4", "0", "9.0")
+    unrated.pop("severity", None), unrated.pop("database_specific", None)
+    block = one_of([advisory("CVE-1", "0", "2.0", "CRITICAL"), advisory("CVE-3", "0", "9.0", "LOW"), unrated], ["1.0", "2.0"])
+    assert (block["remaining"], block["worst_severity_left"], block["unrated_left"]) == (["CVE-3", "CVE-4"], "LOW", 1)

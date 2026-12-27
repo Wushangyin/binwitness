@@ -266,6 +266,20 @@ def test_masked_server_without_code_store_withholds_reachability_fields(tmp_path
         srv.get_chain(scan_id, "CVE-2099-0001")
 
 
+@pytest.mark.parametrize("searched, is_partly", [(1, True), (2, False)])
+def test_that_there_is_no_path_to_show_says_whether_all_was_searched(tmp_path, searched, is_partly):
+    out_dir, _ = _build_scanned_delivery(tmp_path)
+    path = out_dir / "binwitness.json"
+    result = json.loads(path.read_text("utf-8"))
+    for found in result["vulnerabilities"]["CVE-2099-0002"]["affects"].values():
+        found["reachability"] = {"finding": "no_path_found", "reason_code": None, "targets_searched": searched, "targets_total": 2}
+    path.write_text(json.dumps(result), "utf-8")
+    service = _service(tmp_path, code_access="full")
+    with pytest.raises(Refused) as caught:
+        service.get_chain(service.open_result(str(out_dir))["scan_id"], "CVE-2099-0002")
+    assert "no path found within class-level reachability" in str(caught.value) and ("only partly searched" in str(caught.value)) is is_partly
+
+
 def test_get_chain_get_class_get_method_across_levels_and_non_oracle(tmp_path):
     out_dir, _ = _build_scanned_delivery(tmp_path, keep_code=True)
     store = codestore.CodeStore.open(out_dir)

@@ -84,7 +84,8 @@ def test_1_a_new_finding_at_the_severity(judge):
     assert status == 3
     assert counted(outcome) == [(CVE, "pkg:npm/lib@1.2.0", ["new"], ["--fail-on"])]
     assert said.splitlines()[-2:] == ["binwitness: --fail-on: 1 finding fails the gate:",
-                                      f"binwitness:   high     {CVE} pkg:npm/lib@1.2.0: new (advisory data changed since) [--fail-on high]"]
+                                      f"binwitness:   high     {CVE} pkg:npm/lib@1.2.0: new (advisory data changed since) [--fail-on high]; "
+                                      "what to do: not looked for (--no-upgrades)"]
 
 
 def test_2_a_new_finding_below_it(judge):
@@ -451,7 +452,7 @@ def test_a_scan_with_nothing_in_it(judge):
 
 
 def test_what_is_said_of_the_rest_does_not_pass_over_what_was_accepted(judge):
-    missing = {"unidentified": [{"path": "a.jar"}]}
+    missing = {"unidentified": ["a.jar"]}
     new = scan(findings=[found()], **missing)
     assert judge(scan(), scan(**missing))[1].startswith("binwitness: --fail-on: nothing new at that severity was found in what was identified; ")
     assert "--fail-on: nothing else new at that severity was found in what was identified; " in judge(scan(), new, *HIGH, accepted=[accept()])[1]
@@ -620,11 +621,51 @@ def test_the_worst_is_told_first(judge):
     assert [row["id"] for row in judge(scan(), new)[2]["counted"]] == ["CVE-2026-2000", "CVE-2026-3000", "CVE-2026-1000"]
 
 
-def test_no_more_than_a_screen_of_findings_is_told_and_the_file_has_them_all(judge):
+def test_no_more_than_a_screen_of_findings_is_told_and_the_file_has_them_all(judge, tmp_path):
     status, said, outcome = judge(scan(), scan(findings=[found(f"CVE-2026-{1000 + n}") for n in range(25)]))
     assert status == 3 and len(outcome["counted"]) == 25
-    assert said.count("[--fail-on high]") == 20 and said.splitlines()[-1] == "binwitness:   ... 5 more"
+    assert said.count("[--fail-on high]") == 20 and said.splitlines()[-1] == (
+        f"binwitness:   ... 5 more (all of them are in {tmp_path / 'out' / 'gate.json'})")
     assert "25 findings fail the gate:" in said
+
+
+@pytest.mark.parametrize("number, rest", [(20, None), (21, "... 1 more")])
+@pytest.mark.parametrize("which", ["counted", "accepted", "unconfirmed"])
+def test_every_list_that_is_cut_off_says_where_all_of_it_is(judge, tmp_path, which, number, rest):
+    findings = [found(f"CVE-2026-{1000 + n}") for n in range(number)]
+    accepted = [accept(ident) for ident, *_ in findings] if which == "accepted" else None
+    old, new = (scan(findings=findings), scan([LIB + "?"])) if which == "unconfirmed" else (scan(), scan(findings=findings))
+    _, said, outcome = judge(old, new, *HIGH, accepted=accepted)
+    in_a_file = [line.strip() for line in said.splitlines() if " more" in line]
+    without = [line.strip() for line in gate.told(gate.Switches("high"), outcome) if " more" in line]
+    assert without == ([rest] if rest else [])
+    assert in_a_file == ([f"binwitness:   {'  ' * (which == 'unconfirmed')}{rest} (all of them are in {tmp_path / 'out' / 'gate.json'})"] if rest else [])
+
+
+TWICE = ", listed once for each component that has "
+
+
+@pytest.mark.parametrize("more, heading", [
+    ([], "24 findings fail the gate:"),                                                                   # as many as there are lines
+    ([found("CVE-2026-2000", on=(LIB, "npm:other@2.0.0"))], f"25 findings fail the gate{TWICE}them, 26 in all:"),
+    ([found("CVE-2026-2000", on=(LIB, NEXT)), found("CVE-2026-2001", on=(LIB, NEXT))], f"26 findings fail the gate{TWICE}them, 28 in all:")],
+    ids=["one-each", "two-packages", "two-versions"])
+def test_the_lines_of_a_list_add_up_to_a_number_that_is_said(judge, more, heading):
+    new = scan((LIB, NEXT, "npm:other@2.0.0"), [found(f"CVE-2026-{1000 + n}") for n in range(24)] + more)
+    status, said, outcome = judge(scan(("npm:else@1.0.0",)), new)
+    lines = said.splitlines()
+    assert status == 3 and f"binwitness: --fail-on: {heading}" in lines
+    listed, left = said.count("[--fail-on high]"), int(lines[-1].split("...")[1].split()[0])
+    numbers = [int(word) for word in heading.replace(",", " ").split() if word.isdigit()]
+    assert listed == 20 and listed + left == len(outcome["counted"]) == numbers[-1] and numbers[0] == len({row["id"] for row in outcome["counted"]})
+
+
+def test_a_single_finding_in_two_components_and_one_that_was_accepted_in_both(judge):
+    new = scan((LIB, NEXT), [found(on=(LIB, NEXT))])
+    status, said, _ = judge(scan(("npm:else@1.0.0",)), new)
+    assert status == 3 and said.splitlines()[-3] == f"binwitness: --fail-on: 1 finding fails the gate{TWICE}it, 2 in all:"
+    status, said, _ = judge(scan(("npm:else@1.0.0",)), new, *HIGH, accepted=[accept(), accept(component="pkg:npm/lib@1.3.0")])
+    assert status == 0 and said.splitlines()[-3] == f"binwitness: --fail-on: 1 finding at that severity is accepted{TWICE}it, 2 in all:"
 
 
 def test_what_fails_the_gate_is_the_last_of_a_log_that_takes_both_outputs(judge, tmp_path):
@@ -647,13 +688,41 @@ def gated(tmp_path, arguments, *options, accepted=None):
     return status, outcome
 
 
+@pytest.mark.parametrize("over", [0, 1])
+def test_a_line_that_is_too_long_says_in_short_what_to_do_and_where_it_is_in_full(tmp_path, capsys, over):
+    """Without the file there is nowhere else to read it."""
+    def scanned(folder, name, findings):
+        (tmp_path / folder).mkdir()
+        arguments = npm_scan(tmp_path / folder, {"GHSA-aaaa-bbbb-cccc": ("HIGH", [name if findings else "other"])}, {name: False})
+        return arguments, tmp_path / folder / "out"
+
+    def last(*arguments):
+        capsys.readouterr()
+        assert cli.main([*map(str, arguments)]) == 3
+        return capsys.readouterr().err.splitlines()[-1]
+    arguments, out = scanned("short", "server", True)
+    room = gate.LONGEST - len(last(*arguments, *HIGH))
+    name = "server" + "x" * (room + over)
+    arguments, new = scanned("long", name, True)
+    line = last(*arguments, *HIGH)
+    [entry] = json.loads((new / "gate.json").read_text("utf-8"))["counted"][0]["what_to_do"]
+    start = f"binwitness:   high     GHSA-aaaa-bbbb-cccc pkg:npm/{name}@1.0.0: "
+    assert line == start + "[--fail-on high]; what to do: " + ("not known; in full in gate.json" if over else entry["text"])
+    assert len(line) <= gate.LONGEST and entry["text"].startswith("not known: no version could be checked (")
+    arguments, old = scanned("before", name, False)
+    assert cli.main(arguments) == 0
+    assert last("compare", old, new, *HIGH).endswith(f"; what to do: {entry['text']}")
+    assert last("compare", old, new, *HIGH, "-o", tmp_path / "compared").endswith("; what to do: not known; in full in gate.json")
+
+
 def test_a_scan_counts_whatever_it_finds_and_lets_an_accepted_one_pass(tmp_path, capsys):
     arguments = npm_scan(tmp_path, {"GHSA-aaaa-bbbb-cccc": ("HIGH", ["server"]), "GHSA-aaaa-bbbb-dddd": ("LOW", ["server"])}, {"server": False})
     status, outcome = gated(tmp_path, arguments, *HIGH)
     assert status == 3 and counted(outcome) == [("GHSA-aaaa-bbbb-cccc", "pkg:npm/server@1.0.0", [], ["--fail-on"])]
     assert capsys.readouterr().err.splitlines()[-2:] == [
         "binwitness: --fail-on: 1 finding fails the gate:",
-        "binwitness:   high     GHSA-aaaa-bbbb-cccc pkg:npm/server@1.0.0: [--fail-on high]"]
+        "binwitness:   high     GHSA-aaaa-bbbb-cccc pkg:npm/server@1.0.0: [--fail-on high]; what to do: not known: no version could be checked "
+        "(the npm registry's version list is not in the cache (offline))"]
     entry = accept("GHSA-aaaa-bbbb-cccc", "pkg:npm/server@1.0.0")
     status, outcome = gated(tmp_path, arguments, *HIGH, accepted=entry)
     assert status == 0 and outcome["acceptances"][0]["state"] == "holds" and outcome["switches"]["accepted"] == "accepted.txt"

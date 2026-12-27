@@ -2,7 +2,7 @@
 it. The table (upgrades.csv), the summary and the MCP server's upgrade_plan are all made of these steps."""
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from urllib.parse import unquote
 
 from binwitness import upgrades
@@ -28,7 +28,7 @@ LATER_CAVEAT = "NVD names the last version that is affected and none that has th
 _ACTIONS = {"remove-malicious": "remove", "no-published-fix": "replace or remove", LEFT_BEHIND: "replace or remove",
             "not-known": "ask the publisher"}
 _KEPT = ("same_line", "alternatives", "target_package", "same_coordinates", "osv_fixed", "via_alias", "fix_versions_not_published",
-         "fixed_elsewhere")
+         "fixed_elsewhere", "lower_fixed_versions")
 
 
 def rank(severity: str | None) -> int:
@@ -104,17 +104,31 @@ def crossing_text(crossed: dict | None) -> str:
     return f"{crossed['from']} to {crossed['to']}" + (f", {many} major version{'' if many == 1 else 's'} later" if many else "")
 
 
-def _why_remaining(ids: list[str], members: list[dict], table: dict, block: dict) -> list[dict]:
-    """The findings left at the target, by why no version that could be the target is without them."""
+def fixed_under(component: dict, ident: str) -> str:
+    """org.apache.logging.log4j:log4j-core 2.17.1: which other coordinates the advisory of a finding names a fixed version of, where it names
+    none of the component's own."""
+    return "; ".join(f"{other['package']} {', '.join(other['fixed'][ident])}" for other in (component.get("upgrade") or {}).get("fixed_elsewhere") or ()
+                     if ident in other["fixed"])
+
+
+NOT_A_REPLACEMENT = "no fixed version is named for these coordinates, but one for others ({others}); whether that can take the place of this one was not checked"
+
+
+def why_remaining(ids: list[str], members: list[dict], table: dict, block: dict) -> list[dict]:
+    """The findings left at the target, by why no version that could be the target is without them. In a family it is for the members
+    that keep one: the fixed version of another says nothing of them."""
+    kept = {one["component"]: one["remaining"] for one in block.get("per_member") or ()}
     passed_over = {ident for c in block["caveats"] if c["code"] == "line-not-named" for ident in c["ids"].split(", ")}
     unread = {ident for c in block["caveats"] if c["code"] == "range-unreadable" for ident in c["ids"].split(", ")}
     absent = {(x["id"], x["fixed"]) for c in members for x in (c.get("upgrade") or {}).get("fix_versions_not_published") or ()}
     why: dict[str, list[str]] = {}
     for ident in ids:
         affects = (table.get(ident) or {}).get("affects") or {}
-        named = list(dict.fromkeys(f for c in members for f in (affects.get(c["purl"]) or {}).get("fixed") or ()
+        holders = [c for c in members if ident in kept.get(c["purl"], ids)]
+        named = list(dict.fromkeys(f for c in holders for f in (affects.get(c["purl"]) or {}).get("fixed") or ()
                                    if compare(c["ecosystem"], f, c["version"]) > 0))
         published = [f for f in named if (ident, f) not in absent]
+        by_the_index = any(upgrades.by_the_index(c["upgrade"]) for c in holders if c.get("upgrade"))
         if ident in unread:
             reason = "its version range could not be read"
         elif ident in passed_over:
@@ -122,11 +136,33 @@ def _why_remaining(ids: list[str], members: list[dict], table: dict, block: dict
         elif published:
             reason = f"fixed in {', '.join(published)}, and no version that could be taken leaves out more in all"
         elif named:
-            reason = f"the fixed version named, {', '.join(named)}, was not published"
+            reason = f"the fixed version named, {', '.join(named)}, " + (
+                "is not in the local hash index, which does not tell whether it was published" if by_the_index else "was not published")
+        elif others := "; ".join(dict.fromkeys(filter(None, (fixed_under(c, ident) for c in holders)))):
+            reason = NOT_A_REPLACEMENT.format(others=others)
         else:
             reason = "no fixed version is named"
         why.setdefault(reason, []).append(ident)
     return [{"reason": reason, "ids": found} for reason, found in why.items()]
+
+
+def _other_ways(block: dict, table: dict) -> dict:
+    """The better known of the smaller choices, with the worst severity that is left with each. Results of versions before 1.18.0 say that
+    only of what the version in use has as well."""
+    ways = {}
+    for key in ("same_line", "with_all_members"):
+        if found := block.get(key):
+            left = [*found["remaining"], *found["introduced"]]
+            if all(ident in table for ident in left):
+                found = {**found, **upgrades.severity_left(table[ident]["severity"] for ident in left)}
+            ways[key] = found
+    return ways
+
+
+def _that_leave_behind(family: dict, last: str) -> list[str]:
+    """The versions offered to a family that come after the last release of an artifact of it."""
+    offered = [family["target"], *family.get("alternatives", ()), (family.get("same_line") or {}).get("target")]
+    return [target for target in dict.fromkeys(offered) if target and compare("maven", target, last) > 0]
 
 
 def _with_a_path(ids: Iterable[str], members: list[dict], table: dict) -> int | None:
@@ -188,11 +224,11 @@ def plan(result: dict, threshold: int = len(SEVERITIES)) -> tuple[list[dict], li
                 "caveats": [x["text"] for x in family["caveats"]],
                 # A member with no target of its own and nothing left at the family's target adds only bulk.
                 "per_member": [m for m in family["per_member"] if m["own_target"] or m["remaining"] or m["introduced"]], **elsewhere}
-        step |= {key: family[key] for key in ("same_line", "alternatives", "left_behind", "with_all_members") if family.get(key)}
+        step |= {key: family[key] for key in ("alternatives", "left_behind", "lower_fixed_versions") if family.get(key)} | _other_ways(family, table)
         if crossed := crossing("maven", family["version"], family["target"]):
             step["crosses"] = crossed
         if family["remaining"]:
-            step["why_remaining"] = _why_remaining(family["remaining"], members, table, family)
+            step["why_remaining"] = why_remaining(family["remaining"], members, table, family)
         if builds := [{"component": c["purl"], "in": found_in} for c in members if (found_in := upgrades.hosts_of(c, named)[1])]:
             step["merged_into"] = builds
             hosts_named = ", ".join(dict.fromkeys(host for one in builds for host in one["in"]))
@@ -205,7 +241,8 @@ def plan(result: dict, threshold: int = len(SEVERITIES)) -> tuple[list[dict], li
                        "confidence": left["confidence"], "verdict": LEFT_BEHIND, "meaning": LEFT_BEHIND_TEXT, "target": None, "clears": [],
                        "remaining": [], "introduced": [], "worst_severity": None, "known_exploited": False, "with_potential_path": None,
                        "caveats": [upgrades.caveat(LEFT_BEHIND, family=family["family"], target=family["target"],
-                                                   last=entry["last_version"])["text"]]}, left["purl"], key)
+                                                   last=entry["last_version"])["text"]],
+                       "only_if": {"family": family["family"], "targets": _that_leave_behind(family, entry["last_version"])}}, left["purl"], key)
     for c in sorted(result["components"], key=lambda c: c["purl"]):
         block = c.get("upgrade")
         published, builds = upgrades.hosts_of(c, named)
@@ -229,11 +266,11 @@ def plan(result: dict, threshold: int = len(SEVERITIES)) -> tuple[list[dict], li
                 "verdict": block["verdict"], "meaning": upgrades.meaning_of(block["verdict"], c["ecosystem"], c["version"], block["target"]),
                 "target": block["target"], "clears": block["clears"], "remaining": block["remaining"],
                 "introduced": block["introduced"], **found, "caveats": [x["text"] for x in block["caveats"]],
-                **{key: block[key] for key in _KEPT if block.get(key)}}
+                **{key: block[key] for key in _KEPT if block.get(key)}, **_other_ways(block, table)}
         if crossed := crossing(c["ecosystem"], c["version"], block["target"]):
             step["crosses"] = crossed
         if block["remaining"] and block["verdict"] != "remove-malicious":
-            step["why_remaining"] = _why_remaining(block["remaining"], [c], table, block)
+            step["why_remaining"] = why_remaining(block["remaining"], [c], table, block)
         if (ways := brought_in(c))["paths"]:
             # A path of one is the project's own requirement, which "direct" says.
             longer = [way for way in ways["paths"] if len(way) > 1]
@@ -262,7 +299,12 @@ def plan(result: dict, threshold: int = len(SEVERITIES)) -> tuple[list[dict], li
         if step := _of_a_product(one):
             if enough(step):
                 place(step, step["product"])
-    return [step for _, step in sorted(placed, key=lambda pair: pair[0])], not_checked
+    steps = [step for _, step in sorted(placed, key=lambda pair: pair[0])]
+    numbers = {step["family"]: number for number, step in enumerate(steps, 1) if "family" in step}
+    for step in steps:
+        if "only_if" in step:
+            step["only_if"] = {"step": numbers[step["only_if"]["family"]], **step["only_if"]}
+    return steps, not_checked
 
 
 def _of_a_product(one: dict) -> dict | None:
@@ -280,7 +322,7 @@ def _of_a_product(one: dict) -> dict | None:
             "verdict": block["verdict"], "meaning": PRODUCT_TEXT[block["verdict"]], "target": block["target"],
             "clears": block["clears"], "remaining": block["remaining"], "introduced": block["introduced"],
             **_findings(list(entries), [], entries), "caveats": caveats,
-            **{key: block[key] for key in ("later_than", "same_line", "why_remaining") if block.get(key)}}
+            **{key: block[key] for key in ("later_than", "why_remaining") if block.get(key)}, **_other_ways(block, entries)}
     if crossed := crossing("", one["version"], block["target"] or block.get("later_than")):
         step["crosses"] = crossed
     return step
@@ -302,6 +344,38 @@ def subject(step: dict) -> str:
     if "product" in step:
         return f"{step['product']} {step['version']}"
     return name_of(step.get("host") or step["component"])
+
+
+def only_if(step: dict) -> str:
+    """Of a step that nothing but the target of another one calls for."""
+    condition = step.get("only_if")
+    return f"only if step {condition['step']} goes to {' or '.join(condition['targets'])}" if condition else ""
+
+
+def severity_text(found: dict) -> str:
+    """How bad what a version leaves is; "" where that is not known, and where nothing is left."""
+    worst, unrated = found.get("worst_severity_left"), found.get("unrated_left")
+    if not worst:
+        return ""
+    if worst == "UNKNOWN":
+        return "the severity of what is left is not known"
+    return f"the worst left is {worst.lower()}" + (f", and the severity of {unrated} is not known" if unrated else "")
+
+
+def other_ways(step: dict, listed: Callable[[list[str]], str]) -> list[tuple[str, str]]:
+    """What else could be done than what a step says: for which artifacts, and what that leaves."""
+    many, behind = len(step.get("members") or ()), len(step.get("left_behind") or ())
+    here = "this product" if "product" in step else "this component" if not many else "this artifact" if many == 1 else f"these {many} artifacts"
+    out = []
+    for key, label, whom in (("same_line", "On the same line", here),
+                             ("with_all_members", "As one family", f"all {many + behind} artifacts, with the {behind} that would be left behind")):
+        if found := step.get(key):
+            said = [f"clears {len(found['clears'])}"] + [f"{len(found[kind])} {verb} ({listed(found[kind])})" for kind, verb in (
+                ("remaining", "remain" + ("s" if len(found["remaining"]) == 1 else "")), ("introduced", "brought in")) if found.get(kind)]
+            left = found["remaining"] or found.get("introduced")
+            said += [severity_text(found) or "the worst severity left is not known"] if left else ["nothing remains"]
+            out.append((label, f"{target_text(found)} for {whom}: {', '.join(said)}; compatibility not assessed"))
+    return out
 
 
 def _where(step: dict) -> str:

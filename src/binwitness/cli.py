@@ -332,7 +332,7 @@ def _gate(args, switches: gate.Switches | None, accepted, evaluate, directory: P
         print(f"wrote {gate.write(outcome, directory)}", file=sys.stderr)
     # In a log the two outputs are one, and what is written to a pipe waits: the summary would come after what failed the build.
     sys.stdout.flush()
-    for line in gate.told(switches, outcome):
+    for line in gate.told(switches, outcome, directory):
         print(f"binwitness: {line}", file=sys.stderr)
     return outcome["exit_status"]
 
@@ -528,7 +528,7 @@ def _main(argv: list[str] | None) -> int:
             parser.error(str(error))
         for path in comparison.write(compared, args.out) if args.out else ():
             print(f"wrote {path}", file=sys.stderr)
-        print(comparison.render(compared))
+        print(comparison.render(compared, args.out))
         return _gate(args, switches, accepted, lambda **more: gate.evaluate(switches, new, old, compared, **more), args.out,
                      lambda outcome: comparison.write(compared, args.out, gate.accepted_findings(outcome)))
     if args.command == "reviews":

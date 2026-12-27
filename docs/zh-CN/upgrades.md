@@ -54,11 +54,18 @@ in order     11 steps (upgrades.csv has them in full)
              10. upgrade bootstrap 4.2.1 to 5.0.0 (4.x to 5.x, 1 major version later); clears 1; medium
 ```
 
+某一步还有别的做法时，摘要写在这一步下面：当前版本线上最好的版本，或全族共有的版本，写明适用于哪些构件、能消除几条、还剩哪些、剩下的最高是什么等级。这只是列出选择，不是推荐，兼容性同样没有评估：
+
+```
+              6. upgrade org.springframework.security@4.0.1.RELEASE (4 artifacts) to 7.0.7 (4.x to 7.x, 3 major versions later); clears 12, 1 remains; critical, 5 with a potential path
+                 or on the same line: 4.2.16.RELEASE for these 4 artifacts: clears 4, 9 remain (CVE-2022-22978, CVE-2026-22732, CVE-2021-22112 and 6 more), the worst left is critical; compatibility not assessed
+```
+
 恶意包排在最前，其次是有发现列入 CISA 已知被利用目录的，其余按最高严重度排列。一步对应一处改动：
 
 - 一个组件，或一个发布族（全体成员一个目标）
-- 一个已发布的构件连同打包在里面的组件：`change the host`，里面每个组件各自要到什么版本写在 `what of it`；里面没能查成的组件，它的发现仍算剩余
-- [被发布族留下](#目标版本的选法)的成员，紧跟在该发布族之后
+- 一个已发布的构件连同打包在里面的组件：`change the host`，里面每个组件各自要到什么版本写在 `what of it`；里面没能查成的组件，它的发现仍算剩余。升了宿主，里面的组件不一定跟着更新，要拿新的宿主重新扫描
+- [被发布族留下](#目标版本的选法)的成员，紧跟在该发布族之后。它自己没有发现时，只是因为该发布族的目标才需要处理：摘要和报告把它缩进，`only if` 一列写明是因为哪一步
 - 用 `--product` [指定的产品](candidates.md#应用本身--product)
 
 | 列 | 含义 |
@@ -69,15 +76,36 @@ in order     11 steps (upgrades.csv has them in full)
 | `release lines crossed` | `5.x to 7.x, 2 major versions later`；目标就在当前版本线上时为空 |
 | `worst severity`、`known exploited (CISA KEV)`、`findings with a potential path` | 所改对象的发现中的最高严重度、是否已知被利用、有潜在路径的条数。最后一列在没有查过路径时为空，查过而没有找到时为 0 |
 | `clears`、`remain`、`brings in` | 目标版本能消除几条、还剩几条、新带来几条 |
-| `findings cleared`、`findings that remain`、`why they remain`、`findings brought in` | 各条的编号；还剩的写明原因：没写修复版本、修复版本没有发布过、受影响范围读不了，或有修复的版本总体更差 |
+| `findings cleared`、`findings that remain`、`why they remain`、`findings brought in` | 各条的编号；还剩的写明原因：没写修复版本、修复版本没有发布过或不在本地哈希索引里、受影响范围读不了，或有修复的版本总体更差 |
 | `without leaving the release line` | 目标在另一条版本线上、而当前线上也有版本能改善时，写当前线上最好的版本 |
 | `with the whole family` | 有成员被留下时，写全体成员共有的最好版本 |
 | `fixed under other coordinates` | 公告在另一个包里写明的修复版本 |
 | `merged into` | 组件合并进了哪些查不到已发布版本的文件 |
 | `brought in by` | npm 包和 Python 包[由谁要求](output.md#包由谁带入) |
 | `identified as`、`verdict`、`notes` | 当前版本认得有多准、上面表格中的结论、注意事项 |
+| `why not a lower fixed version` | 公告写了较低的修复版本时，逐个写明[为什么不用它](#为什么不是较低的版本) |
+| `only if` | `only if step 3 goes to 3.6.2`：只有第 3 步升到那个版本时，才需要做这一步。第 3 步改用较小的选择也会需要它时，写成 `only if step 3 goes to 2.0 or 1.3` |
 
 算不出建议的不会漏掉：排在各步之后，`action` 为 `not checked`，并写明原因。扫描没有查全，或用了 `--no-upgrades` 时，最后一行的 `action` 为 `INCOMPLETE`，`notes` 写明缺什么，免得把空表当成「没有要做的」。
+
+### 为什么不是较低的版本
+
+公告里的「Fixed in」只针对那一条公告。目标版本高于其中某个修复版本时，组件或发布族的 `lower_fixed_versions` 逐个列出这些较低的版本，写明它是哪几条发现的修复版本（`named_for`），以及所有不用它的原因（`why`：`code`，外加相关发现的编号 `ids` 或相关组件 `components`）：
+
+| code | |
+|---|---|
+| `still-has` | 这个版本仍有该组件或发布族的这几条发现 |
+| `brings-in` | 它有这几条，而当前版本没有 |
+| `line-not-named` | 没有任何公告说明它所在的版本线修复了这几条 |
+| `not-published` | 包仓库里没有这个版本 |
+| `not-in-the-local-index` | 版本清单来自本地哈希索引，里面没有这个版本，不能说明它有没有发布过 |
+| `deprecated`、`withdrawn` | 已被发布者弃用、撤回 |
+| `pre-release` | 只发布过预览版 |
+| `other-build` | 没有当前所用的构建变体，如 `-jre` |
+| `no-version-in-common` | 发布族各成员没有共同的这个版本 |
+| `not-known` | 以上都不是，结果给不出原因 |
+
+表格和报告只写离目标最近的五个，每个写几条编号；MCP 的 `upgrade_plan` 也是这样。`worst_severity_left` 是目标版本、同一版本线上的版本或全族共有的版本剩下的发现里最高的严重度，`unrated_left` 是其中没有严重度的条数，它们可能更严重。
 
 ### 指定的产品
 

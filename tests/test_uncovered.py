@@ -2205,7 +2205,8 @@ def test_python_packages_without_metadata_are_named_and_given_no_version(tmp_pat
     assert named(result) == [f"{SITE}/{name}/" for name in ("numpy", "requests", "urllib3")]
     assert {item["name"] for item in result["components"]} == {"pip", "pyyaml", "beautifulsoup4", "python-dateutil"}
     said = f"3 Python packages without metadata in app/{SITE}: numpy, requests, urllib3"
-    assert [text for text in result["warnings"] if text.startswith(said)] and said in capsys.readouterr().out
+    assert [text for text in result["warnings"] if text.startswith(said)]
+    assert said.replace("numpy, requests, urllib3", "numpy and 2 more (") in capsys.readouterr().out
     assert not any("project files" in text or "dependency files" in text for text in result["warnings"])
 
 

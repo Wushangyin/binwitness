@@ -24,7 +24,7 @@ from pathlib import Path
 from urllib.parse import unquote
 from typing import Any
 
-from binwitness import (__version__, basis, codesearch, codestore, disassembly, evidence as checks, facts, licenses, masking, pages, products, reachability, registries,
+from binwitness import (__version__, basis, codesearch, codestore, coverage, disassembly, evidence as checks, facts, licenses, masking, pages, products, reachability, registries,
                         reviews, uncovered, upgrades, vulns)
 from binwitness.archive import PAGES
 from binwitness.crosscheck import CLASSES, crosscheck, load_other
@@ -32,7 +32,7 @@ from binwitness.localdb import LocalDb
 from binwitness.maven import CENTRAL
 from binwitness.net import Net, NetError, default_cache_dir
 from binwitness.nvd import flags_of
-from binwitness.output import INCOMPLETE, finding_advice, reach_across, shown_component, worst_findings
+from binwitness.output import finding_advice, reach_across, shown_component, worst_findings
 from binwitness.places import public_sources
 from binwitness.plan import families_of, family_text, plan, rank, upgrade_text
 from binwitness.scan import dev_only, known_by_a_trace, scopes_of, trace_only
@@ -260,6 +260,14 @@ class Refused(Exception):
 
 class RefusedAtFull(Refused):
     """Raised only where nothing is masked: its words need not be among those that a masked answer may have."""
+
+
+def _lower_in_words(told):
+    """The same without what each lower fixed version of a large family still has, which can be more than all else in the answer."""
+    if isinstance(told, dict):
+        return {key: upgrades.lower_texts(value, uncovered.first_few) if key == "lower_fixed_versions" else _lower_in_words(value)
+                for key, value in told.items()}
+    return [_lower_in_words(one) for one in told] if isinstance(told, list) else told
 
 
 def _scrubbed(error: Exception) -> Exception:
@@ -803,11 +811,11 @@ class Service:
                 if component.get("vulnerabilities_checked") is False else
                 "OSV has no advisory for this version as of the dates in data_sources")
         if component.get("upgrade"):
-            out["upgrade"] = {**component["upgrade"],
+            out["upgrade"] = {**_lower_in_words(component["upgrade"]),
                               "meaning": upgrades.meaning_of(component["upgrade"]["verdict"], component["ecosystem"], component["version"],
                                                              component["upgrade"].get("target"))}
         if family:
-            out["upgrade_family"] = {**family, "meaning": PLAN_NOTES["family"]}
+            out["upgrade_family"] = {**_lower_in_words(family), "meaning": PLAN_NOTES["family"]}
         state = self._candidate_state(result)
         if state.get("checked"):
             ref = component["purl"]
@@ -1013,7 +1021,7 @@ class Service:
         notes = [PLAN_NOTES["compatibility"]] + [PLAN_NOTES[k] for k, e in (("bom-managed", "maven"),
                                                                              ("transitive-npm", "npm"), ("transitive-pypi", "pypi"))
                                                  if e in ecosystems] + ([PLAN_NOTES["family"]] if families_of(result) else [])
-        payload = {"coverage": self._coverage(result, path, masker), **paging, "plan": shown, "notes": notes,
+        payload = {"coverage": self._coverage(result, path, masker), **paging, "plan": _lower_in_words(shown), "notes": notes,
                    "not_checked": {"total": len(not_checked), "first": not_checked[:PAGE]},
                    "by_verdict": result["summary"].get("upgrades", {}).get("by_verdict", {})}
         # What the user named is a name of NVD's.
@@ -1098,6 +1106,7 @@ class Service:
         finding_kind = reach.get("finding", "not_analysed")
         if finding_kind != "potential_path":
             reason = reach.get("reason") or ("no path found within class-level reachability"
+                                             + (", which was only partly searched" if reachability.partly_searched(reach) else "")
                                              if finding_kind == "no_path_found" else "not analysed")
             raise Refused(f"{key} on {comp_purl} has reachability {finding_kind!r}, not 'potential_path': {reason}")
 
@@ -1379,6 +1388,15 @@ class Service:
         self._log_disclosure(path.parent, tool="list_resources", access="full", items=[{"resource": at} for at in shown], response=payload)
         return payload
 
+    def _is_known_without_contents(self, store: codestore.CodeStore, asked: str, masker: masking.Masker) -> bool:
+        """Whether a search of the file's name tells of it at 'masked' access. That takes a name that frameworks define, alone or behind the
+        unit as the search shows it: an answer of its own for another place would tell what the delivery calls its archives."""
+        folder, _, name = codesearch.as_a_path(asked).rpartition("/")
+        if name.lower() not in masking.PUBLIC_FILES:
+            return False
+        without = [hit for hit in codesearch.search(store, "file", name.lower(), None, "masked").hits if "resource" not in hit]
+        return bool(without) and (not folder or folder in {codesearch.as_a_path(self._unit_shown(store, hit["unit"], masker)) for hit in without})
+
     def read_resource(self, scan_id: str, resource: str, access: str | None = None, line: int = 1, character: int = 0) -> dict:
         effective = self._access(access, minimum="masked")
         scrub = self._scrub_needed(effective)
@@ -1402,8 +1420,18 @@ class Service:
             return self._page_read(scan_id, path, store, resource, pages_named, line, character)
         if not res_keys and effective == "full" and store.scripts is None and real_path.lower().endswith(PAGES):
             raise RefusedAtFull(codesearch.NO_SCRIPTS)
+        if not res_keys and effective == "full":
+            res_keys, without = codesearch.files_meant(store, real_path)
+            if without:
+                others = f"; {codesearch.some([store.resource_name(key) for key in res_keys])} can be read" if res_keys else ""
+                raise RefusedAtFull(f"the delivery has {codesearch.some([place + (f' ({why})' if why else '') for place, why in without])}, but the "
+                                    f"contents were not kept, so that they cannot be read here{others}")
         if not res_keys:
-            raise Refused(f"resource {resource!r} is not in this scan's code store; list_resources shows what is, and a "
+            if effective != "full" and self._is_known_without_contents(store, cleaned, masker):
+                raise Refused(f"the delivery has a file of the name {cleaned.rpartition('/')[2].lower()}, but what is in it was not kept, so that it "
+                              f"cannot be read here")
+            not_there = "is not in this scan's code store" if effective == "full" else f"cannot be read at {effective!r} access"
+            raise Refused(f"resource {resource!r} {not_there}; list_resources shows what can be read, and a "
                           f"search of kind file the names of the others")
         if len(res_keys) > 1:
             names = [store.resource_name(key) for key in res_keys]
@@ -2330,7 +2358,7 @@ class Service:
         incomplete = s.get("incomplete") or {}
         return {
             "lookups_complete": not incomplete,
-            "not_checked": {k: {"count": n, "meaning": INCOMPLETE.get(k, k).format(n=n)}
+            "not_checked": {k: {"count": n, "meaning": coverage.INCOMPLETE.get(k, k).format(n=n)}
                             for k, n in incomplete.items()},
             "not_identified": {"unidentified_jars": len(result["unidentified"]),
                                "unmatched_scripts": len(result["unmatched_scripts"]),

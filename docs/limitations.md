@@ -202,7 +202,8 @@ seconds, and common libraries looked up for one delivery are already cached for 
 
 A failed lookup is retried with backoff for about a minute and then recorded as a warning, so a scan does not
 fail outright. The result is then marked `INCOMPLETE`, and `--fail-on` exits with status 4 rather than 0 when it
-finds nothing. A failure is never kept in the cache.
+finds nothing, unless what is missing has [no effect on a gate](output.md#four-kinds-of-what-is-not-known). The numbers that may be too
+small for it say how much was not looked up. A failure is never kept in the cache.
 
 A host that answers nothing for a minute, or for two minutes nothing but that it is busy (HTTP 429, 5xx), is not asked for the rest one
 lookup after the other. What happens is told on the error output:

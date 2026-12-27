@@ -262,6 +262,7 @@ class _Host:
         self.asking: threading.Event | None = None      # set when the single request there has its outcome
         self.asked, self.ask_at = 0, 0.0
         self.told_by_one = False            # that it is down only one request says, which tells little of the others
+        self.was_told = False               # the user knows that a connection to it was not made, and not yet that one was
 
     def will_answer(self, trouble: _Trouble | None, heard: float | None) -> bool:
         """Whether it is likely to answer again: it did before in this scan, or others did and none has since it is silent, so that
@@ -293,8 +294,11 @@ class Net:
     mirrors: dict[str, str] = field(default_factory=dict)
     # Told the host and why, once, when a connection is not made: the retries go on for a minute, for each of many lookups.
     on_unreachable: Callable[[str, str], None] | None = None
-    # Told the host and what became of it: "waited for", "given up" or "back".
+    # Told the host and what became of it: "reached" (once it was told as not connected to), "waited for", "given up" or "back".
     on_change: Callable[[str, str], None] | None = None
+    # Told once when no host answers, as far as they were asked, which is what being without a network looks like: whether that is all
+    # that there was to ask.
+    on_no_answer: Callable[[bool], None] | None = None
     clock: Callable[[], float] = time.monotonic
 
     def __post_init__(self):
@@ -487,6 +491,7 @@ class Net:
         def tell(why):
             with self._lock:
                 told, self.on_unreachable = self.on_unreachable, None
+                host.was_told = host.was_told or told is not None
             if told:
                 why = getattr(why, "reason", why)
                 told(host.name, getattr(why, "strerror", None) or str(why) or type(why).__name__)
@@ -535,6 +540,12 @@ class Net:
             else:
                 self.sleep(pause)
 
+    def tell_if_nobody_answered(self):
+        """For the end of a scan, which one host may be all it had to ask."""
+        if self._hosts and self._heard is None and self.on_no_answer:
+            told, self.on_no_answer = self.on_no_answer, None
+            told(True)
+
     def _silent_hosts(self, besides: _Host | None = None) -> int:
         """How many hosts tell that nothing can be reached."""
         now = self.clock()
@@ -542,19 +553,20 @@ class Net:
 
     def _answered(self, host: _Host):
         with self._lock:
-            was_told, had_no_network = host.down and host.asked, self._silent_hosts()
+            became = "back" if host.down and host.asked else "reached" if host.was_told else None
+            had_no_network, host.was_told = self._silent_hosts(), False
             self._heard = now = self.clock()
             host.served, host.down, host.asked = True, None, 0
             host.silent, host.busy = _Trouble(now), _Trouble(now)
             if had_no_network:
                 for other in self._hosts.values():
                     other.ask_at = min(other.ask_at, now)
-        if was_told and self.on_change:
-            self.on_change(host.name, "back")
+        if became and self.on_change:
+            self.on_change(host.name, became)
 
     def _failed(self, host: _Host, failure: _Failure, request: int, attempts: int, sent: float, alone: bool) -> bool:
         """Notes a failed attempt. Returns whether the request is not to be made again."""
-        became = None
+        became = tell_of_none = None
         with self._lock:
             now = self.clock()
             host.why = failure.why
@@ -586,8 +598,13 @@ class Net:
             elif done and lasting and (len(trouble.requests) > 1 or failure.is_silent and host.will_answer(trouble, self._heard)):
                 host.down, host.asked, host.ask_at, host.told_by_one = trouble, 0, now, len(trouble.requests) < 2
                 done = not host.will_answer(trouble, self._heard)
+            asked = [one for one in self._hosts.values() if one.served or one.busy.since is not None]
+            if became == "given up" and self._heard is None and len(asked) > 1 and self._silent_hosts() == len(asked):
+                tell_of_none, self.on_no_answer = self.on_no_answer, None
         if became and self.on_change:
             self.on_change(host.name, became)
+        if tell_of_none:
+            tell_of_none(False)
         return done
 
     def _load(self, path: Path):

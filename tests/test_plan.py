@@ -6,7 +6,7 @@ import json
 
 import pytest
 
-from binwitness import output, products, upgrades
+from binwitness import output, plan as plan_of, products, upgrades
 from binwitness.mcp_server import Config, Service
 from binwitness.net import Net
 from binwitness.nvd import Match
@@ -168,6 +168,21 @@ def test_why_a_finding_remains_is_told_for_each(tmp_path):
     assert (row["clears"], row["remain"], row["findings that remain"]) == ("1", "4", "CVE-2 CVE-3 CVE-4 CVE-5")
     assert "CVE-2: the fixed version named, 1.1.5, was not published; " in row["why they remain"]
     assert "clears 1, 4 remain" in step_text(step)
+    # The local index is behind the registry, and proves of nothing that it was not published.
+    result["components"][0]["upgrade"]["caveats"].append(upgrades.caveat("local-version-list", as_of="2026-10-01"))
+    [step], _ = plan(result)
+    assert {why["reason"] for why in step["why_remaining"] if why["ids"] == ["CVE-2"]} == {
+        "the fixed version named, 1.1.5, is not in the local hash index, which does not tell whether it was published"}
+
+
+def test_what_one_member_has_a_fix_for_is_no_reason_why_another_keeps_it(tmp_path):
+    both = flaw("CVE-1", "core", "1.1")
+    both["affected"] += flaw("CVE-1", "web")["affected"]
+    listed = ["1.0", "1.1"]
+    result = delivery(tmp_path, [both, flaw("CVE-2", "core", "1.1")], {"core": listed, "web": listed}, [lib("core", "CVE-1", "CVE-2"), lib("web", "CVE-1")])
+    [step], _ = plan(result)
+    [why] = step["why_remaining"]
+    assert (step["target"], why["ids"]) == ("1.1", ["CVE-1"]) and why["reason"].startswith("no fixed version is named for these coordinates")
 
 
 def test_a_line_that_no_advisory_names_is_why_a_finding_remains(tmp_path):
@@ -258,7 +273,7 @@ def test_a_family_goes_on_without_the_member_that_has_ended(tmp_path):
     [family] = result["upgrade_families"]
     assert (family["verdict"], family["target"], family["remaining"]) == ("upgrade", "1.3", [])
     assert family["left_behind"] == [{"component": purl("old"), "last_version": "1.1"}] and purl("old") not in family["members"]
-    assert family["with_all_members"] == {"target": "1.1", "clears": ["CVE-1"], "remaining": ["CVE-2"], "introduced": []}
+    assert family["with_all_members"] == {"target": "1.1", "clears": ["CVE-1"], "remaining": ["CVE-2"], "introduced": [], "worst_severity_left": "HIGH", "unrated_left": 0}
     [text] = [c["text"] for c in family["caveats"] if c["code"] == "without-some-members"]
     assert "is 1.1, with 1 finding left" in text and purl("old") in text
     steps, _ = plan(result)
@@ -361,6 +376,10 @@ def test_what_is_in_a_published_artifact_changes_with_it_and_what_is_in_a_build_
     assert (in_build["action"], in_build["target"], in_build["merged_into"]) == ("upgrade", "1.1", [{"component": purl("one"), "in": [BUILD]}])
     assert f"merged into {BUILD}, of which no published release is known" in in_build["caveats"][0]
     assert step_text(in_build).startswith("upgrade org.example:one 1.0 in shop.jar to 1.1;") and len(host["bundled"]) == 1
+    # Each of those inside a host says for itself why it goes to a later version than one that is named as fixed.
+    later = [{"version": "1.1", "named_for": ["CVE-1"], "why": [{"code": "not-published"}]}]
+    assert output.lower_of({"bundled": [{"component": purl("one"), "lower_fixed_versions": later}, {"component": purl("two", "2.0")}]}) == [
+        "org.example:one 1.0: 1.1: not published"]
     # In both, it takes both.
     in_build, host = steps_of(BUILD, OUTER)
     assert in_build["component"] == purl("one") and in_build["merged_into"][0]["in"] == [BUILD] and len(host["bundled"]) == 2
@@ -454,8 +473,8 @@ def test_the_table_is_the_plan_row_by_row(tmp_path):
 
 
 @pytest.mark.parametrize("options, said", [
-    ({"upgrades": False, "vulnerabilities": True}, "upgrade targets not looked for"),
-    ({"upgrades": False, "vulnerabilities": False}, "vulnerabilities not looked up (--no-vulns)")])
+    ({"upgrades": False, "vulnerabilities": True}, "OUT OF SCOPE: upgrade targets not looked for"),
+    ({"upgrades": False, "vulnerabilities": False}, "OUT OF SCOPE: vulnerabilities not looked up (--no-vulns)")])
 def test_an_empty_table_says_why_it_is_empty(tmp_path, options, said):
     [row] = rows_of({"options": options, "components": [], "vulnerabilities": {}, "summary": {}}, tmp_path)
     assert {column: cell for column, cell in row.items() if cell} == {"action": "INCOMPLETE", "notes": said}
@@ -670,3 +689,127 @@ def test_the_plan_over_mcp_is_that_of_the_table(tmp_path, shaded):
     assert [service.upgrade_plan(scan_id, offset=n, limit=1)["plan"][0] for n in range(len(whole))] == whole == service.upgrade_plan(scan_id)["plan"]
     rows = list(csv.DictReader(io.StringIO((tmp_path / "out" / "upgrades.csv").read_text("utf-8-sig"))))
     assert [row["findings cleared"].split() for row in rows if row["step"]] == [step["clears"] for step in whole]
+
+
+# ---- what else could be done, and what a step rests on ---------------------------------------------------------------
+
+def shown(result):
+    """The lines of the summary that have the steps."""
+    return output._step_lines(result)[1:]
+
+
+def test_a_smaller_choice_says_for_whom_it_is_and_what_it_leaves(tmp_path):
+    records = [flaw("CVE-1", "one", "1.5"), flaw("CVE-2", "one", "3.0"), flaw("CVE-3", "one", "1.9", start="1.4", severity="LOW")]
+    result = delivery(tmp_path, records, {"one": ["1.0", "1.5", "3.0"]}, [lib("one", "CVE-1", "CVE-2")])
+    step, other = shown(result)
+    assert step.startswith("              1. upgrade org.example:one 1.0 to 3.0")
+    assert other == ("                 or on the same line: 1.5 for this component: clears 1, 1 remains (CVE-2), 1 brought in (CVE-3), "
+                     "the worst left is high; compatibility not assessed")
+    versions = ["1.0", "1.5", "3.0"]
+    family = delivery(tmp_path, [flaw("CVE-1", "one", "1.5"), flaw("CVE-2", "two", "3.0", severity="MEDIUM")], {"one": versions, "two": versions},
+                      [lib("one", "CVE-1"), lib("two", "CVE-2")])
+    assert [family["upgrade_families"][0]["same_line"][key] for key in ("target", "worst_severity_left", "unrated_left")] == ["1.5", "MEDIUM", 0]
+    family = solr(tmp_path)
+    assert shown(family)[1] == ("                 or as one family: 1.1 for all 3 artifacts, with the 1 that would be left behind: clears 1, 1 remains (CVE-2), "
+                                "the worst left is high; compatibility not assessed")
+
+
+def test_a_smaller_choice_of_an_earlier_result_has_the_worst_that_is_left_where_that_is_known(tmp_path):
+    records = [flaw("CVE-1", "one", "1.5"), flaw("CVE-2", "one", "3.0"), flaw("CVE-3", "one", "1.9", start="1.4", severity="LOW")]
+    result = delivery(tmp_path, records[:2], {"one": ["1.0", "1.5", "3.0"]}, [lib("one", "CVE-1", "CVE-2")])
+    del result["components"][0]["upgrade"]["same_line"]["worst_severity_left"]
+    assert "the worst left is high" in shown(result)[1]
+    # Of what it would bring in, that result has the id alone.
+    result = delivery(tmp_path, records, {"one": ["1.0", "1.5", "3.0"]}, [lib("one", "CVE-1", "CVE-2")])
+    del result["components"][0]["upgrade"]["same_line"]["worst_severity_left"]
+    assert "the worst severity left is not known" in shown(result)[1]
+
+
+@pytest.mark.parametrize("left, said", [
+    ({"worst_severity_left": "LOW", "unrated_left": 2}, "the worst left is low, and the severity of 2 is not known"),
+    ({"worst_severity_left": "UNKNOWN", "unrated_left": 1}, "the severity of what is left is not known"),
+    ({"worst_severity_left": "HIGH", "unrated_left": 0}, "the worst left is high")])
+def test_a_smaller_choice_says_how_bad_what_it_leaves_is(left, said):
+    found = {"target": "1.5", "clears": ["CVE-1"], "remaining": ["CVE-2", "CVE-3", "CVE-4"], "introduced": [], **left}
+    [(_, text)] = output.other_ways({"component": "a", "same_line": found}, " ".join)
+    assert text == f"1.5 for this component: clears 1, 3 remain (CVE-2 CVE-3 CVE-4), {said}; compatibility not assessed"
+
+
+def test_a_step_is_needed_for_each_of_the_versions_that_leave_it_behind():
+    """The artifact ended at 1.1: at the version of the family's own line it is left behind as much as at the target."""
+    family = {"target": "2.0-jre", "alternatives": ["2.0-android"], "same_line": {"target": "1.3"}}
+    assert plan_of._that_leave_behind(family, "1.1") == ["2.0-jre", "2.0-android", "1.3"]
+    assert plan_of._that_leave_behind(family, "1.4") == ["2.0-jre", "2.0-android"]
+    step = {"only_if": {"step": 3, "family": "org.example@1.0", "targets": ["2.0", "1.3"]}}
+    assert plan_of.only_if(step) == "only if step 3 goes to 2.0 or 1.3" and plan_of.only_if({}) == ""
+
+
+def test_a_smaller_choice_that_leaves_nothing_says_so():
+    [(label, text)] = output.other_ways({"component": "a", "same_line": {"target": "1.5", "clears": ["CVE-1"], "remaining": [], "introduced": []}}, " ".join)
+    assert (label, text) == ("On the same line", "1.5 for this component: clears 1, nothing remains; compatibility not assessed")
+
+
+def test_a_smaller_choice_that_only_brings_something_in_says_how_bad_that_is():
+    found = {"target": "1.5", "clears": ["CVE-1"], "remaining": [], "introduced": ["CVE-9"], "worst_severity_left": "LOW", "unrated_left": 0}
+    [(_, text)] = output.other_ways({"component": "a", "same_line": found}, " ".join)
+    assert text == "1.5 for this component: clears 1, 1 brought in (CVE-9), the worst left is low; compatibility not assessed"
+
+
+@pytest.mark.parametrize("step, whom", [
+    ({"product": "acme:shop"}, "this product"), ({"family": "org.example@1.0", "members": ["a"]}, "this artifact"),
+    ({"family": "org.example@1.0", "members": ["a", "b"]}, "these 2 artifacts")])
+def test_what_a_smaller_choice_is_for_is_named(step, whom):
+    found = {"target": "1.5", "clears": ["CVE-1"], "remaining": [], "introduced": []}
+    [(_, text)] = output.other_ways({**step, "same_line": found}, " ".join)
+    assert text.startswith(f"1.5 for {whom}: ")
+
+
+def test_the_nearer_way_of_a_product_says_how_bad_what_it_leaves_is(tmp_path):
+    block = advised("7.1", a=within(before="7.5"), b=within(before="9.2"))
+    result = delivery(tmp_path, [], {}, [], products=[named_product(block, "CRITICAL", "MEDIUM")])
+    assert shown(result)[1].endswith("7.5 for this product: clears 1, 1 remains (CVE-b), the worst left is medium; compatibility not assessed")
+
+
+def test_a_step_that_the_target_of_another_calls_for_stands_below_it_with_its_own_number(tmp_path):
+    result = solr(tmp_path, lib("aaa", "CVE-8", version="7.0"), versions={"aaa": ["7.0", "7.1"]}, records=[flaw("CVE-8", "aaa", "7.1")])
+    steps, _ = plan(result)
+    assert [step.get("only_if") for step in steps] == [None, {"step": 1, "family": "org.example@1.0", "targets": ["1.3"]}, None]
+    lines = shown(result)
+    assert lines[2].startswith("                  2. only if step 1 goes to 1.3: replace or remove org.example:old 1.0")
+    assert lines[3].startswith("              3. upgrade org.example:aaa 7.0 to 7.1")
+    rows = rows_of(result, tmp_path)
+    assert [(row["step"], row["only if"]) for row in rows] == [("1", ""), ("2", "only if step 1 goes to 1.3"), ("3", "")]
+    # With findings of its own there is something to do whatever becomes of the others.
+    result = delivery(tmp_path, [flaw("CVE-1", "core", "1.3"), flaw("CVE-2", "old", "1.1", severity="LOW")],
+                      {"core": ["1.0", "1.1", "1.3"], "web": ["1.0", "1.1", "1.3"], "old": ["1.0", "1.1"]},
+                      [lib("core", "CVE-1"), lib("web"), lib("old", "CVE-2")])
+    assert not any("only_if" in step for step in plan(result)[0])
+
+
+def test_the_table_says_why_no_lower_version_will_do(tmp_path):
+    records = [flaw("CVE-1", "one", "1.1"), flaw("CVE-2", "one", "1.2")]
+    result = delivery(tmp_path, records, {"one": ["1.0", "1.1", "1.2"]}, [lib("one", "CVE-1", "CVE-2")])
+    [row] = rows_of(result, tmp_path)
+    assert row["why not a lower fixed version"] == "1.1: still has CVE-2" and UPGRADE_COLUMNS[-2:] == ["why not a lower fixed version", "only if"]
+    # A result of an earlier version did not keep it, which is no reason.
+    del result["components"][0]["upgrade"]["lower_fixed_versions"]
+    assert rows_of(result, tmp_path)[0]["why not a lower fixed version"] == ""
+    # And of what moves as a family.
+    versions = ["1.0", "1.1", "1.2"]
+    result = delivery(tmp_path, [*records, flaw("CVE-3", "two", "1.1")], {"one": versions, "two": versions}, [lib("one", "CVE-1", "CVE-2"), lib("two", "CVE-3")])
+    [row] = rows_of(result, tmp_path)
+    assert (row["what to change"], row["why not a lower fixed version"]) == ("org.example@1.0", "1.1: still has CVE-2")
+
+
+def test_a_version_of_other_coordinates_is_no_replacement_that_was_checked(tmp_path):
+    result = delivery(tmp_path, [also_fixed("CVE-1", "one", ("org.other:two", "2.5"))], {"one": ["1.0", "1.1"]}, [lib("one", "CVE-1")])
+    [step], _ = plan(result)
+    [why] = step["why_remaining"]
+    assert why["reason"].startswith("no fixed version is named for these coordinates, but one for others (org.other:two 2.5); ")
+    assert why["reason"].endswith("whether that can take the place of this one was not checked")
+
+
+def test_a_host_that_is_upgraded_is_scanned_again(tmp_path):
+    result = delivery(tmp_path, [flaw("CVE-1", "one", "1.1")], {"one": ["1.0", "1.1"]}, [lib("one", "CVE-1", inside=[OUTER]), outer()])
+    [row] = rows_of(result, tmp_path)
+    assert "An upgrade of the host does not by itself fix what is inside: scan the release that you take" in " ".join(row.values())

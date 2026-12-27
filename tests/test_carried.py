@@ -326,7 +326,7 @@ def licenses_of(tmp_path, *jars, transport=None):
 def test_a_merged_library_brings_its_license(tmp_path):
     found, result = licenses_of(tmp_path, merged(("lib", "1.0", pom("org.merged", "lib", "1.0"))))
     assert found["lib"] == {"names": ["Apache-2.0"], "source": "pom.xml in the jar it is merged into", "family": "permissive"}
-    assert found["bare"] == {"family": "unknown", "source": None}
+    assert found["bare"] == {"family": "unknown", "source": None, "looked_up": False}
     assert result["summary"]["incomplete"]["licenses_not_looked_up"] == 1
 
 
@@ -348,7 +348,7 @@ def test_a_merged_library_brings_its_license(tmp_path):
         "another document", "cut short", "garbage", "unknown license", "entities", "large"])
 def test_a_pom_that_is_not_surely_the_librarys_says_nothing(tmp_path, text):
     found, _ = licenses_of(tmp_path, merged(("lib", "1.0", text)))
-    assert found["lib"] == {"family": "unknown", "source": None}
+    assert found["lib"] == {"family": "unknown", "source": None, "looked_up": False}
 
 
 def test_copies_that_state_different_licenses_say_nothing(tmp_path):

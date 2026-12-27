@@ -502,6 +502,8 @@ def published_poms(net: Net, coordinate: tuple[str, str, str], repositories: tup
         out.append(found)
         said = stated(found[0])
         coordinate = said and said.parent
+        if coordinate and found[1] == CENTRAL:
+            outgoing.is_told_by_a_registry("maven", ":".join(coordinate[:2]))
     return out or None
 
 
@@ -518,6 +520,8 @@ def published_licenses(net: Net, coordinate: tuple[str, str, str], repository: s
     names = detect(project.licenses)
     if names or not project.parent or depth >= 4 or not COORDINATE.fullmatch(":".join(project.parent)):
         return names
+    if found[1] == CENTRAL:
+        outgoing.is_told_by_a_registry("maven", ":".join(project.parent[:2]))
     return published_licenses(net, project.parent, found[1], depth + 1)
 
 

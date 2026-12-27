@@ -93,6 +93,9 @@ A worst finding that affects several components names the one its reachability a
 a Maven dependency's version is often set by a BOM or parent POM, and that an npm package may be a dependency
 of a dependency.
 
+Where the target is later than a version that an advisory names as fixed, `lower_fixed_versions` says [why](upgrades.md#why-the-target-is-not-a-lower-version),
+in a line for each of the five nearest to the target; `binwitness.json` has all of them.
+
 Candidates are presented as leads for review, kept out of finding counts, with the points to check when an
 assistant gives a first judgment of one: those that concern the fields this candidate has.
 
@@ -250,7 +253,9 @@ the system's own in an image (but for `/etc`, which is read), those of a Java ru
 A review that rests on such a search keeps both numbers.
 
 `kind: "file"` finds every name in the delivery, those of files that are not kept as well. Only a hit with a `resource` can be
-opened with `read_resource`.
+opened with `read_resource`. For one without, `read_resource` answers that the delivery has the file and that its contents were not
+kept, with the reason where one is on record; at the lower levels it does so for the names that frameworks define alone. At `full` it
+also takes a file by its place in the delivery, such as `shop.war!/WEB-INF/classes/app.yml`.
 
 ### Scripts and pages
 

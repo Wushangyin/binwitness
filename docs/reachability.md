@@ -331,7 +331,8 @@ pairs rest on fix commits that could not be read (`fix_partly_unread` in the JSO
 targets not searched (`targets_partly_searched`) and how many had an application holding the component not
 searched (`applications_partly_searched`); a finding among the worst is tagged with the strongest answer over
 the components it affects and, when it affects several, the evidence of each path (`[path: bytecode in 1, by
-name in 1 of 2 components]`, `[no path found; some fix commits unread]`).
+name in 1 of 2 components]`, `[no path found; some fix commits unread]`). Where a target or an application holding the component was
+not searched, every output says so beside "no path found" (`[no path found; only partly searched]`): it is an answer about a part.
 
 ## Cost
 

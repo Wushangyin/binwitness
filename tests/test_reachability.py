@@ -345,11 +345,11 @@ LIB = "pkg:maven/org.lib/lib@1.0"
 
 
 def annotated(graph, advisory, held=("org/lib/Facade", "org/lib/FlawedParser", "org/lib/UnusedCodec"), reader=None,
-              ecosystem="maven", unit_key="lib0"):
+              ecosystem="maven", unit_key="lib0", log=None):
     table = {"CVE-1": {"affects": {LIB: {"fixed": ["1.1"]}}}}
     delivery = Delivery([graph]) if isinstance(graph, Program) else graph
     summary = annotate(delivery, table, [{"purl": LIB, "ecosystem": ecosystem}],
-                       lambda item: {unit_key: set(held)} if held else {}, {"CVE-1": advisory}, reader)
+                       lambda item: {unit_key: set(held)} if held else {}, {"CVE-1": advisory}, reader, log)
     return table["CVE-1"]["affects"][LIB]["reachability"], summary
 
 
@@ -632,7 +632,7 @@ def test_a_worst_finding_s_tag_counts_every_component_it_affects():
     # Each component's evidence counted on its own: the strongest is not lent to the others.
     assert _reach_tag(finding(path, bytecode, none)) == "[path: bytecode in 1, by name in 1 of 3 components]"
     assert _reach_tag(finding(none, {**none, "fix_incomplete": "1 of the 2"})) == \
-        "[no path found; some fix commits unread]"
+        "[no path found; some fix commits unread; only partly searched]"
     assert _reach_tag(finding(path)) == "[path: by name]"
     assert _reach_tag(finding(none, idle)) == "[no path found in 1 of 2 components, rest not analysed]"
     assert _reach_tag(finding(none, none)) == "[no path found]"
@@ -1379,7 +1379,7 @@ def test_an_affected_entry_keeps_of_each_part_only_what_is_of_its_type():
 @pytest.mark.parametrize("reach", [True, False])
 def test_a_vulnerability_listed_without_an_id_leaves_its_package_not_checked(tmp_path, application, garbled, said,
                                                                               reach):
-    from binwitness.gate import UNCHECKED
+    from binwitness.coverage import UNCHECKED
     from test_scan import querybatch
     def unnamed(method, url, body):
         answer = querybatch(method, url, body)
@@ -1521,9 +1521,10 @@ def test_targets_not_searched_are_counted_apart_and_said_in_the_brief():
         classes=["org.lib.FlawedParser"], source="fix commits (typed as the fix by the advisory)", read=[COMMIT]))
     found, summary = annotated(war, {"text": "A flaw in UnusedCodec."},
                                held=("org/lib/FlawedParser", "org/lib/UnusedCodec"),
-                               unit_key="lib", reader=reader)
+                               unit_key="lib", reader=reader, log=(logged := []).append)
     assert found["finding"] == "no_path_found"
     assert (found["targets_total"], found["targets_searched"]) == (2, 1)
+    assert logged == ["reachability: 0 potential path(s), 1 with no path found (1 of them only partly searched), 0 not analysed, of 1 finding-component pairs"]
     assert found["shadowed_targets"] == ["org.lib.FlawedParser"] and summary["targets_partly_searched"] == 1
     assert "to 1 of 2 target classes (the others not searched: shadowed by the application's classes of the same " \
            "name)" in reachability.brief(found)
@@ -1541,8 +1542,9 @@ def test_an_application_whose_targets_are_all_shadowed_is_listed_as_not_searched
         else Program({"lib": lib}, {}, scope="a.war", web=True)
     second = Program({"loose:b": quiet, "lib": lib}, {"loose:b": None}, scope="b.war", web=True)
     found, summary = annotated(Delivery([first, second]), {"text": "A flaw in FlawedParser."},
-                               held=("org/lib/FlawedParser",), unit_key="lib")
+                               held=("org/lib/FlawedParser",), unit_key="lib", log=(logged := []).append)
     assert found["finding"] == "no_path_found" and found["searched"]["applications"] == 1
+    assert ("only partly searched" in logged[-1]) is shadowed and "1 with no path found" in logged[-1]
     assert found["applications"] == {"with_path": [], "without_path": ["b.war"], "not_searched": [
         {"application": "a.war", "reason_code": "target_shadowed" if shadowed else "no_application_code"}]}
     # One application searched gives every target a search: the one not searched is counted apart, and said.
@@ -1656,7 +1658,7 @@ def locally_attached(affected):
             return [RECORDS["GHSA-aaaa"], {**RECORDS["GHSA-aaaa"], "id": "GHSA-odd", "aliases": [], "affected": affected}]
 
         def kev(self):
-            return {}
+            return {"CVE-1999-0001": "2024-01-01"}
     items = [{"ecosystem": "maven", "name": "org.example:lib", "version": "1.0", "purl": "pkg:maven/org.example/lib@1.0"}]
     warnings = []
     table, _, _ = _attach_vulnerabilities(None, Local(), items, {}, 1, warnings, lambda m: None)

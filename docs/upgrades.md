@@ -93,13 +93,24 @@ in order     11 steps (upgrades.csv has them in full)
              10. upgrade bootstrap 4.2.1 to 5.0.0 (4.x to 5.x, 1 major version later); clears 1; medium
 ```
 
+Below a step the summary has what else could be done, if there is something: the best version on the line in use, or the one that all
+artifacts of the family share. It says for which artifacts, what that clears, what remains, and how severe the worst of it is. It is a
+choice and no recommendation, and its compatibility is not assessed either:
+
+```
+              6. upgrade org.springframework.security@4.0.1.RELEASE (4 artifacts) to 7.0.7 (4.x to 7.x, 3 major versions later); clears 12, 1 remains; critical, 5 with a potential path
+                 or on the same line: 4.2.16.RELEASE for these 4 artifacts: clears 4, 9 remain (CVE-2022-22978, CVE-2026-22732, CVE-2021-22112 and 6 more), the worst left is critical; compatibility not assessed
+```
+
 Malicious packages come first, then what has a finding in CISA's catalog of exploited vulnerabilities, then the rest by the worst
 severity. One step is one thing to change:
 
 - a component, or a release family with one target for all its members
 - a published artifact with what is bundled inside it: `change the host`, with each part and where it would have to go in
-  `what of it`. What is inside and could not be checked keeps its findings: they count as remaining
-- a member that its family [leaves behind](#how-the-target-is-chosen), right after the family
+  `what of it`. What is inside and could not be checked keeps its findings: they count as remaining. A newer host does not
+  always have newer parts: scan the new one
+- a member that its family [leaves behind](#how-the-target-is-chosen), right after the family. If it has no finding of its own, only the
+  target of the family calls for the step: the summary and the report indent it, and the column `only if` says of which step
 - a [product that you named](candidates.md#the-application-itself---product) with `--product`
 
 | Column | Meaning |
@@ -110,17 +121,42 @@ severity. One step is one thing to change:
 | `release lines crossed` | `5.x to 7.x, 2 major versions later`; empty when the target is on the line in use |
 | `worst severity`, `known exploited (CISA KEV)`, `findings with a potential path` | of the findings of what is changed. The last one is blank when no path was looked for, and 0 when none was found |
 | `clears`, `remain`, `brings in` | how many findings the target leaves out, keeps, and has that the version in use has not |
-| `findings cleared`, `findings that remain`, `why they remain`, `findings brought in` | their ids, and for each that remains whether no fix is named, the fix was not published, the range could not be read, or a version with the fix is worse in all |
+| `findings cleared`, `findings that remain`, `why they remain`, `findings brought in` | their ids, and for each that remains whether no fix is named, the fix was not published or is not in the local hash index, the range could not be read, or a version with the fix is worse in all |
 | `without leaving the release line` | the best version on the line in use, when the target is on another one and this one helps as well |
 | `with the whole family` | the best version that all members share, when some are left behind |
 | `fixed under other coordinates` | what the advisories name as fixed in another package |
 | `merged into` | the files of no known published release that the component is part of |
 | `brought in by` | for npm and Python, [what requires the package](output.md#what-brings-a-package-in) |
 | `identified as`, `verdict`, `notes` | how sure the version in use is, the verdict of the table above, the caveats |
+| `why not a lower fixed version` | for each lower version that an advisory names as fixed, [why it is not the target](#why-the-target-is-not-a-lower-version) |
+| `only if` | `only if step 3 goes to 3.6.2`: nothing calls for this step but the target of that one. `only if step 3 goes to 2.0 or 1.3` where a smaller choice for that one calls for it as well |
 
 What no advice could be worked out for is not left out: its rows come after the steps, with the action `not checked` and the
 reason. When the scan did not check everything, or `--no-upgrades` was given, the last row has the action `INCOMPLETE` and says in
 `notes` what is missing, so that an empty table is not taken for "nothing to do".
+
+### Why the target is not a lower version
+
+An advisory's `Fixed in` is about that advisory alone. Where the target is a later version than one of them,
+`lower_fixed_versions` of the component or family lists each of the lower ones with the findings it is named for
+(`named_for`) and everything that speaks against it (`why`: a `code`, with the `ids` of the findings or the `components` that it is about):
+
+| Code | |
+|---|---|
+| `still-has` | the version has these of the component's or family's findings |
+| `brings-in` | it has these, which the version in use has not |
+| `line-not-named` | nothing says that its release line has the fix of these |
+| `not-published` | the registry has no such version |
+| `not-in-the-local-index` | the list of versions is the local hash index's, which does not have it. That does not tell whether it was published |
+| `deprecated`, `withdrawn` | by who publishes it |
+| `pre-release` | there are only pre-releases of it |
+| `other-build` | it is not published in the build in use, such as `-jre` |
+| `no-version-in-common` | the artifacts of the family have no version of that number in common |
+| `not-known` | none of these holds, and the result does not say more |
+
+The table and the report show the five nearest to the target with a few ids each, and so does `upgrade_plan` over MCP.
+`worst_severity_left` says how severe the worst is of what the target, the version on the same line or the one for the whole family leaves,
+and `unrated_left` how many of those have no severity: they may be worse.
 
 ### Products that you named
 

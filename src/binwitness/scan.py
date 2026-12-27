@@ -933,7 +933,8 @@ def _first_few(names: list[str], few: int = 3) -> str:
 
 def lookup_failed(unidentified: dict) -> bool:
     """Whether nobody could be asked about a jar without a name, rather than nobody knowing it."""
-    return unidentified["reason"] == OFFLINE_UNKNOWN or unidentified["reason"].startswith("registry lookup failed")
+    reason = unidentified.get("reason") or ""
+    return reason == OFFLINE_UNKNOWN or reason.startswith("registry lookup failed")
 
 
 def _left_out(ecosystem: str, left_out: list[tuple[str, str | None, str]],
@@ -1004,6 +1005,7 @@ def _input_labels(inputs: list[Path]) -> list[str]:
 
 
 _OF_A_HOST = {
+    "reached": "connected to {host} when it was tried again",
     "waited for": "{host} has stopped answering: waiting for it, for two minutes at most",
     "given up": "{host} does not answer: what is still to be asked there is left out and counted as not checked, but for a "
                 "request now and then that finds out whether it answers again",
@@ -1049,8 +1051,11 @@ def _scan(inputs: list[Path], net: Net, options: Options, record: outgoing.Recor
         raise ValueError("--product needs the vulnerability lookup")
     named_products = products.of_the_store(candidates_db or db, options.products)
     net.on_unreachable = lambda host, why: log(
-        f"cannot connect to {host} ({why}), trying again; without a network, stop this and add --offline: it uses "
-        "what earlier scans looked up and the local datasets")
+        f"cannot connect to {host} ({why}), trying again")
+    net.on_no_answer = lambda at_the_end: log(
+        ("none of the hosts asked has answered; without a network, scan with --offline" if at_the_end
+         else "none of the hosts asked so far answers; without a network, stop this and add --offline")
+        + ": it uses what earlier scans looked up and the local datasets")
     net.on_change = lambda host, what: log(_OF_A_HOST[what].format(host=host))
     started = datetime.now(timezone.utc)
     reach = options.reachability and options.vulnerabilities
@@ -1523,7 +1528,9 @@ def _scan(inputs: list[Path], net: Net, options: Options, record: outgoing.Recor
                 verdicts[sha1].get(k) for k in ("coordinate", "first_party", "lookup_failure", "same_content_as")):
             verdicts[sha1]["lookup_failure"] = next(iter(failures.values()))
     log(f"identified jars: {sum(1 for v in verdicts.values() if v.get('coordinate'))} of {len(jars)}"
-        + (f" ({copies} as copies of others in the delivery)" if copies else ""))
+        + (f" ({copies} as copies of others in the delivery)" if copies else "")
+        + (f"; not looked up: {n}" if (n := sum(1 for sha1, v in verdicts.items() if v.get("lookup_failure") and not (
+            v.get("coordinate") or v.get("first_party")) and jars[sha1].facts.readable)) else ""))
 
     def is_third_party(sha1):
         """A library some repository publishes, whose unrecognised contents are its own business. A jar
@@ -1832,8 +1839,10 @@ def _scan(inputs: list[Path], net: Net, options: Options, record: outgoing.Recor
                                        location=location, scope="runtime", contained_in=in_libraries.get(location))
         with_a_release = sum(any(isinstance(hit, dict) and hit["name"] and (hit.get("version") or hit.get("versions")) for hit, _ in one)
                              for one in found)
-        log(f"scripts matched to npm releases: {with_a_release}"
-            f" of {len(script_list)} looked up; {len(project_scripts)} project files not looked up")
+        looked_up = sum(any(not isinstance(hit, NetError) for hit, _ in one) for one in found)
+        log(f"scripts matched to npm releases: {with_a_release} of {looked_up} looked up; "
+            + (f"{len(scripts_not_looked_up)} could not be looked up; " if scripts_not_looked_up else "")
+            + f"{len(project_scripts)} project files not looked up")
     if walker.skipped_caches:
         log(f"skipped {len(walker.skipped_caches)} build cache director"
             f"{'y' if len(walker.skipped_caches) == 1 else 'ies'}: {', '.join(walker.skipped_caches[:3])}"
@@ -1884,11 +1893,14 @@ def _scan(inputs: list[Path], net: Net, options: Options, record: outgoing.Recor
     vulnerabilities = {}
     kev_available = True
     advisories: dict[str, dict] = {}
+    unread = {*walker.not_read, *not_read, *python.installed_not_read}
+    unopened = {"jars_not_looked_up": sum(1 for u in unidentified if lookup_failed(u)), "scripts_not_looked_up": len(scripts_not_looked_up),
+                "files_not_read": len(unread), "lockfiles_not_read": lockfiles_not_read + len(python.locks_not_read)}
     if options.vulnerabilities:
         vulnerabilities, kev_dates, kev_available = _attach_vulnerabilities(net, db, items, also_published,
                                                                             options.workers, warnings, log,
                                                                             advisories if reach else None, archives,
-                                                                            namesakes)
+                                                                            namesakes, unopened)
     listings = _Listings(jars, components.hosts, items)
     delivery, every_copy = None, listings
     if reach and vulnerabilities:
@@ -1903,21 +1915,27 @@ def _scan(inputs: list[Path], net: Net, options: Options, record: outgoing.Recor
     if fix_reader and fix_reader.outdated:
         warnings.append(reachability.outdated_warning(len(fix_reader.outdated)))
     store = candidates_db or db
+    unavailable = _candidates_unavailable(options, store)
+    # This and the upgrade advice read a file at a time from the registries, which can take minutes: a line before each says what goes on.
+    if not net.offline and not unavailable and (
+            number := sum(1 for item in items if not nvd.not_looked_for(store, item["ecosystem"], CANDIDATE_DATASETS))):
+        log(f"candidates: looking for NVD records not attributed to a package, for {number} component(s)")
     candidates, candidate_links, candidate_summary = nvd.attach(
-        store, items, vulnerabilities, kev_dates, CANDIDATE_DATASETS, _candidates_unavailable(options, store),
+        store, items, vulnerabilities, kev_dates, CANDIDATE_DATASETS, unavailable,
         listings, lambda name: upgrades.relocated_to(net, name, options.maven_repos),
         lambda name, version: maven.published_entries(net, name, version, options.maven_repos),
         lambda name, version: upgrades.packaging(net, name, version, options.maven_repos))
     if candidate_summary["checked"]:
         log(f"candidates: {candidate_summary['total']} NVD records not attributed to a package, for "
-            f"{candidate_summary['components']['with_link']} components with a learned CPE")
+            f"{candidate_summary['components']['with_link']} components with a learned CPE"
+            + (f"; not looked up for {number} components" if (number := candidate_summary["components"]["not_checked"]) else ""))
     if warning := nvd.siblings_left_out(candidate_summary, net.offline):
         warnings.append(warning)
     upgrades_not_checked = 0
     families: list[dict] = []
     if options.vulnerabilities and options.upgrades:
         upgrades_not_checked = upgrades.attach(net, db, items, vulnerabilities, options.maven_repos, options.workers,
-                                               warnings, log, families, archives)
+                                               warnings, log, families, archives, uncovered.not_opened(unopened))
         if options.licenses:
             def target_license(ecosystem, name, version):
                 try:
@@ -1962,7 +1980,6 @@ def _scan(inputs: list[Path], net: Net, options: Options, record: outgoing.Recor
     if unknown_offline and lookup != "online" and not (db and db.has("maven-hashes")):
         warnings.append(f"{unknown_offline} jar{'' if unknown_offline == 1 else 's'} not identified offline: "
                         + HASH_INDEX_MISSING)
-    unread = {*walker.not_read, *not_read, *python.installed_not_read}
     of_scripts = {at for item in items if item["ecosystem"] == "npm" for at in item["locations"]}
     items.sort(key=lambda c: (c["ecosystem"], c["name"], c["version"]))
     for item in items:
@@ -2068,10 +2085,7 @@ def _scan(inputs: list[Path], net: Net, options: Options, record: outgoing.Recor
     unchecked = [c for c in items if c.get("vulnerabilities_checked") is False]
     names_not_sent = sum(record.keeps(c["ecosystem"], c["name"]) and not is_checked_locally(c["ecosystem"]) for c in unchecked)
     incomplete = {
-        "jars_not_looked_up": sum(1 for u in result["unidentified"] if lookup_failed(u)),
-        "scripts_not_looked_up": len(scripts_not_looked_up),
-        "files_not_read": len(unread),
-        "lockfiles_not_read": lockfiles_not_read + len(python.locks_not_read),
+        **unopened,
         "jar_files_not_compared": sum(1 for c in items for f in c["files"] if f["published"] == "unchecked"),
         "vulnerabilities_not_checked": len(unchecked) - names_not_sent,
         "names_not_sent": names_not_sent,
@@ -2087,9 +2101,14 @@ def _scan(inputs: list[Path], net: Net, options: Options, record: outgoing.Recor
     }
     result["summary"]["incomplete"] = {k: v for k, v in incomplete.items() if v}
     result["summary"]["candidates"] = candidate_summary
+    # A registry named these itself: as what the file is, or in a file of its own.
+    published = {c["purl"] for c in items if c["files"] and all(f["confidence"] == "exact" for f in c["files"])}
+    told = record.told_by_registries | {(c["ecosystem"], c["name"]) for c in items if not published.isdisjoint(c["contained_in"]) or any(
+        f["confidence"] in ("exact", "content") for f in c["files"])}
     not_published = record.not_published() - {(c["ecosystem"], c["name"]) for c in items if c["vulnerabilities"]}
+    # That a registry named one says nothing of the others in its group, which only the delivery may have named.
     result["names_not_published"] = registries.own_looking(
-        not_published, {(c["ecosystem"], c["name"]) for c in items} - not_published)
+        not_published - told, {(c["ecosystem"], c["name"]) for c in items} - not_published)
     result["summary"]["requests"] = record.summary()
     if named_products:
         result["summary"]["products"] = products.summarize(result["products"])
@@ -2097,6 +2116,7 @@ def _scan(inputs: list[Path], net: Net, options: Options, record: outgoing.Recor
         result["summary"]["application"] = {"not_checked": application, "hint": products.HINT}
     if reach_summary is not None:
         result["summary"]["reachability"] = reach_summary
+    net.tell_if_nobody_answered()
     final = printable(result)
     if options.keep_code and code_dir is not None:
         store_delivery = delivery
@@ -2457,6 +2477,7 @@ def _attach_licenses(net, items, jar_hints, workers, warnings, repositories=(), 
             if declared and (declared.get("names") or declared.get("expressions")):
                 return declared
             if outgoing.keeps(item["ecosystem"], item["name"]):
+                not_asked.append(item["purl"])
                 return None
             return _declared_license(net, item["ecosystem"], item["name"], item["version"],
                                      jar_hints.get(item["purl"]), repositories) or stated(item)
@@ -2474,15 +2495,17 @@ def _attach_licenses(net, items, jar_hints, workers, warnings, repositories=(), 
             failed.append(item["purl"])
             return None
 
-    unresolved, failed = [], []
+    unresolved, failed, not_asked = [], [], []
     found_all = map_parallel(resolve, items, workers)
     # One line for all of them: one per component would bury the other warnings.
     if unresolved:
         warnings.append(f"license unknown for {len(unresolved)} component{'' if len(unresolved) == 1 else 's'}: "
                         "the registry's answer is not in the cache, and this scan does not go online"
                         + (_CARRIED if any(gone.startswith("pkg:maven/") for gone in unresolved) else ""))
+    without_an_answer = {*unresolved, *failed, *not_asked}
     for item, found in zip(items, found_all):
-        item["license"] = _classified(found) if found else {"family": UNKNOWN, "source": None}
+        item["license"] = _classified(found) if found else {
+            "family": UNKNOWN, "source": None, "looked_up": item["purl"] not in without_an_answer}
     return len(unresolved) + len(failed)
 
 
@@ -2639,12 +2662,13 @@ def _classified(found: dict) -> dict:
 
 
 def _attach_vulnerabilities(net, db, items, also_published, workers, warnings, log, advisories=None,
-                            archives=frozenset(), namesakes=MappingProxyType({})):
+                            archives=frozenset(), namesakes=MappingProxyType({}), unopened=MappingProxyType({})):
     """``also_published``: purl -> other (ecosystem, name, version) the same file is published under. Their
     advisories apply to the file just as well, and an advisory usually names only one of them. ``advisories``,
     when given, gets for each finding the CVEs, references and text of its records (for reachability). ``archives``:
     the purls of what is not from its registry (see :func:`vulns.affects`). ``namesakes``: as ``also_published``, of
-    what the file may be published under; an advisory applies that lists the version there."""
+    what the file may be published under; an advisory applies that lists the version there. ``unopened``: how much
+    there is that may hold more components, by its names in the summary."""
     packages = sorted({(c["ecosystem"], c["name"], c["version"]) for c in items}
                       | {other for others in (*also_published.values(), *namesakes.values()) for other in others})
     local = [p for p in packages if db is not None and db.has(OSV_DATASET[p[0]])]
@@ -2723,13 +2747,17 @@ def _attach_vulnerabilities(net, db, items, also_published, workers, warnings, l
         try:
             with outgoing.about(*sorted(table)):
                 kev_dates = db.kev() if db is not None and db.has("kev") else vulns.kev(net)
+            if not kev_dates:
+                raise NetError("it has no entries")
         except NetError as error:
             kev_available = False
             warnings.append(f"CISA KEV catalog unavailable: {error}")
     for key, entry in table.items():
         cves = [key, *entry["aliases"]]
         entry["kev_date_added"] = next((kev_dates[c] for c in cves if c in kev_dates), None)
-    log(f"vulnerabilities: {len(table)} distinct across {sum(1 for c in items if c['vulnerabilities'])} components")
+    not_checked = sum(1 for c in items if c.get("vulnerabilities_checked") is False)
+    log(f"vulnerabilities: {len(table)} distinct across {sum(1 for c in items if c['vulnerabilities'])} components"
+        + (f"; not checked for {not_checked} of {len(items)}" if not_checked else "") + uncovered.not_opened(unopened))
     return table, kev_dates, kev_available
 
 

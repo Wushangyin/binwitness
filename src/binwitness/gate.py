@@ -11,20 +11,20 @@ from dataclasses import dataclass, field
 from datetime import date, datetime, timezone
 from pathlib import Path
 
-from binwitness import __version__, registries
+from binwitness import __version__, coverage, registries, remedies
 from binwitness.acceptances import Acceptance, Component, Invalid, contradiction, key_of
 from binwitness.comparison import LEAVE_OUT, REASONS, _is_among, _Scan, described, ids_of
-from binwitness.output import INCOMPLETE
 from binwitness.scan import STATED_OF_ITSELF
 from binwitness.uncovered import first_few, missing_dependencies, packed_unknown, projects_and_packages, without_metadata, without_version
 from binwitness.vulns import SEVERITIES
 
 FILE_NAME = "gate.json"
 COUNTS, CANNOT_TELL, PASSES = 3, 4, 0
-# What a gate cannot vouch for: components that the scan could not name, or could not look up.
-UNCHECKED = ("jars_not_looked_up", "scripts_not_looked_up", "files_not_read", "lockfiles_not_read", "vulnerabilities_not_checked",
-             "names_not_sent")
 SHOWN = 20
+LONGEST = 300   # of a line about a finding, with the command's name before it
+# Of what a scan left open: what keeps the gate from passing is told as that, and what is here holds no component that was not seen.
+_NOT_OF_A_GATE = {*coverage.UNCHECKED, "jar_files_not_compared", "licenses_not_looked_up", "kev_catalog_unavailable", "upgrade_versions_not_checked",
+                  "upgrade_advisories_not_read", "dependencies_not_read", "dependencies"}
 SEVERITY, KEV, IGNORE_DEV = "--fail-on", "--fail-on-kev", "--fail-on-ignore-dev"
 
 
@@ -145,12 +145,6 @@ def of_a_scan(result: dict) -> dict:
     return described(result) | {"identity": result.get("identity")}
 
 
-def _without_exploit_data(result: dict) -> bool:
-    summary = result.get("summary") or {}
-    return bool((summary.get("incomplete") or {}).get("kev_catalog_unavailable")
-                or result["vulnerabilities"] and summary.get("kev_catalog_entries") == 0)
-
-
 def _match(pairs: list[_Pair], accepted: Iterable[Acceptance], on: date, no_exploit_data: bool, delivered: set[Component]) -> list[dict]:
     """Marks the findings that are accepted, and those that an entry was meant for and does not hold for. Raises Invalid when two
     entries turn out to accept one finding in different terms."""
@@ -226,7 +220,7 @@ def evaluate(switches: Switches, new: dict, old: dict | None = None, compared: d
     """What gate.json holds. ``compared``: the two results as comparison.compare_results has them. Raises Invalid."""
     on = today()
     pairs = _found(new) if old is None else _against(old, new, compared)
-    no_exploit_data = _without_exploit_data(new)
+    no_exploit_data = coverage.without_exploit_data(new)
     entries = _match(pairs, accepted, on, no_exploit_data,
                      {key_of(item["ecosystem"], item["name"], item["version"]) for item in new["components"]})
     counted: list[dict] = []
@@ -255,7 +249,7 @@ def evaluate(switches: Switches, new: dict, old: dict | None = None, compared: d
             continue
         worse = [] if came else _worse(pair, by, switches)
         # A scan that had no list of what is exploited does not say that this was not on it.
-        unsure = [code for code, _ in worse if code == "newly-known-exploited" and _without_exploit_data(old)]
+        unsure = [code for code, _ in worse if code == "newly-known-exploited" and coverage.without_exploit_data(old)]
         worse = [(code, text) for code, text in worse if code not in unsure]
         if came or worse or pair.void:
             because = [("new", f"new ({REASONS[pair.reason]})")] if pair.status == "new" else []
@@ -269,11 +263,15 @@ def evaluate(switches: Switches, new: dict, old: dict | None = None, compared: d
             left["remaining"].append(told)
     for rows in (counted, not_verified, not_known_before, *left.values()):
         rows.sort(key=lambda row: (SEVERITIES.index(row["severity"]), row["id"], row["component"]))
+    if counted:
+        to_do = remedies.Remedies(new, "upgrades.csv" if old is None else "upgrades.csv of the new scan")
+        for row in counted:
+            row["what_to_do"] = to_do.of(row["id"], row["component"])
     unconfirmed, maybe_exploited = [], []
     if old is not None:
         left["no_longer_reported"] = [_of_a_row(row) for row in compared["findings"] if row["status"] == "no-longer-reported"]
         before = _Scan(old)
-        not_known = switches.kev and _without_exploit_data(old)
+        not_known = switches.kev and coverage.without_exploit_data(old)
         for row in compared["findings"]:
             by = switches.reached_by(row["severity"], row["known_exploited_since"] is not None, row["malicious"])
             if row["status"] == "unconfirmed" and (by or not_known):
@@ -295,7 +293,8 @@ def evaluate(switches: Switches, new: dict, old: dict | None = None, compared: d
             "day": str(on), **({"scan": of_a_scan(new)} if old is None else {"old": of_a_scan(old), "new": of_a_scan(new)}),
             "counted": counted, "cannot_tell": open_questions,
             "not_counted": {**left, "product_records": _of_products(new), "candidates": _of_candidates(new)},
-            "not_looked_at": _not_looked_at(new), "old_scan_not_whole": _unchecked(old) if old is not None else [],
+            "not_looked_at": _not_looked_at(new), "gaps": [gap.told() for gap in [*coverage.gaps(new), *coverage.others(new)]],
+            "old_scan_not_whole": [gap.what for gap in _unchecked(old)] if old is not None else [],
             "acceptances": entries}
 
 
@@ -305,19 +304,16 @@ def _of_a_row(row: dict) -> dict:
             "new_versions": row["new_versions"], "status": row["status"], "reason": row["reason"], "why": REASONS[row["reason"]]}
 
 
-def _unchecked(result: dict) -> list[str]:
-    incomplete = (result.get("summary") or {}).get("incomplete")
-    if incomplete is None:
-        # Each component says it as well.
-        incomplete = {"vulnerabilities_not_checked": sum(item.get("vulnerabilities_checked") is False for item in result["components"])}
-    return [INCOMPLETE[name].format(n=incomplete[name]) for name in UNCHECKED if incomplete.get(name)]
+def _unchecked(result: dict) -> list[coverage.Gap]:
+    """What a gate cannot vouch for: components that the scan could not name, or could not look up."""
+    return sorted((gap for gap in coverage.incomplete(result) if gap.kind == coverage.STOPS_A_GATE), key=lambda gap: coverage.UNCHECKED.index(gap.name))
 
 
 def _open(switches: Switches, new: dict, old: dict | None, no_exploit_data: bool) -> list[dict]:
     """Why the gate cannot say that nothing else counts, but for single findings."""
     out, scan = [], "the scan" if old is None else "the new scan"
     if unchecked := _unchecked(new):
-        out.append(("not-everything-checked", f"{scan} could not check everything: {', '.join(unchecked)}"))
+        out.append(("not-everything-checked", f"{scan} could not check everything: {', '.join(gap.what for gap in unchecked)}"))
     # What a war states of itself says nothing of what is to be in it.
     elif not ((new.get("summary") or {}).get("jars") or {}).get("distinct_files") and all(
             item.get("evidence") and all(evidence["method"] == STATED_OF_ITSELF for evidence in item["evidence"]) for item in new["components"]):
@@ -326,7 +322,8 @@ def _open(switches: Switches, new: dict, old: dict | None, no_exploit_data: bool
         out.append(("no-exploit-data", f"{scan} could not look up what is known to be exploited (CISA KEV)"))
     if old is not None and (more := _left_out(old["options"], new["options"])):
         out.append(("leaves-out-more", f"the new scan was told to leave out more than the old one ({'; '.join(more)})"))
-    return [{"code": code, "text": text} for code, text in out]
+    return [{"code": code, "text": text, **({"listed_in": sorted({gap.field for gap in unchecked})} if code == "not-everything-checked" else {})}
+            for code, text in out]
 
 
 def _left_out(old: dict, new: dict) -> list[str]:
@@ -400,12 +397,21 @@ def _line(row: dict, text: str) -> str:
     return f"  {row['severity'].lower():8} {row['id']} {where}" + (f": {text}" if text else "")
 
 
-def _listed(rows: list[dict], text) -> list[str]:
-    return [_line(row, text(row)) for row in rows[:SHOWN]] + ([f"  ... {len(rows) - SHOWN} more"] if len(rows) > SHOWN else [])
+def _listed(rows: list[dict], text, written_to: Path | None) -> list[str]:
+    rest = f" (all of them are in {written_to / FILE_NAME})" if written_to else ""
+    return [_line(row, text(row)) for row in rows[:SHOWN]] + ([f"  ... {len(rows) - SHOWN} more{rest}"] if len(rows) > SHOWN else [])
 
 
-def told(switches: Switches, outcome: dict) -> list[str]:
-    """What the command says of it, what fails the gate last. Nothing when it passes and there is nothing to add."""
+def _with_what_to_do(row: dict, why: str, is_written: bool) -> str:
+    text = f"{why}; what to do: {remedies.in_words(row['what_to_do'])}"
+    if not is_written or len(f"binwitness: {_line(row, text)}") <= LONGEST:
+        return text
+    return min(text, f"{why}; what to do: {remedies.in_short(row['what_to_do'])}; in full in {FILE_NAME}", key=len)
+
+
+def told(switches: Switches, outcome: dict, written_to: Path | None = None) -> list[str]:
+    """What the command says of it, what fails the gate last. Nothing when it passes and there is nothing to add. ``written_to``: the
+    directory that the file of :func:`write` is in, which has what there is no room for here."""
     name, what, against = switches.name, switches.what, "new" in outcome
     left, counted, open_questions = outcome["not_counted"], outcome["counted"], outcome["cannot_tell"]
     gives = {SEVERITY: f"{SEVERITY} {switches.severity}", KEV: KEV}
@@ -415,12 +421,18 @@ def told(switches: Switches, outcome: dict) -> list[str]:
         if number := len(_ids(rows) if ids is None else ids):
             out.append(f"{prefix}: {number} {one if number == 1 else more}")
 
+    def say_and_list(rows: list[dict], one: str, more: str, text):
+        """A finding has a row for each component: whoever adds up the list has to come to a number that is said."""
+        lines = f", listed once for each component that has {'it' if len(_ids(rows)) == 1 else 'them'}, {len(rows)} in all" \
+            if len(rows) > len(_ids(rows)) else ""
+        say(rows, f"{one}{lines}:", f"{more}{lines}:")
+        out.extend(_listed(rows, text, written_to))
+
     if outcome["old_scan_not_whole"]:
         out.append(f"{name}: the old scan could not check everything ({', '.join(outcome['old_scan_not_whole'])}): what is new to it "
                    "may have been there before")
-    say(left["accepted"], f"finding {what} is accepted:", f"findings {what} are accepted:")
-    if left["accepted"]:
-        out += _listed(left["accepted"], lambda row: "by {accepted_by} until {until} (line {line}): {reason}".format(**row["acceptance"]))
+    say_and_list(left["accepted"], f"finding {what} is accepted", f"findings {what} are accepted",
+                 lambda row: "by {accepted_by} until {until} (line {line}): {reason}".format(**row["acceptance"]))
     shown = {row["acceptance"]["line"] for row in left["accepted"]}
     for entry in outcome["acceptances"]:
         if entry["state"] != "holds" and entry["line"] not in shown:
@@ -444,19 +456,22 @@ def told(switches: Switches, outcome: dict) -> list[str]:
             reached = sum(bool(switches.reached_by(row["severity"], row["known_exploited_since"] is not None)) for row in rows)
             out.append(f"{name}: {_count(len(rows), one, more)} {'is' if len(rows) == 1 else 'are'} not counted, {reached} of them {what}")
     unrated = _ids(left["without_a_severity"])
-    not_looked_at = ([f"{_count(len(unrated), 'finding')} whose advisories state no severity ({first_few(unrated)})"] if unrated else []) + outcome["not_looked_at"]
+    not_looked_at = [f"{_count(len(unrated), 'finding')} whose advisories state no severity ({first_few(unrated)})"] if unrated else []
+    for kind, title in coverage.TITLES.items():
+        if these := [gap["text"] for gap in outcome["gaps"] if gap["kind"] == kind and gap["name"] not in _NOT_OF_A_GATE]:
+            not_looked_at.append(f"{title}: {', '.join(these)}")
     nothing = ("nothing else " if left["accepted"] or left["for_development"] else "nothing ") + ("new " if against else "") + what
     if not_looked_at:
         out.append(f"{name}: {'not looked at:' if counted or open_questions else f'{nothing} was found in what was identified; that leaves out'} "
-                   + ", ".join(not_looked_at))
+                   + "; ".join(not_looked_at))
     if open_questions:
         out.append(f"{name}: " + ("what could not be told:" if counted else f"{nothing} was found, but that does not say that there is none:"))
         for question in open_questions:
             rows = question.get("findings", ())
-            out.append(f"  {question['text']}" + (":" if rows else ""))
-            out += ["  " + line for line in _listed(rows, lambda row: row.get("why", ""))]
-    if counted:
-        say(counted, "finding fails the gate:", "findings fail the gate:")
-        out += _listed(counted, lambda row: "; ".join(why["text"] for why in row["because"]) + (" " if row["because"] else "")
-                       + f"[{', '.join(gives[switch] for switch in row['switches'])}]")
+            at = f" (INCOMPLETE; listed in binwitness.json under {', '.join(question['listed_in'])})" if question.get("listed_in") else ""
+            out.append(f"  {question['text']}{at}" + (":" if rows else ""))
+            out += ["  " + line for line in _listed(rows, lambda row: row.get("why", ""), written_to)]
+    say_and_list(counted, "finding fails the gate", "findings fail the gate", lambda row: _with_what_to_do(
+        row, "; ".join(why["text"] for why in row["because"]) + (" " if row["because"] else "")
+        + f"[{', '.join(gives[switch] for switch in row['switches'])}]", written_to is not None))
     return out

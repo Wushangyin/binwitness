@@ -718,6 +718,11 @@ NOT_LOOKED_FOR = "candidates are looked for in Java and npm packages, not in Pyt
 
 # ---- candidates -----------------------------------------------------------------------------------------
 
+def not_looked_for(db, ecosystem: str, datasets: dict[str, str]) -> str | None:
+    """Why there are no candidates for the packages of an ecosystem, if so."""
+    return NOT_LOOKED_FOR if ecosystem == "pypi" else db.cve_index_missing(datasets.get(ecosystem))
+
+
 def attach(db, items: list[dict], vulnerabilities: dict, kev_dates: dict, datasets: dict[str, str],
            reason: str | None, listings=None, moved_to=None, jar_entries=None,
            packaging=None) -> tuple[dict, dict, dict]:
@@ -922,8 +927,7 @@ def attach(db, items: list[dict], vulnerabilities: dict, kev_dates: dict, datase
     shared_links: dict[str, dict[str, tuple[str, str]]] = {}
     for item in items:
         ecosystem = item["ecosystem"]
-        problem = NOT_LOOKED_FOR if ecosystem == "pypi" else db.cve_index_missing(datasets.get(ecosystem))
-        if problem:
+        if problem := not_looked_for(db, ecosystem, datasets):
             not_checked[problem] += 1
             continue
         links = linker.links(ecosystem, item["name"])

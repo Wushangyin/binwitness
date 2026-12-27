@@ -1369,6 +1369,46 @@ def test_an_online_scan_has_candidates_apart_from_its_findings(tmp_path, deliver
     assert "NVD has given no CPE yet to 2 records (local nvd of " in text
 
 
+CANDIDATES_NEXT = "candidates: looking for NVD records not attributed to a package, for 5 component(s)"
+UPGRADES_NEXT = "upgrade advice: looking for versions to move 2 component(s) with findings to"
+
+
+@pytest.mark.parametrize("options, has_nvd, expected", [
+    ({}, True, [CANDIDATES_NEXT, UPGRADES_NEXT]),
+    ({}, False, [UPGRADES_NEXT]),
+    ({"upgrades": False}, True, [CANDIDATES_NEXT]),
+    ({"vulnerabilities": False}, True, [])],
+    ids=["both", "no-nvd-dataset", "no-upgrades", "no-vulns"])
+def test_a_step_that_can_take_minutes_says_so_before_it_asks_anybody(tmp_path, delivery, world, options, has_nvd, expected):  # noqa: F811
+    """Two steps read the versions and POMs of the packages from their registry. On a slow network nothing else tells them from a hang."""
+    happened, answer = [], ScriptedTransport(routes())
+
+    def transport(request, *rest, **more):
+        happened.append("asked")
+        return answer(request, *rest, **more)
+    given = {"first_party_groups": ("com.acme",), "scan_js": False, "licenses": False, **options}
+    # Candidates are not looked for in Python packages, which the number leaves out.
+    (tmp_path / "python").mkdir()
+    (tmp_path / "python/requirements.txt").write_text("six==1.16.0\n", "utf-8")
+
+    def lines(offline: bool) -> list[str]:
+        happened.clear()
+        result = scan([delivery, tmp_path / "python"], Net(cache_dir=tmp_path / "cache", offline=offline, transport=transport, sleep=lambda s: None),
+                      Options(**given), log=happened.append, candidates_db=world if has_nvd else None)
+        assert [item["ecosystem"] for item in result["components"]].count("maven") == 5 and len(result["components"]) == 6
+        assert offline or not expected or sum(1 for item in result["components"] if item["vulnerabilities"]) == 2
+        return [line for line in happened if ": looking for" in line]
+    assert lines(offline=False) == expected
+    for line, before, after in ((CANDIDATES_NEXT, "vulnerabilities: ", "candidates: 3 "), (UPGRADES_NEXT, "vulnerabilities: ", "upgrade advice: upgrade")):
+        if line in expected:
+            [earlier], [later] = ([at for at, said in enumerate(happened) if said.startswith(start)] for start in (before, after))
+            assert earlier < happened.index(line) < later
+    if UPGRADES_NEXT in expected:
+        # The first question of the step comes after its line.
+        assert "asked" in happened[happened.index(UPGRADES_NEXT):]
+    assert lines(offline=True) == []
+
+
 @pytest.mark.parametrize("why, options, expected", [
     ("no nvd dataset", {}, "the nvd dataset is not installed (binwitness db sync nvd vulns)"),
     ("no vulnerability lookup", {"vulnerabilities": False}, "the vulnerability lookup was turned off (--no-vulns)"),

@@ -885,7 +885,7 @@ class _Search:
             for unit in self.units:
                 if unit not in self.store.whole_jars and self.store.units[unit].get("kind") != "config":
                     self._gap(unit, _NAMES_FEWER)
-        readable = {(meta["unit"], meta["path"]): key for key, meta in self.store.resources.items()}
+        readable = _readable(self.store)
         for (unit, path) in readable:
             if self.store.units[unit].get("kind") == "config":
                 listed.setdefault(unit, []).append(path)
@@ -902,8 +902,7 @@ class _Search:
                 self.answer.files += 1
                 fits = wanted in name.lower() if self.library or not self.public_only else wanted == name.lower().rsplit("/", 1)[-1]
                 if fits or any(wanted.replace("!/", "/") in f"{folder}{name}".lower() for folder in folders):
-                    key = next(filter(None, (readable.get((unit, path)) for path in (
-                        f"./{name}", name, codestore.logical_resource_path(name)))), None)
+                    key = _kept_as(readable, unit, name)
                     hit = {"file": name, "unit": unit, **({"resource": key} if key else {})}
                     if fits and not code and name.lower().endswith((".class", ".jar")):
                         of_code.append(hit)
@@ -1314,6 +1313,82 @@ def _folders(unit: dict) -> list[str]:
     if unit.get("kind") == "config" and unit.get("label") != codestore.BESIDE_THE_PROGRAM:       # its files' names begin with its own
         return [place[:len(place) - len(place.rpartition("/")[2])] for place in places]
     return [f"{place}/" for place in places]
+
+
+def as_a_path(name: str) -> str:
+    """A name that somebody typed, or a place, to be compared by its end: a jar is one of the folders."""
+    return "/" + name.strip().replace("\\", "/").removeprefix("./").lstrip("/").replace("!/", "/")
+
+
+def _readable(store: codestore.CodeStore) -> dict[tuple[str, str], str]:
+    return {(meta["unit"], meta["path"]): key for key, meta in store.resources.items()}
+
+
+def _kept_as(readable: dict[tuple[str, str], str], unit: str, name: str) -> str | None:
+    """The resource that has what is in a file, by the file's name in its jar or folder."""
+    return next(filter(None, (readable.get((unit, path)) for path in (f"./{name}", name, codestore.logical_resource_path(name)))), None)
+
+
+def files_meant(store: codestore.CodeStore, name: str) -> tuple[list[str], list[tuple[str, str]]]:
+    """The files that ``name`` can mean, by where they are in the delivery and not by the name that the store reads them under: the resources
+    that have what is in them, and the places of those of which only the names were kept, each with why. ``name``: a path, or the end of one,
+    with its jar before it or not."""
+    wanted = as_a_path(name)
+
+    def is_meant(path: str) -> bool:
+        return f"/{path.replace('!/', '/')}".endswith(wanted)
+
+    listed = {unit: set(names) for unit, names in store.file_names().items()}
+    by_its_end = {unit: {} for unit in {left["unit"] for left in store.left_out if left["kind"] == "resource"}}
+    for unit, ends in by_its_end.items():
+        for path in listed.setdefault(unit, set()):
+            ends.setdefault(codestore.logical_resource_path(path), []).append(path)
+    # The names of what is in no archive begin at the folder of the delivery.
+    before = {unit: "" if (meta := store.units.get(unit, {})).get("kind") == "config" or meta.get("label") == codestore.OUTSIDE else f"{store.unit_name(unit)}!/"
+              for unit in listed}
+    readable, why, elsewhere = _readable(store), {}, {}
+    for left in store.left_out:
+        if left["kind"] == "resource":
+            # On record by its place in the delivery, in its jar, or from the root of the classes: the names have it once, by the second.
+            unit, parts = left["unit"], left["name"].split("!/")
+            path = next((end for start in range(len(parts)) if (end := "!/".join(parts[start:])) in listed[unit]), None)
+            if path is None:
+                # Each of several that Java finds by one name is on record, unless one of them was kept: which one is not told.
+                same = [end for end in by_its_end[unit].get(codestore.logical_resource_path(left["name"]), ()) if (unit, end) not in why]
+                if len(same) == 1 or same and not _kept_as(readable, unit, left["name"]):
+                    path = same[0]
+            if path is not None:
+                why[unit, path] = left.get("why") or ""
+            else:
+                elsewhere[unit, left["name"].removeprefix(before[unit])] = left.get("why") or ""
+    fronts = {unit: [f"{store.unit_name(unit)}/", *_folders(store.units.get(unit, {}))] for unit in {*listed, *(unit for unit, _ in readable)}}
+
+    def is_meant_in(unit: str, path: str) -> bool:
+        return any(is_meant(front + path) for front in fronts[unit])
+
+    found = {left["name"]: left["why"] for left in store.scripts_left_out if left["name"] and is_meant(left["name"])}
+    found.update((before[unit] + path, reason) for (unit, path), reason in elsewhere.items() if is_meant_in(unit, path))
+    kept = set()
+    for unit, path in readable:
+        if store.units[unit].get("kind") == "config":
+            listed.setdefault(unit, set()).add(path)
+            before[unit] = ""
+    for unit, names in listed.items():
+        for path in names:
+            if is_meant_in(unit, path):
+                if (unit, path) not in why and (key := _kept_as(readable, unit, path)):
+                    kept.add(key)
+                else:
+                    # Of a script, why is on record beside its place.
+                    place = before[unit] + path
+                    found[place] = why.get((unit, path)) or found.get(place, "")
+    unit_name, separator, path = name.strip().rpartition("!/")
+    for unit in store.units_named(unit_name) if separator else ():
+        if unit in store.whole_jars:
+            with store.reader() as reader:
+                if path in reader.archive(store.jar_path(unit)).namelist():
+                    found[f"{store.unit_name(unit)}!/{path}"] = "of a library, only the classes can be read here"
+    return sorted(kept), sorted(found.items())
 
 
 def is_public(store: codestore.CodeStore, name: str) -> bool:

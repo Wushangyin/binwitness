@@ -78,6 +78,8 @@ Claude Desktop、Cursor 等用 `mcpServers` JSON 文件配置的客户端填同�
 
 影响几个组件的最严重发现，写明可达性答案是对哪个组件说的（`reachability_component`）。升级计划另外写明：不检查与应用的兼容性；Maven 依赖的版本常由 BOM 或父 POM 决定；npm 包可能是依赖的依赖。
 
+目标版本高于公告写的某个修复版本时，`lower_fixed_versions` 逐行写明[为什么不用它](upgrades.md#为什么不是较低的版本)，只写离目标最近的五个，全部的在 `binwitness.json` 里。
+
 候选作为待复核的线索给出，不计入发现，并附上助手对其做初步判断时要核对的要点，只列与该候选已有字段有关的。
 
 列表分页，文件位置只给计数，要求时才列出，以免撑满助手的上下文。
@@ -160,7 +162,7 @@ Spring Boot 的 jar 里负责启动的类（`org.springframework.boot.loader`）
 
 有两类文件没读但不算缺口，搜不到结果时由 `notes` 写明数量：一类是其他种类的文件，先列可能含有配置的，再列通常不含配置的（`.css`、`.md`）；另一类属于交付物里安装好的东西，即镜像里系统自带的文件（`/etc` 除外，那里的会读）、Java 运行时的文件、npm 和 Python 包的文件。以这种搜索为依据的审阅会把这两个数量一起存下来。
 
-`kind: "file"` 能找到交付物里所有文件的名称，没有保存内容的也在内。命中带 `resource` 的，才能用 `read_resource` 打开。
+`kind: "file"` 能找到交付物里所有文件的名称，没有保存内容的也在内。命中带 `resource` 的，才能用 `read_resource` 打开；对不带的，`read_resource` 会回答交付物里有这个文件、但没有保存内容，记录了原因的一并写明。低于 `full` 时，只对框架规定的文件名这样回答。`full` 级别还可以按文件在交付物里的位置读取，如 `shop.war!/WEB-INF/classes/app.yml`。
 
 ### 脚本和页面
 

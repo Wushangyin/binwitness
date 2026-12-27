@@ -7,15 +7,15 @@ import json
 import re
 import uuid
 from collections import Counter
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from datetime import datetime, timezone
 from pathlib import Path
 
-from binwitness import __version__, dependencies, outgoing, products, reachability, registries, uncovered, upgrades
+from binwitness import __version__, coverage, dependencies, outgoing, products, reachability, registries, uncovered, upgrades
 from binwitness.licenses import is_spdx_expression, spdx_id
 from binwitness.nvd import LEFT_OUT
-from binwitness.scan import CONFIDENCE, HASH_INDEX_MISSING, OFFLINE_UNKNOWN, dev_only, known_by_a_trace, lookup_failed, scopes_of, trace_only
-from binwitness.plan import HOST, advice_text, crossing, crossing_text, families_of, family_text, plan, step_text, target_text, upgrade_text
+from binwitness.scan import CONFIDENCE, HASH_INDEX_MISSING, OFFLINE_UNKNOWN, dev_only, known_by_a_trace, scopes_of, trace_only
+from binwitness.plan import HOST, advice_text, crossing, crossing_text, families_of, family_text, name_of, only_if, other_ways, plan, step_text, target_text, upgrade_text
 from binwitness.tree import brought_in
 from binwitness.versions import compare
 from binwitness.vulns import SEVERITIES
@@ -421,7 +421,7 @@ def components_csv(result: dict, path: Path):
         writer.writerow(["ecosystem", "name", "version", "purl", "scope", "confidence", "identified by",
                          "published artifact", "also published as", "contained in", "license family", "licenses",
                          *[s.lower() for s in SEVERITIES], "vulnerabilities", "occurrences", "first location",
-                         "upgrade", "upgrade family", "brought in by", "vulnerabilities as a product"])
+                         "upgrade", "upgrade family", "brought in by", "vulnerabilities as a product", "why no license"])
         families = families_of(result)
         not_checked = products.not_checked(result)
         as_a_product = {row["purl"]: row["text"] for row in not_checked if row["purl"]}
@@ -434,19 +434,32 @@ def components_csv(result: dict, path: Path):
                                   for f in c["files"]})),
                 "; ".join(dict.fromkeys(p for f in c["files"] for p in f.get("also_published_as", []))),
                 "; ".join(c["contained_in"]),
-                license_.get("family", ""), "; ".join(license_.get("expressions") or license_.get("names") or []),
+                license_.get("family", ""), licenses_of(c),
                 # A blank, not a 0, where nothing was found because not everything was looked up.
                 *(n or "" if _unchecked(c, result) else n for n in _counts(c, table)),
                 " ".join(c["vulnerabilities"] + (["(lookup incomplete)"] if c.get("vulnerabilities_checked") is False
                                                  else [])),
                 len(c["locations"]), c["locations"][0], advice_text(c, families.get(c.get("upgrade_family"))),
                 family_text(families[c["upgrade_family"]]) if c.get("upgrade_family") in families else "",
-                "; ".join(brought_in_by(c)), as_a_product.get(c["purl"], "")])
+                "; ".join(brought_in_by(c)), as_a_product.get(c["purl"], ""), "" if licenses_of(c) else why_no_license(c, result)])
         # What was delivered is no component when it is first-party, or when nothing says what it is.
         for row in not_checked:
             if not row["purl"]:
                 writer.writerow(["APPLICATION", row["application"] or "(not among the components)", *[""] * 3, row["known_as"] or "", *[""] * 13,
-                                 row["location"] or "", *[""] * 3, row["text"]])
+                                 row["location"] or "", *[""] * 3, row["text"], ""])
+
+
+def licenses_of(component: dict) -> str:
+    license_ = component.get("license") or {}
+    return "; ".join(license_.get("expressions") or license_.get("names") or [])
+
+
+def why_no_license(component: dict, result: dict) -> str:
+    looked_up = (component.get("license") or {}).get("looked_up")
+    if not result["options"].get("licenses", True) or looked_up is False:
+        return "not looked up"
+    # The results of versions before 1.18.0 do not tell the two apart.
+    return "looked up, none found" if looked_up else "not known"
 
 
 def brought_in_by(component: dict) -> list[str]:
@@ -500,15 +513,15 @@ def vulnerabilities_csv(result: dict, path: Path, accepted: dict[tuple[str, str,
                              entry["kev_date_added"] or "", "", entry["published"], "; ".join(text for text, _ in stated),
                              entry["description"], "", "", "", ""])
         # Without it, a table without rows reads the same whether nothing was found or nothing was looked up.
-        missing = gaps(result)
-        if missing:
-            writer.writerow(["INCOMPLETE", *[""] * 9, "; ".join(missing), "", "", "", ""])
+        if missing := _not_in_a_table(result):
+            writer.writerow(["INCOMPLETE", *[""] * 9, missing, "", "", "", ""])
 
 
 UPGRADE_COLUMNS = ["step", "action", "what to change", "what of it", "version in use", "target version", "new coordinates", "release lines crossed",
                    "worst severity", "known exploited (CISA KEV)", "findings with a potential path", "clears", "remain", "brings in",
                    "findings cleared", "findings that remain", "why they remain", "findings brought in", "without leaving the release line",
-                   "with the whole family", "fixed under other coordinates", "merged into", "brought in by", "identified as", "verdict", "notes"]
+                   "with the whole family", "fixed under other coordinates", "merged into", "brought in by", "identified as", "verdict", "notes",
+                   "why not a lower fixed version", "only if"]
 
 
 def upgrades_csv(result: dict, path: Path):
@@ -522,11 +535,14 @@ def upgrades_csv(result: dict, path: Path):
         for entry in not_checked:
             writer.writerow(_upgrade_row({"action": "not checked", "target": None, "remaining": entry["findings"], "clears": [], "introduced": [],
                                           "why_remaining": [{"reason": entry["reason"], "ids": entry["findings"]}], **entry}, ""))
-        missing = gaps(result)
-        if not result["options"].get("upgrades") and result["options"].get("vulnerabilities", True):
-            missing.append("upgrade targets not looked for")
-        if missing:
-            writer.writerow(["", "INCOMPLETE", *[""] * 23, "; ".join(missing)])
+        turned_off = not result["options"].get("upgrades") and result["options"].get("vulnerabilities", True)
+        if missing := _not_in_a_table(result, ["upgrade targets not looked for"] if turned_off else []):
+            writer.writerow(["", "INCOMPLETE", *[""] * 23, missing, "", ""])
+
+
+def _not_in_a_table(result: dict, more: Sequence[str] = ()) -> str:
+    found = coverage.gaps(result)
+    return coverage.in_sections([*found, *coverage.others(result)], more) if found or more else ""
 
 
 def outcome_text(found: dict | None) -> str:
@@ -588,7 +604,15 @@ def _upgrade_row(step: dict, number: int | str) -> list:
             " ".join(step["introduced"]), outcome_text(step.get("same_line")), outcome_text(step.get("with_all_members")),
             fixed_elsewhere(step),
             "; ".join(dict.fromkeys(host for one in step.get("merged_into") or () for host in one["in"])),
-            "; ".join(step_ways(step)), step.get("confidence", ""), step.get("verdict", ""), "; ".join(step_notes(step))]
+            "; ".join(step_ways(step)), step.get("confidence", ""), step.get("verdict", ""), "; ".join(step_notes(step)),
+            " | ".join(lower_of(step)), only_if(step)]
+
+
+def lower_of(step: dict) -> list[str]:
+    """Why a step, or each of those inside a host, goes to a later version than one that an advisory names as fixed."""
+    if bundled := step.get("bundled"):
+        return [f"{name_of(one['component'])}: {text}" for one in bundled for text in lower_of(one)]
+    return upgrades.lower_texts(step.get("lower_fixed_versions") or (), uncovered.first_few)
 
 
 def _of_products(result: dict) -> dict[str, list[tuple[str, dict]]]:
@@ -701,10 +725,11 @@ def _fixed_text(names: list[str] | None, candidate: dict) -> str:
 def render_summary(result: dict) -> str:
     s, options = result["summary"], result["options"]
     c, j, v = s["components"], s["jars"], s["vulnerabilities"]
+    incomplete = s.get("incomplete") or {}
     lines = [f"components   {c['total']}" + (
         f"  ({_listing(sorted(c['by_ecosystem'].items()))}; "
         f"{_listing((k, c['by_confidence'].get(k, 0)) for k in CONFIDENCE)})"
-        if c["total"] else "")]
+        if c["total"] else "") + coverage.not_opened(result)]
     if by_a_trace := c["by_confidence"].get("trace"):
         lines.append(f"             {by_a_trace} known only by a version number left in what {'it was' if by_a_trace == 1 else 'they were'} "
                      "merged or packed into (trace)")
@@ -712,7 +737,8 @@ def render_summary(result: dict) -> str:
         ": " + _listing([("third-party", j["third_party"]), ("first-party", j["first_party"]),
                          ("inside identified libraries", j.get("inside_identified_libraries", 0)),
                          ("unidentified", j["unidentified"])]) if j["distinct_files"] else "")
-        + (f"; {j['skipped_java_runtime']} Java runtime jars skipped" if j.get("skipped_java_runtime") else ""))
+        + (f"; {j['skipped_java_runtime']} Java runtime jars skipped" if j.get("skipped_java_runtime") else "")
+        + (f"; not looked up: {n} of the unidentified" if (n := incomplete.get("jars_not_looked_up")) else ""))
     scripts = s.get("scripts") or {}
     # Not in results of versions before 1.15.0, which did not look these up.
     in_jars = s.get("scripts_in_published_jars") or {}
@@ -724,7 +750,8 @@ def render_summary(result: dict) -> str:
                                                   ("project files not looked up",
                                                    scripts["project_files_not_looked_up"]),
                                                   ("in published jars", any(in_jars.values()) and f"{sum(in_jars.values())} (" + _listing(
-                                                      (kind.replace("_", " "), n) for kind, n in in_jars.items()) + ")")]))
+                                                      (kind.replace("_", " "), n) for kind, n in in_jars.items()) + ")")])
+                     + _scripts_not_asked(result))
         lines += [f"             {told}" for told in uncovered.told_by_scripts(result)]
     if j["differ_from_published"] or j["not_on_central"] or j["repackaged"]:
         lines.append(f"             {j['differ_from_published']} differ from the published artifact, "
@@ -732,14 +759,15 @@ def render_summary(result: dict) -> str:
                      + (f" ({j['copies_of_identified_jars']} by the entries of another jar in the delivery)"
                         if j.get("copies_of_identified_jars") else "")
                      + f", {j['not_on_central']} declare coordinates not published on Maven Central"
-                     + (" or the --maven-repo repositories" if options.get("maven_repos") else ""))
+                     + (" or the --maven-repo repositories" if options.get("maven_repos") else "")
+                     + (f"; not compared: {n}" if (n := incomplete.get("jar_files_not_compared")) else ""))
     if not options.get("vulnerabilities", True):
         lines.append("vulns        not looked up (--no-vulns)")
     else:
         lines.append(f"vulns        {v['total']} distinct" + (": " + _listing(
             [(k.lower(), n) for k, n in v["by_severity"].items()]
             + [("known exploited", v["known_exploited"]), ("MALICIOUS", v["malicious_packages"])])
-            if v["total"] else ""))
+            if v["total"] else "") + ("; known exploited: not known" if coverage.without_exploit_data(result) else "") + coverage.not_checked(result))
         scopes = scopes_of(result)
         dev = Counter(x["severity"] for x in result["vulnerabilities"].values() if dev_only(x, scopes))
         if dev:
@@ -754,37 +782,45 @@ def render_summary(result: dict) -> str:
         lines += _reach_lines(result)
         advice = (s.get("upgrades") or {})
         if options.get("upgrades") and advice.get("by_verdict"):
-            unpublished = advice.get("fix_versions_not_published")
+            absent = [(upgrades.by_the_index(block), len(block.get("fix_versions_not_published") or ()))
+                      for c in result["components"] if (block := c.get("upgrade"))]
             together = advice.get("families")
             lines.append("upgrades     " + _listing((_VERDICT_LABEL[k], n) for k, n in advice["by_verdict"].items())
-                         + (f"; {unpublished} advisor{'y names' if unpublished == 1 else 'ies name'} a fixed version "
-                            "that is not published" if unpublished else "")
+                         + "".join(f"; {n} advisor{'y names' if n == 1 else 'ies name'} a fixed version that is not {where}"
+                                   for of_the_index, where in ((False, "published"), (True, "in the local hash index, which does not tell whether it was published"))
+                                   if (n := sum(number for indexed, number in absent if indexed is of_the_index)))
                          + (f"; {together} release famil{'y' if together == 1 else 'ies'} (artifacts of one group "
-                            "and version) with one target each" if together else ""))
+                            "and version) with one target each" if together else "") + coverage.without_a_target(result))
         lines += _step_lines(result)
         lines += _candidate_lines(s.get("candidates"))
         lines += _product_lines(result)
     if not options.get("licenses", True):
         lines.append("licenses     not looked up (--no-licenses)")
     elif c["total"]:
-        lines.append("licenses     " + _listing(sorted(s["licenses"]["by_family"].items())))
-    incomplete = _incomplete(result)
-    if incomplete:
-        lines.append("INCOMPLETE   " + "; ".join(incomplete) + " (see warnings)")
-        lines += [f"             {text}" for text in registries.told(result, registries.NOT_CHECKED)]
-    lines += [f"own          {text}" for text in registries.told(result, registries.OWN)]
+        lines.append("licenses     " + _listing(sorted(s["licenses"]["by_family"].items()))
+                     + coverage.without_a_license(result))
+    if failed := coverage.incomplete(result):
+        fields = list(dict.fromkeys(gap.field for gap in failed if gap.field != "warnings"))
+        lines.append("INCOMPLETE   " + "; ".join(gap.text for gap in failed)
+                     + f" (see warnings{', and in binwitness.json ' + ', '.join(fields) if fields else ''})")
+        lines += [f"             {_with_one(what, names)}" for _, what, names in registries.told_apart(result, registries.NOT_CHECKED)]
+    lines += [f"own          {_with_one(what, names)} (kept_back in binwitness.json)" for _, what, names in registries.told_apart(result, registries.OWN)]
     files, folders = uncovered.projects_and_packages(result.get("not_covered") or {})
     if files:
-        lines.append("NOT COVERED  " + "; ".join(f"{ecosystem}: {uncovered.first_few(found_at)}" for ecosystem, found_at in files.items())
-                     + " (what they ask for is not in this result; see warnings)")
+        lines.append("NOT COVERED  " + "; ".join(f"{ecosystem}: {uncovered.one_of(found_at)}" for ecosystem, found_at in files.items())
+                     + " (what they ask for is not in this result; see warnings, and not_covered in binwitness.json)")
     if folders:
-        lines.append(f"NOT COVERED  {uncovered.without_metadata(folders)} (their versions are not known; see warnings)")
-    if missing := uncovered.missing_dependencies(result):
-        lines.append("MISSING      " + "; ".join(missing) + " (not in this result; see warnings)")
-    if nameless := uncovered.without_version(result):
-        lines.append("NO VERSION   " + "; ".join(nameless) + " (see binwitness.json)")
-    if packed := uncovered.packed_unknown(result):
-        lines.append("NOT KNOWN    " + "; ".join(packed) + " (see binwitness.json)")
+        lines.append(f"NOT COVERED  {uncovered.without_metadata(folders, uncovered.one_of)} (their versions are not known; see warnings, and not_covered in "
+                     "binwitness.json)")
+    if missing := uncovered.missing_dependencies(result, uncovered.one_of):
+        number = sum(len({name for asked in asks.values() for name in asked}) for asks in result["missing_dependencies"].values())
+        lines.append(f"MISSING      {'; '.join(missing)} ({uncovered.not_in_it(number)}; see warnings, and missing_dependencies in binwitness.json)")
+    if nameless := uncovered.nameless(result):
+        lines.append("NO VERSION   " + "; ".join(f"{number} {what}, not looked up: {uncovered.one_of(names)}" for number, what, names in nameless.values())
+                     + f" (see {', '.join(nameless)} in binwitness.json)")
+    if packed := uncovered.packed_alone(result):
+        lines.append(f"NOT KNOWN    {uncovered.counted(len(packed), 'packed script')} whose contents are not known: {uncovered.one_of(packed)} "
+                     "(see packed_scripts in binwitness.json)")
     unknown_offline = sum(1 for u in result["unidentified"] if u["reason"] == OFFLINE_UNKNOWN)
     if unknown_offline and options.get("lookup") != "online" \
             and "maven-hashes" not in (result.get("data_sources") or {}).get("local", {}):
@@ -807,6 +843,17 @@ def render_summary(result: dict) -> str:
     return "\n".join(lines)
 
 
+def _scripts_not_asked(result: dict) -> str:
+    """The rest of the line counts places, of which one script can have several."""
+    places = len(result.get("scripts_not_looked_up") or ())
+    scripts = ((result.get("summary") or {}).get("incomplete") or {}).get("scripts_not_looked_up", 0)
+    return f"; not looked up: {places or scripts} of the unmatched" + (f" ({scripts} different)" if places > scripts > 0 else "") if places or scripts else ""
+
+
+def _with_one(what: str, names: Sequence[str]) -> str:
+    return f"{what}: {uncovered.one_of(names)}"
+
+
 OPTIONS_SHOWN = 10
 
 
@@ -825,6 +872,7 @@ def _sent(requests: dict | None) -> list[str]:
         return []
     names, services, questions = (f"{requests[key]} {word}{'' if requests[key] == 1 else 's'}" for key, word in (
         ("names", "name"), ("services", "service"), ("questions", "request")))
+    questions += outgoing.unanswered(requests)
     cached = f"{requests['from_cache']} answer{'' if requests['from_cache'] == 1 else 's'} from the cache"
     return [f"sent out     {names} to {services} in {questions}; {cached} ({outgoing.FILE_NAME} has each of them)"
             if requests["questions"] else f"sent out     nothing; {cached}" + (f" ({outgoing.FILE_NAME} has each of them)" if requests["from_cache"] else "")]
@@ -838,9 +886,15 @@ def _step_lines(result: dict) -> list[str]:
     if not steps:
         return []
     more = len(steps) - STEPS_SHOWN
+    def lines(number, step):
+        condition = only_if(step)
+        yield f"             {number:>2}. {step_text(step)}" if not condition else f"                 {number:>2}. {condition}: {step_text(step)}"
+        for label, text in other_ways(step, uncovered.first_few):
+            yield f"                 or {label[0].lower()}{label[1:]}: {text}"
+
     return ["in order     " + f"{len(steps)} step{'' if len(steps) == 1 else 's'}" + (f", the first {STEPS_SHOWN} of them" if more > 0 else "")
-            + " (upgrades.csv has them in full)"] + [
-        f"             {number:>2}. {step_text(step)}" for number, step in enumerate(steps[:STEPS_SHOWN], 1)] + (
+            + " (upgrades.csv has them in full)" + coverage.without_a_target(result)] + [
+        line for number, step in enumerate(steps[:STEPS_SHOWN], 1) for line in lines(number, step)] + (
         [f"             and {more} more" ] if more > 0 else [])
 
 
@@ -931,24 +985,6 @@ def _product_lines(result: dict) -> list[str]:
     return lines
 
 
-INCOMPLETE = {
-    "jars_not_looked_up": "{n} jars not looked up",
-    "scripts_not_looked_up": "{n} scripts not looked up",
-    "files_not_read": "{n} file(s) not read",
-    "lockfiles_not_read": "{n} lock file(s) not read",
-    "jar_files_not_compared": "{n} jars not compared with the published artifact",
-    "vulnerabilities_not_checked": "vulnerabilities not checked for {n} components",
-    "names_not_sent": "{n} packages not looked up: they are from hosts that are not known as public registries, or from files beside the "
-                      "project, and their names are on no public list, so they were not sent (--public-npm or --public-pypi "
-                      "NAME: it is public; --public-mirror HOST: it has public packages only; --first-party-npm or "
-                      "--first-party-pypi PREFIX: they are your own)",
-    "licenses_not_looked_up": "licenses not looked up for {n} components",
-    "kev_catalog_unavailable": "CISA KEV catalog unavailable",
-    "upgrade_versions_not_checked": "upgrade targets not checked for {n} components",
-    "upgrade_advisories_not_read": "upgrade advisories not read for {n} components marked for removal",
-    "dependencies_not_read": "dependencies not read for {n} jars",
-    "requirements_not_looked_up": "what {n} package(s) of the requirements files bring in not looked up",
-}
 _VERDICT_LABEL = {"remove-malicious": "remove (malicious)", "upgrade": "upgrade on the same line",
                   "upgrade-across-major": "only across a major version", "relocated": "at new coordinates",
                   "partial": "partial",
@@ -957,22 +993,9 @@ _VERDICT_LABEL = {"remove-malicious": "remove (malicious)", "upgrade": "upgrade 
 WORST_SHOWN = 10
 
 
-def _incomplete(result: dict) -> list[str]:
-    return [INCOMPLETE[k].format(n=n) for k, n in ((result["summary"] or {}).get("incomplete") or {}).items()]
-
-
 def gaps(result: dict) -> list[str]:
-    """What a reader of one output alone would take for "none found": lookups that failed, were not asked for, or
-    concern projects binwitness does not read, packages it has no version of or jars it has no name for."""
-    skipped = [] if result["options"].get("vulnerabilities", True) else ["vulnerabilities not looked up (--no-vulns)"]
-    unknown = [jar["locations"][0] for jar in result.get("unidentified") or [] if not lookup_failed(jar)]
-    files, folders = uncovered.projects_and_packages(result.get("not_covered") or {})
-    return skipped + _incomplete(result) + [
-        f"{ecosystem} project files found, whose components are not in this result: {uncovered.first_few(found_at)}"
-        for ecosystem, found_at in files.items()] + ([uncovered.without_metadata(folders)] if folders else []) + uncovered.missing_dependencies(result) + uncovered.without_version(result) + uncovered.packed_unknown(result) + registries.told(
-        result, registries.OWN) + (
-        [f"{len(unknown)} jar{'' if len(unknown) == 1 else 's'} that could not be identified: {uncovered.first_few(unknown)}"]
-        if unknown else [])
+    """What a reader of one output alone would take for "none found"."""
+    return [gap.text for gap in coverage.gaps(result)]
 
 
 def _unchecked(component: dict, result: dict) -> bool:
@@ -1045,10 +1068,11 @@ def _reach_tag(finding: dict) -> str | None:
         shown = ", ".join(f"{_EVIDENCE_TAG[e]} in {by[e]}" for e in reachability.EVIDENCE if by[e])
         return f"[path: {shown} of {total} components]"
     if strongest["finding"] == "no_path_found":
-        unread = any((a.get("reachability") or {}).get("fix_incomplete") for a in finding["affects"].values())
+        without = [found for a in finding["affects"].values() if (found := a.get("reachability") or {}).get("finding") == "no_path_found"]
+        unread = any(found.get("fix_incomplete") for found in without)
         return ("[no path found" if counts["no_path_found"] == total else
                 f"[no path found in {counts['no_path_found']} of {total} components, rest not analysed") \
-            + ("; some fix commits unread]" if unread else "]")
+            + ("; some fix commits unread" if unread else "") + ("; only partly searched]" if any(map(reachability.partly_searched, without)) else "]")
     return "[not analysed]"
 
 

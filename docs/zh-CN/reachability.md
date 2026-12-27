@@ -215,7 +215,7 @@ OrderController → LogManager → Provider → Log4jProvider → Log4jContextFa
 
 单个条目损坏时，其他条目照常分析。整个 jar 打不开时，因无法确定其中的类数，在 `unreadable_classes` 中计为一个缺口。
 
-摘要的 `reachable` 一行统计各答案的数量，给出未分析的占比及原因（`no_target` 的各种情况在 JSON 摘要的 `no_target_because` 里计数）、有多少对所依据的修复提交没能读全（JSON 摘要里的 `fix_partly_unread`）、有多少对有目标没被搜索（`targets_partly_searched`），以及有多少对有含该组件的应用没被搜索（`applications_partly_searched`）；最严重的发现标的是它影响的各组件里最强的答案，影响几个组件时再注明各条路径的证据（`[path: bytecode in 1, by name in 1 of 2 components]`、`[no path found; some fix commits unread]`）。
+摘要的 `reachable` 一行统计各答案的数量，给出未分析的占比及原因（`no_target` 的各种情况在 JSON 摘要的 `no_target_because` 里计数）、有多少对所依据的修复提交没能读全（JSON 摘要里的 `fix_partly_unread`）、有多少对有目标没被搜索（`targets_partly_searched`），以及有多少对有含该组件的应用没被搜索（`applications_partly_searched`）；最严重的发现标的是它影响的各组件里最强的答案，影响几个组件时再注明各条路径的证据（`[path: bytecode in 1, by name in 1 of 2 components]`、`[no path found; some fix commits unread]`）。有目标或有含该组件的应用没被搜索时，每处输出都在「no path found」旁边写明只搜索了一部分（`[no path found; only partly searched]`）。
 
 ## 耗时
 

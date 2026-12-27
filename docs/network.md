@@ -85,7 +85,7 @@ them with `--first-party-npm` or `--first-party-pypi`:
 - A registry that only settings name, such as `.npmrc`, `pip.conf` or a table in `pyproject.toml`. They are not read for it.
 
 If no registry has a name that was asked about, the end of the summary lists it, with the option that
-keeps it here the next time. `names_not_published` in `binwitness.json` has all of them, and `kept_back` the packages that were
+keeps it here the next time. A name that a published file has told of, such as the POM of a library, is not listed: it is not yours. `names_not_published` in `binwitness.json` has all of them, and `kept_back` the packages that were
 not sent.
 
 ### Hosts that count as public
@@ -105,7 +105,8 @@ not sent.
 ## What a scan has sent (`requests.jsonl`)
 
 Every scan writes `requests.jsonl` into its output directory: one line for each request, in JSON. The last line of the summary
-counts them (`sent out`), and `summary.requests` has the numbers.
+counts them (`sent out`), and `summary.requests` has the numbers. Of requests without a usable answer it says how many there are: whether
+the service got them is not known.
 
 | Field | |
 |---|---|
@@ -113,7 +114,7 @@ counts them (`sent out`), and `summary.requests` has the numbers.
 | `body`, `range` | what was sent with it, if anything |
 | `names` | the packages, classes and groupIds that the request names. Empty for a hash or the number of an advisory; `null` if binwitness cannot tell |
 | `for` | what it was asked for: a file of the delivery, a component, a finding |
-| `answer` | `network`, or `cache` if an earlier scan had asked and nothing was sent now; `none` if there was no answer |
+| `answer` | `network`, or `cache` if an earlier scan had asked and nothing was sent now; `none` if there was no answer, or none that could be used, such as an error of the service or of a proxy |
 | `status`, `attempts` | the HTTP status, and how often it was sent |
 | `redirected_to` | where the service sent the request on to |
 
@@ -138,8 +139,9 @@ disclosure of code, resources or facts is logged locally in `<scan dir>/disclosu
 
 To scan a machine with no internet access, copy the dataset directory and, optionally, the response cache
 (`--cache-dir`, default `~/.cache/binwitness`) from a connected one, and scan with `--offline`. Without that option the
-scan first tries to reach the services. The first connection that is not made is told at once on the error output, with the host's name;
-where none of them answers, the scan ends within about two minutes and is marked `INCOMPLETE`
+scan first tries to reach the services. The first connection that is not made is told at once on the error output, with the host's name, and is
+tried again. That there may be no network, and that `--offline` is the option for it, is said only after no host has answered for about a minute, or at the end.
+Where none of them answers, the scan ends within about two minutes and is marked `INCOMPLETE`
 ([what is waited for](limitations.md#online-services-can-be-down-or-rate-limited)).
 
 The datasets hold neither licenses nor published POMs. What an offline scan lacks of them can be looked up on another

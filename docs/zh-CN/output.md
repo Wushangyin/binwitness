@@ -6,10 +6,12 @@
 
 ```
 $ binwitness scan release.zip -o out
-walked 1 input(s): 5 distinct jars, 0 npm package entries, 0 distinct scripts
+walked 1 input(s): 5 distinct jars, 0 npm package entries, 0 Python package entries, 0 distinct scripts
 identified jars: 5 of 5
 vulnerabilities: 133 distinct across 22 components
+candidates: looking for NVD records not attributed to a package, for 34 component(s)
 candidates: 2 NVD records not attributed to a package, for 22 components with a learned CPE
+upgrade advice: looking for versions to move 22 component(s) with findings to
 upgrade advice: upgrade 22
 components   34  (maven 34; exact 5, declared 29)
 jars         5 distinct: third-party 5
@@ -46,6 +48,8 @@ licenses     permissive 34
 
 （数字基于 2026 年 10 月的数据，会随新公告的发布而增长。）
 
+有内容没查、某个数因此可能偏小时，同一行会写明没查多少，例如 `vulns 72 distinct: critical 4, …; not checked for 53 of 535 components`。见[结果不完整时](#结果不完整时)。
+
 ## 文件
 
 ### `binwitness.json`
@@ -78,13 +82,13 @@ SPDX 2.3 SBOM，包与 CycloneDX 相同：每个输入、每个文件各一个�
 
 组件和漏洞的表格形式，UTF-8 带字节顺序标记，Excel 打开非 ASCII 路径不会乱码。
 
-`components.csv` 的最后四列是升级建议、发布族、[包由谁带入](#包由谁带入) 和 `vulnerabilities as a product`；发布族成员的升级建议写族的目标，自己单独升级的目标放在括号里。最后一列只在交付的应用[没有按产品查过漏洞](candidates.md#应用本身--product)时填写；应用不是组件时，为此单独加一行，生态写 `APPLICATION`。
+`components.csv` 的最后五列是升级建议、发布族、[包由谁带入](#包由谁带入)、`vulnerabilities as a product` 和 `why no license`；发布族成员的升级建议写族的目标，自己单独升级的目标放在括号里。`vulnerabilities as a product` 只在交付的应用[没有按产品查过漏洞](candidates.md#应用本身--product)时填写；应用不是组件时，为此单独加一行，生态写 `APPLICATION`。`why no license` 在许可证未知时填写：`not looked up`（查询失败或被关闭）、`looked up, none found`（包仓库和文件里都没写），1.18.0 之前的结果没有区分这两种，写 `not known`。`binwitness.json` 的 `license.looked_up` 是同一个意思。
 
 [你指定的产品](candidates.md#应用本身--product)的记录也是 `vulnerabilities.csv` 里的行，`affects` 写有 `product named by the user`。
 
 `vulnerabilities.csv` 的最后几列里有：每个受影响组件的可达性（一行写完），该发现是否只影响开发依赖，以及 `accepted`，即[门禁](gate.md#已接受的风险)得知的接受情况，没用 `--accepted` 时为空。
 
-组件的漏洞没有查询时，`components.csv` 里的计数留空，不写 0。扫描没有查全时，`vulnerabilities.csv` 的最后一行 id 为 `INCOMPLETE`，在 `summary` 列写明哪些没查，免得把没有发现的表格当成没有问题。
+组件的漏洞没有查询时，`components.csv` 里的计数留空，不写 0。扫描没有查全时，`vulnerabilities.csv` 的最后一行 id 为 `INCOMPLETE`，在 `summary` 列[分类](#不知道的分四类)写明哪些没查，免得把没有发现的表格当成没有问题。
 
 会被表格软件当成公式执行的单元格（如文件名以 `=` 开头）前面加一个撇号。
 
@@ -112,8 +116,8 @@ SPDX 2.3 SBOM，包与 CycloneDX 相同：每个输入、每个文件各一个�
 
 扫描不写这个文件。`binwitness report out` 用 `out` 里的 `binwitness.json` 生成它，不查询任何服务；加 `-o DIR` 写到别处。它是单独一个文件，不引用外部资源，黑白，可以在浏览器里看、打印或转交。开头几行是各项数字，以及漏洞数据最早和最晚的日期。之后按读者要做的事排列：
 
-1. 不知道的：失败的和关掉的查询，应用自身的情况（有没有用 `--product` 查过它自己的产品公告），没能查询的脚本，名称或版本不明的文件，依赖不在结果里的项目，以及扫描的警告。
-2. 要改什么：`upgrades.csv` 里的各步，顺序相同，写明每一步能消除什么、还剩什么及原因。后面是没能核对任何版本的组件，以及已接受的风险。同一条漏洞涉及几个组件时，会在几步里各消除一次，所以各步的数字相加可能多于漏洞总数。
+1. 不知道的，[分四类](#不知道的分四类)：失败的和关掉的查询，应用自身的情况（有没有用 `--product` 查过它自己的产品公告），没能查询的脚本，名称或版本不明的文件，依赖不在结果里的项目，以及扫描的警告。
+2. 要改什么：`upgrades.csv` 里的各步，顺序相同，写明每一步能消除什么、还剩什么及原因，[为什么不用公告写的较低修复版本](upgrades.md#为什么不是较低的版本)（`Not lower`），以及还有哪些别的做法。只因另一步的目标才需要做的步骤，缩进在那一步下面。后面是没能核对任何版本的组件，以及已接受的风险。同一条漏洞涉及几个组件时，会在几步里各消除一次，所以各步的数字相加可能多于漏洞总数。
 3. 各条漏洞：涉及哪些组件、在哪里、组件是怎样认出来的、哪个版本修复，以及路径搜索的结果。可能与某个组件有关、没有人确认过的记录另列一张表：最严重的 20 条，并写明还有多少条，其余在 `candidates.csv`。它们不算进漏洞数。
 4. 全部组件及许可证，各数据源及日期，所用选项，以及扫描向服务询问了什么。
 
@@ -131,6 +135,25 @@ SPDX 2.3 SBOM，包与 CycloneDX 相同：每个输入、每个文件各一个�
 
 ## 结果不完整时
 
+### 不知道的分四类
+
+表格的最后一行、门禁的日志、`gate.json` 的 `gaps` 和 `report.html` 的第一部分，用同样的四种说法给结果没有回答的内容分类，区别在于会带来什么后果：
+
+| 写作 | 是什么 | 门禁 |
+|---|---|---|
+| `INCOMPLETE, and a gate exits with 4 instead of 0` | 该查组件名称或漏洞而没查成，有文件读不出来，或有名称没有发送：可能有漏洞不在结果里 | 没有要计入的时，状态码是 4 |
+| `INCOMPLETE, with no effect on a gate` | 没查成的是别的：许可证、升级目标、依赖关系、与发布件的比对 | 不影响；KEV 目录取不到、又用了 `--fail-on-kev` 时是 4 |
+| `NOT KNOWN` | 查过，但判断不出来：没有任何来源认识的 jar、哪个已发布的包里都没有的脚本、打包脚本、没有元数据的 Python 包、只有名称没有版本的包、某个 jar 依赖什么 | 不影响 |
+| `OUT OF SCOPE` | binwitness 不查，或被要求不查：没有构建的项目和不读取的生态，项目要用而交付物里没有的包，不是来自注册表的包，当成自有的包，以及用 `--no-vulns`、`--no-upgrades` 关掉的查询 | 不影响 |
+
+每一项给出一个或几个例子，并写明完整清单在 `binwitness.json` 的哪个字段。不同类的数目不能相加，同一个文件可能两类都算。
+
+`OUT OF SCOPE` 不是说这些内容没有问题、不用查。项目要用而交付物里没有的包，安装项目时会装上，它们的漏洞不在结果里；写到这些包的地方都会注明。
+
+门禁的日志不列那些不会漏掉组件的内容：许可证、升级目标、jar 依赖什么、与发布件的比对，以及没用 `--fail-on-kev` 时的 KEV 目录。`gate.json` 的 `gaps` 里这些也有。
+
+### 各行的含义
+
 查询失败时（服务宕机，或 `--offline` 时缓存里没有），有文件读不出来时，或有包因[名字可能不公开](network.md#来自自有包仓库的包)而没有查询时，摘要中会有一行 `INCOMPLETE` 说明哪些没查，`binwitness.json` 的 `summary.incomplete` 给出计数，没查漏洞的组件标有 `vulnerabilities_checked: false`。这些组件漏洞为零的意思是「没查」，不是「没有」。SBOM 和表格也会按上文所述的方式写明。
 
 答非所问的回答不论状态码是什么，都算查询失败，例如该返回版本列表却返回了代理的登录页，或记录只有半截。这样的回答不进缓存。
@@ -139,7 +162,7 @@ SPDX 2.3 SBOM，包与 CycloneDX 相同：每个输入、每个文件各一个�
 
 `NOT COVERED` 一行点名依赖完全不在结果里的项目：没有构建的后端、没有锁文件的前端、binwitness 不读取的生态；[没有元数据的 Python 包](scanning.md#没有元数据的-python-包)另起一行。见[不读取的依赖文件](scanning.md#不读取的依赖文件)。
 
-`MISSING` 一行点名这样的包：项目要用它，锁文件或 `node_modules` 里却没有，或只有项目不接受的版本，并给出数目。原因是项目改过之后没有重新生成锁文件，`node_modules` 只交付了一部分，或 [requirements 文件](scanning.md#requirements-文件)只写了项目自己直接用的包。结果里没有它们的那个版本；`missing_dependencies` 按文件列出它们和要求的范围。
+`MISSING` 一行点名这样的包：项目要用它，锁文件或 `node_modules` 里却没有，或只有项目不接受的版本，并给出数目。原因是项目改过之后没有重新生成锁文件，`node_modules` 只交付了一部分，或 [requirements 文件](scanning.md#requirements-文件)只写了项目自己直接用的包。结果里没有它们的那个版本，也没有那个版本的漏洞；`missing_dependencies` 按文件列出它们和要求的范围。
 
 `NO VERSION` 一行统计只知道名字、因此没有查询的内容：没写死版本的依赖（同一项目或其上级目录已有该包的组件时不算）、无法确定版本的包的脚本、来自代码仓库或归档而不是注册表的包。和 `NOT COVERED`、`MISSING` 一样，它不影响退出状态码。
 

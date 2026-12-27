@@ -6,10 +6,12 @@
 
 ```
 $ binwitness scan release.zip -o out
-walked 1 input(s): 5 distinct jars, 0 npm package entries, 0 distinct scripts
+walked 1 input(s): 5 distinct jars, 0 npm package entries, 0 Python package entries, 0 distinct scripts
 identified jars: 5 of 5
 vulnerabilities: 133 distinct across 22 components
+candidates: looking for NVD records not attributed to a package, for 34 component(s)
 candidates: 2 NVD records not attributed to a package, for 22 components with a learned CPE
+upgrade advice: looking for versions to move 22 component(s) with findings to
 upgrade advice: upgrade 22
 components   34  (maven 34; exact 5, declared 29)
 jars         5 distinct: third-party 5
@@ -56,6 +58,9 @@ The two candidates are NVD records that no advisory attributes to a package; the
 dataset, and without it the summary says they were not checked (see [NVD candidates](candidates.md)).
 
 (Counts are from October 2026 data; they grow as advisories are published.)
+
+Where something was not looked up, a number that may be too small for it says so on its own line, with how much was not:
+`vulns 72 distinct: critical 4, …; not checked for 53 of 535 components`. See [incomplete results](#incomplete-results).
 
 ## Files
 
@@ -105,11 +110,14 @@ package whose vulnerabilities could not be looked up says so.
 The components and the vulnerabilities in spreadsheet form, UTF-8 with a byte order mark so that Excel reads
 non-ASCII paths correctly.
 
-The last four columns of `components.csv` are the upgrade advice, the release family, [what brings a
-package in](#what-brings-a-package-in) and `vulnerabilities as a product`; for a family member the advice is the family's, with
-its own in parentheses. The last one is filled in only for the application that was delivered, when its [vulnerabilities as a
-product](candidates.md#the-application-itself---product) were not checked. An application that is no component gets a row of
-its own for that, with the ecosystem `APPLICATION`.
+The last five columns of `components.csv` are the upgrade advice, the release family, [what brings a
+package in](#what-brings-a-package-in), `vulnerabilities as a product` and `why no license`; for a family member the advice is
+the family's, with its own in parentheses. `vulnerabilities as a product` is filled in only for the application that was
+delivered, when its [vulnerabilities as a product](candidates.md#the-application-itself---product) were not checked. An
+application that is no component gets a row of its own for that, with the ecosystem `APPLICATION`. `why no license` is filled in
+where the license is unknown: `not looked up` (the lookup failed or was turned off), `looked up, none found` (neither the registry nor the
+file states one), or `not known` for a result of a version before 1.18.0, which did not keep the two apart. `license.looked_up` in
+`binwitness.json` tells the same.
 
 The records of a [product that you named](candidates.md#the-application-itself---product) are rows of `vulnerabilities.csv` too,
 with `product named by the user` in `affects`.
@@ -120,7 +128,7 @@ accepted risk, empty without `--accepted`.
 
 Where the vulnerabilities of a component were not looked up, a count in `components.csv` is blank instead of 0. When
 the scan did not check everything, the last row of `vulnerabilities.csv` has the id `INCOMPLETE` and names in `summary`
-what was not checked, so that a table without findings is not taken for a clean one.
+what was not checked, [by what that means](#four-kinds-of-what-is-not-known), so that a table without findings is not taken for a clean one.
 
 A cell that a spreadsheet would run as a formula (a file named `=cmd…jar`) is written with a leading
 apostrophe.
@@ -160,10 +168,12 @@ A scan does not write it: `binwitness report out` makes it from the `binwitness.
 handed on. The first lines have the numbers and the oldest and the newest date of the vulnerability data. The order after that is
 that of what a reader has to do:
 
-1. What is not known: lookups that failed or were turned off, what became of the application itself (whether its own product was
-   looked up, with `--product`), scripts that could not be looked up, files without a known name or version, projects whose
-   dependencies are not in the result, and the scan's warnings.
-2. What to change: the steps of `upgrades.csv`, in its order, with what each clears, what remains and why. Components for which
+1. What is not known, [by what that means](#four-kinds-of-what-is-not-known): lookups that failed or were turned off, what
+   became of the application itself (whether its own product was looked up, with `--product`), scripts that could not be looked
+   up, files without a known name or version, projects whose dependencies are not in the result, and the scan's warnings.
+2. What to change: the steps of `upgrades.csv`, in its order, with what each clears, what remains and why, [why a lower version that
+   an advisory names as fixed is not the target](upgrades.md#why-the-target-is-not-a-lower-version) (`Not lower`), and what else could be done. A step
+   that only the target of another one calls for is indented below that one. Components for which
    no version could be checked follow, and the risks that were accepted. A vulnerability that is in several components is
    cleared in several steps, so the numbers of the steps can add up to more than there are.
 3. The vulnerabilities, each with the components it is in, where they are, how each is known, the version that has the fix and what
@@ -193,6 +203,29 @@ there; the table then says of each whether [what it cites is still the same](mcp
 
 ## Incomplete results
 
+### Four kinds of what is not known
+
+The last row of the tables, the log of a gate, `gaps` in `gate.json` and the first section of `report.html` sort what a result
+does not tell by what follows from it, in the same words:
+
+| Said as | What it is | A gate |
+|---|---|---|
+| `INCOMPLETE, and a gate exits with 4 instead of 0` | a lookup of a component's name or of its vulnerabilities was due and came to nothing, a file could not be read, or a name was not sent: there may be vulnerabilities that the result does not have | status 4 if nothing counts |
+| `INCOMPLETE, with no effect on a gate` | the same of something else: licenses, upgrade targets, dependencies, the comparison with the published artifact | no effect; for the KEV catalog, status 4 with `--fail-on-kev` |
+| `NOT KNOWN` | it was looked at and could not be told: jars that no source identifies, scripts that no published package has, packed scripts, Python packages without metadata, names without a version, what a jar depends on | no effect |
+| `OUT OF SCOPE` | binwitness does not look at it, or was told not to: projects that were not built or are of an ecosystem it does not read, packages that a project asks for and the delivery does not have or that come from outside the registry, what was taken for your own, and what `--no-vulns` or `--no-upgrades` turned off | no effect |
+
+A line names one or a few of each and the field of `binwitness.json` that lists them. The number of one kind cannot be added to that of
+another, as one file can be in both.
+
+`OUT OF SCOPE` does not say that there is nothing to look for. The packages that a project asks for and the delivery does not have are
+installed with it, and their vulnerabilities are not in the result; the lines on them say so.
+
+The log of a gate does not name the gaps that cannot hide a component from it: licenses, upgrade targets, what a jar depends on,
+the comparison with the published artifact, and the KEV catalog without `--fail-on-kev`. `gaps` in `gate.json` has these as well.
+
+### What the lines say
+
 When a lookup fails (a service is down, or `--offline` finds nothing cached), a file cannot be read, or a package is not looked
 up because [its name may not be public](network.md#packages-from-a-registry-of-your-own), the summary has an `INCOMPLETE` line saying what was not checked, `summary.incomplete` in `binwitness.json` counts it, and each
 component whose vulnerabilities were not looked up has `vulnerabilities_checked: false`. No vulnerabilities there means
@@ -218,7 +251,7 @@ metadata](scanning.md#python-packages-without-metadata) have a line of their own
 A `MISSING` line names packages that projects ask for and that their lock file or `node_modules` does not have, or only in
 versions that the project does not accept, and how many they are: a lock file that was not made again after the project
 changed, a `node_modules` that came in part, or a [requirements file](scanning.md#requirements-files) that names only what the
-project itself uses. They are not in the result in that version. `missing_dependencies` has them by file, each with the range that is asked for.
+project itself uses. Neither the version that is asked for nor its vulnerabilities are in the result. `missing_dependencies` has them by file, each with the range that is asked for.
 
 A `NO VERSION` line counts what is known by name only and was therefore not looked up: requirements without an exact
 version, unless the package is in the result from the same project or one above it; scripts of a package whose version

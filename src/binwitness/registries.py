@@ -131,15 +131,23 @@ class KeptBack:
 
 def told(result: dict, status: str) -> list[str]:
     """What a result says of the packages that were not looked up, by the hosts they are from. ``status``: OWN or NOT_CHECKED."""
+    return [text for text, _, _ in told_apart(result, status)]
+
+
+def told_apart(result: dict, status: str) -> list[tuple[str, str, list[str]]]:
+    """The same with what each says without the names, and with the names."""
     by_hosts: dict[tuple[str, tuple[str, ...]], set[str]] = {}
     for entry in result.get("kept_back") or []:
         if entry["status"] == status:
             by_hosts.setdefault((entry["ecosystem"], tuple(entry["hosts"])), set()).add(entry["package"])
     because = "taken for your own, for nothing from there is known as public" if status == OWN else "their names are on no public list, so they were not sent"
     beside = "a folder of the project" if status == OWN else "a file or a folder beside the project"
-    return [f"{len(names)} {_LABEL[ecosystem]} package{'' if len(names) == 1 else 's'} from {', '.join(hosts) or beside} "
-            f"not looked up ({because if hosts or status != OWN else 'taken for your own, for no public list has the name'}): {first_few(sorted(names))}"
-            for (ecosystem, hosts), names in sorted(by_hosts.items())]
+    out = []
+    for (ecosystem, hosts), names in sorted(by_hosts.items()):
+        text = (f"{len(names)} {_LABEL[ecosystem]} package{'' if len(names) == 1 else 's'} from {', '.join(hosts) or beside} "
+                f"not looked up ({because if hosts or status != OWN else 'taken for your own, for no public list has the name'})")
+        out.append((f"{text}: {first_few(sorted(names))}", text, sorted(names)))
+    return out
 
 
 _OPTIONS = {"maven": "--first-party-group", "npm": "--first-party-npm", "pypi": "--first-party-pypi"}

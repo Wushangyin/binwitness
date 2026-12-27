@@ -15,7 +15,7 @@ from fnmatch import fnmatch
 from functools import cached_property
 from pathlib import Path
 
-from binwitness import __version__, pypi, staticjs
+from binwitness import __version__, coverage, pypi, remedies, staticjs
 from binwitness.archive import LOCKFILES, NOT_ARCHIVES
 from binwitness.conditions import requirement
 from binwitness.output import _listing, _Sheet
@@ -86,7 +86,7 @@ VERSION_IN_NAME = re.compile(r"""
 IMAGE = re.compile(r"(?:(?<=/)|^)<[^<>]*>$")
 COLUMNS = ["status", "reason", "id", "aliases", "severity", "package", "ecosystem", "old versions", "new versions",
            "known exploited (CISA KEV)", "malicious package", "only in development dependencies", "only in components known by a trace",
-           "same vulnerability also in", "summary", "severity in the old scan", "accepted"]
+           "same vulnerability also in", "summary", "severity in the old scan", "accepted", "what to do"]
 # The status of a row that is no finding.
 NEW_CANDIDATE = "new NVD candidate"
 
@@ -254,11 +254,17 @@ def compare_results(old: dict, new: dict) -> dict:
                               old.get("finished") or "")
             findings.append(_row("new", reason, finding, after, package, before.components.get(package, ()), versions, (), None))
     findings = _one_row_each(findings)
+    to_do = remedies.Remedies(new, "upgrades.csv of the new scan") if any(f["status"] in ("new", "remaining") for f in findings) else None
+    for row in findings:
+        if row["status"] in ("new", "remaining"):
+            of_it = after.components[row["ecosystem"], row["package"]]
+            row["what_to_do"] = [entry for version in row["new_versions"] for entry in to_do.of(row["id"], of_it[version]["purl"])]
     findings.sort(key=lambda f: (list(STATUSES).index(f["status"]), not f["malicious"], not f["known_exploited_since"],
                                  SEVERITIES.index(f["severity"]), f["package"], f["id"]))
     return {"tool": {"name": "binwitness", "version": __version__}, "old": described(old), "new": described(new),
             "summary": _summary(findings), "findings": findings,
             "components": _component_changes(before, after),
+            "not_recognised": coverage.not_recognised(old, new),
             **({"products": told} if (told := _products(old, new)) else {}),
             "candidates": _candidates(before, after),
             "notes": _notes(old, new, lost, gained, _missing_only_in(new, old, same_folders),
@@ -1189,7 +1195,8 @@ def _component_changes(before: _Scan, after: _Scan) -> dict:
 def described(result: dict) -> dict:
     return {"inputs": [i["name"] for i in result["inputs"]], "finished": result.get("finished"),
             "scanned_by": f"binwitness {result['tool']['version']}", "components": len(result["components"]),
-            "vulnerabilities": len(result["vulnerabilities"]), "unidentified_jars": len(result.get("unidentified") or [])}
+            "vulnerabilities": len(result["vulnerabilities"]), "unidentified_jars": len(result.get("unidentified") or []),
+            "components_not_checked": coverage.unchecked(result), "incomplete": (result.get("summary") or {}).get("incomplete") or {}}
 
 
 def _notes(old: dict, new: dict, lost: dict[str, list[str]], gained: dict[str, list[str]],
@@ -1233,6 +1240,14 @@ def _notes(old: dict, new: dict, lost: dict[str, list[str]], gained: dict[str, l
     return notes
 
 
+def _what_to_do(row: dict) -> str:
+    """By component, where there are several."""
+    by_component: dict[str, list[dict]] = defaultdict(list)
+    for entry in row.get("what_to_do", ()):
+        by_component[entry["component"]].append(entry)
+    return "; ".join((f"{ref}: " if len(by_component) > 1 else "") + remedies.in_words(entries) for ref, entries in by_component.items())
+
+
 def write(compared: dict, out_dir: Path, accepted: dict[tuple[str, str, str], str] | None = None) -> list[Path]:
     """``accepted``: by id, ecosystem and package, what a gate was told of a finding's acceptance."""
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -1245,14 +1260,14 @@ def write(compared: dict, out_dir: Path, accepted: dict[tuple[str, str, str], st
                           f["ecosystem"], " ".join(f["old_versions"]), " ".join(f["new_versions"]),
                           f["known_exploited_since"] or "", "yes" if f["malicious"] else "",
                           "yes" if f["dev_only"] else "", "yes" if f["trace_only"] else "", " ".join(f["same_vulnerability_in"]), f["summary"],
-                          f["old_severity"] or "", (accepted or {}).get((f["id"], f["ecosystem"], f["package"]), "")]
+                          f["old_severity"] or "", (accepted or {}).get((f["id"], f["ecosystem"], f["package"]), ""), _what_to_do(f)]
                          for f in compared["findings"])
         for one in compared.get("products") or ():
             writer.writerows([row["status"], REASONS[row["reason"]], row["id"], "", row["severity"], one["product"], NAMED_BY_THE_USER,
                               " ".join(one["old_versions"]), " ".join(one["new_versions"]), row["known_exploited_since"] or "", "", "", "", "",
-                              row["summary"], "", ""] for row in one.get("vulnerabilities") or ())
+                              row["summary"], "", "", ""] for row in one.get("vulnerabilities") or ())
         writer.writerows([NEW_CANDIDATE, "", row["id"], "", row["severity"], row["package"], row["ecosystem"], " ".join(row["old_versions"]),
-                          " ".join(row["new_versions"]), row["known_exploited_since"] or "", "", "", "", "", row["summary"], "", ""]
+                          " ".join(row["new_versions"]), row["known_exploited_since"] or "", "", "", "", "", row["summary"], "", "", ""]
                          for row in compared["candidates"].get("new") or ())
     return [document, table]
 
@@ -1261,38 +1276,48 @@ def write(compared: dict, out_dir: Path, accepted: dict[tuple[str, str, str], st
 SHOWN = {"remaining": 20, "new": 20, "unconfirmed": 10, "no-longer-reported": 5, "fixed": 0}
 
 
-def render(compared: dict) -> str:
-    lines = []
+def render(compared: dict, written_to: Path | None = None) -> str:
+    """``written_to``: the directory that the files of :func:`write` are in."""
+    lines, missing, unopened = [], [], []
+    rest = f"all of them are in {written_to / 'comparison.csv'}" if written_to else "-o DIR writes all of them"
     for name in ("old", "new"):
         scan = compared[name]
+        not_there = coverage.missing_from(scan["components_not_checked"], scan["components"], scan["incomplete"])
+        missing += [f"; in the {name} scan {', '.join(not_there)}"] * bool(not_there)
+        unopened += [f"; in the {name} scan {part}" for part in coverage.missing_from(0, 0, scan["incomplete"])]
         lines.append(f"{name + ' scan':12} {', '.join(scan['inputs'])}: {scan['components']} components, "
-                     f"{scan['vulnerabilities']} vulnerabilities ({scan['scanned_by']}, {(scan['finished'] or '?')[:10]})")
+                     f"{scan['vulnerabilities']} vulnerabilities ({scan['scanned_by']}, {(scan['finished'] or '?')[:10]})"
+                     + "".join(f"; {part}" for part in not_there))
     changes = compared["components"]
     lines.append(f"components   {len(changes['changed'])} at other versions, {len(changes['removed'])} removed, "
-                 f"{len(changes['added'])} added")
+                 f"{len(changes['added'])} added" + "".join(unopened))
     for status in ("fixed", "remaining", "new", "unconfirmed", "no-longer-reported"):
         counts = compared["summary"][status]
         if not counts["total"] and status in ("unconfirmed", "no-longer-reported"):
             continue
         label = "not reported" if status == "no-longer-reported" else status
+        rows = [f for f in compared["findings"] if f["status"] == status]
+        elsewhere = sum(bool(f["same_vulnerability_in"]) for f in rows) if status == "fixed" else 0
         lines.append(f"{label:12} {counts['total']}" + (
             ": " + _listing((s.lower(), n) for s, n in counts["by_severity"].items())
-            + " (" + _listing((REASONS[r], n) for r, n in counts["by_reason"].items()) + ")" if counts["total"] else ""))
+            + " (" + _listing((REASONS[r], n) for r, n in counts["by_reason"].items()) + "), each a vulnerability in a package" if counts["total"] else "")
+            + (f"; {elsewhere} of them still in the delivery in another package (same_vulnerability_in)" if elsewhere else "") + "".join(missing))
         if counts["total"] and status in ("unconfirmed", "no-longer-reported"):
             lines.append(f"             {STATUSES[status]}")
-        rows = [f for f in compared["findings"] if f["status"] == status]
-        if status == "fixed" and (elsewhere := sum(bool(f["same_vulnerability_in"]) for f in rows)):
-            lines.append(f"             {elsewhere} of them still in the delivery in another package (same_vulnerability_in)")
         for f in rows[:SHOWN[status]]:
-            versions = ", ".join(f["new_versions"] or f["old_versions"])
+            was_at, is_at = (", ".join(f[key]) for key in ("old_versions", "new_versions"))
+            versions = is_at
             if f["reason"] == "still-affected-at-new-version":
-                versions = f"{', '.join(f['old_versions'])} -> {versions}"
+                versions = f"{was_at} -> {is_at}"
+            elif status in ("unconfirmed", "no-longer-reported"):
+                # The new versions are those of the package here, which nothing says to have the finding.
+                versions = was_at + (f" (delivered now: {is_at})" if is_at and is_at != was_at else "")
             was = f["old_severity"] if status == "remaining" and f["old_severity"] != f["severity"] else None
             lines.append(f"  {f['severity'].lower():8} {f['id']:20} {f['package']} {versions}" + (f" (was {was.lower()})" if was else "")
                          + (" MALICIOUS" if f["malicious"] else "") + (" KEV" if f["known_exploited_since"] else "")
                          + (" [dev only]" if f["dev_only"] else "") + (" [trace]" if f["trace_only"] else ""))
         if SHOWN[status] and len(rows) > SHOWN[status]:
-            lines.append(f"  ... {len(rows) - SHOWN[status]} more (-o DIR writes all of them)")
+            lines.append(f"  ... {len(rows) - SHOWN[status]} more ({rest})")
     for one in compared.get("products") or ():
         was, now = (", ".join(one[key]) for key in ("old_versions", "new_versions"))
         if not one["compared"]:
@@ -1306,7 +1331,7 @@ def render(compared: dict) -> str:
         lines += [f"  {row['severity'].lower():8} {row['id']:20} {row['status']}" + (" KEV" if row["known_exploited_since"] else "")
                   for row in left[:SHOWN["remaining"]]]
         if len(left) > SHOWN["remaining"]:
-            lines.append(f"  ... {len(left) - SHOWN['remaining']} more (-o DIR writes all of them)")
+            lines.append(f"  ... {len(left) - SHOWN['remaining']} more ({rest})")
     candidates = compared["candidates"]
     if candidates["compared"]:
         counts, rows = candidates["summary"], candidates["new"]
@@ -1315,9 +1340,15 @@ def render(compared: dict) -> str:
         lines += [f"  {row['severity'].lower():8} {row['id']:20} {row['package']} {', '.join(row['new_versions'])}"
                   + (" KEV" if row["known_exploited_since"] is not None else "") for row in rows[:SHOWN["unconfirmed"]]]
         if len(rows) > SHOWN["unconfirmed"]:
-            lines.append(f"  ... {len(rows) - SHOWN['unconfirmed']} more (-o DIR writes all of them)")
+            lines.append(f"  ... {len(rows) - SHOWN['unconfirmed']} more ({rest})")
     elif any(candidates["looked_for"].values()):
         lines.append(f"candidates   not compared: {candidates['why']}")
+    if unknown := compared["not_recognised"]:
+        lines.append("not known    " + "; ".join(f"{one['what']} " + " -> ".join(
+            "?" if number is None else str(number) for number in (one["old"], one["new"])) for one in unknown))
+        if any("scripts" in one["kind"] and one["old"] != one["new"] for one in unknown):
+            lines.append("             scripts are counted by where they are: a build that splits its files in another way changes these numbers, and "
+                         "more of them does not say that less was covered")
     lines += [f"note         {note}" for note in compared["notes"]]
     lines.append("             counted per vulnerability and package")
     return "\n".join(lines)

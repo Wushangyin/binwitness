@@ -14,7 +14,7 @@ from binwitness.net import Net, NetError, OfflineMiss
 from binwitness.output import cyclonedx, render_summary, write_all
 from binwitness.scan import Options, scan
 
-from binwitness import maven, reachability
+from binwitness import maven, reachability, upgrades
 
 from helpers import ScriptedTransport, Served, make_jar, make_zip
 
@@ -420,6 +420,21 @@ def test_a_failed_lookup_of_a_jar_inside_a_known_one_is_told(tmp_path):
     result, _ = copies_scan(tmp_path, {"lib/outer-1.0.jar": outer}, {**published(outer, "org.example:outer", "1.0"), **broken})
     (unknown,) = result["unidentified"]
     assert unknown["reason"].startswith("registry lookup failed") and result["summary"]["incomplete"]["jars_not_looked_up"] == 1
+
+
+def test_the_log_counts_the_jars_that_nobody_could_be_asked_about(tmp_path):
+    """What one that declares its coordinates is called is known whether or not the registry answers."""
+    (tmp_path / "lib").mkdir()
+    (tmp_path / "lib" / "lib-1.0.jar").write_bytes(make_jar("org.example", "lib", "1.0"))
+    (tmp_path / "lib" / "agent.jar").write_bytes(make_zip({"org/example/Agent.class": b"\xca\xfe\xba\xbe" * 400}))
+    (tmp_path / "lib" / "broken.jar").write_bytes(b"PK\x03\x04" + b"cut off" * 400)     # nobody who is asked can tell what cannot be read
+    for offline in (False, True):
+        said = []
+        net = Net(cache_dir=tmp_path / f"cache-{offline}", transport=ScriptedTransport(routes(**{"hash.value=": Served(b"", 500)})),
+                  sleep=lambda s: None, offline=offline)
+        result = scan([tmp_path / "lib"], net, Options(vulnerabilities=False), log=said.append)
+        assert [line for line in said if line.startswith("identified jars: ")] == ["identified jars: 1 of 3; not looked up: 1"], offline
+        assert result["summary"]["incomplete"]["jars_not_looked_up"] == 1
 
 
 SIGN_IN = b"<html><body>Corporate Proxy Sign In</body></html>"
@@ -1071,11 +1086,13 @@ def test_upgrade_advice_names_the_nearest_release_outside_the_advisories(tmp_pat
     assert "CVE-2023-0001        org.example:lib 1.0, upgrade to 1.1 KEV" in summary
     assert "upgrades     upgrade on the same line 1, no published fix 1; 1 advisory names a fixed version that " \
            "is not published" in summary
+    codec["caveats"].append(upgrades.caveat("local-version-list", as_of="2026-10-01"))
+    assert "1 advisory names a fixed version that is not in the local hash index, which does not tell whether it was published" in render_summary(result)
     out = tmp_path / "out"
     write_all(result, out)
     rows = {r.split(",")[1]: r for r in (out / "components.csv").read_text("utf-8-sig").splitlines()}
-    assert rows["name"].endswith(",upgrade,upgrade family,brought in by,vulnerabilities as a product")
-    assert rows["org.example:lib"].endswith(",upgrade 1.1,,,")
+    assert rows["name"].endswith(",upgrade,upgrade family,brought in by,vulnerabilities as a product,why no license")
+    assert rows["org.example:lib"].endswith(",upgrade 1.1,,,,")
     assert {"name": "binwitness:upgrade", "value": "upgrade 1.1"} in next(
         c for c in cyclonedx(result)["components"] if c["name"] == "lib")["properties"]
     # A member of a release family: the family's advice leads, so the column alone does not split the family.
@@ -1087,7 +1104,7 @@ def test_upgrade_advice_names_the_nearest_release_outside_the_advisories(tmp_pat
     write_all(result, out)
     rows = {r.split(",")[1]: r for r in (out / "components.csv").read_text("utf-8-sig").splitlines()}
     assert rows["org.example:lib"].endswith(",upgrade 1.2 (1 remain) with its family (alone: upgrade 1.1),"
-                                            "org.example@1.0 (2 artifacts): upgrade 1.2 (1 remain),,")
+                                            "org.example@1.0 (2 artifacts): upgrade 1.2 (1 remain),,,")
 
 
 def test_without_upgrade_advice_no_version_list_or_package_query_is_fetched(tmp_path, delivery):
@@ -1292,7 +1309,7 @@ def test_inputs_of_one_name_keep_their_locations_apart(tmp_path):
     assert [e["locations"] for e in alone["unidentified"]] == [["app.war!/WEB-INF/lib/inner-1.0.jar"]]
 
 
-@pytest.mark.parametrize("answer", [None, [], False, {}])
+@pytest.mark.parametrize("answer", [None, [], False, {}, {"vulnerabilities": []}])
 def test_a_kev_catalog_answer_that_is_not_a_catalog_is_reported_unavailable(tmp_path, delivery, answer):
     result, _ = run(tmp_path, delivery, ScriptedTransport(routes(known_exploited=answer)))
     assert result["summary"]["incomplete"].get("kev_catalog_unavailable") == 1
@@ -1617,4 +1634,9 @@ def test_a_scan_without_a_network_says_so_at_once(tmp_path):
         scan([tmp_path / "lib-1.0.jar"], net, Options(), log=said.append)
         told = [line for line in said if line.startswith("cannot connect to ")]
         assert len(told) == expected
-        assert not told or "(Connection refused)" in told[0] and "--offline" in told[0]
+        assert not told or "(Connection refused)" in told[0]
+        # What to do about it is said when it is clear that nobody answers, not at the first host that does not.
+        advice = [line for line in said if "--offline" in line]
+        assert len(advice) == expected and not any("--offline" in line for line in told)
+        # The scan is over: there is nothing to stop.
+        assert not advice or advice[0].startswith("none of the hosts asked has answered; without a network, scan with --offline: ")

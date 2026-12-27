@@ -1134,7 +1134,7 @@ def annotate(delivery: Delivery | None, table: dict, items: list[dict],
     reasons: dict[str, int] = {}
     without_target = dict.fromkeys(NO_TARGET, 0)
     evidence: dict[str, int] = {}
-    conditional = incomplete = unread = partly = apart = 0
+    conditional = incomplete = unread = partly = apart = without_all = 0
     for key, ref in pairs:
         item = named.get(ref) or {}
         found = _judge(delivery, item, advisories.get(key, {}), classes_of, reader)
@@ -1151,6 +1151,7 @@ def annotate(delivery: Delivery | None, table: dict, items: list[dict],
             evidence[found["evidence"]] = evidence.get(found["evidence"], 0) + 1
         else:
             conditional += "if_created" in found
+            without_all += partly_searched(found)
             incomplete += "fix_incomplete" in found
     total = len(pairs)
     summary = {"pairs": total, **counts,
@@ -1162,7 +1163,8 @@ def annotate(delivery: Delivery | None, table: dict, items: list[dict],
                "fix_partly_unread": unread, "targets_partly_searched": partly, "applications_partly_searched": apart}
     if total:
         log(f"reachability: {counts['potential_path']} potential path(s), {counts['no_path_found']} with no path "
-            f"found, {counts['not_analysed']} not analysed, of {total} finding-component pairs")
+            f"found{f' ({without_all} of them only partly searched)' if without_all else ''}, {counts['not_analysed']} not analysed, "
+            f"of {total} finding-component pairs")
     return summary
 
 
@@ -1367,6 +1369,12 @@ def unsearched(found: dict) -> list[dict]:
     runs nothing of its own, and is no gap."""
     return [a for a in (found.get("applications") or {}).get("not_searched", [])
             if a["reason_code"] != "no_application_code"]
+
+
+def partly_searched(found: dict) -> bool:
+    """Whether a finding without a path rests on less than all there was to search: of the fix, of its classes, or of the applications."""
+    return bool(found.get("fix_incomplete") or found.get("targets_searched", found.get("targets_total")) != found.get("targets_total")
+                or unsearched(found))
 
 
 def idle_reason(programs: list[Program]) -> str:

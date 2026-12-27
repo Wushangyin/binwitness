@@ -471,6 +471,11 @@ def test_a_script_that_is_too_large_is_told_of(site, monkeypatch):
     assert (answer["found"], answer["complete"]) == (False, False)
     [gap] = answer["not_searched"]
     assert gap["place"] == f"{AT}js/huge.js" and "larger than" in gap["why"]
+    # To read it is refused with that, and to read something else is not.
+    assert codesearch.files_meant(site.store(), "huge.js") == ([], [(gap["place"], gap["why"])])
+    assert codesearch.files_meant(site.store(), "other.js") == ([], [])
+    service, scan_id = site.server()
+    assert f"{gap['place']} ({gap['why']}), but the contents were not kept" in refused(service, scan_id, "huge.js")
 
 
 def test_an_archive_that_cannot_be_opened_may_have_some(site):
@@ -1654,3 +1659,175 @@ def test_calls_that_come_together_open_the_store_once(of_two, monkeypatch):
     service._stores.clear()
     answers = together(*[lambda: service.search_code(scan_id, "script", "showGreeting")] * 4)
     assert len(opened) == 1 and all(answer == answers[0] and answer["found"] for answer in answers)
+
+
+# ---- a file that is there and was not kept ----
+
+def refused(service, scan_id, resource, **more):
+    with pytest.raises(Refused) as told:
+        service.read_resource(scan_id, resource, **more)
+    return str(told.value)
+
+
+def test_a_file_whose_contents_were_not_kept_is_said_to_be_there(site):
+    site.scan(beside={"logo.png": b"\x89PNG", "docs/guide.txt": "text"}, shop={"WEB-INF/classes/big.properties": "a=1\n" * (9 << 18)})
+    service, scan_id = site.server()
+    for asked, place in (("logo.png", "logo.png"), ("./logo.png", "logo.png"), ("docs/guide.txt", "guide.txt"), ("guide.txt", "guide.txt"), ("shop/docs/guide.txt", "guide.txt"),
+                         ("WEB-INF/classes/big.properties", "big.properties"), ("big.properties", "big.properties")):
+        said = refused(service, scan_id, asked)
+        assert said.startswith("the delivery has ") and place in said and "the contents were not kept" in said, asked
+        assert "is not in this scan's code store" not in said
+    # Named once, with why, though it is on record by its place and by its name in the archive.
+    assert refused(service, scan_id, "big.properties") == (
+        "the delivery has shop/shop-1.0.war!/WEB-INF/classes/big.properties (larger than 8388608 bytes, not read), but the contents were not kept, "
+        "so that they cannot be read here")
+    assert refused(service, scan_id, "guide.txt").startswith("the delivery has shop/docs/guide.txt, but ")
+    # A name that is the end of another one's is another file, and what nobody delivered is not there.
+    for absent in ("uide.txt", "nowhere.txt", "other/guide.txt", "a!/b"):
+        assert "is not in this scan's code store; list_resources shows what can be read" in refused(service, scan_id, absent), absent
+
+
+def test_a_large_configuration_file_that_was_not_kept_is_told_of_where_it_is(site, monkeypatch):
+    """It is on record by the name that Java finds it by, which two in one archive can have."""
+    monkeypatch.setattr(codestore, "LARGE_MAX", 1_000_000)
+    large, small = "acme.filler=" + "x" * 1_500_000, "acme.small=1\n"
+
+    def places_told(asked, **delivered):
+        service, scan_id = site.scan(admin=False, **delivered).server()
+        said = refused(service, scan_id, asked)
+        assert said.startswith("the delivery has ") and "the contents were not kept" in said
+        return [part.partition(" (")[0] for part in said.removeprefix("the delivery has ").partition(", but the contents")[0].split("), ")], said
+
+    in_web, in_boot = (f"{folder}-INF/classes/big.properties" for folder in ("WEB", "BOOT"))
+    assert places_told("big.properties", shop={in_web: large})[0] == [f"shop/shop-1.0.war!/{in_web}"]
+    assert places_told("big.properties", shop={in_web: large, in_boot: large})[0] == [f"shop/shop-1.0.war!/{in_boot}", f"shop/shop-1.0.war!/{in_web}"]
+    assert places_told("large.yml", beside={"conf/large.yml": large})[0] == ["conf/large.yml"]
+    # Which of the two is there is not on record: that one is not is said beside the one that can be read.
+    for delivered in ({in_web: small, in_boot: large}, {in_web: large, in_boot: small}):
+        service, scan_id = site.scan(admin=False, shop=delivered).server()
+        can_be_read, not_kept = codesearch.files_meant(site.store(), "big.properties")
+        assert len(can_be_read) == 1 and [place for place, _ in not_kept] == ["shop/shop-1.0.war!/big.properties"]
+        assert "acme.small" in str(service.read_resource(scan_id, "big.properties"))
+    assert "is not in this scan's code store" in refused(service, scan_id, "other.properties")
+    # In a jar in there, asked for with all that leads to it.
+    own = make_zip({"com/acme/Own.class": make_class("com/acme/Own"), "big.properties": large})
+    assert places_told("shop/shop-1.0.war!/WEB-INF/lib/own.jar!/big.properties", shop={"WEB-INF/lib/own.jar": own})[0] == ["own.jar!/big.properties"]
+
+
+@pytest.mark.parametrize("folder", ["conf/", "server/conf/", "a/b/etc/", "server/plugins/own.jar!/", "server/own-dist/own.jar!/"])
+def test_a_file_that_was_not_kept_is_found_by_every_name_that_one_that_was_is_found_by(site, folder, monkeypatch):
+    """Both lie side by side. Below 'full' neither is told of by where it is."""
+    monkeypatch.setattr(codestore, "LARGE_MAX", 1_000_000)
+    small, large = "acme.small=1\n", "acme.filler=" + "x" * 1_500_000
+    outer, is_jar, _ = folder.rpartition("!/")
+    files = {"small.properties": small, "large.properties": large}
+    beside = {outer: make_zip({"com/acme/Own.class": make_class("com/acme/Own")} | files)} if is_jar else {folder + name: data for name, data in files.items()}
+    service, scan_id = site.scan(admin=False, beside=beside).server()
+    asked = {end for start in range(len(folder)) if start == 0 or folder[start - 1] == "/" for end in [folder[start:]]} | {""}
+    asked |= {"./" + folder, "/" + folder, folder.replace("!/", "/"), folder.replace("!/", "/").replace("/", "\\"), "shop/" + folder}
+    for front in sorted(asked):
+        assert "acme.small" in str(service.read_resource(scan_id, front + "small.properties")), front
+        said = refused(service, scan_id, front + "large.properties")
+        assert said.startswith("the delivery has ") and said.endswith("the contents were not kept, so that they cannot be read here"), (front, said)
+        said = refused(service, scan_id, front + "none.properties")
+        assert "is not in this scan's code store" in said
+    assert "is not in this scan's code store" in refused(service, scan_id, "other/" + folder + "large.properties")
+    for access in ("masked", "library"):
+        for front in sorted(asked):
+            there, not_there = (refused(service, scan_id, front + name, access=access).replace(name, "") for name in ("large.properties", "none.properties"))
+            assert there == not_there, (access, front)
+
+
+def test_a_file_that_was_not_kept_is_found_by_the_numbered_name_of_its_jar(site, monkeypatch):
+    monkeypatch.setattr(codestore, "LARGE_MAX", 1_000_000)
+    beside = {f"{folder}/own.jar": make_zip({f"com/acme/{folder.title()}.class": make_class(f"com/acme/{folder.title()}"),
+                                             f"{folder}.properties": "acme.filler=" + "x" * 1_500_000}) for folder in ("first", "second")}
+    service, scan_id = site.scan(admin=False, beside=beside).server()
+    store = site.store()
+    names = {store.unit_name(unit): meta["locations"][0].split("/")[1] for unit, meta in store.units.items() if meta["label"] == "own.jar"}
+    assert sorted(names) == ["own.jar (1)", "own.jar (2)"]
+    for name, folder in names.items():
+        other = {"first": "second", "second": "first"}[folder]
+        assert refused(service, scan_id, f"{name}!/{folder}.properties").startswith(f"the delivery has {name}!/{folder}.properties ")
+        assert "is not in this scan's code store" in refused(service, scan_id, f"{name}!/{other}.properties")
+
+
+def test_what_is_told_of_a_file_is_not_what_another_of_its_name_has(site):
+    """Java finds both by one name."""
+    in_root, in_boot = "x.properties", "BOOT-INF/classes/x.properties"
+    site.scan(admin=False, beside={"own.jar": make_zip({"BOOT-INF/classes/com/acme/Own.class": make_class("com/acme/Own"), in_root: "acme.at=root\n", in_boot: "acme.at=boot\n"})})
+    service, scan_id = site.server()
+    assert "acme.at=root" in str(service.read_resource(scan_id, f"own.jar/{in_root}"))
+    assert "acme.at=boot" in str(service.read_resource(scan_id, f"own.jar/{in_boot}"))
+    site.scan(admin=False, shop={in_root: "a=1\n" * (9 << 18), "WEB-INF/classes/x.properties": "acme.at=web\n"})
+    service, scan_id = site.server()
+    assert "larger than" in refused(service, scan_id, f"shop-1.0.war!/{in_root}")
+    assert "acme.at=web" in str(service.read_resource(scan_id, "shop-1.0.war!/WEB-INF/classes/x.properties"))
+
+
+@pytest.mark.parametrize("names_kept", [0, 200_000])
+def test_a_place_that_is_on_record_whole_is_told_as_it_is(site, monkeypatch, names_kept):
+    monkeypatch.setattr(codestore, "FILE_NAMES_MAX", names_kept)
+    site.scan(admin=False, beside={"conf/large.yml": "a: 1\n" * (9 << 18)}, shop={"WEB-INF/classes/large.xml": "<a/>\n" * (9 << 18)})
+    service, scan_id = site.server()
+    for asked in ("large.yml", "large.xml"):
+        said = refused(service, scan_id, asked)
+        assert "larger than" in said and said.count(asked) == 1 and said.count("shop-1.0.war") == (asked == "large.xml"), said
+
+
+def test_a_file_is_read_by_where_it_is_in_the_delivery_too(site):
+    """What the store has under its name among the classes was said not to be kept when it was asked for by its place in the archive."""
+    site.scan(shop={"WEB-INF/classes/app/ledger.properties": "a=1\n", "WEB-INF/classes/big.properties": "a=1\n" * (9 << 18)},
+              beside={"conf/app.yml": "b: 2\n", "conf/big.properties": "c=3\n"})
+    service, scan_id = site.server()
+    for asked in ("app/ledger.properties", "WEB-INF/classes/app/ledger.properties", "ledger.properties",
+                  "shop/shop-1.0.war!/WEB-INF/classes/app/ledger.properties", "shop-1.0.war!/WEB-INF/classes/app/ledger.properties"):
+        answer = service.read_resource(scan_id, asked)
+        assert answer["resource"] == "app/ledger.properties" and "a=1" in str(answer), asked
+    assert "b: 2" in str(service.read_resource(scan_id, "app.yml"))
+    said = refused(service, scan_id, "big.properties")
+    assert "WEB-INF/classes/big.properties (larger than" in said and said.endswith("cannot be read here; conf/big.properties can be read")
+
+
+def test_a_file_in_a_library_is_there_too(scanned):
+    service, scan_id = scanned.server()
+    said = refused(service, scan_id, "vulnlib-1.0.0.jar!/META-INF/maven/org.vulnlib/vulnlib/pom.properties")
+    assert "pom.properties" in said and "the contents were not kept" in said
+
+
+@pytest.mark.parametrize("access", ["library", "masked"])
+def test_below_full_access_only_a_name_that_frameworks_define_is_told_of(site, access):
+    """Whether there is a file of a name that somebody guessed would tell what the application's files are called."""
+    site.scan(beside={"qzvledger.txt": "text"}, shop={"WEB-INF/classes/hazelcast.xml": "<a/>\n" * (9 << 18)})
+    service, scan_id = site.server(access)
+    if access == "library":
+        with pytest.raises(Refused):
+            service.read_resource(scan_id, "hazelcast.xml")
+        return
+    there, guessed, absent = (refused(service, scan_id, name) for name in ("hazelcast.xml", "qzvledger.txt", "qzvnothing.txt"))
+    assert "has a file of the name hazelcast.xml, but what is in it was not kept" in there
+    assert guessed.replace("qzvledger", "") == absent.replace("qzvnothing", "") and "cannot be read at 'masked' access" in guessed
+
+
+def test_the_place_of_a_file_is_no_way_to_find_out_what_an_archive_is_called(site):
+    """That there is such a file is told with a place only as this access shows it: a name that is guessed right gets the answer of a wrong one."""
+    site.scan(shop={"WEB-INF/classes/hazelcast.xml": "<a/>\n" * (9 << 18)})
+    service, scan_id = site.server("masked")
+    [hit] = service.search_code(scan_id, "file", "hazelcast.xml")["hits"]
+    assert "shop" not in hit["unit"]
+    for shown in ("hazelcast.xml", f"{hit['unit']}!/{hit['file']}", f"{hit['unit']}/{hit['file']}"):
+        assert "has a file of the name hazelcast.xml, but" in refused(service, scan_id, shown), shown
+    in_full, its_scan = site.server()
+    assert "is not in this scan's code store" in refused(in_full, its_scan, "shop/shop-1.0.war!/hazelcast.xml")       # it lies elsewhere in there
+    for place in ("shop-1.0.war!/WEB-INF/classes/hazelcast.xml", "shop/shop-1.0.war!/WEB-INF/classes/hazelcast.xml", "shop/hazelcast.xml"):
+        guessed, wrong = refused(service, scan_id, place), refused(service, scan_id, place.replace("shop", "shap"))
+        assert guessed.replace("shop", "shap") == wrong and "cannot be read at 'masked' access" in wrong
+
+
+def test_what_was_kept_is_not_said_to_be_missing_at_masked_access(site):
+    """A search finds it however its letters are written, and to be read it takes the name as it is."""
+    site.scan(shop={"WEB-INF/classes/hazelcast.xml": "<a/>\n"})
+    service, scan_id = site.server("masked")
+    [hit] = service.search_code(scan_id, "file", "HAZELCAST.xml")["hits"]
+    assert "resource" in hit and service.read_resource(scan_id, "hazelcast.xml")["resource"] == "hazelcast.xml"
+    assert "was not kept" not in refused(service, scan_id, "HAZELCAST.xml")

@@ -11,13 +11,13 @@ import html
 import json
 import unicodedata
 from collections import defaultdict
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Iterator, Sequence
 from pathlib import Path
 from urllib.parse import quote, urlsplit
 
-from binwitness import __version__, cna, gate, outgoing, products, reachability, registries, uncovered, vulns
-from binwitness.output import INCOMPLETE, brought_in_by, fixed_elsewhere, step_notes, step_ways, what_of_it
-from binwitness.plan import HOST, headline, name_of, plan, subject, target_text
+from binwitness import __version__, cna, coverage, gate, outgoing, products, reachability, registries, uncovered, upgrades, vulns
+from binwitness.output import brought_in_by, fixed_elsewhere, licenses_of, lower_of, step_notes, step_ways, what_of_it, why_no_license
+from binwitness.plan import HOST, NOT_A_REPLACEMENT, fixed_under, headline, name_of, only_if, other_ways, plan, subject
 from binwitness.reviews import REVIEWS_FILENAME, ReviewError, load_reviews
 from binwitness.scan import dev_only, known_by_a_trace, lookup_failed, scopes_of, trace_only
 from binwitness.vulns import SEVERITIES
@@ -70,6 +70,7 @@ li { margin: 0 0 .25rem; }
 li p { margin: 0; }
 .entry { margin: 0; padding: 1.1rem 0 1.2rem; border-top: 1px solid #bbb; }
 .entry > p { margin: .25rem 0 0; }
+.within { margin-left: 2rem; }
 dl { display: grid; grid-template-columns: 8.5rem minmax(0, 1fr); gap: .2rem 1rem; margin: .6rem 0 0; font-size: .9rem; line-height: 1.5; }
 dt, dd { margin: 0; }
 dd ul { margin: 0; padding: 0; list-style: none; }
@@ -200,6 +201,7 @@ class _Report:
             pair[0] in self.development, pair[0] in self.traced, pair[0]))
         self.anchors = {key: f"v{number}" for number, (key, _) in enumerate(self.findings, 1)}
         self.steps_of = self._steps_by_finding()
+        self.lower_than_the_target = self._lower_by_finding()
         self.accepted = {(found["id"], found["component"]): entry for entry in (decided or {}).get("acceptances", ())
                          if entry["state"] == "holds" for found in entry["findings"]}
 
@@ -213,6 +215,17 @@ class _Report:
                     for purl in changed:
                         numbers[ident, purl].append(number)
         return numbers
+
+    def _lower_by_finding(self) -> dict[tuple[str, str], list[tuple[int, dict]]]:
+        """The versions that a finding is fixed in, by its advisory, and that a step goes past; with the number of the step."""
+        passed: dict[tuple[str, str], list[tuple[int, dict]]] = defaultdict(list)
+        for number, step in enumerate(self.steps, 1):
+            for one in step.get("bundled") or [step]:
+                for lower in one.get("lower_fixed_versions") or ():
+                    for purl in one.get("members") or [one["component"]]:
+                        for ident in lower["named_for"]:
+                            passed[ident, purl].append((number, lower))
+        return passed
 
     def page(self) -> str:
         names = ", ".join(one["name"] for one in self.result["inputs"])
@@ -230,21 +243,23 @@ class _Report:
     def _opening(self) -> _Markup:
         result, components = self.result, self.summary.get("components") or {}
         finished = result.get("finished") or result.get("started") or ""
-        rows = [("Components", _together(f"{len(self.components):,}", self._in_brackets(sorted((components.get("by_ecosystem") or {}).items())))),
+        rows = [("Components", _together(f"{len(self.components):,}", self._in_brackets(sorted((components.get("by_ecosystem") or {}).items())),
+                                         coverage.not_opened(result))),
                 ("Vulnerabilities", self._how_many()),
                 ("Not looked up or not known", _together("INCOMPLETE: not everything could be looked up or read; " if self.summary.get("incomplete") else "",
                                                          "see ", _element("a", "section 1", href="#not-known")))]
         if self.looked_up:
             exploited = sum(1 for _, finding in self.findings if finding["kev_date_added"] is not None)
-            no_list = (self.summary.get("incomplete") or {}).get("kev_catalog_unavailable")
-            rows[2:2] = [("Known to be exploited", "not known: the CISA KEV catalog could not be read" if no_list else self._as_far_as_known(exploited)),
+            rows[2:2] = [("Known to be exploited", "not known: the CISA KEV catalog could not be read" if coverage.without_exploit_data(result)
+                          else self._as_far_as_known(exploited)),
                          ("Malicious packages", self._as_far_as_known(sum(1 for _, finding in self.findings if finding["malicious"])))]
             if self.options.get("upgrades") and self.nothing_known:
                 rows.insert(4, ("Changes to make", self._as_far_as_known(0)))
             elif self.options.get("upgrades"):
-                unknown = f"not known for {_count(len(self.without_advice), 'component')}" if self.without_advice else None
-                rows.insert(4, ("Changes to make", _together(_element("a", _count(len(self.steps), "step"), href="#changes") if self.steps or not unknown else None,
-                                                             "; " if self.steps and unknown else None, unknown)))
+                # None would read as nothing to change where no version could be checked.
+                steps = _element("a", _count(len(self.steps), "step"), href="#changes") if self.steps or not self.without_advice else None
+                not_known = coverage.without_a_target(result)
+                rows.insert(4, ("Changes to make", _together(steps, not_known if steps else not_known.removeprefix("; "))))
             if dates := self._dates():
                 rows.append(("Vulnerability data", _together(f"of {dates[0]}" + (f" to {dates[-1]}" if dates[-1] != dates[0] else "") + ": ", _element(
                     "a", "each source with its date" if len(dates) > 1 else "its source", href="#sources"), " is at the end")))
@@ -284,8 +299,8 @@ class _Report:
 
     def _as_far_as_known(self, number: int, more: str = "") -> str:
         if self.nothing_known:
-            return "not known: no component could be checked"
-        return f"{number:,}{more}" + (f"; not checked for {_count(self.unchecked, 'component')}" if self.unchecked else "")
+            return f"not known{coverage.not_checked(self.result)}"
+        return f"{number:,}{more}{coverage.not_checked(self.result)}"
 
     def _gate(self) -> str:
         decided, switches = self.decided, self.decided["switches"]
@@ -301,9 +316,9 @@ class _Report:
         return _together(
             _element("h2", "1. What was not looked up, and what is not known", id="not-known"),
             _element("p", "Nothing in this section means that there is no vulnerability: it is where the scan did not look, or could not tell."),
-            _element("h3", "Not looked up"), self._not_looked_up(),
+            self._not_looked_up(),
             _element("h3", "The application itself"), self._application(),
-            self._under("Files without a known name or version", self._nameless()),
+            self._under("Components known by weaker evidence", self._by_weaker_evidence()),
             self._under("Records that may concern these components", self._candidates()),
             self._under("Whether the application can reach a flaw", self._reach()),
             self._under("Warnings of the scan", self._warnings()))
@@ -313,72 +328,96 @@ class _Report:
         return _together(_element("h3", title), content) if content else None
 
     def _not_looked_up(self) -> _Markup:
-        result, options, rows = self.result, self.options, []
-        for option, default, text in (("vulnerabilities", True, "Vulnerabilities were not looked up at all (--no-vulns)."),
-                                      ("upgrades", True, "Which version to go to was not looked up (--no-upgrades)."),
-                                      ("licenses", True, "Licenses were not looked up (--no-licenses)."),
-                                      ("scan_js", True, "Scripts were not looked up (--no-js).")):
-            if not options.get(option, default):
-                rows.append((text, None))
-        kept_back = result.get("kept_back") or []
+        by_kind: dict[str, list[tuple]] = {kind: [] for kind in coverage.TITLES}
+        for rows in (self._turned_off(), self._incomplete(), self._not_in_the_result(), self._nameless(), self._own()):
+            for kind, told, names in rows:
+                by_kind[kind].append((told, names))
+        return _together(
+            None if any(by_kind[kind] for kind in by_kind if kind != coverage.NOT_KNOWN)
+            else _element("p", "Every lookup that the scan made was answered, and none was turned off."),
+            *(_together(_element("h3", title), _bullets(_together(told, names) for told, names in by_kind[kind]), self._unidentified() if kind == coverage.NOT_KNOWN else None)
+              for kind, title in coverage.TITLES.items() if by_kind[kind]))
+
+    def _turned_off(self) -> Iterator[tuple]:
+        options = self.options
+        for option, told in (("vulnerabilities", "Vulnerabilities were not looked up at all (--no-vulns)."),
+                             ("upgrades", "Which version to go to was not looked up (--no-upgrades)."),
+                             ("licenses", "Licenses were not looked up (--no-licenses)."),
+                             ("scan_js", "Scripts were not looked up (--no-js).")):
+            if not options.get(option, True):
+                yield coverage.OUT_OF_SCOPE, told, None
+        if options.get("exclude"):
+            yield coverage.OUT_OF_SCOPE, _together("Left out at the user's wish (--exclude): ", _joined(_code(one) for one in options["exclude"]), "."), None
+
+    def _incomplete(self) -> Iterator[tuple]:
+        """The lookups that were due and came to nothing."""
+        result, found = self.result, coverage.incomplete(self.result)
         details = {
             "jars_not_looked_up": [jar["locations"][0] for jar in result.get("unidentified") or () if lookup_failed(jar)],
             "files_not_read": result.get("not_read"),
             "lockfiles_not_read": result.get("not_read"),
             "vulnerabilities_not_checked": [name_of(purl) for purl, item in self.components.items() if item.get("vulnerabilities_checked") is False],
-            "names_not_sent": sorted({entry["package"] for entry in kept_back if entry["status"] == registries.NOT_CHECKED}),
+            "names_not_sent": sorted({entry["package"] for entry in result.get("kept_back") or [] if entry["status"] == registries.NOT_CHECKED}),
             "scripts_not_looked_up": result.get("scripts_not_looked_up"),
         }
-        incomplete = self.summary.get("incomplete") or {}
-        if incomplete.get("files_not_read") and incomplete.get("lockfiles_not_read"):
+        if {"files_not_read", "lockfiles_not_read"} <= {gap.name for gap in found}:
             del details["files_not_read"]       # one list has both
-        fields = {"jars_not_looked_up": "unidentified", "files_not_read": "not_read", "lockfiles_not_read": "not_read",
-                  "vulnerabilities_not_checked": "components", "names_not_sent": "kept_back", "scripts_not_looked_up": "scripts_not_looked_up"}
-        by_name = ("vulnerabilities_not_checked", "names_not_sent")
-        for name, number in incomplete.items():
-            text = INCOMPLETE.get(name, name.replace("_", " ") + ": {n}").format(n=number)
-            if name == "scripts_not_looked_up" and len(details[name] or ()) > number:
-                text += f", in {len(details[name]):,} places"
-            rows.append((text[0].upper() + text[1:] + ".", (_names if name in by_name else _places_in)(details[name], fields[name])
-                         if details.get(name) else None))
+        for gap in found:
+            told, names = gap.what, details.get(gap.name)
+            if gap.name == "scripts_not_looked_up" and len(names or ()) > gap.count:
+                told += f", in {len(names):,} places"
+            listed = _names if gap.name in ("vulnerabilities_not_checked", "names_not_sent") else _places_in
+            yield gap.kind, f"{told[0].upper()}{told[1:]}{coverage.remark(gap)}.", listed(names, gap.field) if names else None
+
+    def _not_in_the_result(self) -> Iterator[tuple]:
+        """What names packages that the scan has no version of, or did not look for."""
+        result = self.result
         files, folders = uncovered.projects_and_packages(result.get("not_covered") or {})
         for ecosystem, found_at in files.items():
-            rows.append((f"What {_count(len(found_at), f'{ecosystem} project file')} ask{'s' if len(found_at) == 1 else ''} for is not in this result, "
-                         "so its vulnerabilities are not either.", _places_in(uncovered.nearest_first(found_at), "not_covered")))
+            yield (coverage.OUT_OF_SCOPE, f"What {_count(len(found_at), f'{ecosystem} project file')} ask{'s' if len(found_at) == 1 else ''} for is not in "
+                   "this result, so its vulnerabilities are not either.", _places_in(uncovered.nearest_first(found_at), "not_covered"))
         if folders:
-            text = uncovered.without_metadata(folders)
-            rows.append((f"{text[0].upper()}{text[1:]}.", _places_in(folders, "not_covered")))
+            told = uncovered.without_metadata(folders)
+            yield coverage.NOT_KNOWN, f"{told[0].upper()}{told[1:]}.", _places_in(folders, "not_covered")
         for ecosystem, asks in (result.get("missing_dependencies") or {}).items():
             names = sorted({name for asked in asks.values() for name in asked})
-            rows.append((f"{_count(len(names), f'{ecosystem} package')} that a project asks for {'was' if len(names) == 1 else 'were'} not found in it.",
-                         _names(names, "missing_dependencies")))
+            yield (coverage.OUT_OF_SCOPE, f"{_count(len(names), f'{ecosystem} package')} that a project asks for {'was' if len(names) == 1 else 'were'} not "
+                   f"found in it: {uncovered.not_in_it(len(names))}.", _names(names, "missing_dependencies"))
         at_hand: dict[str, list[str]] = defaultdict(list)
         for entry in result.get("scripts_without_version") or ():
             at_hand[entry["package"]] += entry["locations"]
-        for field, text in uncovered.without_version_by_field(result).items():
-            rows.append((f"{text}.", _places_in([f"{name}: {there[0]}{self._and_more(there)}" for name, there in sorted(at_hand.items())], field)
-                         if field == "scripts_without_version" else None))
+        for field, told in uncovered.without_version_by_field(result).items():
+            yield (coverage.OUT_OF_SCOPE if field == "outside_registry" else coverage.NOT_KNOWN, f"{told}.",
+                   _places_in([f"{name}: {there[0]}{self._and_more(there)}" for name, there in sorted(at_hand.items())], field)
+                   if field == "scripts_without_version" else None)
+
+    def _own(self) -> Iterator[tuple]:
+        """What was taken for the deliverer's own, or for no part of the delivery."""
+        result, options = self.result, self.options
         for from_a_host in (True, False):
-            own = [entry for entry in kept_back if entry["status"] == registries.OWN and bool(entry["hosts"]) is from_a_host]
+            own = [entry for entry in result.get("kept_back") or [] if entry["status"] == registries.OWN and bool(entry["hosts"]) is from_a_host]
             if own:
                 names = sorted({entry["package"] for entry in own})
                 hosts = ", ".join(sorted({host for entry in own for host in entry["hosts"]}))
-                rows.append((f"{_count(len(names), 'package')} from {hosts or 'a folder of the project'} "
-                             f"{'was' if len(names) == 1 else 'were'} taken for the deliverer's own and not looked up: "
-                             f"{'nothing from there is known as public' if hosts else 'no public list has the name'}.", _names(names, "kept_back")))
+                yield (coverage.OUT_OF_SCOPE, f"{_count(len(names), 'package')} from {hosts or 'a folder of the project'} "
+                       f"{'was' if len(names) == 1 else 'were'} taken for the deliverer's own and not looked up: "
+                       f"{'nothing from there is known as public' if hosts else 'no public list has the name'}.", _names(names, "kept_back"))
         if first_party := result.get("first_party"):
-            rows.append((f"{_count(len(first_party), 'jar')} {'was' if len(first_party) == 1 else 'were'} taken for the deliverer's own code, for which "
-                         "there are no public advisories.", _places_in([one["locations"][0] for one in first_party], "first_party")))
+            yield (coverage.OUT_OF_SCOPE, f"{_count(len(first_party), 'jar')} {'was' if len(first_party) == 1 else 'were'} taken for the deliverer's own code, "
+                   "for which there are no public advisories.", _places_in([one["locations"][0] for one in first_party], "first_party"))
         named = {"Maven group": "first_party_groups", "jar name": "first_party_jars", "npm name": "first_party_npm", "Python name": "first_party_pypi"}
         for what, option in named.items():
             if options.get(option):
-                rows.append((_together(f"What has a {what} that starts with ", _joined((_code(one) for one in options[option]), " or "),
-                                       " was not looked up: the user named it as the deliverer's own."), None))
-        if options.get("exclude"):
-            rows.append((_together("Left out at the user's wish (--exclude): ", _joined(_code(one) for one in options["exclude"]), "."), None))
-        if not rows:
-            return _element("p", "Every lookup that the scan made was answered, and none was turned off.")
-        return _bullets(_together(text, names) for text, names in rows)
+                yield (coverage.OUT_OF_SCOPE, _together(f"What has a {what} that starts with ", _joined((_code(one) for one in options[option]), " or "),
+                                                        " was not looked up: the user named it as the deliverer's own."), None)
+        if number := (self.summary.get("scripts") or {}).get("project_files_not_looked_up"):
+            yield (coverage.OUT_OF_SCOPE, f"{_count(number, 'script')} taken for the project's own source and not looked up.",
+                   _places_in(result.get("project_scripts") or [], "project_scripts"))
+        if number := (self.summary.get("jars") or {}).get("skipped_java_runtime"):
+            yield coverage.OUT_OF_SCOPE, f"{_count(number, 'jar')} of a Java runtime {'was' if number == 1 else 'were'} skipped.", None
+        if caches := result.get("skipped_build_caches"):
+            yield (coverage.OUT_OF_SCOPE, f"{_count(len(caches), 'folder')} that a build tool keeps for itself {'was' if len(caches) == 1 else 'were'} skipped.",
+                   _places_in(sorted(caches), "skipped_build_caches"))
 
     def _application(self) -> _Markup:
         if named := self.result.get("products"):
@@ -396,35 +435,35 @@ class _Report:
                                                 _code("candidates.csv"), ".") for one in found))
         return _element("p", "As far as the scan can tell, what was delivered is libraries and no application of its own.")
 
-    def _nameless(self) -> _Markup | None:
-        result, scripts, parts = self.result, self.summary.get("scripts") or {}, []
-        if unknown := [jar for jar in result.get("unidentified") or () if not lookup_failed(jar)]:
-            parts += [_element("p", f"{_count(len(unknown), 'jar')} could not be identified, so no vulnerability of {'it' if len(unknown) == 1 else 'them'} "
-                                    "was looked up. Libraries that are recognised inside of one are components of their own."),
-                      _table("nameless", ["Jar", "Why", "What it says of itself"], [
-                          [self._places(jar["locations"]), jar["reason"], jar.get("hint") or "nothing"] for jar in unknown])]
-        changed: dict[str, list[str]] = defaultdict(list)
+    def _nameless(self) -> Iterator[tuple]:
+        """What was looked up, or looked at, and has no name or no known contents."""
+        result = self.result
+        if number := sum(1 for jar in result.get("unidentified") or () if not lookup_failed(jar)):
+            yield (coverage.NOT_KNOWN, f"{_count(number, 'jar')} could not be identified, so no vulnerability of {'it' if number == 1 else 'them'} "
+                   "was looked up. Libraries that are recognised inside of one are components of their own. They are in the table below.", None)
+        for gap in coverage.others(result):
+            names = [] if gap.field == "components" else coverage.after_a_look(result, gap.field)
+            yield gap.kind, f"{gap.what[0].upper()}{gap.what[1:]}.", _places_in(names, gap.field) if names else None
+        if at := uncovered.packed_alone(result):
+            yield coverage.NOT_KNOWN, f"{_count(len(at), 'packed script')} whose contents nothing in the delivery tells.", _places_in(at, "packed_scripts")
+        yield from ((coverage.NOT_KNOWN, f"{told}.", None) for told in uncovered.told_by_scripts(result))
+
+    def _unidentified(self) -> _Markup | None:
+        unknown = [jar for jar in self.result.get("unidentified") or () if not lookup_failed(jar)]
+        return _table("nameless", ["Jar", "Why", "What it says of itself"], [
+            [self._places(jar["locations"]), jar["reason"], jar.get("hint") or "nothing"] for jar in unknown]) if unknown else None
+
+    def _by_weaker_evidence(self) -> _Markup | None:
+        rows, changed = [], defaultdict(list)
         for item in self.components.values():
             for file in item.get("files") or ():
                 changed[file.get("published")].append(file["locations"][0])
-        rows = [(f"{_count(len(there), 'jar')}: each {NOT_PUBLISHED[kind]}.", _places_in(sorted(there), "components"))
-                for kind in NOT_PUBLISHED if (there := changed.get(kind))]
+        for kind, what in NOT_PUBLISHED.items():
+            if there := changed.get(kind):
+                rows.append((f"{_count(len(there), 'jar')}: each {what}.", _places_in(sorted(there), "components")))
         if traced := [name_of(purl) for purl, item in self.components.items() if item.get("confidence") == "trace"]:
             rows.append((f"{_count(len(traced), 'component')} known by a trace alone: {KNOWN_BY['trace']}.", _names(traced, "components")))
-        if at := result.get("bundled_scripts"):
-            rows.append((f"{_count(len(at), 'script')} packed from several libraries: which libraries is not known in full.", _places_in(at, "bundled_scripts")))
-        if at := uncovered.packed_alone(result):
-            rows.append((f"{_count(len(at), 'packed script')} whose contents nothing in the delivery tells.", _places_in(at, "packed_scripts")))
-        not_asked = {*(result.get("scripts_not_looked_up") or ())}
-        if at := [at for at in result.get("unmatched_scripts") or () if at not in not_asked]:
-            rows.append((f"{_count(len(at), 'script')} that no published package was found to have.", _places_in(at, "unmatched_scripts")))
-        rows += [(f"{text}.", None) for text in uncovered.told_by_scripts(result)]
-        if number := scripts.get("project_files_not_looked_up"):
-            rows.append((f"{_count(number, 'script')} taken for the project's own source and not looked up.",
-                         _places_in(result.get("project_scripts") or [], "project_scripts")))
-        if rows:
-            parts.append(_bullets(_together(text, names) for text, names in rows))
-        return _together(*parts) if parts else None
+        return _bullets(_together(told, names) for told, names in rows) if rows else None
 
     def _candidates(self) -> _Markup | None:
         found = self.summary.get("candidates")
@@ -468,8 +507,14 @@ class _Report:
         return _element("p", f"Of {_count(found['pairs'], 'pair')} of a vulnerability and a component it is in, {found['potential_path']:,} "
                              f"{'has' if found['potential_path'] == 1 else 'have'} a potential path from the application's classes to those with the flaw, for "
                              f"{found['no_path_found']:,} no path was found, and {found['not_analysed']:,} could not be analysed"
-                             + (f" ({reasons})" if reasons else "") + ". A path is no proof that the flaw can be exploited, and no path found is no proof that "
+                             + (f" ({reasons})" if reasons else "") + "." + self._partly_searched() + " A path is no proof that the flaw can be exploited, and no path found is no proof that "
                              "it cannot: whether an attacker's input gets there, and whether privileges, configuration and environment allow it, was not judged.")
+
+    def _partly_searched(self) -> str:
+        number = sum((there := affected.get("reachability") or {}).get("finding") == "no_path_found" and reachability.partly_searched(there)
+                     for _, finding in self.findings for affected in finding["affects"].values())
+        return (f" Of those without a path, {number:,} {'was' if number == 1 else 'were'} only partly searched: some fix commits could not be read, or some "
+                "classes with the flaw or some applications were not searched. Section 3 says which.") if number else ""
 
     def _warnings(self) -> _Markup | None:
         warnings = self.result.get("warnings")
@@ -491,6 +536,9 @@ class _Report:
         if self.steps:
             parts.append(_element("p", "In the order to take the steps in: malicious packages, then what is known to be exploited, then by severity. The versions "
                                        "were weighed by the advisories alone; whether the application works with them was not tried."))
+            if any(lower_of(step) for step in self.steps):
+                parts.append(_together(_element("p", "Some steps go past a version that an advisory names as fixed. “Not lower” says what is with that one, and ",
+                                                _code("lower_fixed_versions"), " in ", _code("binwitness.json"), " names all of it.")))
             if self._is_in_several_steps():
                 parts.append(_element("p", "One vulnerability can be in several components, or in two versions of the same one. Each step says what it clears "
                                            "in its own, so the numbers of the steps add up to more than the vulnerabilities there are."))
@@ -523,8 +571,10 @@ class _Report:
         within = what_of_it(step, name_of)
         there = "in what is inside" if step["action"] == HOST else "in these artifacts" if "family" in step else (
             "in this product" if "product" in step else "in this component")
+        condition = only_if(step)
         return _element(
             "section", _element("h4", f"{number}. {text[0].upper()}{text[1:]}", id=f"s{number}"),
+            _element("p", f"To be done {condition}.") if condition else None,
             _facts(("Worst", ", ".join(worst)),
                    ("Clears", _together(f"{len(step['clears']):,}: ", self._ids(step["clears"])) if step["clears"] else "none"),
                    ("Remains", (_together(f"{len(step['remaining']):,} {there}: ", self._ids(step["remaining"])) if not why else
@@ -532,20 +582,12 @@ class _Report:
                    ("Brings in", _together(f"{len(step['introduced']):,}: ", self._ids(step["introduced"])) if step["introduced"] else None),
                    ("Inside" if step["action"] == HOST else "Artifacts", _bullets(within) if within else None),
                    ("Why", step["meaning"] if step["action"] != HOST else None),
-                   ("On the same line", self._other_way(step.get("same_line"))),
-                   ("As one family", self._other_way(step.get("with_all_members"))),
+                   ("Not lower", _bullets(lower) if (lower := lower_of(step)) else None),
+                   *other_ways(step, ", ".join),
                    ("Fixed elsewhere", fixed_elsewhere(step)),
                    ("Merged into", ", ".join(map(name_of, merged))),
                    ("Brought in by", _bullets(ways) if (ways := step_ways(step)) else None),
-                   ("To be known", _bullets(notes) if (notes := step_notes(step)) else None)), kind="entry")
-
-    @staticmethod
-    def _other_way(found: dict | None) -> str | None:
-        """Another version than the step's, by numbers alone: upgrades.csv names what remains with it."""
-        if not found:
-            return None
-        brought = f", {len(found['introduced']):,} brought in" if found.get("introduced") else ""
-        return f"{target_text(found)} would clear {len(found['clears']):,}, and {len(found['remaining']):,} would remain{brought}"
+                   ("To be known", _bullets(notes) if (notes := step_notes(step)) else None)), kind="entry within" if condition else "entry")
 
     def _without_advice(self, entry: dict) -> _Markup:
         return _element("section", _element("h4", subject(entry)), _facts(
@@ -602,7 +644,11 @@ class _Report:
         item = self.components.get(purl) or {}
         steps = self.steps_of.get((key, purl))
         accepted = self.accepted.get((key, purl))
-        fixed = ", ".join(affected["fixed"]) or "no fixed version is named"
+        others = fixed_under(item, key)
+        fixed = ", ".join(affected["fixed"]) or (NOT_A_REPLACEMENT.format(others=others) if others else "no fixed version is named")
+        lower = [_together(_element("a", f"step {number}", href=f"#s{number}"), f" goes past {one['version']}: "
+                           + "; ".join(upgrades.lower_reason(why, uncovered.first_few) for why in one["why"]))
+                 for number, one in self.lower_than_the_target.get((key, purl), ())]
         if affected.get("via"):
             fixed += f" (from the advisory of {affected['via']})"
         return _facts(
@@ -613,6 +659,7 @@ class _Report:
                 part for one in item["evidence"] for part in one["method"].split("; ")))) if item else None),
             ("Brought in by", _bullets(ways) if (ways := brought_in_by(item)) else None),
             ("Fixed in", _together(fixed, *(("; see ", _joined((_element("a", f"step {n}", href=f"#s{n}") for n in steps))) if steps else ()))),
+            ("Why later", _bullets(lower) if lower else None),
             ("Reached", self._reached(affected.get("reachability"))),
             ("Accepted", f"by {accepted['accepted_by']} until {accepted['until']}: {accepted['reason']}" if accepted else None))
 
@@ -656,15 +703,12 @@ class _Report:
                 return f"{number} known, not all looked up" if item["vulnerabilities"] else "not looked up"
             return number
 
-        def licensed(item):
-            license_ = item.get("license") or {}
-            return "; ".join(license_.get("expressions") or license_.get("names") or ()) or ("not known" if self.options.get("licenses", True) else "not looked up")
         by_ecosystem: dict[str, list[dict]] = defaultdict(list)
         for item in self.components.values():
             by_ecosystem[item["ecosystem"]].append(item)
         for ecosystem, items in by_ecosystem.items():
             parts += [_element("h3", f"{ecosystem}: {len(items):,}"), _table("components", ["Component", "License", "Known by", "Found in", "Vulnerabilities"], [
-                [_together(_code(f"{item['name']} {item['version']}"), " (for development)" if item.get("scope") == "dev" else ""), licensed(item),
+                [_together(_code(f"{item['name']} {item['version']}"), " (for development)" if item.get("scope") == "dev" else ""), licenses_of(item) or why_no_license(item, self.result),
                  item["confidence"], _together(_code(item["locations"][0]), self._and_more(item["locations"])), vulnerable(item)] for item in items])]
         return _together(*parts)
 
@@ -686,7 +730,9 @@ class _Report:
             return None
         if not asked["questions"]:
             return _element("p", "The scan sent nothing to services on the network.")
-        return _element("p", f"The scan sent {_count(asked['names'], 'name')} to {_count(asked['services'], 'service')} on the network; ",
+        unanswered = outgoing.unanswered(asked)
+        return _element("p", f"The scan sent {_count(asked['names'], 'name')} to {_count(asked['services'], 'service')} on the network"
+                             + (f" in {_count(asked['questions'], 'request')}{unanswered}" if unanswered else "") + "; ",
                         _code(outgoing.FILE_NAME), " has each request.")
 
 
@@ -696,7 +742,10 @@ def _decided(directory: Path, result: dict) -> dict | None:
     """What a gate said of this very scan; what it said of another that was in the directory is none of it."""
     try:
         outcome = json.loads((directory / gate.FILE_NAME).read_text("utf-8"))
-        return outcome if outcome["scan"] == gate.of_a_scan(result) and outcome["acceptances"] is not None else None
+        known, said = gate.of_a_scan(result), outcome["scan"]
+        # What a gate of version 1.17.0 wrote of the scan has fewer counts.
+        same = said["identity"] == known["identity"] and {**known, **said} == known
+        return outcome if same and outcome["acceptances"] is not None else None
     except (OSError, ValueError, KeyError, TypeError):
         return None
 

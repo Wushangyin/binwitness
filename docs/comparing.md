@@ -11,7 +11,8 @@ binwitness compare first/ second/ -o comparison
 For a retest: what a new delivery did about the findings of the one before. Both arguments are a
 `binwitness.json` or the directory holding it, written by any 1.x release. An older one lacks a part of what `compare`
 goes by; scan the old delivery again with the newer version where you still have it. The summary goes to the terminal,
-and with `-o` everything goes to `comparison.json` and `comparison.csv`. Nothing is looked up. A finding is
+and with `-o` everything goes to `comparison.json` and `comparison.csv`; for what remains or is new, the last column of the table says [what to do
+about it](gate.md#what-to-do-about-a-finding). Nothing is looked up. A finding is
 matched by its CVE and package, whatever the version, and each gets one status with its reason:
 
 | Status | Meaning |
@@ -21,6 +22,17 @@ matched by its CVE and package, whatever the version, and each gets one status w
 | `new` | not in the old scan: a component or version that was not there, an advisory published since, or something the old scan had not checked |
 | `unconfirmed` | not found, but the new scan does not show why: its lookup failed, or the component is gone while its file (or the jar that held it) is there unidentified, a requirement or script names it without a version, a package of its name now comes from a repository, a folder or a Linux distribution instead of the registry, its lock file gave way to packed scripts, some files were not read or not looked up, its project came without its build or lock file, or the new scan was told to leave out more |
 | `no-longer-reported` | the same version is still delivered: the advisories changed, not the delivery. Or the very file is, and the new scan identifies it as another component (`identified-differently`) |
+
+The numbers of findings are of vulnerabilities in a package: one that is in two packages counts twice. If a scan did not look
+everything up, each line that this may have made too small or too large says so, and for which of the two scans.
+
+The summary names an `unconfirmed` or `no-longer-reported` finding with the version that had it in the old scan. Other versions of the package
+in the new delivery stand behind it, as in `3.3.1 (delivered now: 3.6.0)`, which does not say that they have the finding.
+
+A `not known` line has what neither a registry nor a file gives a name or contents to, by kind and with the number in the old scan
+and in the new one: jars that could not be identified, packed scripts whose contents are not known, scripts that no published package
+was found to have, scripts and requirements without a version, Python packages without metadata. `not_recognised` in `comparison.json` has the same. More
+of it than before is a reason to look: what was a component there may be one of these now.
 
 Options of the two scans that decide what is found (`--exclude`, first-party prefixes, `--class-search` and so
 on) are compared as well, and a difference is named, since it can make a finding come or go.
