@@ -119,7 +119,7 @@ def test_a_script_filed_under_a_package_that_carries_the_library_is_the_library(
     listed = {"files": [{"name": "/dist/jquery.min.js", "hash": staticjs.base64.b64encode(digest).decode()}]}
     routes = {"/lookup/hash/": {"type": "npm", "name": "some-theme", "version": "2.0.0", "file": "/js/jquery.js"},
               "/packages/npm/jquery@3.4.1": listed, "/packages/npm/some-theme@2.0.0": listed,
-              "registry.npmjs.org/some-theme": {"name": "some-theme", "versions": {"2.0.0": {}}}}
+              "registry.npmjs.org/jquery": {"name": "jquery", "versions": {"3.4.1": {}}}, "registry.npmjs.org/some-theme": {"name": "some-theme", "versions": {"2.0.0": {}}}}
     net = Net(cache_dir=tmp_path, transport=ScriptedTransport(routes), sleep=lambda seconds: None)
     hit = staticjs.identify(net, digest, jquery)
     assert (hit["name"], hit["version"], hit["confidence"]) == ("jquery", "3.4.1", "exact")

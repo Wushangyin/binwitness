@@ -5,6 +5,7 @@
 binwitness 会向公共服务发送以下内容：
 
 - jar 的 SHA-1 哈希；可能是拷入的库的 JavaScript 文件的 SHA-256 哈希（项目自己的普通源码和构建配置不查询）
+- 这类文件还会发送包名：哈希索引答出来的那个包；文件开头的注释写着的库名，但只限 binwitness 自带的公开包名单里有的（cdnjs 上的库、有公告的包、jsDelivr 上请求最多的包）。名单里没有的名字不发送，所以你自己的脚本写了什么名字不会离开本机；npm 上没有的版本号也不发送
 - 组件坐标和版本，包括以归档形式放在交付物里的包（npm 的 `.tgz`、wheel 和 Python 源码包），以及 jar、war 自己写明的坐标。自家的用 `--first-party-npm` 和 `--first-party-group` 排除
 - CVE 编号
 - 计算升级建议时，有漏洞的包的名称：发给 OSV 以取其全部公告，发给 Maven Central、`--maven-repo` 仓库、npm registry 或 PyPI 以取其已发布版本
@@ -51,10 +52,10 @@ binwitness scan INPUT... -o result --offline --cache-dir answers   # 把目录�
 | [Maven Central](https://central.sonatype.com) | 哈希搜索兜底；发布的校验和；POM 中的许可证和依赖；`--class-search`；升级建议的版本列表；`crosscheck` 查 groupId 下的模块；候选用的判断迁移和打包方式的 POM、其他模块 jar 的文件目录 |
 | 用 `--maven-repo` 指定的仓库 | 中央仓没有的版本的校验和、jar 目录、POM 中的许可证和依赖、版本列表 |
 | [OSV.dev](https://osv.dev) | 漏洞（GitHub 安全公告及其他来源）；升级建议所需的有漏洞的包的全部公告 |
-| [npm registry](https://www.npmjs.com) | 升级建议所需的有漏洞的 npm 包的已发布版本；JavaScript 文件匹配到的包的已发布版本 |
+| [npm registry](https://www.npmjs.com) | 升级建议所需的有漏洞的 npm 包的已发布版本；JavaScript 文件匹配到的、或开头注释写着的包的已发布版本 |
 | [PyPI](https://pypi.org) | 升级建议所需的有漏洞的 Python 包的已发布版本，以及同一项目里其他包、requirements 文件里各个包的要求 |
 | files.pythonhosted.org | PyPI 的文件服务器：PyPI 的回答没写该版本要求什么时，读取其 wheel 的元数据 |
-| [jsDelivr](https://www.jsdelivr.com) | JavaScript 文件哈希；匹配版本前后相邻版本的文件列表 |
+| [jsDelivr](https://www.jsdelivr.com) | JavaScript 文件哈希；匹配版本前后相邻版本的文件列表，以及文件开头注释所写版本的文件列表 |
 | [CISA KEV](https://www.cisa.gov/known-exploited-vulnerabilities-catalog) | 已知被利用标记 |
 | [OSV 数据存储桶](https://google.github.io/osv.dev/data/) | OSV 数据集的 `db sync` |
 | [ghcr.io](https://github.com/aquasecurity/trivy-java-db) | Maven Central 哈希索引的 `db sync` |

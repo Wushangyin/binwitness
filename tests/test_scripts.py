@@ -8,6 +8,7 @@ import pytest
 
 from binwitness.cli import _not_vouched_for
 from binwitness.net import Net
+from binwitness.npm_names import NPM_NAMES
 from binwitness.output import gaps, render_summary
 from binwitness.scan import Options, _NpmProjects, scan
 
@@ -287,3 +288,66 @@ def test_bundler_output_is_told_apart_from_an_unknown_library(tmp_path):
     assert result["bundled_scripts"] == ["app/static/js/app.js", "app/static/js/main.3f2a1b9c.js"]
     assert result["unmatched_scripts"] == ["app/static/js/chart.min.js"]
     assert "scripts      bundles 2 (not known in full what is packed into them), unmatched 1" in render_summary(result)
+
+
+# ---- what leaves the machine ----
+
+BODY = "!function(){" + "var c=3;" * 200 + "}();"
+OF_THE_PROJECT = {
+    "js/portal.js": "/*! Qzvbank Portal v2.7.31 */\n",
+    "js/portal.min.js": "/*! qzvbank-portal v2.7.31 | (c) Qzvbank */",
+    "js/core.js": "/*! @qzvbank/core v2.7.31 */\n",
+    "js/audit.js": "/** @license qzvbank.audit.js 2.7.31 */\n",
+    "js/one.js": "/** qzvbank_one 2.7.31-qzv.4 */\n",
+    "js/two.js": "/* a line of its own */\n/*! qzvbank/two v2.7.31 */\n",
+}
+
+
+def _sent(transport) -> str:
+    return "\n".join(f"{method} {url} {(body or b'').decode()}" for method, url, body in transport.calls).lower()
+
+
+@pytest.mark.parametrize("answer", [
+    None, {"type": "npm", "name": "jquery", "version": "3.6.0", "file": "/dist/file0.js"},
+    {"type": "gh", "name": "someone/jquery", "version": "v3.6.0", "file": "/dist/jquery.js"}, {"type": "gh", "name": "someone/site", "version": "main", "file": "/a.js"}])
+def test_what_a_script_of_the_project_says_of_itself_is_told_to_nobody(tmp_path, answer):
+    """Whatever the index knows of the file."""
+    (tmp_path / "app/js").mkdir(parents=True)
+    for number, (name, head) in enumerate(OF_THE_PROJECT.items()):
+        (tmp_path / "app" / name).write_text(f"{head}{BODY}//{number}")
+    transport = ScriptedTransport({"/lookup/hash/": answer, **ROUTES})
+    scan([tmp_path / "app"], Net(cache_dir=tmp_path / "cache", transport=transport, sleep=lambda s: None), Options(), log=lambda m: None)
+    sent = _sent(transport)
+    assert sent.count("/lookup/hash/") == len(OF_THE_PROJECT)
+    assert "qzv" not in sent and "2.7.31" not in sent
+
+
+def test_a_version_of_the_project_s_own_is_told_to_nobody_under_a_public_name(tmp_path):
+    files = {"js/a.js": f"/*! jQuery v3.6.0-qzv.4 */\n{BODY}".encode(), "js/b.js": f"/*! jquery 2.7.31 */\n{BODY}".encode(), "js/jquery.js": JQUERY}
+    result, transport = scan_tree(tmp_path, files)
+    sent = _sent(transport)
+    assert "registry.npmjs.org/jquery" in sent and "jquery@3.5.1?" in sent
+    assert "qzv" not in sent and "2.7.31" not in sent
+    assert named(result) == {("jquery", "3.6.0")}
+
+
+def test_a_version_that_a_lock_file_states_is_asked_for_only_if_npm_has_it(tmp_path):
+    lock = b'jquery@^3.6.0:\n  version "3.6.0-qzv.4"\n'
+    result, transport = scan_tree(tmp_path, {"yarn.lock": lock, "js/jquery.js": JQUERY})
+    assert "qzv" not in _sent(transport)
+    assert ("jquery", "3.6.0") in named(result)
+
+
+def test_a_library_that_somebody_changed_is_known_by_what_it_says(tmp_path):
+    changed = f"/*! jQuery v3.5.1 */\n{BODY}".encode()
+    result, transport = scan_tree(tmp_path, {"js/jquery.js": changed})
+    [component] = result["components"]
+    assert (component["name"], component["version"], component["confidence"]) == ("jquery", "3.5.1", "declared")
+    assert "jquery@3.5.1?" in _sent(transport)
+
+
+def test_only_names_of_published_packages_are_in_the_list():
+    assert {"jquery", "jquery-ui", "bootstrap", "chalk", "@babel/core", "masonry-layout", "layui", "vue"} <= NPM_NAMES
+    # Of these npm has nothing but what took the name to do harm.
+    assert not {"lodash.js", "jquery-tools", "prettyphoto"} & NPM_NAMES
+    assert all(name == name.lower() and " " not in name for name in NPM_NAMES)

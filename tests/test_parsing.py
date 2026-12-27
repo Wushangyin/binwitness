@@ -804,10 +804,10 @@ def test_github_hash_hit_checks_npm_versions(tmp_path, declared):
 
 
 def test_github_hash_hit_with_matching_banner_keeps_the_stated_version(tmp_path):
-    from test_scripts import JQUERY, hash_hit, named, release, scan_tree
+    from test_scripts import JQUERY, hash_hit, named, release, scan_tree, versions
 
     path, hit = hash_hit(JQUERY, "org/jquery", "v3.6.0")
-    routes = {path: {**hit, "type": "gh"}, "/packages/npm/jquery@3.6.0?": release(JQUERY)}
+    routes = {path: {**hit, "type": "gh"}, "/packages/npm/jquery@3.6.0?": release(JQUERY), "registry.npmjs.org/jquery": versions("3.6.0")}
     result, _ = scan_tree(tmp_path, {"static/js/jquery.js": JQUERY}, routes)
     assert named(result) == {("jquery", "3.6.0")}
     assert result["components"][0]["confidence"] == "exact"

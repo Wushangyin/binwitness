@@ -16,6 +16,7 @@ from collections.abc import Iterable
 from typing import NamedTuple
 
 from binwitness.net import Kind, Net
+from binwitness.npm_names import NPM_NAMES
 from binwitness.upgrades import NPM_ABBREVIATED, NPM_REGISTRY
 from binwitness.versions import compare, prerelease
 
@@ -112,7 +113,10 @@ def identify(net: Net, digest: bytes, head: bytes, declared: dict | None = None,
              projects: Iterable[tuple[str, str]] = ()) -> dict | None:
     """``digest`` is the file's SHA-256, ``head`` its first bytes (where banners live), ``declared`` the npm
     versions that lockfiles or installed packages in the same scan name, by package, ``projects`` the names and
-    versions in the package.json files that the file is below."""
+    versions in the package.json files that the file is below.
+
+    A script of the project's own says a name and a version at its top as a library does. A name is told to nobody unless it is
+    known to be that of a published package, and a version unless npm has it."""
     def stated(name: str) -> set[str]:
         """A project's version is told to nobody unless npm has it."""
         own = {version for project, version in projects if project == name}
@@ -120,10 +124,10 @@ def identify(net: Net, digest: bytes, head: bytes, declared: dict | None = None,
 
     hit = net.get_json(f"{JSDELIVR}/lookup/hash/{digest.hex()}", stable=True, kind=HASH_HIT)
     sha256_b64 = base64.b64encode(digest).decode()
-    candidates = banners(head)
+    candidates = [said for said in banners(head) if said[0] in NPM_NAMES]
     if hit and hit.get("type") == "npm":
         # The index can name a package that carries a copy of the library: the file says whose it is.
-        library = _released(net, [c for c in candidates if c[0] != hit["name"].lower()], sha256_b64)
+        library = _released(net, [said for said in candidates if said[0] != hit["name"].lower()], sha256_b64)
         return library or pin(net, hit, sha256_b64, stated(hit["name"]))
     if hit and hit.get("type") == "gh" and re.match(r"v?\d", hit.get("version") or ""):
         name, version = hit["name"].rsplit("/", 1)[-1].lower(), hit["version"].lstrip("v")
@@ -134,7 +138,7 @@ def identify(net: Net, digest: bytes, head: bytes, declared: dict | None = None,
     if library := _released(net, candidates, sha256_b64):
         return library
     for name, version in candidates[:1]:
-        if release_exists(net, name, version):
+        if version in release_versions(net, name) and release_exists(net, name, version):
             return {"name": name, "version": version, "file": "",
                     "method": "banner comment names an npm release; file differs from the release",
                     "confidence": "declared"}
@@ -144,8 +148,7 @@ def identify(net: Net, digest: bytes, head: bytes, declared: dict | None = None,
 def _released(net: Net, candidates: list[tuple[str, str]], sha256_b64: str) -> dict | None:
     """The first of the releases that a file's banners name, by package and version, that holds the file."""
     for name, version in dict.fromkeys(candidates):
-        file = file_in_release(net, name, version, sha256_b64)
-        if file:
+        if version in release_versions(net, name) and (file := file_in_release(net, name, version, sha256_b64)):
             return {"name": name, "version": version, "file": file,
                     "method": "byte-identical to a file of the npm release (jsDelivr)", "confidence": "exact"}
     return None
@@ -155,11 +158,11 @@ def pin(net: Net, hit: dict, sha256_b64: str, declared) -> dict:
     """A version for a file-hash hit. Returns either name/version or, when releases next to the hit hold the
     same file, ``version`` None with ``same_file_in``."""
     name, version, file = hit["name"], hit["version"], hit.get("file", "")
-    own = [v for v in sorted(declared, key=_npm_order) if file_in_release(net, name, v, sha256_b64)]
+    releases = release_versions(net, name)
+    own = [v for v in sorted(declared, key=_npm_order) if v in releases and file_in_release(net, name, v, sha256_b64)]
     if own:
         return {"name": name, "versions": own, "file": file, "confidence": "exact",
                 "method": "jsDelivr file-hash index; the version is the one a lockfile or package.json declares"}
-    releases = release_versions(net, name)
     if version not in releases:
         return {"name": name, "version": None, "file": file, "same_file_in": [version],
                 "reason": "the npm registry does not list the release the hash index names"}

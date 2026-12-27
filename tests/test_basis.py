@@ -626,7 +626,8 @@ def test_a_package_that_is_one_script(tmp_path):
             (root / name).write_text(content, "utf-8")
         released = {"files": [{"name": "/dist/jquery.min.js", "hash": base64.b64encode(hashlib.sha256(script.encode()).digest()).decode()}]}
         net = Net(cache_dir=tmp_path / "cache", sleep=lambda _: None,
-                  transport=ScriptedTransport({"/lookup/hash/": None, "/packages/npm/jquery@3.4.1": released}))
+                  transport=ScriptedTransport({"/lookup/hash/": None, "/packages/npm/jquery@3.4.1": released,
+                                                     "registry.npmjs.org/jquery": {"versions": {"3.4.1": {}}}}))
         result = scan([root], net, Options(licenses=False, vulnerabilities=False), log=lambda _: None)
         (component,) = [c for c in result["components"] if c["name"] == "jquery"]
         return basis._content(basis.Seen(result, None, evidence.Project(result, []), lambda *_: None), component["purl"])

@@ -346,7 +346,9 @@ release holds it. Otherwise the file is listed in `scripts_without_version` with
 and no component or vulnerability is made of it. The index names one package as well: a file that a fork has
 published unchanged can be listed under the fork's name, unless a banner in it says whose it is.
 
-A banner comment that names a release without a matching file gives a `declared` identification.
+A banner comment that names a release without a matching file gives a `declared` identification. Only names in binwitness's own
+list of published packages are taken from a banner, and only versions that npm has: others are
+[not asked for](network.md), as they may be the project's own.
 
 Build configuration (`*.config.js`, `.eslintrc.js`) and plain sources under `src/`, `scripts/` or `tests/`
 (outside asset and library directories, with no license notice, UMD wrapper or minification) are the project's
