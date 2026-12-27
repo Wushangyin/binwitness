@@ -2,6 +2,7 @@
 import hashlib
 import io
 import json
+import os
 import shutil
 import tarfile
 import threading
@@ -1059,8 +1060,8 @@ def test_a_script_that_a_link_names_is_there_by_that_name_as_well(tmp_path, in_a
 
 
 def link(at, target):
-    try:
-        at.symlink_to(target)
+    try:        # Windows follows its own slashes only, and a link to a folder has to say so there
+        at.symlink_to(target.replace("/", os.sep), target_is_directory=(at.parent / target).is_dir())
     except OSError:
         pytest.skip("no symbolic links here")
 
