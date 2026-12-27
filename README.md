@@ -131,6 +131,10 @@ Candidates are leads for manual review. They are kept out of the findings, the c
 need local copies of the data (`binwitness db sync nvd vulns`); without them the summary says candidates were
 not checked. See [NVD candidates](https://github.com/Wushangyin/binwitness/blob/main/docs/candidates.md).
 
+The application you scan may be a product with CVEs of its own. The summary says when it was not looked up as one;
+`--product vendor:product:version` lists what NVD has of it, apart from the findings, and `binwitness products TEXT` finds
+the name.
+
 ### Upgrade advice
 
 For every vulnerable component binwitness reads all advisories of its package and the list of versions

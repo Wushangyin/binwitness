@@ -44,15 +44,15 @@ Claude Desktop、Cursor 等用 `mcpServers` JSON 文件配置的客户端填同�
 
 | 工具 | 作用 | 发送 |
 |---|---|---|
-| `start_scan` | 在单独的 `binwitness scan` 进程中扫描 root 下的文件，立即返回扫描编号；同一时间只跑一个 | 按所选查询方式，与 `scan` 相同 |
+| `start_scan` | 在单独的 `binwitness scan` 进程中扫描 root 下的文件，立即返回扫描编号；同一时间只跑一个。`products` 指定应用在 NVD 里是哪个产品，同 [`--product`](candidates.md#应用本身--product) | 按所选查询方式，与 `scan` 相同 |
 | `scan_status` | 运行中（已用时间、最后一行进度）、已完成、失败（日志末尾），或 `unreadable`（附 `job.json` 读取错误） | 无 |
 | `open_result` | 登记一个之前生成的 `binwitness.json` 并给出概览 | 无 |
 | `list_scans` | 结果目录中的扫描，以及本次会话打开的结果。`job.json` 损坏时只将对应扫描标为 `unreadable` | 无 |
-| `overview` | 计数、带建议的最严重发现、升级结论、许可证分类，以及按证据来源和佐证情况统计的候选数量 | 无 |
+| `overview` | 计数、带建议的最严重发现、升级结论、许可证分类，按证据来源和佐证情况统计的候选数量，[用户指定的产品](candidates.md#应用本身--product)的 CVE，以及应用本身有没有按产品查过 | 无 |
 | `list_components` | 每个组件一行，可按文本、严重度、生态、许可证分类或升级结论筛选；每页 20 条，最多 100 条 | 无 |
-| `list_unidentified` | 未能识别的 jar、原因、清单提示 `hint`（同时写入 `declared`）、`embedded_coordinates` 及已有的 `same_content_as` 匹配 | 无 |
+| `list_unidentified` | 未能识别的 jar、原因、清单提示 `hint`（同时写入 `declared`）、`embedded_coordinates` 及已有的 `same_content_as` 匹配；`scripts_that_tell_of_themselves`：没有匹配上的脚本在开头注释里怎么说自己 | 无 |
 | `get_component` | 按 purl 或完整名称查一个组件：证据、文件、带修复版本和建议的发现、升级建议、npm 包和 Python 包由谁带入；出现位置按需给出。只给名称的一部分时，列出包含它的名称，不会把其中某个当作答案 | 无 |
-| `get_vulnerability` | 一条发现及其 OSV 记录：详情、受影响范围、参考链接；已有审阅记录时一并附带 `reviews` | 本地数据集没有该记录且允许联网时，向 OSV 发送公告编号 |
+| `get_vulnerability` | 一条发现及其 OSV 记录：详情、受影响范围、参考链接；已有审阅记录时一并附带 `reviews`；也可以是用户指定的产品的一条 CVE，附 NVD 的记录 | 本地数据集没有该记录且允许联网时，向 OSV 发送公告编号 |
 | `upgrade_plan` | 按严重程度排列的步骤：移除、升级、替换，或为内嵌组件更换宿主；每一步写明能消除什么、还剩什么及注意事项，npm 包和 Python 包还写明由谁带入。一个发布族是一步，`per_member` 只列有自己的目标或还剩发现的成员 | 无 |
 | `list_candidates` | 本次扫描的 [NVD 候选](candidates.md)，有未标记组件的排在前面，再按严重程度排列，可按文本（组件、CPE 或 CNA 记录写的产品名）、严重度筛选，或去掉有争议的 | 无 |
 | `get_candidate` | 一条候选：截至上次同步的 NVD 记录，NVD 还没配 CPE 时则是 CNA 的记录（状态、描述、CVSS、CWE、参考链接、CNA 及其日期）、它落到的组件及版本范围和由谁判定、每个组件的标记、每个 CPE 是怎么学到的，以及把它当作发现之前要核对什么 | 无 |
@@ -118,12 +118,14 @@ Claude Desktop、Cursor 等用 `mcpServers` JSON 文件配置的客户端填同�
 
 | 种类 | 查什么 | 查询写法 |
 |---|---|---|
-| `call` | 方法的调用，包括通过它的子类、父类或接口发起的，`through` 写明是哪一种 | `org.example.Foo.bar`，只查一个重载时写 `org.example.Foo.bar(I)V` |
-| `type` | 对一个类的所有引用：创建、继承、调用、用作注解、写在字符串或配置文件里 | `org.example.Foo` |
+| `call` | 方法的调用，包括通过它的子类、父类或接口发起的，`through` 写明是哪一种 | `org.example.Foo.bar`；只查一个重载时写 `org.example.Foo.bar(java.lang.String, int)` 或 `org.example.Foo.bar(Ljava/lang/String;I)V`；构造方法写 `org.example.Foo(int)` 或 `org.example.Foo.<init>` |
+| `type` | 对一个类的所有引用：创建、继承、调用、用作注解、写在字符串或配置文件里 | `org.example.Foo`，内部类写 `org.example.Foo$Bar` 或 `org.example.Foo.Bar` |
 | `string` | 代码里的字符串常量 | 文本的一部分 |
 | `class` | 按名称找类，库里的也找 | 名称的一部分 |
 | `config` | 应用配置文件里的行；`max-http-size` 和 `maxHttpSize` 算同一个名称 | 一行的一部分 |
 | `file` | 按名称找文件 | 名称的一部分 |
+
+写法不适用于该种类的查询会被拒绝，以免被当成“没有搜到”，例如类名缺包名、名称中间带 `*`、文本带引号。查询的方法所在的类不在交付物里（例如 Java 平台的类），而代码里只有带其他参数的调用时，也会拒绝，并列出实际有的参数。只有写出带返回类型的完整描述符，才会得到“没有这样的调用”的回答。只是写法不同的名字，例如源文件路径（`src/main/java/org/example/Foo.java`）、注解写法（`@org.example.Foo`）、大小写写错，会按它指的那个类处理，或者拒绝并给出正确写法。`notes` 写明查询是按哪种读法处理的。
 
 不写 `unit` 时搜索应用自己的代码和文件；`unit: "libraries"` 搜索全部库；写 jar 的文件名、purl 或 `group:artifact` 则只搜那一个。
 
@@ -137,6 +139,8 @@ Claude Desktop、Cursor 等用 `mcpServers` JSON 文件配置的客户端填同�
 因此 `found: false` 只有和 `complete: true` 一起才有意义，而且只对那个范围成立。
 
 多版本 jar（multi-release）为较新 Java 准备的类也会搜索，它们的 `unit` 以所在目录结尾，例如 `example-1.0.jar!/META-INF/versions/17`，`get_class` 和 `get_method` 可以直接使用。同一个 jar 里有两个路径相同、内容不同的文件时，搜索 Java 实际读取的那一个，并把结果标为不完整。
+
+Spring Boot 的 jar 里负责启动的类（`org.springframework.boot.loader`）与库一起搜索。1.15.0 之前的版本没有把它们存入代码库，对这样的扫描结果，`notes` 会说明这一点。
 
 低于 `full` 时，`call` 和 `type` 只接受已发布库和 Java 平台的类，`config` 搜索的是 `read_resource` 所展示的内容，`file` 只接受框架规定的文件名（`web.xml`、`logback.xml`），`class` 只找已发布库的类，`string` 只用于库。命中处如果在调用链以外的应用代码里，同样算搜到，由 `hits_not_shown` 给出所在的 jar，不给位置。`library` 级别只搜索库。
 

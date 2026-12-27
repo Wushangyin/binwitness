@@ -26,7 +26,7 @@ from xml.parsers import expat
 
 import binwitness
 from binwitness import classfile, disassembly
-from binwitness.archive import CONFIG_FOLDERS
+from binwitness.archive import CONFIG_FOLDERS, printable
 from binwitness.places import ARCHIVE_TOKEN, PLACE_TOKEN, Places, archive_suffix
 from binwitness.public_names import (
     JAVA_CLASSES, JAVA_EE_PACKAGES, KEY_WORDS, NAMESPACE_WORDS, XML_PREFIXES, XML_WORDS,
@@ -305,7 +305,7 @@ def _is_public_file(filename: str) -> bool:
 
 
 @functools.cache
-def _java_names() -> tuple[frozenset[str], frozenset[str]]:
+def java_names() -> tuple[frozenset[str], frozenset[str]]:
     """The classes of the Java platform, and its packages with those above them."""
     classes, packages, package = set(), set(JAVA_EE_PACKAGES), ""
     for word in JAVA_CLASSES.split():
@@ -687,7 +687,7 @@ class Masker:
 
     def _is_public_in_text(self, internal_name: str) -> bool:
         """Whether a text may show ``internal_name``: a class or a package that is there for anybody to look up."""
-        java_classes, java_packages = _java_names()
+        java_classes, java_packages = java_names()
         if internal_name in self.application_classes or internal_name in self.packages:
             return False
         return internal_name in java_classes or internal_name in self._lib_prefixes or internal_name in java_packages or (
@@ -708,7 +708,7 @@ class Masker:
     def package_roots(self) -> frozenset[str]:
         """What the name of a class or a package that is known can begin with."""
         return frozenset(name.partition("/")[0] for names in (
-            self.classes, self.packages, self._lib_prefixes, _java_names()[1]) for name in names)
+            self.classes, self.packages, self._lib_prefixes, java_names()[1]) for name in names)
 
     def mask_name(self, name: str) -> str:
         """A token for a name of no other kind."""
@@ -1499,12 +1499,12 @@ class Masker:
                 opened[-1][1] = None
                 view.add(line, ": ", depth)
             elif opened and opened[-1][1]:
-                key = json.loads(raw)
+                key = printable(json.loads(raw))
                 holder = opened[-1][0]
                 path = f"{holder}.{key}" if holder else key
                 view.add(line, json.dumps(self.mask_config_key(key, holder), ensure_ascii=False), depth)
             else:
-                value = json.loads(raw)
+                value = printable(json.loads(raw))
                 if isinstance(value, str):
                     value = self.mask_string(value)
                 elif isinstance(value, (int, float)) and not isinstance(value, bool):
@@ -2231,6 +2231,8 @@ _CLASS_MEMBER_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9_$])(C[0-9]+)\.([mf][0-9]+)(
 _ANY_TOKEN = re.compile(r"(?<![A-Za-z0-9_$\-])(?:[CPKJRmf]|folder|file)[0-9]+(?![A-Za-z0-9_$\-])")
 # The L that starts a class in a descriptor is no part of the name.
 _TYPED_WORD = re.compile(r"(?:(?<=[(\[;)])|(?<=^))L(?=\w[\w$]*(?:/[\w$]+)*;)|(?<=[(\[;)]L)\w+|(?<=^L)\w+(?=[\w$/]*;)|\w+")
+_CLASS_IN_IT = re.compile(r"(?<=L)[^\s;,\[()<>]+(?=;)")
+_DESCRIPTOR = re.compile(r"\((?:\[*(?:[BCDFIJSZ]|L[^\s;,\[()<>]+;))*\)(?:V|\[*(?:[BCDFIJSZ]|L[^\s;,\[()<>]+;))?")
 _WORDS_OF_FORM = frozenset("l pkg maven npm pypi jar war ear zip hpi jpi aar nar kar tar gz tgz class xml properties yml yaml json conf cfg "
                            "ini factories imports meta inf web boot lib classes config etc".split())
 _JAR_TOKEN_RE = re.compile(rf"(?<![A-Za-z0-9_$\-]){ARCHIVE_TOKEN}(?![A-Za-z0-9_$\-])")
@@ -2254,7 +2256,7 @@ class Typed:
         """The argument to call with."""
         if isinstance(value, str):
             if self._masker is not None and self._masker.names_private(value):
-                value = _TYPED_WORD.sub(self._stand_in, value)
+                value = self._without_names(value)
             if not _ANY_TOKEN.search(value):
                 self.echoes(value)
             return value
@@ -2263,6 +2265,17 @@ class Typed:
         if isinstance(value, (list, tuple)):
             return type(value)(self.taken(item) for item in value)
         return value
+
+    def _without_names(self, text: str) -> str:
+        """Of a method with what it takes, one is replaced without the other: a parameter that is guessed right must not get
+        another answer than one guessed wrong, for a method that there is."""
+        method, opened, parameters = text.partition("(")
+        parameters = opened + parameters
+        if not opened or method and self._masker.names_private(method):
+            return _TYPED_WORD.sub(self._stand_in, text)
+        if _DESCRIPTOR.fullmatch(parameters):
+            return method + _CLASS_IN_IT.sub(lambda name: re.sub(r"\w+", self._stand_in, name.group(0)), parameters)
+        return method + _TYPED_WORD.sub(self._stand_in, parameters)
 
     def _stand_in(self, match: re.Match) -> str:
         word = match.group(0)

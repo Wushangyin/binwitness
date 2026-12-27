@@ -1169,6 +1169,22 @@ def packed_unknown(result: dict) -> list[str]:
     return [f"{len(scripts)} packed script{'' if len(scripts) == 1 else 's'} whose contents are not known: {first_few(scripts)}"] if scripts else []
 
 
+def told_by_scripts(result: dict) -> list[str]:
+    """What is known of scripts that no release was found for: what they call themselves, and who has the same file."""
+    says, same_as = defaultdict(list), defaultdict(list)
+    for at, hint in (result.get("script_hints") or {}).items():
+        if (said := hint.get("says")) and said["name"] and said["version"]:
+            says[f"{said['name']} {said['version']}"].append(at)
+        if same := hint.get("same_as"):
+            same_as[f"{same['package']}@{same['version']}"].append(at)
+
+    def told(by_name: dict[str, list[str]], text: str) -> list[str]:
+        count = len({at for there in by_name.values() for at in there})
+        return [f"{count} {text}: {first_few([f'{name} ({nearest_first(there)[0]})' for name, there in sorted(by_name.items())])}"] if count else []
+    return [*told(says, "without a match by what the file says it is, which npm does not confirm"),
+            *told(same_as, "the same as a file that a package has only among its examples, its tests or what it carries of others")]
+
+
 def first_few(found_at: list[str]) -> str:
     return ", ".join(found_at[:3]) + (f" and {len(found_at) - 3} more" if len(found_at) > 3 else "")
 

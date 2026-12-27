@@ -21,6 +21,7 @@ binwitness identifies is named in a warning.
 | `--exclude GLOB` | skip locations, e.g. `*!/<registry/unrelated:*>` for one image of a multi-image tarball. A directory every file under which the pattern skips (`*/target/*`) is not walked at all |
 | `--class-search` | identify rebuilt jars that carry no coordinates (see [below](#rebuilt-jars-without-coordinates---class-search)). Sends one class name per such jar to Maven Central, and asks for the coordinates its name suggests |
 | `--maven-repo URL` | another Maven repository that publishes releases Maven Central does not have: milestones, a vendor's or your company's own. Checked after Central, in the order given, for checksums, jar directories and POM licenses. Repeatable |
+| `--product VENDOR:PRODUCT:VERSION` | what the delivered application is in NVD: its records that cover this version are listed apart from the findings. Repeatable. `binwitness products TEXT` finds the name. Needs the `nvd` dataset; see [The application itself](candidates.md#the-application-itself---product) |
 | `--no-js` / `--no-licenses` / `--no-vulns` | do not look up vendored JavaScript files / licenses / vulnerabilities |
 | `--no-upgrades` | do not work out [upgrade advice](upgrades.md) (saves the advisory and version-list lookups of each vulnerable package) |
 | `--no-reachability` | do not search the findings' [reachability](reachability.md): every Java pair is annotated `not_analysed` (`turned_off`), class files are not parsed and no fix commit is fetched |
@@ -339,16 +340,44 @@ A script is identified by a byte-identical match with a file of an npm release (
 an npm release or a GitHub tag. For a tag, binwitness first verifies the file against the corresponding npm
 release.
 
+A file that differs from the published one in its line ends only, as a checkout on Windows makes it, counts as the same file where
+something at the place speaks for the package as well: its name in the path or in the opening comment, others of its files beside
+the script, or a lock file that asks for it. The `method` of the evidence says so, and `script_files` has the digest of the file as
+delivered. Without any of these the file stays unmatched, with the package in `same_as`.
+
 The index names one release even when many hold the same file, so the version is kept only when the releases
 before and after it hold a different file, or when a lockfile, an installed package or the nearest
 `package.json` above the file (that of `/opt/yarn-v1.22.19` in the Node.js images) states a version whose
 release holds it. Otherwise the file is listed in `scripts_without_version` with the releases found to hold it,
-and no component or vulnerability is made of it. The index names one package as well: a file that a fork has
-published unchanged can be listed under the fork's name, unless a banner in it says whose it is.
+and no component or vulnerability is made of it. The same goes for a file next to a release whose files jsDelivr does not list (those
+over 150 MB), unless the file states its version itself.
 
-A banner comment that names a release without a matching file gives a `declared` identification. Only names in binwitness's own
-list of published packages are taken from a banner, and only versions that npm has: others are
-[not asked for](network.md), as they may be the project's own.
+The index names one package as well, and copies of a library are published in many. Whose a file is goes by what is around it, for
+each place on its own:
+
+- A path that names a package (`webjars/<name>/<version>/`, `node_modules/<name>/`) is tried first, and then what the file says of
+  itself in its opening comment: if that release has the file, it is of that release.
+- A package that has the file only among its examples, its tests, its documentation or the libraries it carries is not named, unless
+  its name is in the path, a lock file above asks for it or others of its files are beside it.
+- A script that a package has in a folder for the libraries of others (`vendor/`, `third-party/`, `bower_components/`), and that names
+  another library at its top, is not named after the package. In a `lib/` folder, the file has to be called what that library is, too.
+- Where the opening comment is about one library and no other, and the file is called what that library is, the file is a `declared`
+  copy of that library, even if npm never had the version, and even beside the files of the package that the index names: a copy of
+  all of slickgrid 2.4.38 has jQuery UI 1.11.3 in it. The `method` says so.
+- What says that it is a part of jQuery UI or Bootstrap ("jQuery UI Dialog 1.7.2", "bootstrap-tooltip.js v2.3.1") is `declared` as
+  `jquery-ui` or `bootstrap` in that version.
+
+The version is then the one in the comment. A few releases were published with the number of an earlier one in their files, and a copy
+of those is listed with the earlier number.
+
+A file that no release has is identified by its opening comment, as `declared`, if npm has that name and version and the release has a
+file of the same name; for a script that several libraries were merged into, the first comment with a version is that of one of
+them, and the release need only exist. Where the comment states only a version, the file's own name is tried, unless the version is one that any file
+may have (`1.0`, `2.0.0`). `0.0.0` is no version: something was to fill it in. Otherwise it stays unmatched, and `script_hints` says what it calls itself (`says`) or which package has the
+same file (`same_as`). The summary names the first few.
+
+A name read from a file, its path or its comments is used only if it is in binwitness's own list of published packages or the index
+named it in this scan. Others are [not asked for](network.md), as they may be the project's own, and stay in `says`.
 
 Build configuration (`*.config.js`, `.eslintrc.js`) and plain sources under `src/`, `scripts/` or `tests/`
 (outside asset and library directories, with no license notice, UMD wrapper or minification) are the project's
@@ -357,6 +386,14 @@ own and are not looked up (`project_scripts`).
 So is a file that matches a release of the very project it is in: the nearest `package.json` above it has the package's
 name and a version that npm does not have, and neither the file's name nor what is at the top of it says the release
 that it matches (`jquery-3.4.1.min.js` does, and is jQuery). No component is made of it.
+
+The scripts in a published jar (a web jar, the pages of swagger-ui or druid) are looked up as well. A library found there is a part
+of that jar: `contained_in` names the jar, as it does for a library merged into one. In a web jar this is often the very library that
+the jar is named after, which is listed twice then: most advisories name the npm package alone (`select2`, and not
+`org.webjars:select2`). What nothing matches there is the jar's own: it is counted in `summary.scripts_in_published_jars` and
+listed in `unmatched_library_scripts` alone. A jar with `BOOT-INF` or `WEB-INF` in it is an application: its scripts are those of what was delivered, even if the
+jar is published. Each script is a request the first time, so a jar with hundreds of them takes a minute or two longer then;
+`--no-js` leaves all scripts out.
 
 Of the files nothing matches, bundler output (webpack, Vite, Parcel chunks) is listed in `bundled_scripts`,
 the rest in `unmatched_scripts`. `packed_scripts` has, with their SHA-256, all that other libraries may be packed into:

@@ -98,6 +98,8 @@ jar 之间按各自 POM 声明的依赖相连，两份 SBOM 都带这张图。�
 
 候选是供人工复核的线索，不计入发现及其计数，也不参与 `--fail-on`。它需要本地数据（`binwitness db sync nvd vulns`），没装时摘要会写明候选未检查。见 [NVD 候选](https://github.com/Wushangyin/binwitness/blob/main/docs/zh-CN/candidates.md)。
 
+被扫描的应用本身也可能是个产品，有自己的 CVE。没有按产品查过时，摘要会写明；用 `--product 厂商:产品:版本` 列出 NVD 中它的记录，与发现分开，名字用 `binwitness products 关键字` 查。
+
 ### 升级建议
 
 对每个有漏洞的组件，binwitness 读取该包的全部公告和实际发布过的版本列表，给出离开这些公告的最近版本，同一主版本线上有的优先。只有换主版本线才有用、没有任何已发布版本有用，或构件已迁到新坐标时，都会写明。Spring 各模块这类一起发布的构件只给一个共同的目标。不评估与应用的兼容性。见[升级建议](https://github.com/Wushangyin/binwitness/blob/main/docs/zh-CN/upgrades.md)。

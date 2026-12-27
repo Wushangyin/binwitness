@@ -25,6 +25,10 @@ matched by its CVE and package, whatever the version, and each gets one status w
 Options of the two scans that decide what is found (`--exclude`, first-party prefixes, `--class-search` and so
 on) are compared as well, and a difference is named, since it can make a finding come or go.
 
+A [product named with `--product`](candidates.md#the-application-itself---product) in both scans is compared as well, apart
+from the findings and not counted with them: a line in the summary, `products` in `comparison.json`, and rows with the ecosystem
+`product named by the user` in `comparison.csv`. One that is named in one scan only is not compared, and that is said.
+
 Projects that only one of the scans [could not cover](scanning.md#dependency-files-that-are-not-read) are named
 too. A project is told by its folder below the input. A folder or archive that differs only in a version, a date
 or a commit (`shop-1.0/web`, then `shop-1.1/web`) is the same one, and so is an image that has another tag, comes from
@@ -92,8 +96,9 @@ lock file listed, is gone (`component-removed`) when the new delivery has an ins
 
 A library known only by a [version number left behind](scanning.md#version-numbers-left-behind) is `unconfirmed`
 (`no-longer-stated`) when the file that held it is still delivered and says no version any more: the number may have been taken
-out, and the library not. Scans made before 1.10.0 did not look for such numbers. What they find is `new` with the
-reason `not-looked-for-before` when it is compared with an older scan, which does not mean that it was added since.
+out, and the library not. Scans made before 1.10.0 did not look for such numbers, and those before 1.15.0 did not look up the
+[scripts in published jars](scanning.md#vendored-javascript-files). What is found by these alone is `new` with the reason
+`not-looked-for-before` when it is compared with an older scan, which does not mean that it was added since.
 
 Packed front-end code (`packed_scripts`) does not tell all that is in it. When the lock file or `node_modules` that had an npm
 package is gone, and the new delivery has such code that may be made of it, the finding is `unconfirmed`

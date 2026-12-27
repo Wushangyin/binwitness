@@ -278,6 +278,54 @@ the product its record names and the day it published the record, list the modul
 and the classes the fix changed (with those the jar holds, and the commits they were read from), and give the
 flags.
 
+## The application itself: `--product`
+
+What was delivered is often a product with CVEs of its own. An advisory names a package, so it reaches the application only
+where that is published as one, and NVD's records are looked up only for the products that components are linked with. The
+summary says so where the application was not looked up as a product:
+
+```
+application  none of the components is known to be the application itself; NVD's records about a product were looked up only for the 6 that components are linked with
+             if NVD has it as a product, --product vendor:product:version checks that (binwitness products TEXT finds the name)
+```
+
+What the application is, is told by where things lie: what holds a `BOOT-INF` or a `WEB-INF`, first-party jars, and a jar that
+is all there was to scan. Nothing is said of it where it is a component with a linked CPE, nor where only libraries were
+delivered. The same sentence is in `components.csv` (`vulnerabilities as a product`), in `summary.application` of
+`binwitness.json` and in the MCP server's `overview`.
+
+What NVD calls an application is never guessed from its name, as names collide. You name it:
+
+```
+$ binwitness products xxl
+    24 records  xuxueli:xxl-job
+     2 records  xuxueli:xxl-api
+...
+$ binwitness scan delivery.zip -o out --product xuxueli:xxl-job:2.4.0
+...
+product      xuxueli:xxl-job 2.4.0, named by the user: 11 of its 24 NVD records cover this version, not counted above: critical 1, high 4, medium 5, low 1
+             of these: by a range without a first version 8
+```
+
+`--product` takes `vendor:product:version` or a CPE 2.3 name, and can be given several times. It needs the `nvd` dataset. A
+name that the dataset does not have is refused, with similar ones: no records would look like no vulnerabilities. So is a version
+that cannot be compared with the ranges of the records, such as `9,4,0` or `release-9.4.0`.
+
+What is found is a group of its own, `products` in `binwitness.json`: it is not counted with the findings, does not take part
+in `--fail-on` and is not in the SBOMs, as NVD's ranges are often wider than what is affected. In `vulnerabilities.csv` its
+rows say `product named by the user` in `affects`. Each record has the ranges that cover the version and what to look at:
+
+| Flag | Meaning |
+|---|---|
+| `no_first_version` | the range states no first version, so that it covers every older one whether it was affected or not |
+| `only_together_with_another_product` | NVD lists it only together with another product, or running on a platform |
+| `disputed` | the CVE is disputed |
+
+A record that is a finding or a candidate of a component as well names that component (`also_of`), and stays one row in
+`vulnerabilities.csv`. Records that state no version are listed apart (`records_without_version`). Whether the application's
+code reaches the flaw is not analysed for a product. [`compare`](comparing.md) compares what two scans found for a product
+that is named in both.
+
 ## New CVEs show up here first
 
 Candidates are also where a new CVE shows up first. A CVE is often published with a CPE weeks or months before

@@ -5,6 +5,7 @@ import json
 import socket
 import threading
 import time
+import urllib.error
 
 import pytest
 
@@ -241,3 +242,67 @@ def test_a_part_of_what_was_asked_for_whole_is_a_failed_lookup(tmp_path):
     with pytest.raises(net.NetError, match="206"):
         asking.get("https://example.org/a.pom")
     assert asking.get("https://example.org/a.jar", headers={"Range": "bytes=0-9"}) == b"<project/>"
+
+
+def test_the_first_connection_that_is_not_made_is_told_once(tmp_path):
+    told, tried = [], []
+
+    def nowhere(method, url, body, headers):
+        tried.append(url)
+        raise urllib.error.URLError(socket.gaierror(-2, "Name or service not known"))
+    asking = net.Net(cache_dir=tmp_path, transport=nowhere, sleep=lambda s: None, on_unreachable=lambda *what: told.append((*what, len(tried))))
+    for host in ("a.example", "b.example"):
+        with pytest.raises(net.NetError, match="after 6 attempts"):
+            asking.get(f"https://{host}/x")
+    assert told == [("a.example", "Name or service not known", 1)] and len(tried) == 12
+
+
+@pytest.mark.parametrize("answer", [(503, b""), (404, b""), http.client.InvalidURL("no host given"), http.client.IncompleteRead(b"part")])
+def test_an_answer_of_any_kind_is_no_failed_connection(tmp_path, answer):
+    def transport(method, url, body, headers):
+        if isinstance(answer, Exception):
+            raise answer
+        return *answer, {}
+    told = []
+    asking = net.Net(cache_dir=tmp_path, transport=transport, sleep=lambda s: None, on_unreachable=lambda *what: told.append(what))
+    try:
+        asking.get("https://a.example/x")
+    except net.NetError:
+        pass
+    assert told == []
+
+
+def test_the_first_of_a_host_s_addresses_that_does_not_answer_is_told_at_once(tmp_path, monkeypatch):
+    """Eight addresses, each given ten seconds: the request itself fails after more than a minute."""
+    tried, told = [], []
+
+    def dropped(target, timeout, source_address=None):
+        tried.append(target)
+        raise TimeoutError("timed out")
+    monkeypatch.setattr(net, "resolve", lambda *_: [(None, None, None, "", (f"192.0.2.{n}", 443)) for n in range(8)])
+    monkeypatch.setattr(net.socket, "create_connection", dropped)
+    asking = net.Net(cache_dir=tmp_path, retries=1, on_unreachable=lambda *what: told.append((*what, len(tried))))
+    with pytest.raises(net.NetError):
+        asking.get("https://a.example/x")
+    assert told == [("a.example", "timed out", 1)] and len(tried) == 8
+
+
+def test_a_name_lookup_without_an_answer_is_told_before_its_deadline(tmp_path, monkeypatch):
+    released, told = threading.Event(), []
+    monkeypatch.setattr(net, "CONNECT_TIMEOUT", 0.05)
+    monkeypatch.setattr(net.socket, "getaddrinfo", lambda *_: released.wait(5) and [])
+
+    def transport(method, url, body, headers):
+        # Told while the lookup still waits: only then is it let go.
+        net.resolve("a.example", 443, timeout=5, lookup=net.socket.getaddrinfo)
+        return 200, b"{}", {}
+    asking = net.Net(cache_dir=tmp_path, transport=transport, on_unreachable=lambda *what: (told.append(what), released.set()))
+    asking.get("https://a.example/x")
+    assert told == [("a.example", "no answer to the name lookup")]
+
+
+def test_what_is_told_of_one_request_is_not_told_of_the_next_in_its_thread(tmp_path):
+    """The connections of sync and of other tools have nobody to tell."""
+    asking = net.Net(cache_dir=tmp_path, transport=ScriptedTransport({"": {}}), on_unreachable=lambda *_: pytest.fail("told"))
+    asking.get("https://a.example/x")
+    net._not_connected("elsewhere")

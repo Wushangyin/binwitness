@@ -171,7 +171,7 @@ def make_class(name: str, super_name: str = "java/lang/Object", interfaces: tupl
     methods ``calls`` (owner, name), the methods ``virtual`` through invokevirtual and ``interface_calls`` through
     invokeinterface, reads the static fields ``fields`` and loads ``strings``; ``prefix`` is code before all that.
     It declares the instance methods ``declares`` too ("name", "name(I)V" with a descriptor, "static name" for a
-    static one, "abstract name" for an abstract one). Its constant pool holds references ``unused`` that no code
+    static one, "abstract name" for an abstract one, "bridge name(I)V" for a bridge). Its constant pool holds references ``unused`` that no code
     makes. ``lambdas`` (owner, name): a lambda made of each static method. ``handles``: a method handle of each
     loaded and left unused. ``nesting``:
     the first annotation holds one in an element, that one another, so many deep. ``marks`` (type, text): annotations
@@ -240,9 +240,11 @@ def make_class(name: str, super_name: str = "java/lang/Object", interfaces: tupl
             method_name = declared.removeprefix("abstract ")
             methods.append(u2(0x0401) + u2(pool.utf8(method_name)) + u2(pool.utf8("()V")) + u2(0))
             continue
-        static, declared = declared.startswith("static "), declared.removeprefix("static ")
+        # What the compiler adds for a method whose parameters are narrower than those of the one that it overrides.
+        flags = 0x0009 if declared.startswith("static ") else 0x1041 if declared.startswith("bridge ") else 0x0001
+        declared = declared.removeprefix("static ").removeprefix("bridge ")
         declared_name, _, descriptor = declared.partition("(")
-        methods.append(method(0x0009 if static else 0x0001, declared_name, f"({descriptor}" if descriptor else "()V",
+        methods.append(method(flags, declared_name, f"({descriptor}" if descriptor else "()V",
                               b"\xb1"))
 
     if default is not None:

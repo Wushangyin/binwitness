@@ -1074,8 +1074,8 @@ def test_upgrade_advice_names_the_nearest_release_outside_the_advisories(tmp_pat
     out = tmp_path / "out"
     write_all(result, out)
     rows = {r.split(",")[1]: r for r in (out / "components.csv").read_text("utf-8-sig").splitlines()}
-    assert rows["name"].endswith(",upgrade,upgrade family,brought in by")
-    assert rows["org.example:lib"].endswith(",upgrade 1.1,,")
+    assert rows["name"].endswith(",upgrade,upgrade family,brought in by,vulnerabilities as a product")
+    assert rows["org.example:lib"].endswith(",upgrade 1.1,,,")
     assert {"name": "binwitness:upgrade", "value": "upgrade 1.1"} in next(
         c for c in cyclonedx(result)["components"] if c["name"] == "lib")["properties"]
     # A member of a release family: the family's advice leads, so the column alone does not split the family.
@@ -1086,7 +1086,7 @@ def test_upgrade_advice_names_the_nearest_release_outside_the_advisories(tmp_pat
     write_all(result, out)
     rows = {r.split(",")[1]: r for r in (out / "components.csv").read_text("utf-8-sig").splitlines()}
     assert rows["org.example:lib"].endswith(",upgrade 1.2 (1 remain) with its family (alone: upgrade 1.1),"
-                                            "org.example@1.0 (2 artifacts): upgrade 1.2 (1 remain),")
+                                            "org.example@1.0 (2 artifacts): upgrade 1.2 (1 remain),,")
 
 
 def test_without_upgrade_advice_no_version_list_or_package_query_is_fetched(tmp_path, delivery):
@@ -1546,3 +1546,17 @@ def test_a_library_merged_into_a_jar_in_two_versions_is_told(tmp_path):
     (tmp_path / "json-2.11.jar").write_bytes(make_jar("org.example", "json", "2.11"))
     result = scan([tmp_path], Net(tmp_path / "cache", transport=ScriptedTransport({})), Options())
     assert result["merged_in_two_versions"] == [] and not any("more than one version" in text for text in result["warnings"])
+
+
+def test_a_scan_without_a_network_says_so_at_once(tmp_path):
+    """Ten minutes of retries went by without a word."""
+    def nowhere(*_):
+        raise ConnectionRefusedError(111, "Connection refused")
+    (tmp_path / "lib-1.0.jar").write_bytes(make_jar("org.example", "lib", "1.0"))
+    for offline, expected in ((False, 1), (True, 0), (False, 1)):
+        said = []
+        net = Net(cache_dir=tmp_path / "cache", transport=nowhere, sleep=lambda s: None, offline=offline)
+        scan([tmp_path / "lib-1.0.jar"], net, Options(), log=said.append)
+        told = [line for line in said if line.startswith("cannot connect to ")]
+        assert len(told) == expected
+        assert not told or "(Connection refused)" in told[0] and "--offline" in told[0]

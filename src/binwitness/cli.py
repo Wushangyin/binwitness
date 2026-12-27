@@ -1,4 +1,4 @@
-"""Command line: binwitness scan, compare, crosscheck, cache, db and mcp."""
+"""Command line: binwitness scan, compare, crosscheck, products, cache, db and mcp."""
 from __future__ import annotations
 
 import argparse
@@ -9,7 +9,7 @@ import threading
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from binwitness import __version__, basis, carried, codestore, comparison, evidence, progress, reviews
+from binwitness import __version__, basis, carried, codestore, comparison, evidence, products, progress, reviews
 from binwitness.crosscheck import CLASSES, crosscheck, load_other
 from binwitness.localdb import (DATASETS, GROUPS, HASHES_REFRESH_DAYS, STALE_DAYS, LocalDb, SyncError,
                                 default_db_dir, expand)
@@ -178,6 +178,23 @@ def _database(args) -> int:
     return 1 if any(o.startswith("failed") for o in outcomes.values()) else 0
 
 
+def _products(parser: argparse.ArgumentParser, args) -> int:
+    store = LocalDb.open(args.db_dir)
+    if store is None or not store.has("nvd"):
+        parser.error("the names come from the local nvd dataset, which is not installed (binwitness db sync nvd)")
+    found = products.find(store, args.text)
+    as_of = f"in NVD's records of {(store.data_as_of('nvd') or '?')[:10]}"
+    if not found:
+        print(f"no product or vendor {as_of} has {args.text!r} in its name", file=sys.stderr)
+        return 1
+    for vendor, product, records in found[:args.limit]:
+        print(f"{records:6} record{' ' if records == 1 else 's'}  {products.written(vendor, product)}")
+    if len(found) > args.limit:
+        print(f"       ... {len(found) - args.limit} more (--limit)")
+    print(f"for a scan: --product {products.written(*found[0][:2])}:VERSION ({as_of})", file=sys.stderr)
+    return 0
+
+
 def _wanted(parser: argparse.ArgumentParser, args) -> int:
     if args.out.is_dir():
         parser.error(f"--out {args.out} is a directory; give the name of the list to write")
@@ -324,6 +341,9 @@ def _main(argv: list[str] | None) -> int:
     run.add_argument("--keep-code", action="store_true",
                      help="write analysed application classes, resources and finding-referenced library classes to "
                           "code/ beside binwitness.json, for MCP code tools (requires reachability)")
+    run.add_argument("--product", action="append", default=[], metavar="VENDOR:PRODUCT:VERSION",
+                     help="what the delivery is, as NVD names it: its CVEs at this version are listed apart from those of "
+                          "the components (repeatable; `binwitness products TEXT` finds the name)")
     run.add_argument("--unpacker", help="rar/7z extractor to use (unrar, 7z or bsdtar; default: first on PATH)")
     run.add_argument("--fail-on", choices=[s.lower() for s in SEVERITIES[:4]],
                      help="exit with status 3 if any vulnerability at or above this severity is found, or 4 if "
@@ -359,6 +379,12 @@ def _main(argv: list[str] | None) -> int:
                         help=f"response cache, for the advisories that reviews quote (default {default_cache_dir()}, or "
                              f"$BINWITNESS_CACHE); nothing is fetched")
     _db_dir_argument(judged)
+
+    named = commands.add_parser("products", help="find what NVD calls a product, for scan --product: the names in the local nvd "
+                                                 "dataset that have a text in them, with how many CVE records each has")
+    named.add_argument("text", metavar="TEXT", help="a part of the product's name or of its vendor's, or both as vendor:product")
+    named.add_argument("--limit", type=_at_least_one, default=30, help="how many to list, the nearest first (default 30)")
+    _db_dir_argument(named)
 
     database = commands.add_parser("db", help="local copies of public datasets: sync, status, remove")
     actions = database.add_subparsers(dest="action", required=True)
@@ -425,6 +451,8 @@ def _main(argv: list[str] | None) -> int:
         return _database(args)
     if args.command == "mcp":
         return _serve(parser, args)
+    if args.command == "products":
+        return _products(parser, args)
     if args.command == "cache":
         return _wanted(parser, args) if args.action == "wanted" else _fetch(parser, args)
     if args.command == "compare":
@@ -468,7 +496,14 @@ def _main(argv: list[str] | None) -> int:
             parser.error("--fail-on-ignore-dev needs --fail-on")
         if args.keep_code and args.no_reachability:
             parser.error("--keep-code needs the reachability analysis that --no-reachability turns off")
+        if args.product and args.no_vulns:
+            parser.error("--product needs the vulnerability lookup that --no-vulns turns off")
         repositories = _repositories(parser, args.maven_repo)
+        if args.product:
+            try:
+                products.of_the_store(LocalDb.open(args.db_dir), args.product)
+            except ValueError as error:
+                parser.error(str(error))
         _output_directory(parser, args.out)
         options = Options(first_party_groups=tuple(args.first_party_group),
                           first_party_jars=tuple(args.first_party_jar),
@@ -476,7 +511,7 @@ def _main(argv: list[str] | None) -> int:
                           scan_js=not args.no_js, licenses=not args.no_licenses,
                           vulnerabilities=not args.no_vulns, workers=args.workers, unpacker=args.unpacker,
                           class_search=args.class_search, maven_repos=repositories, upgrades=not args.no_upgrades,
-                          reachability=not args.no_reachability, keep_code=args.keep_code,
+                          reachability=not args.no_reachability, keep_code=args.keep_code, products=tuple(args.product),
                           lookup="local" if args.offline and args.lookup == "auto" else args.lookup)
         local = args.offline or args.lookup == "local"
         db = None if args.lookup == "online" else LocalDb.open(args.db_dir)

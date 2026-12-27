@@ -74,7 +74,7 @@ def test_without_a_root_only_opening_a_result_works(tmp_path, result_dir):
     assert next(iter(overview)) == "coverage"
     coverage = overview["coverage"]
     assert coverage["not_identified"] == {"unidentified_jars": 1, "unmatched_scripts": 0, "bundled_scripts": 0,
-                                          "scripts_without_version": 0, "first_party_jars": 1,
+                                          "scripts_without_version": 0, "unmatched_scripts_of_published_jars": 0, "first_party_jars": 1,
                                           "requirements_without_version": 0, "packages_outside_registries": 0,
                                           "linux_distribution_python_packages": 0, "packed_scripts_of_unknown_contents": 0}
     assert coverage["not_covered"] == {}

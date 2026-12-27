@@ -24,7 +24,7 @@ from pathlib import Path
 from urllib.parse import unquote
 from typing import Any
 
-from binwitness import (__version__, basis, codesearch, codestore, disassembly, evidence as checks, facts, licenses, masking, reachability, reviews,
+from binwitness import (__version__, basis, codesearch, codestore, disassembly, evidence as checks, facts, licenses, masking, products, reachability, reviews,
                         uncovered, upgrades, vulns)
 from binwitness.crosscheck import CLASSES, crosscheck, load_other
 from binwitness.localdb import LocalDb
@@ -54,6 +54,7 @@ LOCATIONS_SHOWN = 200
 DETAILS_SHOWN = 4000
 REFERENCES_SHOWN = 20
 DESCRIPTION_BRIEF = 300
+IDS_SHOWN = 300
 CHAIN_STEPS_SHOWN = 40
 QUEUE_FINDINGS_SHOWN = 20
 METHODS_PER_STEP = 30
@@ -236,6 +237,13 @@ class Refused(Exception):
         self.settled = settled
 
 
+def _scrubbed(error: Exception) -> Exception:
+    """An error whose text is what the client may see, with the client's own words put back into it: scrubbed again, a name
+    that was guessed right would become its token, and one that was guessed wrong would not."""
+    error.is_scrubbed = True
+    return error
+
+
 def default_results_dir() -> Path:
     if os.name == "nt":
         base = os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local"
@@ -296,6 +304,22 @@ def _published(record: Any) -> frozenset[str]:
         return frozenset({record} if " " in record.strip() or "://" in record else ())
     within = record.values() if isinstance(record, dict) else record if isinstance(record, list) else ()
     return frozenset().union(*map(_published, within))
+
+
+def _texts(value: Any) -> frozenset[str]:
+    """Every string in what is said of a product, which is public but for the components that a record is of as well."""
+    if isinstance(value, str):
+        return frozenset({value})
+    within = [held for key, held in value.items() if key != "also_of"] if isinstance(value, dict) else value if isinstance(value, list) else ()
+    return frozenset().union(*map(_texts, within))
+
+
+def _product_brief(entry: dict) -> dict:
+    description = entry["description"]
+    return {"id": entry["id"], "severity": entry["severity"], "cvss_score": entry["cvss_score"],
+            "known_exploited_since": entry["kev_date_added"], "versions": entry["versions"], "flags": entry["flags"],
+            "also_of": entry["also_of"], "description": description if len(description) <= DESCRIPTION_BRIEF
+            else description[:DESCRIPTION_BRIEF].rsplit(" ", 1)[0] + " ..."}
 
 
 def _numbered(lines: list[tuple[int, str]], line: int, character: int) -> tuple[str, dict]:
@@ -386,8 +410,16 @@ class Service:
                    licenses: bool = True, upgrade_advice: bool = True, javascript: bool = True,
                    class_search: bool = False, first_party_groups: list[str] | None = None,
                    first_party_jars: list[str] | None = None, first_party_npm: list[str] | None = None,
-                   exclude: list[str] | None = None, reachability_analysis: bool = True) -> dict:
+                   exclude: list[str] | None = None, reachability_analysis: bool = True,
+                   named_products: list[str] | None = None) -> dict:
         lookup = self._lookup(lookup)
+        if named_products:
+            if not vulnerabilities:
+                raise Refused("a scan without the vulnerability lookup cannot look up what the user named either")
+            try:
+                products.of_the_store(self._local_db(), named_products)
+            except ValueError as error:
+                raise Refused(str(error)) from None
         if class_search and not self.config.allow_class_search:
             raise Refused("class search sends class names to Maven Central and is off on this server; it is "
                           "turned on by starting the server with --allow-class-search")
@@ -410,7 +442,8 @@ class Service:
                     command.append(f"{flag}={value}")
             for flag, values in (("--maven-repo", self.config.maven_repos),
                                  ("--first-party-group", first_party_groups), ("--first-party-jar", first_party_jars),
-                                 ("--first-party-npm", first_party_npm), ("--exclude", exclude)):
+                                 ("--first-party-npm", first_party_npm), ("--exclude", exclude),
+                                 ("--product", named_products)):
                 for value in values or ():
                     command.append(f"{flag}={value}")
             keep_code = self.config.code_access != "none" and reachability_analysis
@@ -526,12 +559,32 @@ class Service:
             "upgrades": upgrades_block if options.get("upgrades") else self._no_upgrades(result),
             "licenses": s["licenses"] if options.get("licenses", True) else "not looked up",
             "candidates": self._candidate_state(result),
+            **self._as_a_product(result, masker),
             "warnings": {"total": len(result["warnings"]),
                          "first": [masker.places.sentence(text) if masker else text for text in result["warnings"][:10]]},
             "next": "list_components (min_severity, text), get_component, get_vulnerability, upgrade_plan; "
                     "list_candidates and get_candidate for the candidates (leads, not findings)",
         }
-        return masker.scrub_value(out, _published([finding.get("summary") for finding in worst])) if masker else out
+        # What the user named is a name of NVD's, and so is what is said of it.
+        public = _published([finding.get("summary") for finding in worst]) | _texts([out.get("products"), out.get("application")])
+        return masker.scrub_value(out, public) if masker else out
+
+    @staticmethod
+    def _as_a_product(result: dict, masker: masking.Masker | None) -> dict:
+        """What NVD has of the products that the user named, or that the application was not looked up as one."""
+        out: dict = {}
+        if told := products.told(result, masker.places.sentence if masker else str):
+            out["application"] = {"not_checked": told, "hint": products.HINT}
+        for one, counted in zip(result.get("products") or (), (result["summary"] or {}).get("products") or ()):
+            entries = one["vulnerabilities"]
+            out.setdefault("products", []).append({
+                **counted, "named_by": "the user", "basis": one["basis"],
+                "flagged": {flag: {"count": n, "meaning": products.FLAGS[flag]} for flag, n in counted["flagged"].items()},
+                "worst": [_product_brief(entry) for entry in entries[:10]],
+                "ids": [entry["id"] for entry in entries[:IDS_SHOWN]], "ids_not_shown": max(0, len(entries) - IDS_SHOWN),
+                "records_without_version": one["records_without_version"][:IDS_SHOWN],
+                "note": "not counted with the vulnerabilities of the components; get_vulnerability opens each"})
+        return out
 
     def list_components(self, scan_id: str, text: str | None = None, min_severity: str | None = None,
                         ecosystem: str | None = None, license_family: str | None = None,
@@ -603,9 +656,21 @@ class Service:
         out = {"coverage": self._coverage(result, path, masker), **paging,
                "jars": jars_out,
                "unmatched_scripts": len(result["unmatched_scripts"]),
+               "scripts_that_tell_of_themselves": self._script_hints(result),
                "note": "these are not covered by the findings; an unidentified jar may be first-party code, a "
                        "rebuilt library or a vendor's own release"}
         return masker.scrub_value(out) if masker else out
+
+    def _script_hints(self, result: dict) -> dict:
+        """What is known of scripts without a match. At masked access only how many: a script of the application's own can
+        call itself by its name."""
+        hints = result.get("script_hints") or {}
+        out: dict = {"total": len(hints)}
+        if self.config.code_access != "masked":
+            out["first"] = [{"filename": at.rpartition("/")[2], **hint} for at, hint in list(hints.items())[:PAGE]]
+            out["meaning"] = ("says: the name and version in the file's opening comment, which npm does not confirm; same_as: a package that has "
+                              "the same file only among its examples, its tests or what it carries of others")
+        return out
 
     def get_component(self, scan_id: str, purl: str, include_locations: bool = False) -> dict:
         path, result = self._result(scan_id)
@@ -679,6 +744,8 @@ class Service:
                                                                            "below_listed_lines", "corroborated",
                                                                            "corroborated_by")},
                                   "flags": flags_of(c["affects"][ref])} for c in mine]
+            if not_checked := next((row["text"] for row in products.not_checked(result) if row["purl"] == ref), None):
+                out["as_a_product"] = {"not_checked": not_checked, "hint": products.HINT}
             out["candidates_note"] = (
                 "leads, not findings; get_candidate shows one" if mine else
                 "no candidate: " + ("no CPE could be learned for this package, so NVD was not checked"
@@ -695,6 +762,18 @@ class Service:
         wanted = vuln_id.strip().upper()
         key = next((k for k, v in table.items() if wanted in {k.upper(), *map(str.upper, v["aliases"]),
                                                               *map(str.upper, v.get("osv_ids", []))}), None)
+        of_products = [(one, entry) for one in result.get("products") or () for entry in one["vulnerabilities"]
+                       if entry["id"] in ({key, *table[key]["aliases"]} if key else {wanted})]
+        named_by_the_user = [{"product": one["product"], "version": one["version"], "basis": one["basis"], "versions": entry["versions"],
+                              "flags": {flag: products.FLAGS[flag] for flag in entry["flags"]}, "also_of": entry["also_of"]}
+                             for one, entry in of_products]
+        if key is None and of_products:
+            record = {k: v for k, v in of_products[0][1].items() if k not in ("versions", "flags", "also_of")}
+            payload = {"coverage": self._coverage_in_brief(result), "vulnerability": record, "products_named_by_the_user": named_by_the_user,
+                       "note": "of a product that the user named, not of a component: it is not among the findings, no published package "
+                               "is looked for that has a fix, whether the application's code calls it was not analysed, and "
+                               "record_review does not take it"}
+            return masker.scrub_value(payload, _texts(payload)) if masker else payload
         if key is None:
             if wanted in (result.get("candidates") or {}):
                 raise Refused(f"{vuln_id} is not a finding but a candidate of this scan; get_candidate shows it")
@@ -713,9 +792,9 @@ class Service:
         packages = {(named[ref]["ecosystem"], named[ref]["name"]) for ref in entry["affects"] if ref in named}
         record = {k: v for k, v in entry.items() if k != "affects"}
         payload = {"coverage": self._coverage_in_brief(result, affects), "vulnerability": record, "matched_by": MATCHED_BY,
-                   "affects": affects,
+                   "affects": affects, **({"products_named_by_the_user": named_by_the_user} if of_products else {}),
                    "advisories": [self._advisory(osv_id, packages) for osv_id in entry.get("osv_ids") or [key]]}
-        shown = masker.scrub_value(payload, _published([record, payload["advisories"]])) if masker else payload
+        shown = masker.scrub_value(payload, _published([record, payload["advisories"]]) | _texts(named_by_the_user)) if masker else payload
         return self._with_reviews(shown, scan_id, path, key)
 
     def list_candidates(self, scan_id: str, text: str | None = None, min_severity: str | None = None,
@@ -1747,6 +1826,8 @@ class Service:
         if wanted in (result.get("candidates") or {}):
             found.append((wanted, "candidate", result["candidates"][wanted]))
         if not found:
+            if any(entry["id"] == wanted for one in result.get("products") or () for entry in one["vulnerabilities"]):
+                raise Refused(f"{given} affects what the user named the application to be, not a component: a review is of a component's finding")
             raise Refused(f"{given} is not among this scan's findings or candidates")
         return found
 
@@ -1847,10 +1928,12 @@ class Service:
             out = cached.masker.scrub_error_text(out, pairs)
         return out
 
-    def _scrub_error_for_call(self, message: str, method, args: tuple, kwargs: dict) -> str:
-        """Extract ``scan_id`` and ``access`` from a tool call and scrub ``message`` centrally."""
+    def _scrub_error_for_call(self, error: Exception, method, args: tuple, kwargs: dict) -> str:
+        """The text of what a tool call raised, scrubbed where the tool's own wrapper did not get to it."""
+        if getattr(error, "is_scrubbed", False):
+            return str(error)
         scan_id, access = _extract_call_context(method, args, kwargs)
-        return self._scrub_error_message(message, scan_id=scan_id, access=access, args=args, kwargs=kwargs)
+        return self._scrub_error_message(str(error), scan_id=scan_id, access=access, args=args, kwargs=kwargs)
 
     def _store(self, scan_id: str) -> codestore.CodeStore:
         directory = self._directory(scan_id)
@@ -2114,6 +2197,7 @@ class Service:
                                "bundled_scripts": len(result.get("bundled_scripts") or []),
                                "packed_scripts_of_unknown_contents": len(uncovered.packed_alone(result)),
                                "scripts_without_version": len(result.get("scripts_without_version") or []),
+                               "unmatched_scripts_of_published_jars": (s.get("scripts_in_published_jars") or {}).get("unmatched", 0),
                                "requirements_without_version": sum(
                                    len(entry["requirements"]) for entry in result.get("unpinned_requirements") or []),
                                "packages_outside_registries": len(result.get("outside_registry") or []),
@@ -2502,8 +2586,8 @@ def _wrap_service_tools(cls):
                     cleaned = self._scrub_error_message(message, scan_id=scan_id, access=access, args=args, kwargs=kwargs)
                     cleaned = typed.restored(cleaned) if typed is not None else cleaned
                     if cleaned != str(refusal):
-                        raise Refused(cleaned) from None
-                    raise
+                        raise _scrubbed(Refused(cleaned)) from None
+                    raise _scrubbed(refusal)
                 except Exception as error:
                     original = str(error)
                     message = typed.hold(original) if typed is not None else original
@@ -2515,8 +2599,8 @@ def _wrap_service_tools(cls):
                         except Exception:  # noqa: BLE001
                             pass
                         if str(error) != cleaned:
-                            raise RuntimeError(f"{type(error).__name__}: {cleaned}") from None
-                    raise
+                            raise _scrubbed(RuntimeError(f"{type(error).__name__}: {cleaned}")) from None
+                    raise _scrubbed(error)
 
             wrapped.__signature__ = signature
             return wrapped
@@ -2534,7 +2618,8 @@ front-end builds) with the evidence for each, and reports the advisories OSV rec
 Typical use: start_scan, then scan_status until finished, then overview; drill down with list_components, \
 get_component and get_vulnerability; upgrade_plan says which published version leaves each finding behind. \
 list_candidates and get_candidate show NVD records no advisory attributes to a package, matched to components \
-through a learned CPE. open_result reads a binwitness.json made earlier on the command line.
+through a learned CPE. open_result reads a binwitness.json made earlier on the command line. When overview says \
+that the application was not looked up as a product, ask the user what it is and give start_scan that in products; do not guess it.
 
 When reporting to the user:
 - Lead with coverage: name what was not identified, not covered (a project that came without its \
@@ -2593,9 +2678,9 @@ def build_server(service: Service):
         try:
             return await anyio.to_thread.run_sync(lambda: method(*args, **kwargs))
         except Refused as refusal:
-            raise ToolError(service._scrub_error_for_call(str(refusal), method, args, kwargs)) from None
+            raise ToolError(service._scrub_error_for_call(refusal, method, args, kwargs)) from None
         except Exception as error:  # the model needs the reason to recover; a bare "error executing" gives none
-            cleaned = service._scrub_error_for_call(str(error), method, args, kwargs)
+            cleaned = service._scrub_error_for_call(error, method, args, kwargs)
             raise ToolError(f"{type(error).__name__}: {cleaned}") from None
 
     @server.tool(title="Start a scan", structured_output=True,
@@ -2630,9 +2715,13 @@ def build_server(service: Service):
             reachability: Annotated[bool, Field(description="annotate each Java finding with whether the "
                                                             "application's classes can call the classes it is "
                                                             "about")] = True,
+            products: Annotated[list[str] | None, Field(description="what the user says the delivery is, as NVD names it: "
+                                                                    "vendor:product:version. Its CVEs are listed apart "
+                                                                    "from the findings. A name that NVD does not have is "
+                                                                    "refused with similar ones")] = None,
     ) -> dict[str, Any]:
         return await call(service.start_scan, paths, lookup, vulnerabilities, licenses, upgrade_advice, javascript,
-                          class_search, first_party_groups, first_party_jars, first_party_npm, exclude, reachability)
+                          class_search, first_party_groups, first_party_jars, first_party_npm, exclude, reachability, products)
 
     @server.tool(title="Scan status", structured_output=True, annotations=reading,
                  description="State of a scan started with start_scan: running (with elapsed time and the last "
@@ -2843,9 +2932,11 @@ def build_server(service: Service):
     async def search_code(
             scan_id: ScanId,
             kind: Annotated[Literal["call", "type", "string", "class", "config", "file"], Field(description="what to search for")],
-            query: Annotated[str, Field(description="call: org.example.Foo.bar, or with its descriptor "
-                                                    "org.example.Foo.bar(I)V; org.example.Foo.<init> for a constructor. "
-                                                    "type: org.example.Foo. Others: a part of the text, in any case")],
+            query: Annotated[str, Field(description="call: org.example.Foo.bar, or with its parameters "
+                                                    "org.example.Foo.bar(java.lang.String, int) or its descriptor "
+                                                    "org.example.Foo.bar(Ljava/lang/String;I)V; org.example.Foo.<init> for a "
+                                                    "constructor. type: org.example.Foo or org.example.Foo$Bar. Others: a "
+                                                    "part of the text, in any case")],
             unit: SearchUnit = None,
             offset: Offset = 0,
             limit: Limit = PAGE,

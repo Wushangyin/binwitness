@@ -19,7 +19,6 @@ LIB = ("org.example", "lib", "1.0")
 PUBLISHED = make_jar(extra={"org/example/A.class": b"a"})
 SHA1 = hashlib.sha1(PUBLISHED).hexdigest()
 SCRIPT = b"/*! notjquery */" + b"x" * 40
-DIGEST = hashlib.sha256(SCRIPT).digest()
 WHEEL = "https://files.pythonhosted.org/packages/a/b/app-1.0-py3-none-any.whl"
 RECORD = {"id": "GHSA-1", "modified": "2026-01-01T00:00:00Z", "affected": []}
 RELOCATED = b"<project><distributionManagement><relocation><groupId>org.moved</groupId></relocation>" \
@@ -52,10 +51,11 @@ LOOKUPS = {
                        {"/app/1.0/json": {"info": {"requires_dist": None},
                                           "urls": [{"packagetype": "bdist_wheel", "url": WHEEL}]}},
                        lambda found: len(found[0]) == 1),
-    "script hash": (lambda net: staticjs.identify(net, DIGEST, SCRIPT), "/lookup/hash/",
-                    {"type": "gh", "name": "a/b", "version": "master"}, {}, None),
-    "script release": (lambda net: staticjs.file_in_release(net, "lib", "1.0.0", "x"), "/packages/npm/lib@1.0.0",
-                       {"files": [{"name": "/a.js", "hash": "x"}]}, {}, "/a.js"),
+    "script hash": (lambda net: staticjs.ask_the_index(staticjs.Releases(net), staticjs.read(SCRIPT)), "/lookup/hash/",
+                    {"type": "gh", "name": "a/b", "version": "master"}, {}, lambda found: [hit["name"] for hit in found] == ["a/b"]),
+    "script release": (lambda net: staticjs.Releases(net).files("jquery", "1.0.0"), "/packages/npm/jquery@1.0.0",
+                       {"files": [{"name": "/a.js", "hash": "x"}]},
+                       {"registry.npmjs.org/jquery": {"name": "jquery", "versions": {"1.0.0": {}}}}, {"x": ["/a.js"]}),
     "npm versions": (lambda net: staticjs.release_versions(net, "lib"), "registry.npmjs.org/lib",
                      {"name": "lib", "versions": {"1.0.0": {}}}, {}, ["1.0.0"]),
 }
@@ -121,12 +121,13 @@ def test_a_script_filed_under_a_package_that_carries_the_library_is_the_library(
               "/packages/npm/jquery@3.4.1": listed, "/packages/npm/some-theme@2.0.0": listed,
               "registry.npmjs.org/jquery": {"name": "jquery", "versions": {"3.4.1": {}}}, "registry.npmjs.org/some-theme": {"name": "some-theme", "versions": {"2.0.0": {}}}}
     net = Net(cache_dir=tmp_path, transport=ScriptedTransport(routes), sleep=lambda seconds: None)
-    hit = staticjs.identify(net, digest, jquery)
+    script, place = staticjs.read(jquery), staticjs.Place("js/jquery.js")
+    hit = staticjs.identify(staticjs.Releases(net), script, place)
     assert (hit["name"], hit["version"], hit["confidence"]) == ("jquery", "3.4.1", "exact")
     # A banner that names no release with this file does not take it from the one that has it.
-    del routes["/packages/npm/jquery@3.4.1"]
+    del routes["/packages/npm/jquery@3.4.1"], routes["registry.npmjs.org/jquery"]
     net = Net(cache_dir=tmp_path / "2", transport=ScriptedTransport(routes), sleep=lambda seconds: None)
-    assert staticjs.identify(net, digest, jquery)["name"] == "some-theme"
+    assert staticjs.identify(staticjs.Releases(net), script, place)["name"] == "some-theme"
 
 
 def test_a_jar_whose_lookups_meet_a_sign_in_page_is_not_reported_as_unknown_to_the_registries(tmp_path):

@@ -312,3 +312,46 @@ def test_a_store_is_told_by_its_files_and_not_by_the_time_of_a_folder(tmp_path):
     assert jar.name in {name for name, *_ in before}
     os.utime(jar, (1, 1))
     assert codestore.signature(code_dir) != before
+
+
+def test_a_file_name_that_is_not_utf8_does_not_cost_the_code(tmp_path):
+    # What names with the bytes FE and FF read as on Linux, and names with half a surrogate pair on Windows.
+    delivery = tmp_path / "delivery"
+    application, server = delivery / "app-\udcff" / "WEB-INF", delivery / "server-\udcff"
+    try:
+        for folder in (application / "classes" / "com" / "acme", server / "lib", server / "conf"):
+            folder.mkdir(parents=True)
+    except (OSError, ValueError):
+        pytest.skip("the file system takes only names that are Unicode")
+    (application / "classes" / "com" / "acme" / "Main.class").write_bytes(make_class("com/acme/Main"))
+    (application / "classes" / "one-\udcff.xml").write_text("<first/>", "utf-8")
+    (application / "classes" / "one-\udcfe.xml").write_text("<second/>", "utf-8")
+    (application / "classes" / "picture-\udcff.png").write_bytes(b"\x89PNG")
+    (server / "lib" / "own-\udcff.jar").write_bytes(make_jar("com.acme", "own", "1.0", {"com/acme/Own.class": make_class("com/acme/Own")}))
+    (server / "conf" / "server-\udcff.xml").write_text("<server/>", "utf-8")
+
+    net = Net(cache_dir=tmp_path / "cache", transport=ScriptedTransport({"solrsearch": {"response": {"docs": []}}}), offline=True)
+    scan([delivery], net, Options(scan_js=False, licenses=False, upgrades=False, keep_code=True), log=lambda _: None,
+         code_dir=tmp_path / "out" / "code")
+
+    store = codestore.CodeStore.open(tmp_path / "out")
+    kept = {entry["path"]: store.read_resource_bytes(key) for key, entry in store.index["resources"].items()}
+    assert kept["conf/server-\ufffd.xml"] == b"<server/>"
+    # Two names that are written alike are one in the store, and the other one is on record.
+    assert kept["one-\ufffd.xml"] in (b"<first/>", b"<second/>")
+    assert [entry["name"] for entry in store.index["left_out"]] == ["one-\ufffd.xml"]
+    assert any(name.endswith("picture-\ufffd.png") for names in store.file_names().values() for name in names)
+
+
+def test_half_a_surrogate_pair_in_a_json_file_does_not_cost_the_code(tmp_path):
+    war = make_zip({"WEB-INF/classes/com/acme/Main.class": make_class("com/acme/Main"),
+                    "WEB-INF/classes/own.json": '{"acmeKey\\ud800": "acmeValue\\udfff", "after": "\\udfff"}'})
+    (tmp_path / "own.war").write_bytes(war)
+    net = Net(cache_dir=tmp_path / "cache", transport=ScriptedTransport({"solrsearch": {"response": {"docs": []}}}), offline=True)
+    scan([tmp_path / "own.war"], net, Options(scan_js=False, licenses=False, upgrades=False, keep_code=True), log=lambda _: None,
+         code_dir=tmp_path / "out" / "code")
+
+    store = codestore.CodeStore.open(tmp_path / "out")
+    text = next(store.read_resource_text(key) for key, entry in store.index["resources"].items() if entry["path"] == "own.json")
+    shown = "\n".join(line for _, line in store.masker.mask_resource_lines("own.json", text))
+    assert "acme" not in shown.encode("utf-8").decode("utf-8") and '"K1"' in shown

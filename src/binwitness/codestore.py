@@ -33,7 +33,7 @@ from pathlib import Path
 from typing import Any, BinaryIO
 
 from binwitness import classfile, disassembly, masking, reachability
-from binwitness.archive import CONFIG_FOLDERS, SYSTEM_ACCOUNTS, Walker, open_zip
+from binwitness.archive import CONFIG_FOLDERS, SYSTEM_ACCOUNTS, Walker, open_zip, printable
 from binwitness.jar import file_digests
 
 # 1: what is merged into an application's own jar counted as public. 2: held no whole jars, no configuration files and no
@@ -102,7 +102,7 @@ def logical_resource_path(location: str) -> str:
             rel = inner.lstrip("/")
     rel = _MR_SERVICES.sub("", rel)
     parts = [part for part in rel.split("/") if part and part not in (".", "..")]
-    return "/".join(parts)
+    return printable("/".join(parts))
 
 
 def decoded(data: bytes, path: str) -> tuple[str, str]:
@@ -137,12 +137,12 @@ def _decoded(data: bytes, encoding: str, doubt: str) -> tuple[str, str]:
 
 
 def _config_unit_id(folder: str) -> str:
-    return f"config-{hashlib.sha256(folder.encode('utf-8')).hexdigest()[:12]}"
+    return f"config-{hashlib.sha256(folder.encode('utf-8', 'surrogatepass')).hexdigest()[:12]}"
 
 
 def _loose_unit_id(scope: str | None) -> str:
     seed = "" if scope is None else scope
-    digest = hashlib.sha256(seed.encode("utf-8")).hexdigest()[:12]
+    digest = hashlib.sha256(seed.encode("utf-8", "surrogatepass")).hexdigest()[:12]
     return f"loose-{digest}"
 
 
@@ -356,8 +356,10 @@ def write_store(
         """Whether a class taken for a library's may be the application's: what is merged into a jar is told by
         names (com/acme/core for acme's own core), which is enough to look for a path but not to show the class."""
         return (unit_meta[uid]["kind"] == "jar" and uid not in verified_public_sha1s
-                and not is_app_in_unit(uid, internal_name)
-                and not (unit_meta[uid]["packed"] and internal_name.startswith(_LAUNCHER)))
+                and not is_app_in_unit(uid, internal_name) and not is_launcher(uid, internal_name))
+
+    def is_launcher(uid: str, internal_name: str) -> bool:
+        return bool(unit_meta[uid]["packed"]) and internal_name.startswith(_LAUNCHER) and not is_app_in_unit(uid, internal_name)
 
     unproven: set[str] = set()
     public: set[str] = set()
@@ -448,6 +450,16 @@ def write_store(
             if any((uid, other[:at]) in asked_for for at, character in enumerate(other) if character == "$"):
                 kept_classes.add((uid, other))
 
+    # Copied as they are: the bytes that were delivered, and no work of taking them apart.
+    whole_jars = {
+        uid for uid, unit in unit_obj.items() if unit_meta[uid]["kind"] == "jar" and unit_app_spec.get(uid) is not True
+        and any(not is_app_in_unit(uid, name) for name in unit.classes)
+        and (uid in verified_public_sha1s or any(is_unproven_in_unit(uid, name) for name in unit.classes))
+    }
+    # All else that such a jar has: with it a search of the libraries reads every class there is.
+    kept_classes |= {(uid, name) for uid, unit in unit_obj.items() if uid not in whole_jars and unit_meta[uid]["kind"] == "jar"
+                     for name in unit.classes if is_launcher(uid, name)}
+
     # Build jar entry -> internal_name lookup for the second walk.
     needed_jar_paths: dict[str, dict[str, str]] = {}
     for uid, internal in kept_classes:
@@ -464,12 +476,6 @@ def write_store(
         if unit_meta[uid]["kind"] == "jar" and (spec is True or (isinstance(spec, set) and bool(spec)))
     }
 
-    # Copied as they are: the bytes that were delivered, and no work of taking them apart.
-    whole_jars = {
-        uid for uid, unit in unit_obj.items() if unit_meta[uid]["kind"] == "jar" and unit_app_spec.get(uid) is not True
-        and any(not is_app_in_unit(uid, name) for name in unit.classes)
-        and (uid in verified_public_sha1s or any(is_unproven_in_unit(uid, name) for name in unit.classes))
-    }
     left_out: list[dict[str, str]] = []
 
     def leave_out(uid: str, kind: str, name: str, why: str):
@@ -477,7 +483,7 @@ def write_store(
 
     for uid, unit in sorted(unit_obj.items()):
         # What a jar kept whole holds is seen when it is searched.
-        if not unit_app_spec.get(uid) and (uid in verified_public_sha1s or uid not in whole_jars):
+        if not unit_app_spec.get(uid) and (uid in verified_public_sha1s or uid not in whole_jars and not unit_meta[uid]["packed"]):
             continue
         for name, why in sorted(unit.unreadable.items()):
             leave_out(uid, "class", name, why)
@@ -599,7 +605,7 @@ def write_store(
                                 want_resources,
                                 unit_meta[sha1]["packed"],
                                 is_app_in_unit,
-                                is_unproven_in_unit,
+                                lambda *of: is_unproven_in_unit(*of) or is_launcher(*of),
                                 classes_zf,
                                 resources_zf,
                                 written_classes,
@@ -620,7 +626,7 @@ def write_store(
                                 config_left.append((folder, name, f"the configuration files reached {CONFIG_MAX >> 20} MiB"))
                                 continue
                             config_size += len(data)
-                            config_files[item.location] = (folder, name, data)
+                            config_files[item.location] = (folder, printable(name), data)
                         elif item.kind == "class":
                             scope = reachability.scope_of(item.location)[0]
                             uid = loose_scope_to_id.get(scope)
@@ -684,7 +690,7 @@ def write_store(
                 leave_out(config_unit(folder, name), "resource", name, why)
         # What an analysed class was read from and the second walk did not find again: the input changed meanwhile.
         for uid, internal in sorted(kept_classes):
-            if f"{uid}/{internal}.class" not in written_classes and is_app_in_unit(uid, internal):
+            if f"{uid}/{internal}.class" not in written_classes and (is_app_in_unit(uid, internal) or is_launcher(uid, internal)):
                 leave_out(uid, "class", internal, "not found when the code store was written")
         for uid in sorted(whole_jars - done_jars):
             leave_out(uid, "jar", unit_meta[uid]["label"], "not found when the code store was written")
@@ -736,7 +742,7 @@ def write_store(
             application_classes=application_classes,
             library_packages=library_packages,
             disassembled_classes=iter_disassembled(),
-            application_jars=application_jars,
+            application_jars=set(printable(list(application_jars))),
             resource_entries=iter_resource_texts(),
             extra_classes=extra_classes,
             application_purls=application_purls,
@@ -770,8 +776,8 @@ def write_store(
             "library_packages": sorted(library_packages),
             "application_classes": sorted(application_classes),
         }
-        (tmp_dir / "index.json").write_text(json.dumps(index, ensure_ascii=False), "utf-8")
-        (tmp_dir / "files.json").write_text(json.dumps({uid: sorted(set(names)) for uid, names in sorted(file_names.items())},
+        (tmp_dir / "index.json").write_text(json.dumps(printable(index), ensure_ascii=False), "utf-8")
+        (tmp_dir / "files.json").write_text(json.dumps(printable({uid: sorted(set(names)) for uid, names in sorted(file_names.items())}),
                                                        ensure_ascii=False), "utf-8")
         (tmp_dir / "names.json").write_text(json.dumps(masker.to_json(), ensure_ascii=False), "utf-8")
 
@@ -1047,8 +1053,10 @@ class CodeStore:
         self.application_classes: frozenset[str] = frozenset(index.get("application_classes") or ())
 
         self.classes_by_name: dict[str, list[str]] = {}
+        self.beside_the_application: Counter[str] = Counter()       # unit -> its classes here that are not the application's
         for meta in self.classes.values():
             self.classes_by_name.setdefault(meta["class"], []).append(meta["unit"])
+            self.beside_the_application[meta["unit"]] += not meta.get("application")
 
         self.resources_by_path: dict[str, list[str]] = {}
         for res_key, meta in self.resources.items():

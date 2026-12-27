@@ -46,15 +46,15 @@ Claude Desktop, Cursor and other clients configured with an `mcpServers` JSON fi
 
 | Tool | What it does | Sends |
 |---|---|---|
-| `start_scan` | scans files under a root in a separate `binwitness scan` process and returns a scan id at once; one scan at a time | what `scan` sends at the lookup level chosen |
+| `start_scan` | scans files under a root in a separate `binwitness scan` process and returns a scan id at once; one scan at a time. `products` names what the application is in NVD, as [`--product`](candidates.md#the-application-itself---product) does | what `scan` sends at the lookup level chosen |
 | `scan_status` | running (elapsed time, last progress line), finished, failed (the end of the log), or `unreadable` with the `job.json` error | nothing |
 | `open_result` | registers a `binwitness.json` made earlier and gives its overview | nothing |
 | `list_scans` | scans in the results directory and results opened in this session. A damaged `job.json` marks only its own scan `unreadable` | nothing |
-| `overview` | counts, the worst findings with advice, upgrade verdicts, license families and candidate counts by evidence and corroboration | nothing |
+| `overview` | counts, the worst findings with advice, upgrade verdicts, license families, candidate counts by evidence and corroboration, the CVEs of [products that the user named](candidates.md#the-application-itself---product), and whether the application was looked up as one | nothing |
 | `list_components` | one line per component, filtered by text, severity, ecosystem, license family or verdict; 20 per page, at most 100 | nothing |
-| `list_unidentified` | unidentified jars with the reason, manifest `hint` (also in `declared`), `embedded_coordinates` and any `same_content_as` matches | nothing |
+| `list_unidentified` | unidentified jars with the reason, manifest `hint` (also in `declared`), `embedded_coordinates` and any `same_content_as` matches; `scripts_that_tell_of_themselves`: what scripts without a match say of themselves in their opening comment | nothing |
 | `get_component` | one component by purl or by its full name: evidence, files, findings with fixed versions and advice, upgrade advice, what brings an npm or Python package in; locations on request. A part of a name gets the names that contain it, never one of them as the answer | nothing |
-| `get_vulnerability` | one finding with its OSV record: details, ranges, references, plus any recorded `reviews` | the advisory id to OSV, when the local datasets lack the record and lookups are allowed |
+| `get_vulnerability` | one finding with its OSV record: details, ranges, references, plus any recorded `reviews`; or a CVE of a product that the user named, with NVD's record | the advisory id to OSV, when the local datasets lack the record and lookups are allowed |
 | `upgrade_plan` | steps, worst first: remove, upgrade, replace, or change the host of bundled components; each says what it clears, what remains, its caveats and, for an npm or Python package, what brings it in. A release family is one step; its `per_member` lists the members with a target of their own or findings left | nothing |
 | `list_candidates` | the scan's [NVD candidates](candidates.md), those with an unflagged component first, then worst first, filtered by text (component, CPE or the product a CNA's record names), severity, or without the disputed ones | nothing |
 | `get_candidate` | one candidate: the NVD record as of the last sync, or the CNA's where NVD has given no CPE (status, description, CVSS, CWE, references, the CNA and its dates), the components it reaches with the version range and whose it is, each one's flags, how each CPE was learned, and what to check before taking it as a finding | nothing |
@@ -166,12 +166,19 @@ A client at `masked` that guesses a name learns nothing from the answer: a right
 
 | Kind | Finds | Query |
 |---|---|---|
-| `call` | calls of a method, also those made through a class that extends the named one or that it extends or implements; `through` says which | `org.example.Foo.bar`, or one overload: `org.example.Foo.bar(I)V` |
-| `type` | every reference to a class: created, extended, called, annotated with, named in a string or in a configuration file | `org.example.Foo` |
+| `call` | calls of a method, also those made through a class that extends the named one or that it extends or implements; `through` says which | `org.example.Foo.bar`, or one overload: `org.example.Foo.bar(java.lang.String, int)` or `org.example.Foo.bar(Ljava/lang/String;I)V`; a constructor: `org.example.Foo(int)` or `org.example.Foo.<init>` |
+| `type` | every reference to a class: created, extended, called, annotated with, named in a string or in a configuration file | `org.example.Foo`, a nested class as `org.example.Foo$Bar` or `org.example.Foo.Bar` |
 | `string` | string constants in code | a part of the text |
 | `class` | classes by name, those of the libraries too | a part of the name |
 | `config` | lines of the application's configuration files; `max-http-size` and `maxHttpSize` are one name | a part of the line |
 | `file` | files by name | a part of the name |
+
+A query that this kind cannot take is refused, so that it is not mistaken for one that found nothing: a class without its
+package, a `*` inside a name, a text in quotes. If a method of a class that is not in the delivery, such as one of the Java
+platform, is called with other parameters than the query has, the refusal lists those. Only a whole descriptor, with the
+type returned, gets the answer that there is no such call. A name that is only written another way, as the path of a source
+file (`src/main/java/org/example/Foo.java`), as an annotation (`@org.example.Foo`) or with a wrong capital letter, is read as the
+class that it means or refused with the way it is written. `notes` says how a query was read.
 
 Without a `unit` the application's own code and files are searched. `unit: "libraries"` searches all libraries, a jar's
 file name, purl or `group:artifact` that one.
@@ -189,6 +196,9 @@ Every answer says how far it goes:
 The classes that a multi-release jar has for newer versions of Java are searched as well. Their `unit` ends in the
 folder they are in, such as `example-1.0.jar!/META-INF/versions/17`, and `get_class` and `get_method` take it. If a jar has two
 files of one path that differ, the one that Java reads is searched, and the answer is not complete.
+
+The classes that start a Spring Boot jar (`org.springframework.boot.loader`) are searched with the libraries. Versions
+before 1.15.0 did not keep them in the code store: for such a scan `notes` says so.
 
 Below `full`, `call` and `type` take classes of the published libraries and of the Java platform, `config` searches the
 text that `read_resource` shows, `file` takes the names that frameworks define (`web.xml`, `logback.xml`), `class` finds

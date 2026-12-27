@@ -10,7 +10,7 @@ from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
 
-from binwitness import __version__, dependencies, reachability, uncovered
+from binwitness import __version__, dependencies, products, reachability, uncovered
 from binwitness.licenses import is_spdx_expression, spdx_id
 from binwitness.nvd import LEFT_OUT
 from binwitness.scan import CONFIDENCE, HASH_INDEX_MISSING, OFFLINE_UNKNOWN, dev_only, known_by_a_trace, lookup_failed, scopes_of, trace_only
@@ -392,8 +392,10 @@ def components_csv(result: dict, path: Path):
         writer.writerow(["ecosystem", "name", "version", "purl", "scope", "confidence", "identified by",
                          "published artifact", "also published as", "contained in", "license family", "licenses",
                          *[s.lower() for s in SEVERITIES], "vulnerabilities", "occurrences", "first location",
-                         "upgrade", "upgrade family", "brought in by"])
+                         "upgrade", "upgrade family", "brought in by", "vulnerabilities as a product"])
         families = families_of(result)
+        not_checked = products.not_checked(result)
+        as_a_product = {row["purl"]: row["text"] for row in not_checked if row["purl"]}
         for c in result["components"]:
             license_ = c.get("license") or {}
             writer.writerow([
@@ -410,7 +412,12 @@ def components_csv(result: dict, path: Path):
                                                  else [])),
                 len(c["locations"]), c["locations"][0], _upgrade_cell(c, families.get(c.get("upgrade_family"))),
                 family_text(families[c["upgrade_family"]]) if c.get("upgrade_family") in families else "",
-                _brought_in_cell(c)])
+                _brought_in_cell(c), as_a_product.get(c["purl"], "")])
+        # What was delivered is no component when it is first-party, or when nothing says what it is.
+        for row in not_checked:
+            if not row["purl"]:
+                writer.writerow(["APPLICATION", row["application"] or "(not among the components)", *[""] * 3, row["known_as"] or "", *[""] * 13,
+                                 row["location"] or "", *[""] * 3, row["text"]])
 
 
 def brought_in(component: dict) -> dict:
@@ -467,10 +474,13 @@ def vulnerabilities_csv(result: dict, path: Path):
                          "reachability (whether application code can call the affected classes; not a verdict on "
                          "exploitability)", "only in development dependencies", "only in components known by a trace"])
         scopes, by_a_trace = scopes_of(result), known_by_a_trace(result)
+        of_products = _of_products(result)
         for v in result["vulnerabilities"].values():
+            also = [text for ident in {v["id"], *v["aliases"]} for text, _ in of_products.pop(ident, ())]
             affects = "; ".join(f"{ref} (fixed: {', '.join(x['fixed']) or 'none listed'}"
                                 + (f"; advisory names {x['via']})" if x.get("via") else ")")
                                 for ref, x in v["affects"].items())
+            affects = "; ".join([affects, *sorted(also)])
             reached = [(ref, x["reachability"]) for ref, x in v["affects"].items() if x.get("reachability")]
             reach = reachability.brief(reached[0][1]) if len(reached) == 1 else " | ".join(
                 f"{ref}: {reachability.brief(found)}" for ref, found in reached)
@@ -478,10 +488,25 @@ def vulnerabilities_csv(result: dict, path: Path):
                              v["cvss_vector"], v["kev_date_added"] or "", "yes" if v["malicious"] else "",
                              v["published"], affects, v["summary"], reach, "yes" if dev_only(v, scopes) else "",
                              "yes" if trace_only(v, by_a_trace) else ""])
+        for ident, stated in of_products.items():
+            entry = stated[0][1]
+            writer.writerow([ident, "", entry["severity"], entry["cvss_source"], entry["cvss_score"], entry["cvss_vector"],
+                             entry["kev_date_added"] or "", "", entry["published"], "; ".join(text for text, _ in stated),
+                             entry["description"], "", "", ""])
         # Without it, a table without rows reads the same whether nothing was found or nothing was looked up.
         missing = gaps(result)
         if missing:
             writer.writerow(["INCOMPLETE", *[""] * 9, "; ".join(missing), "", "", ""])
+
+
+def _of_products(result: dict) -> dict[str, list[tuple[str, dict]]]:
+    """By CVE id, what is to be said of it for each product that the user named, worst first."""
+    found = sorted(((entry, one) for one in result.get("products") or () for entry in one["vulnerabilities"]),
+                   key=lambda pair: (SEVERITIES.index(pair[0]["severity"]), pair[0]["id"]))
+    by_id: dict[str, list[tuple[str, dict]]] = {}
+    for entry, one in found:
+        by_id.setdefault(entry["id"], []).append((products.of_a_vulnerability(one, entry), entry))
+    return by_id
 
 
 CANDIDATE_COLUMNS = ["id", "severity", "cvss score", "cvss vector", "cvss source", "nvd status", "disputed",
@@ -597,13 +622,18 @@ def render_summary(result: dict) -> str:
                          ("unidentified", j["unidentified"])]) if j["distinct_files"] else "")
         + (f"; {j['skipped_java_runtime']} Java runtime jars skipped" if j.get("skipped_java_runtime") else ""))
     scripts = s.get("scripts") or {}
-    if any(scripts.values()):
+    # Not in results of versions before 1.15.0, which did not look these up.
+    in_jars = s.get("scripts_in_published_jars") or {}
+    if any(scripts.values()) or any(in_jars.values()):
         lines.append("scripts      " + _listing([("matched", scripts["matched"]),
                                                   ("version not determined", scripts["version_not_determined"]),
                                                   ("bundles", scripts["bundles"] and f"{scripts['bundles']} (not known in full what is packed into them)"),
                                                   ("unmatched", scripts["unmatched"]),
                                                   ("project files not looked up",
-                                                   scripts["project_files_not_looked_up"])]))
+                                                   scripts["project_files_not_looked_up"]),
+                                                  ("in published jars", any(in_jars.values()) and f"{sum(in_jars.values())} (" + _listing(
+                                                      (kind.replace("_", " "), n) for kind, n in in_jars.items()) + ")")]))
+        lines += [f"             {told}" for told in uncovered.told_by_scripts(result)]
     if j["differ_from_published"] or j["not_on_central"] or j["repackaged"]:
         lines.append(f"             {j['differ_from_published']} differ from the published artifact, "
                      f"{j['repackaged']} repackaged with unchanged contents"
@@ -640,6 +670,7 @@ def render_summary(result: dict) -> str:
                          + (f"; {together} release famil{'y' if together == 1 else 'ies'} (artifacts of one group "
                             "and version) with one target each" if together else ""))
         lines += _candidate_lines(s.get("candidates"))
+        lines += _product_lines(result)
     if not options.get("licenses", True):
         lines.append("licenses     not looked up (--no-licenses)")
     elif c["total"]:
@@ -742,6 +773,27 @@ def _candidate_lines(summary: dict | None) -> list[str]:
                           ("not read yet (sync fixes again)", read.get("not read", 0))])
                      + (f", {fixes['commits_elsewhere']} of other projects not used" if fixes["commits_elsewhere"]
                         else ""))
+    return lines
+
+
+def _product_lines(result: dict) -> list[str]:
+    lines = []
+    for one in (result.get("summary") or {}).get("products") or ():
+        cover = "covers" if one["total"] < 2 else "cover"
+        lines.append(f"product      {one['product']} {one['version']}, named by the user: " + (
+            f"{one['total']} of its {one['nvd_records']} NVD records {cover} this version, not counted above: "
+            + _listing([(k.lower(), n) for k, n in one["by_severity"].items()] + [("known exploited", one["known_exploited"]),
+                                                                                  ("also on a component", one["also_on_components"])])
+            if one["total"] else f"none of its {one['nvd_records']} NVD records {cover} this version")
+            + (f"; {one['records_without_version']} more state no version" if one["records_without_version"] else ""))
+        flagged = one["flagged"]
+        if flagged:
+            lines.append("             of these: " + _listing([
+                ("by a range without a first version", flagged.get("no_first_version", 0)),
+                ("only together with another product or on a platform", flagged.get("only_together_with_another_product", 0)),
+                ("disputed", flagged.get("disputed", 0))]))
+    if told := products.told(result):
+        lines += [f"application  {told[0]}", *(f"             {text}" for text in told[1:]), f"             {products.HINT}"]
     return lines
 
 

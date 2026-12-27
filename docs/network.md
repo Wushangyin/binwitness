@@ -6,10 +6,11 @@ binwitness sends the following to public services:
 
 - SHA-1 hashes of jars, and SHA-256 hashes of JavaScript files that may be copied libraries (the project's own
   plain sources and build configuration are not looked up)
-- for such a file, the name of the package that the hash index has it from, and that of the library that a comment at the top of
-  the file names, if binwitness's own list of published packages has that name (libraries on cdnjs, packages with an advisory, and
-  the most requested ones on jsDelivr). A name that is not in the list is not sent, so what your own scripts say of themselves
-  stays here; nor is a version that npm does not have
+- for such a file, the name of the package that the hash index has it from, and that of the library that it is by its opening
+  comment, its file name, its folder or the repository address in it, if binwitness's own list of published packages has that name
+  (libraries on cdnjs and in WebJars, packages with an advisory, and the most requested ones on jsDelivr) or the index named it in
+  the same scan. No other name is sent, so what your own scripts and folders are called stays here; nor is a version that npm does
+  not have
 - component coordinates and versions, those of the packages that lie in the delivery as archives (npm's `.tgz`, wheels and
   Python source packages) and those that a jar or war states itself included. Your own are left out with
   `--first-party-npm` and `--first-party-group`
@@ -52,7 +53,9 @@ disclosure of code, resources or facts is logged locally in `<scan dir>/disclosu
 ## Machines without internet access
 
 To scan a machine with no internet access, copy the dataset directory and, optionally, the response cache
-(`--cache-dir`, default `~/.cache/binwitness`) from a connected one.
+(`--cache-dir`, default `~/.cache/binwitness`) from a connected one, and scan with `--offline`. Without that option every lookup is
+tried several times, which can take many minutes in all: the first connection that is not made is told at once on the error output,
+with the host's name, and the scan goes on trying.
 
 The datasets hold neither licenses nor published POMs. What an offline scan lacks of them can be looked up on another
 machine and brought back:
@@ -87,10 +90,10 @@ covered, nor are repositories given with `--maven-repo`.
 | [Maven Central](https://central.sonatype.com) | hash search fallback; published checksums; POM licenses and dependencies; `--class-search`; version lists for upgrade advice; the modules of a groupId for `crosscheck`; for candidates, POMs that tell a relocation or a packaging and the file listings of other modules' jars |
 | repositories given with `--maven-repo` | checksums, jar directories, POM licenses and dependencies, and version lists of releases Central does not have |
 | [OSV.dev](https://osv.dev) | vulnerabilities (GitHub Security Advisories and others); all advisories of a vulnerable package, for upgrade advice |
-| [npm registry](https://www.npmjs.com) | published versions of vulnerable npm packages, for upgrade advice, and of packages that a JavaScript file matched or names at its top |
+| [npm registry](https://www.npmjs.com) | published versions of vulnerable npm packages, for upgrade advice, and of packages that a JavaScript file matched or is a copy of by its comment, name or path |
 | [PyPI](https://pypi.org) | published versions of vulnerable Python packages, for upgrade advice, and what the packages beside them, and those in requirements files, require |
 | files.pythonhosted.org | PyPI's file host: the metadata of a wheel, when PyPI's own answer leaves out what the version requires |
-| [jsDelivr](https://www.jsdelivr.com) | JavaScript file hashes; file lists of the releases next to a match, and of the release that a file names at its top |
+| [jsDelivr](https://www.jsdelivr.com) | JavaScript file hashes; file lists of the releases next to a match, and of the release that it is by its comment, name or path |
 | [CISA KEV](https://www.cisa.gov/known-exploited-vulnerabilities-catalog) | known exploited flag |
 | [OSV data bucket](https://google.github.io/osv.dev/data/) | `db sync` of the OSV datasets |
 | [ghcr.io](https://github.com/aquasecurity/trivy-java-db) | `db sync` of the Maven Central hash index |

@@ -78,7 +78,9 @@ SPDX 2.3 SBOM，包与 CycloneDX 相同：每个输入、每个文件一个，�
 
 组件和漏洞的表格形式，UTF-8 带字节顺序标记，Excel 打开非 ASCII 路径不会乱码。
 
-`components.csv` 的最后三列是升级建议、发布族和 [包由谁带入](#包由谁带入)；发布族成员的升级建议写族的目标，自己单独升级的目标放在括号里。
+`components.csv` 的最后四列是升级建议、发布族、[包由谁带入](#包由谁带入) 和 `vulnerabilities as a product`；发布族成员的升级建议写族的目标，自己单独升级的目标放在括号里。最后一列只在交付的应用[没有按产品查过漏洞](candidates.md#应用本身--product)时填写；应用不是组件时，为此单独加一行，生态写 `APPLICATION`。
+
+[你指定的产品](candidates.md#应用本身--product)的记录也是 `vulnerabilities.csv` 里的行，`affects` 写有 `product named by the user`。
 
 `vulnerabilities.csv` 的最后两列是每个受影响组件的可达性（一行写完），以及该发现是否只影响开发依赖。
 

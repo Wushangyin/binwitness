@@ -1,0 +1,318 @@
+"""The delivered application as a product: whether NVD's records about it were looked at, and the products the user names.
+
+An advisory of a package says nothing of the application that is no package, and NVD's records are looked up only for the
+products that a component could be linked with. What an application is called there is never guessed: names collide."""
+from __future__ import annotations
+
+import difflib
+import posixpath
+import re
+from collections.abc import Callable, Iterable, Iterator
+from dataclasses import dataclass
+
+from binwitness import nvd
+from binwitness.archive import APPLICATIONS_OWN
+from binwitness.uncovered import first_few
+from binwitness.vulns import SEVERITIES
+
+HINT = "if NVD has it as a product, --product vendor:product:version checks that (binwitness products TEXT finds the name)"
+NAMED_BY_THE_USER = "product named by the user"
+# How a component is known that is the application itself, in a form that has no hash.
+STATED_OF_ITSELF = "pom.properties of a war, or of what was unpacked"
+# Where an application packed as one archive, or unpacked, keeps its classes and libraries.
+_INSIDE = re.compile(r"(?:!/|/)(?:BOOT|WEB)-INF/")
+# A version that is put in order as it is meant: numbers with points between them, and what follows those. In "9-4-0" and
+# "release-9.4.0" the first number is not told from the rest.
+_IN_ORDER = re.compile(r"v?\d+(?:(?:\.\d+)+(?:[-+_~.(]?[0-9A-Za-z][0-9A-Za-z._+~()-]*)?|(?:[-+_~.]?[A-Za-z][0-9A-Za-z._+~-]*)?)", re.I)
+_LISTED = re.compile(r"(?:^|/)(?:[^/]*lock[^/]*|npm-shrinkwrap\.json|requirements[^/]*\.txt)$", re.I)
+
+
+# ---- the application that was delivered ---------------------------------------------------------------
+
+@dataclass(frozen=True)
+class Application:
+    name: str
+    version: str | None
+    known: str                      # "component", "first-party", "unidentified", or "unnamed"
+    location: str
+    purl: str | None = None
+
+    @property
+    def label(self) -> str:
+        return f"{self.name} {self.version}" if self.version else self.name
+
+
+def _places(result: dict) -> Iterator[str]:
+    for entries in (result["components"], result["first_party"], result["unidentified"],
+                    result.get("scripts_without_version") or ()):
+        for entry in entries:
+            yield from entry["locations"]
+    for key in ("unmatched_scripts", "bundled_scripts", "project_scripts"):
+        yield from result.get(key) or ()
+
+
+def applications(result: dict) -> list[Application]:
+    """What the delivery is itself, as far as it can be told by where things lie: what holds a BOOT-INF or WEB-INF, what
+    states its own coordinates as a war does, a jar that is all there was to scan, and else the first-party jars."""
+    jars: dict[str, Application] = {}
+    stated: dict[str, Application] = {}
+    for item in result["components"]:
+        known = {"name": item["name"], "version": item["version"], "known": "component", "purl": item["purl"]}
+        for file in item["files"]:
+            jars.update((at, Application(location=at, **known)) for at in file["locations"])
+        if any(evidence["method"] == STATED_OF_ITSELF for evidence in item["evidence"]):
+            for at in item["locations"]:
+                if own := APPLICATIONS_OWN.search(at):
+                    stated[at[:own.start()]] = Application(location=at[:own.start()], **known)
+    for kind, entries in (("first-party", result["first_party"]), ("unidentified", result["unidentified"])):
+        for jar in entries:
+            version = (jar.get("coordinate") or "").rpartition(":")[2] if kind == "first-party" else None
+            jars.update((at, Application(jar["filename"], None if version and version in jar["filename"] else version or None, kind, at))
+                        for at in jar["locations"])
+    tops = {at[:inside.start()] for at in _places(result) if (inside := _INSIDE.search(at))}
+    tops |= stated.keys()
+    if len(result["inputs"]) == 1 and result["inputs"][0]["name"] in jars:
+        tops.add(result["inputs"][0]["name"])
+    # What lies in another of them is a part of it.
+    tops = {top for top in tops if not any(top.startswith((f"{other}!/", f"{other}/")) for other in tops)}
+    found = [stated.get(top) or jars.get(top) or Application(posixpath.basename(top) or top, None, "unnamed", top)
+             for top in sorted(tops)]
+    found += [jar for at, jar in sorted(jars.items()) if jar.known == "first-party" and at not in tops
+              and not any(at.startswith((f"{top}!/", f"{top}/")) for top in tops)]
+    return list({(one.label, one.known, one.purl): one for one in reversed(found)}.values())[::-1]
+
+
+def _has_a_project(result: dict) -> bool:
+    """Whether some of what was delivered is a project's own, and no library's."""
+    return any((result.get("not_covered") or {}).values()) or any(
+        result.get(key) for key in ("unmatched_scripts", "bundled_scripts", "project_scripts")) or any(
+        _LISTED.search(at) for item in result["components"] for at in item["locations"])
+
+
+def not_checked(result: dict) -> list[dict]:
+    """The applications whose vulnerabilities as a product were not looked up, each with why, in ``text``. Empty when they
+    were, when the user named a product, and when what was delivered is no more than libraries."""
+    if not result["options"].get("vulnerabilities", True) or result.get("products"):
+        return []
+    candidates = (result.get("summary") or {}).get("candidates") or {}
+    links = result.get("candidate_links") or {}
+    items = {item["purl"]: item for item in result["components"]}
+    found = applications(result)
+    rows = []
+    for one in found:
+        if links.get(one.purl):
+            continue
+        rows.append({"application": one.label, "known_as": one.known, "purl": one.purl, "location": one.location,
+                     "text": f"{_of_its_package(one, items)}; {_as_a_product(one, items, links, candidates)}"})
+    if not found and _has_a_project(result):
+        products = len({cpe for held in links.values() for cpe in held})
+        rows.append({"application": None, "known_as": None, "purl": None, "location": None, "text":
+                     "none of the components is known to be the application itself; NVD's records about a product were looked up only "
+                     f"for the {products} that components are linked with" if products else
+                     "none of the components is known to be the application itself; its vulnerabilities as a product were not checked"})
+    return rows
+
+
+def _of_its_package(one: Application, items: dict[str, dict]) -> str:
+    if one.known == "component":
+        item = items[one.purl]
+        if item.get("vulnerabilities_checked") is False:
+            return "the advisories of its package could not be looked up"
+        found = len(item["vulnerabilities"])
+        return "the advisories of its package were checked, " + (
+            f"{found} appl{'ies' if found == 1 else 'y'} to this version" if found else "none applies to this version")
+    return {"first-party": "it is first-party, so advisories of a package were not looked up",
+            "unidentified": "it could not be identified, so advisories of a package were not looked up"}.get(
+        one.known, "it does not say what package it is, so advisories of one were not looked up")
+
+
+def _as_a_product(one: Application, items: dict[str, dict], links: dict[str, dict], candidates: dict) -> str:
+    if not candidates.get("checked"):
+        return "its vulnerabilities as a product were not checked (NVD's records were not looked at in this scan)"
+    text = "no NVD product is known for it, so its vulnerabilities as a product were not checked"
+    if one.known == "component":
+        item = items[one.purl]
+        project = nvd.project(item["ecosystem"], item["name"])
+        # Of the same release: what NVD has of the product may be on this one.
+        beside = next((other for ref, other in sorted(items.items()) if links.get(ref) and other["version"] == item["version"]
+                       and nvd.project(other["ecosystem"], other["name"]) == project), None)
+        if beside:
+            text += (f" (those of {beside['name']} {beside['version']}, of the same project, were, as "
+                     f"{', '.join(sorted(links[beside['purl']]))})")
+    return text
+
+
+def told(result: dict, shown: Callable[[str], str] = str) -> list[str]:
+    """:func:`not_checked` in sentences: the applications of which the same is to be said are named together. ``shown``: how
+    the name of one is written."""
+    by_text: dict[str, list[str]] = {}
+    for row in not_checked(result):
+        by_text.setdefault(row["text"], []).append(row["application"] and shown(row["application"]))
+    return [(f"{first_few(names)}: " if any(names) else "") + text for text, names in by_text.items()]
+
+
+# ---- the products the user names ----------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class Product:
+    vendor: str
+    product: str
+    version: str
+
+    @property
+    def named(self) -> str:
+        return written(self.vendor, self.product)
+
+
+class UnknownProduct(ValueError):
+    """The local copy of NVD has no record of a product of that name."""
+
+
+def parse(text: str) -> Product:
+    """``vendor:product:version``, or a CPE 2.3 name; a colon in one of the three is written ``\\:``."""
+    fields = nvd.split_cpe(text.strip())
+    if fields[:1] == ["cpe"]:
+        if fields[1:3] != ["2.3", "a"] or len(fields) < 6:
+            raise ValueError(f"{text}: only the CPE 2.3 name of an application is read (cpe:2.3:a:vendor:product:version)")
+        update = fields[6] if len(fields) > 6 and fields[6] not in ("*", "-", "") else ""
+        fields = [*fields[3:5], f"{fields[5]}-{update}" if update else fields[5]]
+    fields = [field.strip() for field in fields]
+    if len(fields) != 3 or not all(fields):
+        raise ValueError(f"{text}: a product is named as vendor:product:version")
+    if not re.search(r"\d", fields[2]):
+        raise ValueError(f"{text}: {fields[2]} is no version")
+    return Product(fields[0].lower(), fields[1].lower(), fields[2])
+
+
+def written(*fields: str) -> str:
+    """As :func:`parse` reads it: many a name in NVD has a colon in it."""
+    return ":".join(field.replace("\\", "\\\\").replace(":", "\\:") for field in fields)
+
+
+def _plain(text: str) -> str:
+    return re.sub(r"[-_. ]+", "_", text.lower())
+
+
+def find(store, text: str) -> list[tuple[str, str, int]]:
+    """The products whose name, or whose vendor's, has the text in it, with how many records each has, in the order of how near
+    they are: ``text`` may be both, as ``vendor:product``."""
+    vendor, _, product = text.strip().partition(":")
+    vendor, product = (_plain(vendor), _plain(product)) if product else ("", _plain(vendor))
+    if not product:
+        return []
+    found = []
+    for of_vendor, of_product, records in store.nvd_products():
+        plain, by = _plain(of_product), _plain(of_vendor)
+        if vendor and vendor not in by:
+            continue
+        near = 0 if plain == product else 1 if by == product else 2 if product in plain else 3 if product in by else None
+        if near is not None:
+            found.append((near, -records, of_vendor, of_product))
+    return [(of_vendor, of_product, -records) for _, records, of_vendor, of_product in sorted(found)]
+
+
+def similar(store, named: Product, limit: int = 8) -> list[tuple[str, str, int]]:
+    """The products that may have been meant: of the same name by others, or spelled nearly so."""
+    found = {row[:2]: row for row in find(store, named.product)}
+    known = store.nvd_products()
+    near = set(difflib.get_close_matches(_plain(named.product), {_plain(product) for _, product, _ in known}, limit, 0.8))
+    of_vendor = _plain(named.vendor)
+    rows = [row for row in known if _plain(row[1]) in near or row[:2] in found or _plain(row[0]) == of_vendor]
+    wanted = _plain(named.product)
+
+    def distance(row):
+        plain = _plain(row[1])
+        return (plain != wanted, _plain(row[0]) != of_vendor, plain not in near, row[:2] not in found, -row[2], row[:2])
+    return sorted(rows, key=distance)[:limit]
+
+
+def of_the_store(store, texts: Iterable[str]) -> list[Product]:
+    """The products named, all of which NVD's local copy has. Raises ValueError with what is wrong with one: a name that is
+    not in it must not be answered with "no vulnerability"."""
+    named = [parse(text) for text in dict.fromkeys(texts)]
+    if named and (store is None or not store.has("nvd")):
+        raise ValueError("a product is looked up in the local nvd dataset, which is not installed (binwitness db sync nvd)")
+    for one in named:
+        if not store.nvd_ids_of(one.vendor, one.product):
+            near = ", ".join(f"{written(vendor, product)} ({records} record{'' if records == 1 else 's'})"
+                             for vendor, product, records in similar(store, one))
+            raise UnknownProduct(f"NVD's local copy (of {(store.data_as_of('nvd') or '?')[:10]}) has no product {one.named}"
+                                 + (f"; similar: {near}" if near else "") + "; binwitness products TEXT looks for a name")
+        if not _IN_ORDER.fullmatch(one.version) and _form(one.version) not in _forms(store, one):
+            raise ValueError(f"{one.named}: the version {one.version} cannot be compared with those that NVD's records state: "
+                             "it is written with its number first and points in it, as 9.4.0 or 2.0-rc1")
+    return list(dict.fromkeys(named))
+
+
+def _form(version: str) -> str:
+    """How a version is written, whatever its numbers are: "release_2004-07-07" as "release_9-9-9"."""
+    return re.sub(r"\d+", "9", version.lower().replace("\\", ""))
+
+
+def _forms(store, named: Product) -> set[str]:
+    """The forms of the versions that NVD's records state of a product: some are not numbered as most are."""
+    matches = [match for ident in store.nvd_ids_of(named.vendor, named.product)
+               for match in map(nvd.match_of, store.nvd_record(ident)["matches"])
+               if (match.vendor, match.product) == (named.vendor, named.product)]
+    return {_form(version) for match in matches for version in (
+        match.version, match.start_including, match.start_excluding, match.end_including, match.end_excluding) if version}
+
+
+def look_up(store, named: Iterable[Product], kev_dates: dict, vulnerabilities: dict, candidates: dict) -> list[dict]:
+    """What NVD has of each product at its version, by NVD's own version ranges. ``vulnerabilities`` and ``candidates``: those
+    of the components, for a record that is there already."""
+    known: dict[str, dict[str, set[str]]] = {}
+    for kind, table in (("candidate", candidates), ("finding", vulnerabilities)):
+        for key, entry in table.items():
+            for ident in {key, *entry.get("aliases", ())}:
+                if ident.startswith("CVE-"):
+                    known.setdefault(ident, {}).setdefault(kind, set()).update(entry["affects"])
+    out = []
+    for one in named:
+        records, entries, without_version = store.nvd_ids_of(one.vendor, one.product), [], []
+        for ident in records:
+            record = store.nvd_record(ident)
+            of_it = [match for match in map(nvd.match_of, record["matches"]) if (match.vendor, match.product) == (one.vendor, one.product)]
+            covering = [match for match in of_it if match.covers("", one.version)]
+            if not covering:
+                if of_it and all(match.version == "-" for match in of_it):
+                    without_version.append(ident)
+                continue
+            entry = nvd.as_candidate(record, kev_dates)
+            del entry["affects"]
+            flags = [flag for flag, on in (("no_first_version", not any(match.start for match in covering)),
+                                           ("only_together_with_another_product", all(match.conditional for match in covering)),
+                                           ("disputed", entry["disputed"])) if on]
+            entry.update(versions=list(dict.fromkeys(match.describe() for match in covering)), flags=flags,
+                         also_of={kind: sorted(refs) for kind, refs in known.get(ident, {}).items()})
+            entries.append(entry)
+        entries.sort(key=lambda entry: (SEVERITIES.index(entry["severity"]), entry["id"]))
+        out.append({"product": one.named, "version": one.version, "basis": "NVD's version ranges", "nvd_records": len(records),
+                    "data_as_of": store.data_as_of("nvd"), "vulnerabilities": entries, "records_without_version": without_version})
+    return out
+
+
+FLAGS = {"no_first_version": "NVD's range states no first version, so whether the flaw was in this version already is not said",
+         "only_together_with_another_product": "vulnerable only when it runs together with another product, or on a platform, "
+                                               "that the record names",
+         "disputed": "the CVE is disputed"}
+
+
+def summarize(checked: list[dict]) -> list[dict]:
+    out = []
+    for one in checked:
+        entries = one["vulnerabilities"]
+        out.append({"product": one["product"], "version": one["version"], "total": len(entries),
+                    "by_severity": {s: n for s in SEVERITIES if (n := sum(entry["severity"] == s for entry in entries))},
+                    "known_exploited": sum(1 for entry in entries if entry["kev_date_added"]),
+                    "flagged": {flag: n for flag in FLAGS if (n := sum(flag in entry["flags"] for entry in entries))},
+                    "also_on_components": sum(1 for entry in entries if entry["also_of"]),
+                    "nvd_records": one["nvd_records"], "records_without_version": len(one["records_without_version"])})
+    return out
+
+
+def of_a_vulnerability(one: dict, entry: dict) -> str:
+    """For a table: whose it is, by what range, and what is to be known of that."""
+    notes = [NAMED_BY_THE_USER, f"NVD: {'; '.join(entry['versions'])}", *(FLAGS[flag] for flag in entry["flags"])]
+    notes += [f"also a {kind} of {', '.join(refs)}" for kind, refs in sorted(entry["also_of"].items(), reverse=True)]
+    return f"{one['product']} {one['version']} ({'; '.join(notes)})"

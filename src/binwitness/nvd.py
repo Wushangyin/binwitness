@@ -818,7 +818,7 @@ def attach(db, items: list[dict], vulnerabilities: dict, kev_dates: dict, datase
         return min(covering, key=lambda match: (match.conditional, not match.start), default=None)
 
     def add(ident: str, item: dict, cpe: str, hit: Match, basis: str, single: bool):
-        entry = table.get(ident) or table.setdefault(ident, _candidate(linker.record(ident), kev_dates))
+        entry = table.get(ident) or table.setdefault(ident, as_candidate(linker.record(ident), kev_dates))
         entry["affects"].setdefault(item["purl"], {"cpe": cpe, "versions": hit.describe(),
                                                    "conditional": hit.conditional, "basis": basis,
                                                    "single_cve_link": single, "versions_from": "nvd",
@@ -1024,7 +1024,7 @@ def attach(db, items: list[dict], vulnerabilities: dict, kev_dates: dict, datase
     def candidate_of(ident: str) -> dict:
         record = linker.record(ident)
         if record is not None:
-            return _candidate(record, kev_dates)
+            return as_candidate(record, kev_dates)
         return _cna_candidate(cna_record(ident) or {"id": ident}, nvd_statuses.get(ident), kev_dates)
 
     for purl, found in sorted(reaching.items()):
@@ -1455,7 +1455,7 @@ def _cna_candidate(record: dict, nvd_status: str | None, kev_dates: dict) -> dic
             "url": f"{NVD_CVE}/{ident}" if nvd_status else f"{CVE_ORG}{ident}", "affects": {}}
 
 
-def _candidate(record: dict, kev_dates: dict) -> dict:
+def as_candidate(record: dict, kev_dates: dict) -> dict:
     cvss = record.get("cvss") or {}
     severity = cvss.get("severity") if cvss.get("severity") in SEVERITIES else "UNKNOWN"
     return {"id": record["id"], "status": record["status"], "disputed": record["disputed"],

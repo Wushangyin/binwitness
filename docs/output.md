@@ -104,9 +104,14 @@ package whose vulnerabilities could not be looked up says so.
 The components and the vulnerabilities in spreadsheet form, UTF-8 with a byte order mark so that Excel reads
 non-ASCII paths correctly.
 
-The last three columns of `components.csv` are the upgrade advice, the release family and [what brings a
-package in](#what-brings-a-package-in); for a family member the advice is the family's, with its own in
-parentheses.
+The last four columns of `components.csv` are the upgrade advice, the release family, [what brings a
+package in](#what-brings-a-package-in) and `vulnerabilities as a product`; for a family member the advice is the family's, with
+its own in parentheses. The last one is filled in only for the application that was delivered, when its [vulnerabilities as a
+product](candidates.md#the-application-itself---product) were not checked. An application that is no component gets a row of
+its own for that, with the ecosystem `APPLICATION`.
+
+The records of a [product that you named](candidates.md#the-application-itself---product) are rows of `vulnerabilities.csv` too,
+with `product named by the user` in `affects`.
 
 The last two columns of `vulnerabilities.csv` are the reachability of each affected component, in one line,
 and whether the finding affects development dependencies alone.

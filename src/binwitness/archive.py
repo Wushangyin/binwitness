@@ -1107,6 +1107,22 @@ def open_zip(source: bytes | Path) -> zipfile.ZipFile:
     return archive
 
 
+_UNPAIRED = re.compile(r"[\ud800-\udfff]")
+
+
+def printable(value):
+    """What is to be written, with every half of a surrogate pair replaced. A file name that is not UTF-8 reaches Python
+    as such halves, and a string holding one can be neither written to a file nor printed: the scan would end
+    with no result at all over the name of one file."""
+    if isinstance(value, str):
+        return value if value.isascii() else _UNPAIRED.sub("\ufffd", value)
+    if isinstance(value, list):
+        return [printable(v) for v in value]
+    if isinstance(value, dict):
+        return {printable(k): printable(v) for k, v in value.items()}
+    return value
+
+
 def _is_config(parts: list[str], lower: str) -> bool:
     """``lower``: the file's own name. The list of accounts is not kept: it tells which folder etc is the system's."""
     return (bool(CONFIG_FOLDERS.intersection(parts[:-1])) and lower.endswith(_CONFIG_FILES)

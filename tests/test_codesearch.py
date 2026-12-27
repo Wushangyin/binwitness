@@ -25,8 +25,27 @@ LIBRARY = {
     "org/vulnlib/FileSource.class": make_class("org/vulnlib/FileSource", interfaces=("org/vulnlib/Source",), declares=("read",)),
     "org/vulnlib/defaults.properties": "vulnlib.depth=5\n",
 }
-OTHER = {"org/otherlib/Bridge.class": make_class("org/otherlib/Bridge", virtual=(("org/vulnlib/StrictParser", "parse"),))}
+
+
+def _calling(*members):
+    return lambda pool, _: b"".join(b"\x01\xb6" + pool.member(10, *member).to_bytes(2, "big") for member in members) + b"\xb1"
+
+
+PLATFORM = (("java/lang/Class", "forName", "(Ljava/lang/String;)Ljava/lang/Class;"),
+            ("java/util/Map$Entry", "getValue", "()Ljava/lang/Object;"), ("java/io/File", "<init>", "(Ljava/lang/String;)V"),
+            ("java/util/AbstractMap$SimpleEntry", "<init>", "(Ljava/lang/Object;Ljava/lang/Object;)V"),
+            ("java/util/List", "add", "(Ljava/lang/Object;)Z"), ("java/util/List", "add", "(ILjava/lang/Object;)V"),
+            ("java/util/ArrayList", "add", "(Ljava/lang/Object;)Z"), ("java/io/InputStream", "read", "([BII)I"),
+            ("java/util/Collections", "sort", "(Ljava/util/List;Ljava/util/Comparator;)V"),
+            ("java/lang/String", "format", "(Ljava/lang/String;[Ljava/lang/Object;)Ljava/lang/String;"),
+            ("java/util/Map", "ofEntries", "([Ljava/util/Map$Entry;)Ljava/util/Map;"),
+            ("java/util/concurrent/Callable", "call", "()Ljava/lang/Object;"))
+OTHER = {"org/otherlib/Bridge.class": make_class("org/otherlib/Bridge", virtual=(("org/vulnlib/StrictParser", "parse"),)),
+         "org/otherlib/Platform.class": make_class("org/otherlib/Platform", extra_methods=(_calling(*PLATFORM),))}
 APPLICATION = {
+    "com/acme/hidden/Rows.class": make_class(
+        "com/acme/hidden/Rows", "java/util/ArrayList", declares=("add(Lcom/acme/web/Entry;)Z",),
+        extra_methods=(_calling(("com/acme/hidden/Rows", "add", "(Lcom/acme/web/Entry;)Z")),)),
     "com/acme/web/Entry.class": make_class("com/acme/web/Entry", virtual=(("org/vulnlib/StrictParser", "parse"),), main=True),
     "com/acme/web/Entry$Row.class": make_class("com/acme/web/Entry$Row"),
     # On no chain: below full access it is not said that this is there, only which jar it is in.
@@ -133,6 +152,298 @@ def test_a_descriptor_narrows_and_a_wrong_name_gets_the_right_ones(full):
         full("call", "parse")
 
 
+@pytest.mark.parametrize("exact, others", [(exact, others) for exact, *others in [
+    ("java.lang.Class.forName(Ljava/lang/String;)Ljava/lang/Class;", "java.lang.Class.forName(java.lang.String)",
+     "java.lang.Class.forName(String)", "java.lang.Class.forName( final String name )", "java.lang.Class.forName(Ljava/lang/String;)",
+     "java/lang/Class.forName:(Ljava/lang/String;)Ljava/lang/Class;", "java.lang.Class#forName(String)", "java.lang.Class::forName"),
+    ("java.util.Map.ofEntries([Ljava/util/Map$Entry;)Ljava/util/Map;", "java.util.Map.ofEntries(java.util.Map.Entry<?, ?>...)",
+     "java.util.Map.ofEntries(Map.Entry[])", "java.util.Map.ofEntries(java.util.Map$Entry...)", "java.util.Map.ofEntries([Ljava.util.Map$Entry;)Ljava.util.Map;"),
+    ("java.util.Map$Entry.getValue()Ljava/lang/Object;", "java.util.Map.Entry.getValue()", "java.util.Map.Entry.getValue",
+     "java/util/Map$Entry.getValue()", "java/util/Map.Entry.getValue()"),
+    ("java.io.File.<init>(Ljava/lang/String;)V", "java.io.File(java.lang.String)", "java.io.File.File(String)", "java.io.File.<init>(String)",
+     "java.io.File::new", "java.io.File.new(String)", 'java/io/File."<init>":(Ljava/lang/String;)V'),
+    ("java.util.AbstractMap$SimpleEntry.<init>(Ljava/lang/Object;Ljava/lang/Object;)V", "java.util.AbstractMap.SimpleEntry(Object, Object)",
+     "java.util.AbstractMap$SimpleEntry.SimpleEntry(Object, Object)", "java.util.AbstractMap.SimpleEntry::new"),
+    ("java.util.List.add(ILjava/lang/Object;)V", "java.util.List.add(int, java.lang.Object)", "java.util.List.add(int index, Object element)"),
+    ("java.io.InputStream.read([BII)I", "java.io.InputStream.read(byte[], int, int)", "java.io.InputStream.read(byte b[], int off, int len)"),
+    ("java.util.Collections.sort(Ljava/util/List;Ljava/util/Comparator;)V",
+     "java.util.Collections.sort(java.util.List<T>, java.util.Comparator<? super Map.Entry<K, V>>)"),
+    ("java.lang.String.format(Ljava/lang/String;[Ljava/lang/Object;)Ljava/lang/String;", "java.lang.String.format(String, Object...)",
+     "java.lang.String.format(java.lang.String, java.lang.Object[])"),
+    ("org.vulnlib.Parser.parse(I)V", "org.vulnlib.Parser.parse(int)", "org.vulnlib.Parser.parse(int depth)", "org.vulnlib.Parser.parse(I)"),
+]])
+def test_a_method_is_the_same_one_however_its_parameters_are_written(full, exact, others):
+    answer = full("call", exact, unit="libraries")
+    assert answer["found"] is not exact.startswith("org.vulnlib") and answer["complete"]
+    for query in others:
+        other = full("call", query, unit="libraries")
+        assert (other["hits"], other["complete"]) == (answer["hits"], True), query
+
+
+@pytest.mark.parametrize("kind, query, told", [
+    # Of a class that the delivery lacks nothing says which methods it has: it is called, and not with these parameters.
+    ("call", "java.lang.Class.forName(java.lang.string)", r"no call.*\(Ljava/lang/String;\)Ljava/lang/Class;"),
+    ("call", "java.lang.Class.forName()", r"\(Ljava/lang/String;\)Ljava/lang/Class;"),
+    ("call", "java.lang.Class.forName(Ljava/lang/String;)V", r"\(Ljava/lang/String;\)Ljava/lang/Class;"),
+    ("call", "java.util.List.add(java.lang.String)", r"whole descriptor only.*\(ILjava/lang/Object;\)V, \(Ljava/lang/Object;\)Z"),
+    ("call", "java.util.List.add(bject)", r"\(Ljava/lang/Object;\)Z"), ("call", "java.util.List.add(E)", r"\(Ljava/lang/Object;\)Z"),
+    ("call", "java.util.Map.ofEntries([Ljava/util/Map.Entry;)Ljava/util/Map;", r"those there are have: \(\[Ljava/util/Map\$Entry;\)"),
+    ("call", "java.util.Collections.sort(Ljava/util/List,Ljava/util/Comparator;)V", "class.method"),
+    ("call", "java.util.List.add(Ljava//lang/Object;)Z", "class.method"),
+    ("call", "java.io.InputStream.read(byte, int, int)", r"\(\[BII\)I"),
+    ("call", "java.lang.Class.forName(Ljava/lang/String)", "class.method"),
+    ("call", "java.lang.Class.forName(String", "class.method"),
+    ("call", "java.lang.Class.forName(java.lang.String)java.lang.Class", "class.method"),
+    ("call", "java.lang.Class", "java.lang.Class is a class, which kind type takes"),
+    ("call", "java.util.Map.Entry", "java.util.Map.Entry is a class, which kind type takes"),
+    ("call", "Class.forName(java.lang.String)", "the query has no package"),
+    ("call", "Parser.parse", "with one there are: org.vulnlib.Parser"),
+    ("call", "java.awt.X11.Window.show()", "more than one class"),
+    ("call", "org.vulnlib.Parser.parse(long)", r"no descriptor \(long\); it has: \(\)V, \(I\)V"),
+    ("type", "java.util.List<String>", "full name of one class"), ("type", "Parser", "with one there are: org.vulnlib.Parser"),
+    ("type", "java.util", "java.util is a package"), ("type", "java.util.Map::get", "full name of one class"),
+    ("type", "java.util.List.add", "java.util.List.add is not one: a method is what kind call takes"),
+    ("string", '"strict-mode"', "without the quotes"),
+])
+def test_a_query_written_wrong_is_refused_and_not_answered_with_none(full, kind, query, told):
+    with pytest.raises(Refused, match=told):
+        full(kind, query, unit="libraries")
+
+
+@pytest.mark.parametrize("kind, query, told", [
+    ("class", "Entry()", "part of a class's name"), ("class", "com.acme.*.Entry", "part of a class's name"),
+    ("class", "Entry, Row", "part of a class's name"), ("file", "shop*yml", "without . and"), ("file", "sh?p.yml", "without . and"),
+    ("config", "'server.port'", "without the quotes")])
+def test_a_part_of_a_name_that_no_name_can_have_is_refused(full, kind, query, told):
+    with pytest.raises(Refused, match=told):
+        full(kind, query)
+
+
+@pytest.fixture(scope="module")
+def deployed(tmp_path_factory):
+    """An application that refers to classes the delivery lacks, as those of the servlet container are."""
+    return _scan(tmp_path_factory.mktemp("deployed"), _delivery(**{"shop/lib/shop-app-1.0.jar": make_jar(extra={
+        **APPLICATION, "com/acme/web/Front.class": make_class(
+            "com/acme/web/Front", "javax/servlet/http/HttpServlet", new=("net/gone/Reader",),
+            virtual=(("java/lang/Runtime", "exec"), ("java/util/ArrayList", "ensureCapacity"), ("com/acme/web/Entry$Row", "run"))),
+        "com/acme/web/Entry$java.class": make_class("com/acme/web/Entry$java"), "com/acme/java/Beans.class": make_class("com/acme/java/Beans"),
+        "com/acme/web/Front$JavaPages.class": make_class("com/acme/web/Front$JavaPages"),
+        "com/acme/web/Last$.class": make_class("com/acme/web/Last$"),       # as Scala names the class of an object
+        "com/acme/web/Last.class": make_class("com/acme/web/Last", new=("com/acme/web/Entry$java",))})}))
+
+
+# How a name is written that has hits, and ways to write it that are not what the search takes.
+MISWRITTEN = [
+    ("type", "org.vulnlib.StrictParser", "@org.vulnlib.StrictParser", "org.vulnlib.StrictParser.java", "org/vulnlib/StrictParser.java",
+     "org.vulnlib", "org/vulnlib", "org.vulnlib.strictparser", "org.vulnlib.Strictparser", "Org.Vulnlib.StrictParser", "org.vulnlib.StrictParser.parse",
+     "src/main/java/org/vulnlib/StrictParser.java", "build/classes/org/vulnlib/StrictParser.class", "shop/lib/vulnlib-1.0.0.jar!/org/vulnlib/StrictParser.class",
+     "org.vulnlib.StrictParser.kt", "@strictparser", "@org/vulnlib/StrictParser", "org.vulnlib.strictParser", "/org/vulnlib/StrictParser",
+     "org.vulnlib.StrictParser."),
+    ("type", "com.acme.web.Entry", "com.acme.web.entry", "WEB-INF/classes/com/acme/web/Entry.class", "com.acme", "@com.acme.web.Entry"),
+    ("type", "com.acme.web.Entry$Row", "com.acme.web.Entry.row", "com.acme.web.entry$Row", "com.acme.web.Entry$Row.java", "com.acme.web.Entry.Row.java"),
+    ("type", "com.acme.web.Entry$java", "com.acme.web.Entry.java", "com/acme/web/Entry.java"),
+    # The delivery lacks the class, and what refers to it shows how it is written.
+    ("type", "javax.servlet.http.HttpServlet", "javax.servlet.http.httpservlet", "javax.servlet.http", "@javax.servlet.http.HttpServlet",
+     "javax.servlet.http.HttpServlet.java"),
+    ("type", "net.gone.Reader", "net.gone", "net.gone.reader", "net/gone/Reader.java", "WEB-INF/classes/net/gone/Reader.class",
+     "app.war!/WEB-INF/lib/gone.jar!/net/gone/Reader.class", "src/main/java/net/gone/Reader.java"),
+    ("type", "java.lang.Runtime", "java.lang.runtime", "java.lang.RunTime", "java.lang", "java.lang.Runtime.java", "java/lang/runtime",
+     "WEB-INF/classes/java/lang/Runtime.class", "build/classes/java/lang/Runtime.class", "src/main/java/java/lang/Runtime.java"),
+    ("class", "org.vulnlib.StrictParser", "@org.vulnlib.StrictParser", "org.vulnlib.StrictParser.java", "org/vulnlib/StrictParser.java",
+     "org.vulnlib.strictparser", "src/main/java/org/vulnlib/StrictParser.java", "BOOT-INF/classes/org/vulnlib/StrictParser.class",
+     "org.vulnlib.StrictParser.parse", "org\\vulnlib\\StrictParser.java", "@org/vulnlib/StrictParser", "/org/vulnlib/StrictParser",
+     "/org/vulnlib/StrictParser.java", "org.vulnlib.StrictParser.", "vulnlib.StrictParser.java"),
+    ("class", "StrictParser", "@StrictParser", "StrictParser.java", "strictparser.class", "/StrictParser", "StrictParser."),
+    # The file that a class is in, and the end of a sentence, though it has classes inside whose names go on like that.
+    ("class", "com.acme.web.Entry", "com.acme.web.Entry.", "web.Entry.", "/com/acme/web/Entry."),
+    ("class", "com.acme.web.Entry$Row", "com.acme.web.Entry.Row.java", "com.acme.web.Entry$Row.getName", "com.acme.web.Entry.Row.getName"),
+    ("class", "com.acme.web.Front", "com.acme.web.Front.java"),
+    ("class", "com.acme.web.Last", "com.acme.web.Last.", "Last.", "com/acme/web/Last.", "com.acme.web.Last.java"),
+    ("class", "com.acme.web.Entry$java", "com.acme.web.Entry.java"),
+    ("call", "org.vulnlib.Parser.parse", "org.vulnlib.Parser.Parse", "org.vulnlib.Parser.PARSE", "org.vulnlib.parser.parse", "org.vulnlib.Parser.java.parse",
+     "org/vulnlib/Parser.java#parse", "@org.vulnlib.Parser.parse", "org.vulnlib.parse", "com.acme.hidden.AcmeParser.Parse"),
+    # Of the platform's classes there is no list of methods: those that are called are what shows it.
+    ("call", "java.lang.Runtime.exec", "java.lang.Runtime.Exec", "java.lang.runtime.exec", "java.lang.Runtime.EXEC"),
+    ("call", "java.util.ArrayList.ensureCapacity", "java.util.ArrayList.ensurecapacity", "java.util.ArrayList.EnsureCapacity",
+     "java.util.AbstractList.EnsureCapacity"),
+]
+
+
+@pytest.mark.parametrize("kind, right, wrong", [(kind, right, wrong) for kind, right, *ways in MISWRITTEN for wrong in ways])
+def test_a_name_that_is_written_wrong_is_read_as_what_it_means_or_refused(deployed, tmp_path, kind, right, wrong):
+    service, scan_id = _server(deployed, tmp_path, "full")
+    hits = service.search_code(scan_id, kind, right)["hits"]
+    assert hits
+    try:
+        answer = service.search_code(scan_id, kind, wrong)
+        assert answer["hits"] == hits and (kind == "class" or answer["notes"])
+    except Refused as refusal:
+        assert "a query of kind" in str(refusal) or "it declares: " in str(refusal)
+    evidence = [{"search": {"kind": kind, "query": wrong}, "found": False}, {"record": "GHSA-srch-0001", "text": "Flaw in org.vulnlib.StrictParser"}]
+    with pytest.raises(Refused, match="a query of kind|it declares: |finds something"):
+        service.record_review(scan_id, CVE, PURL, "call", "no", "nothing uses it", evidence)
+
+
+@pytest.mark.parametrize("kind, query, told", [
+    ("type", "org.vulnlib.strictparser", "what has the same letters is written org.vulnlib.StrictParser$"),
+    ("type", "java.util.arraylist", "is written java.util.ArrayList$"), ("type", "javax.servlet.http.httpservlet", "is written javax.servlet.http.HttpServlet$"),
+    ("type", "org.vulnlib", "org.vulnlib is a package$"), ("type", "jakarta.websocket", "jakarta.websocket is a package$"),
+    ("type", "com.acme.java", "com.acme.java is a package$"), ("type", "net.gone", "net.gone is a package$"),
+    ("type", "org.vulnlib.StrictParser.parse", "org.vulnlib.StrictParser is a class, and .* what kind call takes$"),
+    ("call", "org.vulnlib.parse", "org.vulnlib is a package$"), ("call", "org.vulnlib.Parser.Parse", "it declares: parse, <init>, "),
+    ("call", "java.util.ArrayList.ensurecapacity", "is written java.util.ArrayList.ensureCapacity$"),
+    # Not all that the class extends is known, and it may have the method from there.
+    ("call", "com.acme.web.Front.Run", "is written com.acme.web.Front.run$"),
+    ("class", "org.vulnlib.StrictParser.parse", "org.vulnlib.StrictParser is one: a method is what kind call takes$")])
+def test_the_refusal_says_how_the_name_is_written(deployed, tmp_path, kind, query, told):
+    service, scan_id = _server(deployed, tmp_path, "full")
+    with pytest.raises(Refused, match=told):
+        service.search_code(scan_id, kind, query)
+
+
+@pytest.mark.parametrize("kind, query", [
+    ("type", "org.absent.Widget"), ("type", "org.absent.widget"), ("type", "org.absent"), ("type", "org.absent.Widget.java"), ("type", "org.vulnlib.Lexer"),
+    ("type", "org.vulnlib.Parser.Lexer"), ("type", "org.shaded.org.vulnlib.Parser"), ("type", "java.util.LinkedTransferQueue"),
+    ("class", "org.absent.Widget"), ("class", "Widget.java"), ("class", "org.vulnlib.Parser.Lexer"), ("call", "java.util.ArrayList.trimToSize"),
+    # Something else has a method that is called nearly so.
+    ("call", "java.util.ArrayList.parsE")])
+def test_a_name_that_nothing_shows_to_be_written_wrong_gets_the_answer_that_there_is_none(deployed, tmp_path, kind, query):
+    service, scan_id = _server(deployed, tmp_path, "full")
+    answer = service.search_code(scan_id, kind, query)
+    assert not answer["found"] and answer["complete"]
+    assert kind != "type" or "check the name" in " ".join(answer["notes"])
+
+
+def test_that_a_method_is_not_called_with_these_parameters_is_said_of_a_whole_descriptor_with_those_it_is_called_with(full):
+    answer = full("call", "java.lang.Class.forName(Ljava/lang/String;ZLjava/lang/ClassLoader;)Ljava/lang/Class;", unit="libraries")
+    assert not answer["found"] and answer["complete"]
+    assert "with other parameters than those asked for: (Ljava/lang/String;)Ljava/lang/Class;" in " ".join(answer["notes"])
+    # The same where some are found.
+    some = full("call", "java.util.List.add(int, Object)", unit="libraries")
+    assert some["found"] and "asked for: (Ljava/lang/Object;)Z" in " ".join(some["notes"])
+    # No call at all: then nothing shows that the parameters are written wrong.
+    assert full("call", "java.lang.Runtime.exec(java.lang.String)", unit="libraries")["complete"]
+
+
+def test_a_nested_class_may_be_written_as_java_does_and_the_answer_says_how_it_was_read(full):
+    assert full("type", "java.util.Map.Entry", unit="libraries")["hits"] == full("type", "java.util.Map$Entry", unit="libraries")["hits"]
+    assert full("type", "java/util/Map.Entry", unit="libraries")["hits"] == full("type", "java.util.Map$Entry", unit="libraries")["hits"]
+    assert full("type", "Ljava/util/Map$Entry;", unit="libraries")["hits"] == full("type", "java.util.Map$Entry", unit="libraries")["hits"]
+    assert "java.util.One.Two.Three was taken as java.util.One$Two$Three" in " ".join(full("type", "java.util.One.Two.Three")["notes"])
+    assert "java.util.Map.Entry was taken as java.util.Map$Entry" in " ".join(full("type", "java.util.Map.Entry")["notes"])
+    assert _classes(full("class", "Entry.Row")) == _classes(full("class", "com.acme.web.Entry.Row")) == {"com.acme.web.Entry$Row"}
+    assert not any("was taken as" in note for note in full("class", "com.acme.web.Entry$Row").get("notes", ()))
+    assert full("class", "WEB-INF/classes/com/acme/web/Entry.class")["notes"] == [
+        "WEB-INF/classes/com/acme/web/Entry was taken as com.acme.web.Entry"]
+    for query in ("Entry$Row", "Lcom/acme/web/Entry$Row;", "com/acme/web/Entry$Row.class"):
+        assert _classes(full("class", query)) == {"com.acme.web.Entry$Row"}, query
+    # A class of the platform is not in the delivery: a wrong name of one looks as one that nothing uses.
+    assert "nothing that was read names java.util.Lisst: check the name" in " ".join(full("type", "java.util.Lisst")["notes"])
+
+
+ODD = {
+    "com/acme/odd/Money.class": make_class(
+        "com/acme/odd/Money", interfaces=("java/lang/Comparable",),
+        declares=("compareTo(Lcom/acme/odd/Money;)I", "bridge compareTo(Ljava/lang/Object;)I", "Money(I)V")),
+    "com/acme/odd/Till.class": make_class("com/acme/odd/Till", extra_methods=(_calling(
+        ("com/acme/odd/Money", "compareTo", "(Ljava/lang/Object;)I"), ("com/acme/odd/Money", "Money", "(I)V")),)),
+    "com/acme/odd/lower$Part.class": make_class("com/acme/odd/lower$Part"),
+    "com/acme/odd/Uses.class": make_class("com/acme/odd/Uses", new=("com/acme/odd/lower$Part",)),
+    "com/acme/odd/box/Row.class": make_class("com/acme/odd/box/Row"), "com/acme/odd/Box$Row.class": make_class("com/acme/odd/Box$Row"),
+    "javax/acme/Tool.class": make_class("javax/acme/Tool", declares=("work",)),
+    "com/acme/odd/Names.class": make_class("com/acme/odd/Names", "java/util/ArrayList", declares=("ForName",), new=("Sun/Ledger",)),
+    "Sun/Ledger.class": make_class("Sun/Ledger"),
+    "com/acme/odd/Asks.class": make_class("com/acme/odd/Asks", virtual=(
+        ("com/acme/odd/Names", "ForName"), ("net/gone/Link", "getUrl"), ("net/gone/Link", "getURL"))),
+}
+
+
+@pytest.fixture(scope="module")
+def odd_shop(tmp_path_factory):
+    return _scan(tmp_path_factory.mktemp("odd"), _delivery(**{"shop/lib/shop-app-1.0.jar": make_jar(extra={**APPLICATION, **ODD})}))
+
+
+def test_names_that_are_not_written_as_java_s_usually_are(odd_shop, tmp_path):
+    service, scan_id = _server(odd_shop, tmp_path, "full")
+    full = lambda kind, query: service.search_code(scan_id, kind, query)  # noqa: E731
+    # A nested class in one whose name begins with a small letter, and a package that begins with a capital one.
+    assert _classes(full("type", "com.acme.odd.lower.Part")) == {"com.acme.odd.Uses"}
+    assert not full("type", "java/awt/X11/Window")["found"]
+    # A method called as its class is, which is no constructor, and one with a capital that a class at hand does not have.
+    assert _classes(full("call", "com.acme.odd.Money.Money(int)")) == {"com.acme.odd.Till"}
+    with pytest.raises(Refused, match="has no method Work; it declares: .*work"):
+        full("call", "javax.acme.Tool.Work")
+    # What is written like the query comes before what only may be meant by it.
+    assert _classes(full("class", "box.Row")) == {"com.acme.odd.box.Row"}
+
+
+def test_two_methods_that_differ_in_capital_letters_only_are_both_found(odd_shop, tmp_path):
+    service, scan_id = _server(odd_shop, tmp_path, "full")
+    for name in ("getUrl", "getURL"):
+        assert [hit["calls"] for hit in service.search_code(scan_id, "call", f"net.gone.Link.{name}")["hits"]] == [f"net.gone.Link.{name}()V"]
+
+
+def test_what_the_application_has_in_other_capitals_is_not_told_where_its_names_are_not(odd_shop, tmp_path):
+    """A library calls forName, so anybody may ask for it; that a list of the application's has a ForName is its own affair.
+    So is a package that is called nearly as one of the platform's."""
+    queries = [("call", "java.util.ArrayList.forName", "ForName"), ("type", "sun.Ledger", "Sun.Ledger")]
+    service, scan_id = _server(odd_shop, tmp_path, "full")
+    for kind, query, there in queries:
+        with pytest.raises(Refused, match=f"is written .*{there}"):
+            service.search_code(scan_id, kind, query)
+    service, scan_id = _server(odd_shop, tmp_path / "2", "masked")
+    for kind, query, there in queries:
+        assert not service.search_code(scan_id, kind, query)["found"]
+
+
+def test_what_a_library_refers_to_is_told_in_a_search_of_the_libraries(tmp_path):
+    otherlib = {"org/otherlib/Late.class": make_class("org/otherlib/Late", new=("net/far/Reader",), virtual=(("net/far/Reader", "drain"),))}
+    monkey = {**OTHER, **otherlib}
+    with pytest.MonkeyPatch.context() as patched:
+        patched.setitem(globals(), "OTHER", monkey)
+        out = _scan(tmp_path / "scan", _delivery())
+    service, scan_id = _server(out, tmp_path, "masked")
+    for kind, right, wrong in (("type", "net.far.Reader", "net.far.reader"), ("call", "net.far.Reader.drain", "net.far.Reader.Drain")):
+        assert service.search_code(scan_id, kind, right, unit="libraries")["found"]
+        with pytest.raises(Refused, match=f"is written {right}$"):
+            service.search_code(scan_id, kind, wrong, unit="libraries")
+
+
+def test_a_call_of_the_method_that_the_compiler_added_is_one_of_the_method_it_calls(odd_shop, tmp_path):
+    service, scan_id = _server(odd_shop, tmp_path, "full")
+    for query in ("com.acme.odd.Money.compareTo(Money)", "com.acme.odd.Money.compareTo(Lcom/acme/odd/Money;)I"):
+        [hit] = service.search_code(scan_id, "call", query)["hits"]
+        assert (hit["class"], hit["through"]) == ("com.acme.odd.Till", "the class itself")
+
+
+def test_what_the_calls_through_other_classes_have_for_parameters_is_told_as_well(full):
+    """Rows extends the platform's ArrayList, and nothing calls the list's own."""
+    with pytest.raises(Refused, match=r"whole descriptor only.*\(Lcom/acme/web/Entry;\)Z"):
+        full("call", "java.util.ArrayList.add(String)")
+    # What net.gone.Reader extends is not known: it may be a stream, whose close may have been written wrong.
+    assert not full("call", "java.io.InputStream.close(int)")["complete"]
+    assert full("call", "java.io.InputStream.close(I)V")["complete"]
+
+
+@pytest.mark.parametrize("query, files", [
+    ("*.yml", {"conf/shop.yml"}), ("conf\\shop.yml", {"conf/shop.yml"}), ("./conf/shop.yml", {"conf/shop.yml"}),
+    ("/shop.yml", {"conf/shop.yml"}), ("shop/conf/shop.yml", {"conf/shop.yml"}), ("shop-1.0.zip!/shop/conf/shop.yml", {"conf/shop.yml"}),
+    ("lib/shop-app-1.0.jar!/application.properties", {"application.properties"}), ("shap/conf/shop.yml", set()),
+    ("shop-app-1.0.jar", set())])
+def test_a_file_is_found_as_a_path_or_a_pattern_of_its_end(full, query, files):
+    assert {hit["file"] for hit in full("file", query)["hits"]} == files
+
+
+def test_a_setting_written_as_in_a_properties_file_is_found_in_yaml(full):
+    assert [hit["text"] for hit in full("config", "server.port=9090")["hits"]] == ["port: 9090"]
+    assert [hit["text"] for hit in full("config", "server.port=8080")["hits"]] == ["server.port=8080"]
+    # What is written as asked for is the whole answer.
+    assert [hit["text"] for hit in full("config", "port=")["hits"]] == ["server.port=8080"]
+    assert not full("config", "server.port=9091")["found"]
+    assert "not as a pattern" in " ".join(full("config", "server.*port")["notes"])
+    assert "not as a pattern" in " ".join(full("string", "ldap|jdbc")["notes"])
+
+
 def test_a_call_on_a_class_whose_supertypes_are_not_known_leaves_the_answer_open(full):
     """net.gone.Reader is not in the delivery: it may extend the class that is asked about."""
     answer = full("call", "org.vulnlib.Parser.close")
@@ -188,64 +499,125 @@ def test_below_full_access_a_search_takes_public_names_only_and_tells_no_place_o
 GUESSES = [
     ("com.acme.hidden.NightJob", "com.acme.hidden.NightJab"), ("com.acme.web.Entry", "com.acme.web.Entri"),
     ("com.acme.hidden.NightJob.sweepLedger", "com.acme.hidden.NightJab.sweepLodger"),
-    ("com.acme.web.Entry$Row", "com.acme.web.Entry$Raw"), ("shop-app-1.0.jar", "shop-app-1.1.jar"),
+    ("com.acme.web.Entry$Row", "com.acme.web.Entry$Raw"), ("com.acme.web.Entry.Row", "com.acme.web.Entry.Raw"),
+    ("com.acme.web.Entry.Row.run", "com.acme.web.Entry.Raw.run"), ("com.acme.web.Entry.Entry", "com.acme.web.Entri.Entri"),
+    ("com.acme.web.Entry(int)", "com.acme.web.Entri(int)"), ("com.acme.web.Entry.run(Row)", "com.acme.web.Entri.run(Raw)"),
+    ("com.acme.web.Entry.run()V", "com.acme.web.Entri.run()V"), ("Lcom/acme/web/Entry;", "Lcom/acme/web/Entri;"), ("Entry.Row", "Entry.Raw"),
+    ("Entry.run", "Entri.run"), ("com.acme.web.Entry.class", "com.acme.web.Entri.class"), ("shop-app-1.0.jar", "shap-app-1.0.jar"),
     ("NightJob", "NightJab"), ("sweepLedger", "sweepLodger"), ("hunter2pass", "hunter3pass"), ("shop.yml", "shap.yml"),
-    ("acme.ledger.secret", "acme.lodger.secret"), ("jdbc:acme:ledger", "jdbc:acme:lodger"), ("org.mergedlib.Tool", "org.mergedlib.Taol"),
+    ("acme.ledger.secret", "acme.lodger.secret"), ("acme.ledger.secret=hunter2pass", "acme.ledger.secret=hunter3pass"), ("jdbc:acme:ledger", "jdbc:acme:lodger"), ("org.mergedlib.Tool", "org.mergedlib.Taol"),
     ("java.util.List.sweepLedger", "java.util.List.sweepLodger"),
     ("org.vulnlib.Parser.sweepLedger", "org.vulnlib.Parser.sweepLodger"),
     # Below a package of the application and below none, and no class in either.
     ("com.acme.web.Nope", "com.acne.web.Nope"), ("com.acme.web", "com.acne.web"), ("com/acme/web/Nope.class", "com/acne/web/Nope.class"),
     # Folders of the delivery.
     ("shop/lib", "shap/lib"), ("shop-1.0.zip!/shop/conf", "shop-1.0.zip!/shap/conf"),
+    ("java.util.ArrayList.add(com.acme.web.Entry)", "java.util.ArrayList.add(com.acme.web.Entri)"),
+    ("java.util.ArrayList.add(Entry)", "java.util.ArrayList.add(Entri)"),
+    # A method that a library of the delivery has.
+    ("org.vulnlib.Parser.parse(com.acme.web.Entry)", "org.vulnlib.Parser.parse(com.acne.web.Entri)"),
+    ("org.vulnlib.Parser.parse(int, Entry[])", "org.vulnlib.Parser.parse(int, Entri[])"),
+    ("org.vulnlib.Parser.parse(ILcom/acme/web/Entry;)V", "org.vulnlib.Parser.parse(ILcom/acne/web/Entri;)V"),
+    ("java.util.ArrayList.add(Lcom/acme/web/Entry;)Z", "java.util.ArrayList.add(Lcom/acme/web/Entri;)Z"),
+    # Written in a way that is read as another or refused.
+    ("@com.acme.web.Entry", "@com.acme.web.Entri"), ("com.acme.web.Entry.java", "com.acme.web.Entri.java"), ("com.acme.web.entry", "com.acme.web.entri"),
+    ("com/acme/web/Entry.java", "com/acme/web/Entri.java"), ("com.acme.web.entry.run", "com.acme.web.entri.run"), ("com.acme", "com.acne"),
+    ("com.acme.web.Entry.Run", "com.acme.web.Entri.Run"), ("WEB-INF/classes/com/acme/web/Entry.class", "WEB-INF/classes/com/acme/web/Entri.class"),
+    ("com.acme.web.Entry.java.run", "com.acme.web.Entri.java.run"), ("com/acme/web/Entry.java#run", "com/acme/web/Entri.java#run"),
+    ("src/main/java/com/acme/web/Entry.java#run", "src/main/java/com/acme/web/Entri.java#run"), ("com.acme.web.Entry.", "com.acme.web.Entri."),
+    ("org.mergedlib.tool", "org.mergedlib.taol"), ("org.mergedlib", "org.margedlib"), ("java.util.List.SweepLedger", "java.util.List.SweepLodger"),
+    ("org.vulnlib.Parser.SweepLedger", "org.vulnlib.Parser.SweepLodger"), ("com.acme.hidden.AcmeParser.Parse", "com.acme.hidden.AcneParser.Parse"),
     ("shop-app", "shap-app"), ("(Lcom/acme/web/Entry;)V", "(Lcom/acme/web/Entri;)V"), ("COM.ACME.WEB.ENTRY", "COM.ACME.WEB.ENTRI"),
 ]
 
 
-def _without(text, guess):
-    """The answer without what was asked: the whole of it, and its owner and its last part, which are looked up apart."""
-    owner, _, last = guess.rpartition(".")
-    for part in (guess, guess.replace(".", "/"), guess.replace("/", "."), owner, owner.replace("/", "."), last):
-        if len(part) > 3:
-            text = re.sub(rf"(?<!\w){re.escape(part)}(?!\w)", "?", text)
+def _as_the_other(text, right, wrong):
+    """The answer to the wrong guess with the words that only the right one has."""
+    for there, here in zip(re.findall(r"\w+", right), re.findall(r"\w+", wrong), strict=True):
+        if there != here:
+            text = re.sub(rf"\b{here}\b", there, text)
     return text
 
 
-# At library access the chain of a finding names its classes and their jar as they are: nothing is left to guess there.
-@pytest.mark.parametrize("access, right, wrong", [
-    *(("masked", *guess) for guess in GUESSES),
-    *(("library", *guess) for guess in GUESSES if guess[0] not in ("com.acme.web.Entry", "shop-app"))])
-def test_a_guess_that_is_right_gets_the_answer_of_one_that_is_wrong(tmp_path_factory, merged_shop, tmp_path, access, right, wrong):
+def _asked(scan_id: str, guess: str) -> list[tuple[str, dict]]:
+    """Every tool that takes a name, asked with a guess."""
+    parser, on = "org.vulnlib.Parser", {"scan_id": scan_id}
+
+    def review(item, component=PURL):
+        return "record_review", {**on, "vuln_id": CVE, "component": component, "aspect": "call", "verdict": "yes", "reason": "a note",
+                                 "evidence": [item]}
+    return [
+        *(("search_code", {**on, "kind": kind, "query": guess}) for kind in codesearch.KINDS),
+        *(("search_code", {**on, "kind": kind, "query": guess, "unit": "libraries"}) for kind in codesearch.KINDS),
+        ("search_code", {**on, "kind": "type", "query": parser, "unit": guess}),
+        ("get_class", {**on, "class_name": guess}), ("get_class", {**on, "class_name": parser, "unit": guess}),
+        ("get_method", {**on, "class_name": guess, "method": "run"}), ("get_method", {**on, "class_name": parser, "method": guess}),
+        ("get_method", {**on, **dict(zip(("class_name", "method"), guess.rpartition(".")[::2]))}),
+        ("get_method", {**on, "class_name": parser, "method": "parse", "descriptor": guess}),
+        ("read_resource", {**on, "resource": guess}),
+        *(review({"search": {"kind": kind, "query": guess}, "found": True}) for kind in codesearch.KINDS),
+        review({"search": {"kind": "type", "query": parser, "unit": guess}, "found": True}),
+        review({"class": guess, "method": "run"}), review({"resource": guess, "line": 1}),
+        review({"class": parser, "method": "parse", "descriptor": "()V", "unit": guess}),
+        review({"class": parser, "method": "parse", "descriptor": guess}), review({"flag": "x"}, guess),
+        *((tool, {**on, name: guess}) for tool, name in (
+            ("get_component", "purl"), ("get_vulnerability", "vuln_id"), ("get_candidate", "cve_id"), ("list_components", "text"),
+            ("list_candidates", "text"), ("review_queue", "text"), ("list_reviews", "component"), ("list_reviews", "vuln_id"))),
+        ("get_chain", {**on, "vuln_id": CVE, "component": guess}), ("open_result", {"path": guess}),
+    ]
+
+
+def _guesses(access: str) -> list[tuple[str, str]]:
+    """At library access the chain of a finding names its classes and their jar as they are, and the coordinates of all jars
+    are there: nothing is left to guess of them."""
+    return [guess for guess in GUESSES if access == "masked" or "acme.web.Entry" not in guess[0].replace("/", ".")
+            and guess[0] not in ("shop-app", "com.acme", "org.mergedlib")]
+
+
+@pytest.mark.parametrize("access, right, wrong", [(access, *guess) for access in ("masked", "library") for guess in _guesses(access)])
+def test_a_guess_that_is_right_gets_the_answer_of_one_that_is_wrong(merged_shop, tmp_path, access, right, wrong):
     service, scan_id = _server(merged_shop, tmp_path, access)
 
-    def ask(call, guess):
+    def ask(tool, arguments):
         try:
-            return _without(json.dumps(call(guess), sort_keys=True), guess)
+            return json.dumps(getattr(service, tool)(**arguments), sort_keys=True)
         except Refused as refusal:
-            return "refused: " + _without(str(refusal), guess)
+            return f"refused: {refusal}"
 
-    review = lambda item: service.record_review(scan_id, CVE, PURL, "call", "yes", "a note", [item])  # noqa: E731
-    calls = [
-        *(lambda guess, kind=kind: service.search_code(scan_id, kind, guess) for kind in codesearch.KINDS),
-        *(lambda guess, kind=kind: service.search_code(scan_id, kind, guess, unit="libraries") for kind in codesearch.KINDS),
-        lambda guess: service.search_code(scan_id, "type", "org.vulnlib.Parser", unit=guess),
-        lambda guess: service.get_class(scan_id, guess), lambda guess: service.get_class(scan_id, "org.vulnlib.Parser", unit=guess),
-        lambda guess: service.get_method(scan_id, guess, "run"), lambda guess: service.get_method(scan_id, "org.vulnlib.Parser", guess),
-        lambda guess: service.get_method(scan_id, *guess.rpartition(".")[::2]),
-        lambda guess: service.read_resource(scan_id, guess),
-        *(lambda guess, kind=kind: review({"search": {"kind": kind, "query": guess}, "found": True}) for kind in codesearch.KINDS),
-        lambda guess: review({"search": {"kind": "type", "query": "org.vulnlib.Parser", "unit": guess}, "found": True}),
-        lambda guess: review({"class": guess, "method": "run"}), lambda guess: review({"resource": guess, "line": 1}),
-        lambda guess: review({"class": "org.vulnlib.Parser", "method": "parse", "descriptor": "()V", "unit": guess}),
-        lambda guess: review({"class": "org.vulnlib.Parser", "method": "parse", "descriptor": guess}),
-        lambda guess: service.get_method(scan_id, "org.vulnlib.Parser", "parse", guess),
-        lambda guess: service.get_component(scan_id, guess), lambda guess: service.get_vulnerability(scan_id, guess),
-        lambda guess: service.list_components(scan_id, text=guess), lambda guess: service.list_candidates(scan_id, text=guess),
-        lambda guess: service.review_queue(scan_id, text=guess), lambda guess: service.list_reviews(scan_id, component=guess),
-        lambda guess: service.list_reviews(scan_id, vuln_id=guess), lambda guess: service.get_chain(scan_id, CVE, guess),
-        lambda guess: service.record_review(scan_id, CVE, guess, "call", "yes", "a note", [{"flag": "x"}]),
-    ]
-    for number, call in enumerate(calls):
-        assert ask(call, right) == ask(call, wrong), number
+    for (tool, asked), (_, other) in zip(_asked(scan_id, right), _asked(scan_id, wrong), strict=True):
+        assert ask(tool, asked) == _as_the_other(ask(tool, other), right, wrong), (tool, asked)
+
+
+def through_a_client(server, steps):
+    """Run ``steps(client)`` against a server and return what it returns."""
+    import anyio
+    from mcp import Client
+
+    async def main():
+        async with Client(server) as client:
+            return await steps(client)
+    return anyio.run(main)
+
+
+@pytest.mark.parametrize("access", ["masked", "library"])
+def test_a_guess_gets_the_same_answer_from_the_server_that_clients_talk_to(merged_shop, tmp_path, access):
+    """What refuses is one thing, and what tells the client another: the second once put the token of a right guess in its place."""
+    pytest.importorskip("mcp")
+    from binwitness.mcp_server import build_server
+    service, scan_id = _server(merged_shop, tmp_path, access)
+
+    async def steps(client):
+        async def ask(tool, arguments):
+            answer = await client.call_tool(tool, arguments)
+            return answer.is_error, "".join(content.text for content in answer.content)
+        return [(right, wrong, asked, await ask(tool, asked), await ask(tool, other)) for right, wrong in _guesses(access)
+                for (tool, asked), (_, other) in zip(_asked(scan_id, right), _asked(scan_id, wrong), strict=True)]
+
+    answers = through_a_client(build_server(service), steps)
+    assert sum(refused for *_, (refused, _), _ in answers) > len(answers) / 4
+    told_apart = [(asked, text) for right, wrong, asked, (refused, text), (as_well, other) in answers
+                  if refused != as_well or text != _as_the_other(other, right, wrong)]
+    assert not told_apart, f"{len(told_apart)} of {len(answers)}: {told_apart[:3]}"
 
 
 @pytest.fixture(scope="module")
@@ -254,6 +626,153 @@ def merged_shop(tmp_path_factory):
     return _scan(tmp_path, _delivery(**{"shop/lib/shop-app-1.0.jar": make_jar("com.acme", "shop-app", "1.0", extra={
         **APPLICATION, **MERGED, "application.properties": SETTINGS,
         "META-INF/maven/org.mergedlib/mergedlib/pom.properties": "groupId=org.mergedlib\nartifactId=mergedlib\nversion=3.0\n"})}))
+
+
+def test_what_a_library_s_class_has_from_the_application_is_not_told(tmp_path, monkeypatch):
+    """A refusal named the parameters of the method that the application's class has, and with them its classes."""
+    monkeypatch.setitem(OTHER, "org/otherlib/Odd.class", make_class("org/otherlib/Odd", "com/acme/hidden/Base"))
+    base = make_class("com/acme/hidden/Base", declares=("sweepLedger(Lcom/acme/web/Entry;)V",))
+    out = _scan(tmp_path, _delivery(**{"shop/lib/shop-app-1.0.jar": make_jar(extra={
+        **APPLICATION, "com/acme/hidden/Base.class": base,
+        "com/acme/hidden/Last.class": make_class("com/acme/hidden/Last", "org/otherlib/Odd", virtual=(("com/acme/hidden/Last", "sweepLedger"),))})}))
+    for access, unit in (("masked", None), ("masked", "libraries"), ("library", "libraries")):
+        service, scan_id = _server(out, tmp_path / f"{access}-{unit}", access)
+
+        def ask(query):
+            try:
+                return json.dumps(service.search_code(scan_id, "call", query, unit=unit))
+            except Refused as refusal:
+                return str(refusal)
+
+        for parameters in ("", "(int)"):
+            right = ask(f"org.otherlib.Odd.sweepLedger{parameters}")
+            assert right == ask(f"org.otherlib.Odd.sweepLodger{parameters}").replace("sweepLodger", "sweepLedger")
+            assert "acme" not in right and ("name the class that has it" in right) is (unit is None)
+
+
+def test_the_parameters_that_a_library_s_calls_have_from_the_application_are_not_told(tmp_path, monkeypatch):
+    monkeypatch.setitem(OTHER, "org/otherlib/Odd.class", make_class("org/otherlib/Odd", extra_methods=(_calling(
+        ("java/util/Vector", "add", "(Lcom/acme/web/Entry;)Z"), ("java/util/Vector", "add", "(Ljava/lang/Object;)Z")),)))
+    out = _scan(tmp_path, _delivery())
+    service, scan_id = _server(out, tmp_path / "masked", "masked")
+    with pytest.raises(Refused, match=r"those there are have: \(Ljava/lang/Object;\)Z") as refusal:
+        service.search_code(scan_id, "call", "java.util.Vector.add(int)", unit="libraries")
+    assert "Entry" not in str(refusal.value)
+
+
+def test_a_method_that_returns_one_of_the_application_s_classes_is_found_below_full_access(tmp_path):
+    out = _scan(tmp_path, _delivery(**{"shop/lib/shop-app-1.0.jar": make_jar(extra={
+        **APPLICATION, "com/acme/web/Task.class": make_class(
+            "com/acme/web/Task", interfaces=("java/util/concurrent/Callable",), declares=("call()Lcom/acme/web/Entry;",),
+            extra_methods=(_calling(("com/acme/web/Task", "call", "()Lcom/acme/web/Entry;")),))})}))
+    service, scan_id = _server(out, tmp_path / "masked", "masked")
+    for query in ("java.util.concurrent.Callable.call", "java.util.concurrent.Callable.call()", "java.util.concurrent.Callable.call()Ljava/lang/Object;"):
+        assert service.search_code(scan_id, "call", query)["found"], query
+
+
+LAUNCHER = "org/springframework/boot/loader/JarLauncher"
+
+
+def _packed(launcher: bytes, **further: bytes) -> dict:
+    return _delivery(**{"shop/lib/shop-app-1.0.jar": make_jar(extra={
+        **{f"BOOT-INF/classes/{path}": data for path, data in APPLICATION.items()}, f"{LAUNCHER}.class": launcher, **further,
+        "BOOT-INF/classes/application.properties": SETTINGS, "BOOT-INF/lib/otherlib-2.0.0.jar": make_jar(
+            "org.otherlib", "otherlib", "2.0.0", extra=OTHER)})})
+
+
+@pytest.fixture(scope="module")
+def packed_shop(tmp_path_factory):
+    """The application's jar as Spring Boot packs it: with the classes that start it."""
+    return _scan(tmp_path_factory.mktemp("packed"), _packed(make_class(LAUNCHER, virtual=(("java/util/jar/JarFile", "entries"),))))
+
+
+@pytest.mark.parametrize("access", ["full", "masked"])
+def test_the_classes_that_start_a_packed_jar_are_searched_with_the_libraries(packed_shop, tmp_path, access):
+    service, scan_id = _server(packed_shop, tmp_path, access)
+    libraries = service.search_code(scan_id, "call", "org.vulnlib.Source.read", unit="libraries")
+    assert libraries["complete"] and not libraries["found"] and "not_searched" not in libraries
+    if access == "full":
+        started = service.search_code(scan_id, "call", "java.util.jar.JarFile.entries", unit="libraries")
+        assert _classes(started) == {LAUNCHER.replace("/", ".")} and started["complete"]
+        assert service.search_code(scan_id, "call", "org.vulnlib.Source.read", unit="shop-app-1.0.jar")["complete"]
+        # They are not the application's own.
+        own = service.search_code(scan_id, "call", "java.util.jar.JarFile.entries")
+        assert not own["found"] and own["complete"] and own["searched"]["classes"] == len(APPLICATION)
+
+
+def _of_an_older_version(out, tmp_path, change=lambda index: None):
+    """The store as 1.12.0 to 1.14.0 wrote it: without the launcher, and without a word of it."""
+    old = tmp_path / "old"
+    shutil.copytree(out, old)
+    path = old / "code" / "index.json"
+    index = json.loads(path.read_text("utf-8"))
+    launcher = [key for key, meta in index["classes"].items() if meta["class"] == LAUNCHER]
+    assert launcher
+    for key in launcher:
+        del index["classes"][key]
+    with zipfile.ZipFile(old / "code" / "classes.zip") as classes:
+        kept = {name: classes.read(name) for name in classes.namelist() if name not in launcher}
+    (old / "code" / "classes.zip").write_bytes(make_zip(kept))
+    change(index)
+    path.write_text(json.dumps(index), "utf-8")
+    return old
+
+
+@pytest.mark.parametrize("access", ["full", "masked"])
+def test_a_store_without_the_classes_that_start_a_packed_jar_is_complete_and_says_that_it_lacks_them(packed_shop, tmp_path, access):
+    service, scan_id = _server(_of_an_older_version(packed_shop, tmp_path), tmp_path, access)
+    answer = service.search_code(scan_id, "call", "org.vulnlib.Source.read", unit="libraries")
+    assert answer["complete"]
+    assert ("org.springframework.boot.loader" in json.dumps(answer.get("notes", []))) is (access == "full")
+
+
+def test_a_class_that_is_missing_without_a_record_of_it_still_leaves_the_answer_open(packed_shop, tmp_path):
+    def with_a_jar_left_out(index):
+        unit = next(uid for uid, meta in index["units"].items() if meta["label"] == "shop-app-1.0.jar")
+        index["left_out"].append({"unit": unit, "kind": "jar", "name": "shop-app-1.0.jar", "why": "too large"})
+
+    service, scan_id = _server(_of_an_older_version(packed_shop, tmp_path, with_a_jar_left_out), tmp_path, "full")
+    assert not service.search_code(scan_id, "call", "org.vulnlib.Source.read", unit="libraries")["complete"]
+
+
+def test_of_a_store_that_does_not_say_what_it_lacks_it_is_not_known_that_only_the_launcher_is_missing(packed_shop, tmp_path):
+    out = _of_an_older_version(packed_shop, tmp_path, lambda index: index.update(format=codestore.STORE_FORMAT - 1))
+    store = codestore.CodeStore.open(out)
+    assert not any(codesearch.lacks_launcher(store, unit) for unit in store.units)
+    store = codestore.CodeStore.open(_of_an_older_version(packed_shop, tmp_path / "next"))
+    assert any(codesearch.lacks_launcher(store, unit) for unit in store.units)
+
+
+@pytest.mark.parametrize("classes", [(b"\xca\xfe\xba\xbe damaged",), (make_class(LAUNCHER), b"\xca\xfe\xba\xbe damaged")], ids=["the only one", "one of two"])
+def test_a_launcher_class_that_cannot_be_read_is_told(tmp_path, classes):
+    out = _scan(tmp_path / "damaged", _packed(classes[0], **{"org/springframework/boot/loader/Handler.class": data for data in classes[1:]}))
+    service, scan_id = _server(out, tmp_path, "full")
+    answer = service.search_code(scan_id, "call", "org.vulnlib.Source.read", unit="libraries")
+    assert not answer["complete"] and answer["not_searched"]
+    # Nothing but that class is missing.
+    store = codestore.CodeStore.open(out)
+    assert not any(codesearch.not_whole(store, unit) for unit in store.units)
+
+
+def test_the_launcher_of_a_jar_with_no_classes_of_its_own_is_told_as_well(tmp_path):
+    out = _scan(tmp_path, _delivery(**{"shop/lib/shell.jar": make_jar(extra={
+        f"{LAUNCHER}.class": b"\xca\xfe\xba\xbe damaged", "BOOT-INF/lib/otherlib-2.0.0.jar": make_jar(
+            "org.otherlib", "otherlib", "2.0.0", extra=OTHER)})}))
+    left = json.loads((out / "code" / "index.json").read_text("utf-8"))["left_out"]
+    assert [one["name"] for one in left] == [f"{LAUNCHER}.class"]
+
+
+def test_a_launcher_that_only_its_name_tells_of_is_not_taken_for_a_published_class(packed_shop):
+    index = json.loads((packed_shop / "code" / "index.json").read_text("utf-8"))
+    [entry] = [meta for meta in index["classes"].values() if meta["class"] == LAUNCHER]
+    assert entry["unproven"] and not entry["application"]
+
+
+def test_a_launcher_class_that_is_gone_when_the_store_is_written_is_told(tmp_path, monkeypatch):
+    monkeypatch.setattr(codestore, "_extract_from_jar", lambda *of: None)
+    out = _scan(tmp_path, _packed(make_class(LAUNCHER)))
+    left = json.loads((out / "code" / "index.json").read_text("utf-8"))["left_out"]
+    assert LAUNCHER in {one["name"] for one in left if one["kind"] == "class"}
 
 
 def test_what_is_merged_into_the_application_s_jar_is_searched_at_full_access_only(merged_shop, tmp_path):

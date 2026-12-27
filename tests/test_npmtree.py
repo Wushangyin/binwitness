@@ -473,7 +473,7 @@ def test_what_brings_a_package_in_is_in_the_components_table_and_the_mcp_answers
     write_all(result, tmp_path / "results" / "one")
     with open(tmp_path / "results" / "one" / "components.csv", encoding="utf-8-sig", newline="") as file:
         rows = {row["purl"]: row for row in csv.DictReader(file)}
-    assert list(rows["pkg:npm/qs@6.7.0"])[-1] == "brought in by"
+    assert list(rows["pkg:npm/qs@6.7.0"])[-2] == "brought in by"
     assert rows["pkg:npm/qs@6.7.0"]["brought in by"] == (
         "express@4.17.1 > body-parser@1.19.0 > qs@6.7.0; tool@2.0.1 > body-parser@1.19.0 > qs@6.7.0")
     assert rows["pkg:npm/express@4.17.1"]["brought in by"] == "the project itself"

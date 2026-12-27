@@ -6,6 +6,7 @@ import json
 
 import pytest
 
+from binwitness import banners, staticjs
 from binwitness.cli import _not_vouched_for
 from binwitness.net import Net
 from binwitness.npm_names import NPM_NAMES
@@ -59,7 +60,7 @@ ROUTES = dict([
     ("/packages/npm/next@15.3.0?", release(POLYFILL)),
     ("/packages/npm/next@14.2.0?", release(b"other")),
     ("/packages/npm/jquery@3.5.1?", release(OLDER_JQUERY)),
-    ("/packages/npm/jquery@3.6.0?", release(JQUERY, PLAIN_JQUERY)),
+    ("/packages/npm/jquery@3.6.0?", {"files": [*release(JQUERY, PLAIN_JQUERY)["files"], {"name": "/dist/jquery.js", "hash": b64(JQUERY)}]}),
     ("/packages/npm/jquery@3.6.1?", release(NEWER_JQUERY)),
     ("registry.npmjs.org/next", versions("14.2.0", "15.0.1", "15.0.2", "15.0.3", "15.3.0", "15.4.0-canary.1")),
     ("registry.npmjs.org/jquery", versions("3.5.1", "3.6.0", "3.6.1", "3.6.1-rc.1")),
@@ -107,6 +108,15 @@ def test_the_version_a_lockfile_declares_takes_the_file(tmp_path):
     [component] = result["components"]
     assert sorted(component["locations"]) == ["app/package-lock.json", "app/static/js/polyfill.js"]
     assert result["scripts_without_version"] == []
+
+
+def test_a_lockfile_outside_an_archive_says_nothing_of_the_scripts_in_it(tmp_path):
+    def lock(version):
+        return json.dumps({"lockfileVersion": 3, "packages": {"": {"name": "app"}, "node_modules/next": {"version": version}}}).encode()
+    result, _ = scan_tree(tmp_path, {"package-lock.json": lock("15.0.1"), "web.zip": make_zip(
+        {"package-lock.json": lock("15.0.2"), "static/polyfill.js": POLYFILL})})
+    assert {c["version"]: c["locations"] for c in result["components"]} == {
+        "15.0.1": ["app/package-lock.json"], "15.0.2": ["app/web.zip!/package-lock.json", "app/web.zip!/static/polyfill.js"]}
 
 
 def test_a_project_is_not_taken_for_another_release_of_itself(tmp_path):
@@ -300,6 +310,17 @@ OF_THE_PROJECT = {
     "js/audit.js": "/** @license qzvbank.audit.js 2.7.31 */\n",
     "js/one.js": "/** qzvbank_one 2.7.31-qzv.4 */\n",
     "js/two.js": "/* a line of its own */\n/*! qzvbank/two v2.7.31 */\n",
+    "js/loan.js": "/*!\n * Qzvbank Loan Portal v2.7.31\n * https://github.com/qzvbank/qzv-loan\n * Copyright (c) 2020 Qzvbank\n */\n",
+    "js/tags.js": "/**\n * @name qzvtags\n * @version 2.7.31\n * @license MIT\n */\n",
+    "js/qzvgrid-2.7.31.js": "/*! MIT v2.7.31 */\n",
+    "js/qzvform.js": "/* Copyright (c) 2020 */\n",
+    "js/dialog.js": "/*!\n * jQuery UI Qzvdialog 2.7.31\n * Copyright (c) 2020\n */\n",
+    "js/tooltip.js": "// Qzvbank Tooltip 2.7.31\n// Released under the MIT license\n",
+    "webjars/qzvui/2.7.31/main.js": "/*! MIT */\n",
+    "webjars/qzvbank__menu/2.7.31/menu.js": "",
+    "bower_components/qzvmap/map.js": "/*! MIT */\n",
+    "node_modules/@qzvbank/chart/dist/chart.js": "/*! chart v2.7.31 | MIT */\n",
+    "vendor/qzvtable/table.js": "/*! Qzvtable for jQuery v2.7.31 | MIT */\n",
 }
 
 
@@ -310,15 +331,17 @@ def _sent(transport) -> str:
 @pytest.mark.parametrize("answer", [
     None, {"type": "npm", "name": "jquery", "version": "3.6.0", "file": "/dist/file0.js"},
     {"type": "gh", "name": "someone/jquery", "version": "v3.6.0", "file": "/dist/jquery.js"}, {"type": "gh", "name": "someone/site", "version": "main", "file": "/a.js"}])
-def test_what_a_script_of_the_project_says_of_itself_is_told_to_nobody(tmp_path, answer):
+@pytest.mark.parametrize("ends", ["\n", "\r\n"])
+def test_what_a_script_of_the_project_says_of_itself_is_told_to_nobody(tmp_path, answer, ends):
     """Whatever the index knows of the file."""
-    (tmp_path / "app/js").mkdir(parents=True)
-    for number, (name, head) in enumerate(OF_THE_PROJECT.items()):
-        (tmp_path / "app" / name).write_text(f"{head}{BODY}//{number}")
+    files = {name: f"{head}{BODY}//{number}\n" for number, (name, head) in enumerate(OF_THE_PROJECT.items())}
+    for name, text in {**files, "package.json": '{"name": "@qzvbank/portal", "version": "2.7.31"}'}.items():
+        (tmp_path / "app" / name).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / "app" / name).write_bytes(text.replace("\n", ends).encode())
     transport = ScriptedTransport({"/lookup/hash/": answer, **ROUTES})
     scan([tmp_path / "app"], Net(cache_dir=tmp_path / "cache", transport=transport, sleep=lambda s: None), Options(), log=lambda m: None)
     sent = _sent(transport)
-    assert sent.count("/lookup/hash/") == len(OF_THE_PROJECT)
+    assert sent.count("/lookup/hash/") == len(OF_THE_PROJECT) * len(ends)
     assert "qzv" not in sent and "2.7.31" not in sent
 
 
@@ -340,7 +363,8 @@ def test_a_version_that_a_lock_file_states_is_asked_for_only_if_npm_has_it(tmp_p
 
 def test_a_library_that_somebody_changed_is_known_by_what_it_says(tmp_path):
     changed = f"/*! jQuery v3.5.1 */\n{BODY}".encode()
-    result, transport = scan_tree(tmp_path, {"js/jquery.js": changed})
+    released = {"files": [{"name": "/dist/jquery.js", "hash": b64(OLDER_JQUERY)}]}
+    result, transport = scan_tree(tmp_path, {"js/jquery.js": changed}, {**ROUTES, "/packages/npm/jquery@3.5.1?": released})
     [component] = result["components"]
     assert (component["name"], component["version"], component["confidence"]) == ("jquery", "3.5.1", "declared")
     assert "jquery@3.5.1?" in _sent(transport)
@@ -351,3 +375,24 @@ def test_only_names_of_published_packages_are_in_the_list():
     # Of these npm has nothing but what took the name to do harm.
     assert not {"lodash.js", "jquery-tools", "prettyphoto"} & NPM_NAMES
     assert all(name == name.lower() and " " not in name for name in NPM_NAMES)
+    assert {name.lower() for names in (banners._ON_NPM, banners._ALSO_ON_NPM) for name in names.values()} <= NPM_NAMES
+
+
+@pytest.mark.parametrize("hit, asked_for, never", [
+    ({"type": "npm", "name": "qzv-theme", "version": "1.0.0", "file": "/node_modules/qzv-inner/dist/x.js"}, {"qzv-theme", "qzv-inner"}, {"x", "dist"}),
+    ({"type": "gh", "name": "qzvbank/qzv-loan", "version": "v2.7.31", "file": "/x.js"}, set(), {"qzv-loan", "qzvbank/qzv-loan"})])
+def test_a_package_that_the_index_names_is_public(tmp_path, hit, asked_for, never):
+    listed = {"name": "x", "versions": {"2.0.0": {}}}
+    transport = ScriptedTransport({"/lookup/hash/": hit, "registry.npmjs.org/": listed, "/packages/npm/": {"files": []}})
+    releases = staticjs.Releases(Net(cache_dir=tmp_path, transport=transport, sleep=lambda seconds: None))
+    for name in asked_for | never:      # an answer before the index has named it is none for good
+        assert releases.versions(name) == [] and releases.files(name, "2.0.0") is None
+    assert not transport.calls
+    releases.hit(b"x" * 32)
+    for name in asked_for:
+        assert releases.versions(name) == ["2.0.0"] and releases.files(name, "2.0.0") == {}
+    for name in never:
+        assert releases.versions(name) == [] and releases.files(name, "2.0.0") is None
+    # The release that the index names is there, whatever npm lists; and npm writes some names with capitals.
+    assert (releases.files("qzv-theme", "1.0.0") == {}) == (hit["type"] == "npm")
+    assert releases.versions("jQuery-QueryBuilder") == ["2.0.0"]

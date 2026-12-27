@@ -761,8 +761,15 @@ class LocalDb:
 
     def nvd_ids(self, cpe: str) -> list[str]:
         vendor, _, product = cpe.partition(":")
+        return self.nvd_ids_of(vendor, product)
+
+    def nvd_ids_of(self, vendor: str, product: str) -> list[str]:
         return [i for (i,) in self._rows("nvd", "SELECT DISTINCT id FROM cpes WHERE vendor = ? AND product = ? "
                                          "ORDER BY id", (vendor, product))]
+
+    def nvd_products(self) -> list[tuple[str, str, int]]:
+        """(vendor, product, how many records) of every product that a record gives as vulnerable."""
+        return self._rows("nvd", "SELECT vendor, product, count(DISTINCT id) FROM cpes GROUP BY vendor, product", ())
 
     def nvd_cpes(self, cves) -> dict[str, set[str]]:
         """CVE id -> its CPEs (``vendor:product``), for the ids NVD gives any."""

@@ -51,10 +51,23 @@ CONNECT_TIMEOUT = 10
 # Looked-up addresses are kept for a few minutes, so a scan asks for each host about once.
 DNS_TTL = 300
 _addresses: dict[tuple[str, int], tuple[float, list]] = {}
+# Whom to tell, in the thread that makes a connection, that one was not made. A host has several addresses, each tried
+# for ten seconds: without a network it takes a minute and more until the request itself fails.
+_waiting = threading.local()
+
+
+def _not_connected(why: object):
+    if tell := getattr(_waiting, "tell", None):
+        tell(why)
 
 
 class NetError(Exception):
     """The service could not be reached or kept failing after retries."""
+
+    def __init__(self, message: object = "", status: int | None = None, answer: bytes = b""):
+        super().__init__(message)
+        self.status = status
+        self.answer = answer        # what the service said to it, in its own words
 
 
 class OfflineMiss(NetError):
@@ -96,7 +109,10 @@ def resolve(host: str, port: int, timeout: float = REQUEST_TIMEOUT, lookup=socke
 
     worker = threading.Thread(target=run, name=f"resolve {host}", daemon=True)
     worker.start()
-    worker.join(timeout)
+    worker.join(min(timeout, CONNECT_TIMEOUT))
+    if worker.is_alive():
+        _not_connected("no answer to the name lookup")
+        worker.join(max(timeout - CONNECT_TIMEOUT, 0))
     if "addresses" in answer:
         _addresses[(host, port)] = (time.monotonic(), answer["addresses"])
         return answer["addresses"]
@@ -111,6 +127,7 @@ def _connect(address, timeout=REQUEST_TIMEOUT, source_address=None, *args, **kwa
             connection = socket.create_connection(target[:2], min(timeout, CONNECT_TIMEOUT), source_address)
         except OSError as error:
             failure = error
+            _not_connected(error)
             continue
         connection.settimeout(timeout)
         return connection
@@ -176,6 +193,8 @@ class Net:
     sleep: Callable[[float], None] = time.sleep
     # origin prefix -> mirror prefix, e.g. Maven Central -> a mirror closer to this machine
     mirrors: dict[str, str] = field(default_factory=dict)
+    # Told the host and why, once, when a connection is not made: the retries go on for a minute, for each of many lookups.
+    on_unreachable: Callable[[str, str], None] | None = None
 
     def __post_init__(self):
         self.cache_dir = Path(self.cache_dir)
@@ -300,7 +319,7 @@ class Net:
                                "body": base64.b64encode(content).decode()})
             self._note(url, now)
             return status, content
-        raise NetError(f"{method} {url}: HTTP {status}")
+        raise NetError(f"{method} {url}: HTTP {status}", status, content[:1000])
 
     @staticmethod
     def _body(payload) -> bytes | None:
@@ -320,10 +339,21 @@ class Net:
         with self._lock:
             slot = self._host_slots.setdefault(host, threading.Semaphore(HOST_CONCURRENCY.get(host, 16)))
         last = None
+
+        def tell(why):
+            with self._lock:
+                told, self.on_unreachable = self.on_unreachable, None
+            if told:
+                why = getattr(why, "reason", why)
+                told(host, getattr(why, "strerror", None) or str(why) or type(why).__name__)
         for attempt in range(self.retries):
             try:
                 with slot:
-                    status, content, response_headers = self.transport(method, url, body, headers)
+                    _waiting.tell = tell
+                    try:
+                        status, content, response_headers = self.transport(method, url, body, headers)
+                    finally:
+                        _waiting.tell = None
                 if status not in RETRY_STATUSES:
                     return status, content
                 last = f"HTTP {status}"
@@ -337,6 +367,8 @@ class Net:
                 # HTTPException: a body cut short of its Content-Length (IncompleteRead) is a dropped
                 # connection like any other.
                 last, wait = repr(error), None
+                if isinstance(error, OSError):
+                    tell(error)
             if attempt + 1 < self.retries:
                 # Exponential backoff spanning about a minute: long enough to ride out a brief network drop
                 # instead of losing a scan that has already been running for many minutes.

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+import itertools
 import json
 import os
 import posixpath
@@ -18,9 +19,9 @@ from functools import cache
 from pathlib import Path
 from types import MappingProxyType
 
-from binwitness import (__version__, codestore, dependencies, maven, npmtree, nvd, origins, pypi, pypitree, reachability, scanned_files,
-                        staticjs, traces, uncovered, upgrades, vulns)
-from binwitness.archive import APPLICATIONS_OWN, Walker
+from binwitness import (__version__, codestore, dependencies, maven, npmtree, nvd, origins, products, pypi, pypitree, reachability,
+                        scanned_files, staticjs, traces, uncovered, upgrades, vulns)
+from binwitness.archive import APPLICATIONS_OWN, Walker, printable
 from binwitness.dependencies import containers, declared as declared_dependencies
 from binwitness.jar import (JarFacts, coordinates, entries, file_digests, filename_match, jar_facts, name_hints,
                            representative_class, split_name, version_hints)
@@ -29,6 +30,7 @@ from binwitness.localdb import CANDIDATE_DATASETS, OSV_DATASET
 from binwitness.net import Net, NetError, OfflineMiss, map_parallel
 from binwitness.npm import NpmPackage, names_in, pnpm_projects
 from binwitness.npm import parse as parse_npm
+from binwitness.products import STATED_OF_ITSELF
 from binwitness.versions import identity
 # The local index lacks some public jars (it keeps one coordinate per file, and Google's repository is not
 # Central), so absence from it does not mean that no registry has the file.
@@ -75,6 +77,8 @@ class Options:
     reachability: bool = True
     # Keep analysed application classes, resources and finding-referenced library classes beside binwitness.json.
     keep_code: bool = False
+    # What the user says the delivery is, as vendor:product:version of NVD.
+    products: tuple[str, ...] = ()
 
 
 @dataclass
@@ -376,12 +380,16 @@ class _NpmProjects:
         stated = {at: self._manifest(posixpath.dirname(at)) for at in project_files}
         return {at: uncovered.asked_by_npm(manifest, own_to(posixpath.dirname(at))) if isinstance(manifest, dict) else {"*": None} for at, manifest in stated.items()}
 
-    def around(self, location: str) -> tuple[str, str] | None:
-        """The name and version that the nearest package.json above a file states."""
+    def folder_around(self, location: str) -> str:
+        """That of the nearest package.json above a file, or what it is packed in."""
         folder = posixpath.dirname(location)
         while folder.strip("/") and folder not in self.manifests and not folder.endswith("!"):
             folder = posixpath.dirname(folder)
-        stated = self._manifest(folder)
+        return folder
+
+    def around(self, location: str) -> tuple[str, str] | None:
+        """The name and version that the nearest package.json above a file states."""
+        stated = self._manifest(self.folder_around(location))
         named = (stated.get("name"), stated.get("version")) if isinstance(stated, dict) else ()
         return named if named and all(isinstance(x, str) for x in named) else None
 
@@ -407,6 +415,69 @@ def _environment_is_for(lock: str, copy: str) -> bool:
     """Whether a Python package is in an environment that is beside a lock file, or that the lock file is in."""
     folder, environment = posixpath.dirname(lock), _ENVIRONMENT.match(copy)
     return bool(folder and environment) and folder in (environment[1], posixpath.dirname(environment[1]))
+
+
+def _identify_scripts(releases: staticjs.Releases, entries: list[dict], projects: _NpmProjects, sightings: list[tuple[NpmPackage, str]],
+                      workers: int) -> list[list[tuple[dict | NetError | None, list[str]]]]:
+    """For each script what it is found to be, with those of its places where it is that; the error for those where that could
+    not be looked up. What is said of one goes by what else is around it, so all are asked for at first."""
+    by_folder: dict[str, dict[str, set[str]]] = {}
+    everywhere: dict[str, set[str]] = {}
+    for package, at in sightings:
+        folder = uncovered.folder_installed_for(at)
+        by_folder.setdefault(posixpath.dirname(at) if folder == at else folder, {}).setdefault(package.name, set()).add(package.version)
+        everywhere.setdefault(package.name, set()).add(package.version)
+    stated: dict[str, dict[str, set[str]]] = {}
+
+    def stated_above(folder: str) -> dict[str, set[str]]:
+        if folder not in stated:
+            told: dict[str, set[str]] = {}
+            for above in uncovered.folders_above(folder):
+                for name, versions in by_folder.get(above, {}).items():
+                    told.setdefault(name, set()).update(versions)
+                if above.endswith("!"):
+                    break
+            # Only once it is whole: the scripts are gone through side by side.
+            stated[folder] = told
+        return stated[folder]
+
+    def ask(entry):
+        try:
+            return staticjs.ask_the_index(releases, entry["script"])
+        except NetError as error:
+            return error
+    hits = map_parallel(ask, entries, workers)
+    beside: dict[str, set[str]] = {}
+    for entry, found in zip(entries, hits):
+        for hit in found if isinstance(found, list) else ():
+            if hit.get("type") != "npm" or staticjs.is_foreign(hit.get("file", "")):
+                continue
+            for at in entry["locations"]:
+                if staticjs.is_a_sign_of(entry["script"], at, hit):
+                    beside.setdefault(hit["name"], set()).update((posixpath.dirname(at), staticjs.root_of(at, hit.get("file", ""))))
+
+    def identify(pair):
+        entry, found = pair
+        if isinstance(found, NetError):
+            return [(found, entry["locations"])]
+        verdicts: dict[str, tuple[dict | NetError | None, list[str]]] = {}
+        for at in entry["locations"]:
+            around = {hit["name"]: ({posixpath.dirname(at), staticjs.root_of(at, hit.get("file", ""))}) for hit in found}
+
+            def has_others(name: str) -> bool:
+                return not beside.get(name, set()).isdisjoint(around.get(name, ()))
+            place = staticjs.Place(at, projects.around(at), stated_above(posixpath.dirname(at)), everywhere)
+            try:
+                verdict = staticjs.identify(releases, entry["script"], place, has_others)
+                if verdict and verdict["name"] and staticjs.is_project_s_own(
+                        releases, verdict, place.project, posixpath.basename(at), entry["script"].head):
+                    verdict["is_own"] = True
+            except NetError as error:
+                verdict = error
+            key = str(verdict) if isinstance(verdict, NetError) else json.dumps(verdict, sort_keys=True)
+            verdicts.setdefault(key, (verdict, []))[1].append(at)
+        return list(verdicts.values())
+    return map_parallel(identify, list(zip(entries, hits)), workers)
 
 
 class _PythonProjects:
@@ -817,8 +888,6 @@ def _left_out(ecosystem: str, left_out: list[tuple[str, str | None, str]],
         f"{'it, so it is' if one else 'them, so they are'} not in this result"]
 
 
-# How a component is known that is the application itself, in a form that has no hash.
-STATED_OF_ITSELF = "pom.properties of a war, or of what was unpacked"
 _NOTHING = "no jar, npm or Python lockfile, installed npm or Python package or JavaScript file that binwitness reads"
 
 
@@ -850,7 +919,13 @@ def scan(inputs: list[Path], net: Net, options: Options, log=None, db=None, cand
     ``files_dir``: where the result will lie; what tells the scanned directories from others is written there."""
     if options.keep_code and not options.reachability:
         raise ValueError("--keep-code needs reachability analysis")
+    if options.products and not options.vulnerabilities:
+        raise ValueError("--product needs the vulnerability lookup")
+    named_products = products.of_the_store(candidates_db or db, options.products)
     log = log or (lambda message: print(message, file=sys.stderr, flush=True))
+    net.on_unreachable = lambda host, why: log(
+        f"cannot connect to {host} ({why}), trying again; without a network, stop this and add --offline: it uses "
+        "what earlier scans looked up and the local datasets")
     started = datetime.now(timezone.utc)
     reach = options.reachability and options.vulnerabilities
     read_code = reach or options.keep_code
@@ -954,8 +1029,7 @@ def scan(inputs: list[Path], net: Net, options: Options, log=None, db=None, cand
                     digest = hashlib.sha256(data).digest()
                     entry = scripts.get(digest.hex())
                     if entry is None:
-                        entry = scripts[digest.hex()] = {"digest": digest, "head": data[:staticjs.HEAD_SIZE], "looks": staticjs.look(data),
-                                                         "traces": traces.of_script(data), "locations": []}
+                        entry = scripts[digest.hex()] = {"script": staticjs.read(data), "locations": []}
                     entry["locations"].append(item.location)
                 elif item.kind == "npm-script":
                     data = item.read()
@@ -1505,59 +1579,83 @@ def scan(inputs: list[Path], net: Net, options: Options, log=None, db=None, cand
     archives = frozenset({purl(e, p.name, p.version) for e, p in listed if p.archive}
                          - {purl(e, p.name, p.version) for e, p in listed if p.archive is False})
 
-    # Scripts inside an identified third-party jar (webjars, swagger-ui) belong to that jar.
-    script_list = [s for s in scripts.values() if not inside_third_party(s["locations"])]
-    looked_up, project_scripts = [], []
-    for entry in script_list:
-        (looked_up if staticjs.worth_looking_up(entry["locations"], entry["head"]) else project_scripts).append(entry)
-    script_list = looked_up
-    declared_npm: dict[str, set] = {}
-    for package, _ in npm_sightings:
-        declared_npm.setdefault(package.name, set()).add(package.version)
-    unmatched_scripts, bundled_scripts, unpinned_scripts, own_scripts = [], [], [], []
-    released_as: dict[str, dict] = {}       # digest -> the npm release that a script was found to be of
+    applications = {reachability.scope_of(at)[0] for at in itertools.chain(
+        *(jar.locations for jar in jars.values()), *(entry["locations"] for entry in scripts.values()))}
+
+    def library_around(location: str) -> str | None:
+        """The published library (a web jar, swagger-ui) that a script came in. A jar packed as an application, with
+        BOOT-INF or WEB-INF, is what was delivered: its scripts are the application's, published or not."""
+        around = next((at for at in reversed(list(containers(location))) if at in third_party_jar_locations), None)
+        if around is None or around in applications:
+            return None
+        group, artifact, version = verdicts[third_party_jar_locations[around]]["coordinate"]
+        return purl("maven", f"{group}:{artifact}", version)
+
+    in_libraries = {at: library for entry in scripts.values() for at in entry["locations"] if (library := library_around(at))}
+    script_list, project_scripts = [], []
+    for entry in scripts.values():
+        # A published library holds what was built: no source of the project's is in it.
+        is_looked_up = any(at in in_libraries for at in entry["locations"]) or staticjs.worth_looking_up(entry["locations"], entry["script"].head)
+        (script_list if is_looked_up else project_scripts).append(entry)
+    unmatched_scripts, bundled_scripts, unpinned_scripts, own_scripts, unmatched_in_libraries = [], [], [], [], []
+    released_as: dict[tuple[str, str], dict] = {}       # digest and location -> the npm release that a script was found to be of
+    script_hints: dict[str, dict] = {}
     packed_scripts: dict[str, str] = {}
-    scripts_not_looked_up = matched_scripts = 0
+    scripts_not_looked_up = matched_scripts = matched_in_libraries = 0
     if script_list:
-        def identify_script(entry):
-            try:
-                above = {at: npm_projects.around(at) for at in entry["locations"]}
-                hit = staticjs.identify(net, entry["digest"], entry["head"], declared_npm, set(filter(None, above.values())))
-                return hit and {**hit, "own": [at for at, project in above.items() if staticjs.is_project_s_own(
-                    net, hit, project, posixpath.basename(at), entry["head"])]}
-            except NetError as error:
-                return {"error": str(error), "offline": isinstance(error, OfflineMiss)}
-        found = map_parallel(identify_script, script_list, options.workers)
-        for entry, hit in zip(script_list, found):
-            if hit and "error" not in hit:
-                released_as[entry["digest"].hex()] = hit
-            if staticjs.may_hold_others(entry["locations"], entry["looks"], hit):
-                packed_scripts |= dict.fromkeys(entry["locations"], entry["digest"].hex())
-            if hit and hit.get("own"):
-                own_scripts += hit["own"]
-                entry = {**entry, "locations": [at for at in entry["locations"] if at not in hit["own"]]}
-                if not entry["locations"]:
+        releases = staticjs.Releases(net)
+        found = _identify_scripts(releases, script_list, npm_projects, npm_sightings, options.workers)
+        for entry, verdicts_of in zip(script_list, found):
+            digest = entry["script"].digests[0].hex()
+            scripts_not_looked_up += any(isinstance(hit, NetError) for hit, _ in verdicts_of)
+            for hit, locations in verdicts_of:
+                if isinstance(hit, NetError):
+                    unmatched_in_libraries += [at for at in locations if at in in_libraries]
+                    locations = [at for at in locations if at not in in_libraries]
+                    unmatched_scripts += locations
+                    if locations and staticjs.may_hold_others(locations, entry["script"].looks, None):
+                        packed_scripts |= dict.fromkeys(locations, digest)
+                    # A lookup an offline scan did not make is counted in the offline warning, as a jar's is.
+                    if not isinstance(hit, OfflineMiss):
+                        warnings.append(f"script lookup failed: {hit}")
                     continue
-            if hit and "error" in hit:
-                unmatched_scripts += entry["locations"]
-                # A lookup an offline scan did not make is counted in the offline warning, as a jar's is.
-                if not hit["offline"]:
-                    warnings.append(f"script lookup failed: {hit['error']}")
-                scripts_not_looked_up += 1
-            elif not hit:
-                (bundled_scripts if staticjs.is_bundle(entry["locations"], entry["looks"])
-                 else unmatched_scripts).extend(entry["locations"])
-            elif hit.get("version") is None and not hit.get("versions"):
-                unpinned_scripts.append({"package": hit["name"], "file": hit["file"],
-                                         "same_file_in": hit["same_file_in"], "reason": hit["reason"],
-                                         "locations": sorted(entry["locations"])})
-            else:
-                matched_scripts += len(entry["locations"])
-                for version in hit.get("versions") or [hit["version"]]:
-                    for location in entry["locations"]:
-                        components.add("npm", hit["name"], version, method=hit["method"],
-                                       confidence=hit["confidence"], location=location, scope="runtime")
-        log(f"scripts matched to npm releases: {sum(1 for h in found if h and (h.get('version') or h.get('versions')))}"
+                known = hit if hit and hit["name"] else None
+                if known:
+                    released_as |= dict.fromkeys(((digest, at) for at in locations), known)
+                # What nothing tells of in a published library is its own.
+                of_libraries = [at for at in locations if at in in_libraries]
+                locations = [at for at in locations if at not in in_libraries]
+                if locations and staticjs.may_hold_others(locations, entry["script"].looks, known):
+                    packed_scripts |= dict.fromkeys(locations, digest)
+                if hit and hit.get("not_checked"):
+                    warnings.append(f"script lookup failed, so {hit['name']} may be another package's name for "
+                                    f"{uncovered.first_few(locations + of_libraries)}: "
+                                    f"{hit['not_checked']}")
+                if not known:
+                    unmatched_in_libraries += of_libraries
+                    (bundled_scripts if staticjs.is_bundle(locations, entry["script"].looks) else unmatched_scripts).extend(locations)
+                    if hit:
+                        script_hints |= dict.fromkeys(locations, {key: hit[key] for key in ("says", "same_as") if hit[key]})
+                    continue
+                if known.get("is_own"):
+                    own_scripts += locations
+                    locations = []
+                if not (locations := of_libraries + locations):
+                    continue
+                if known.get("version") is None and not known.get("versions"):
+                    unpinned_scripts.append({"package": known["name"], "file": known["file"], "same_file_in": known["same_file_in"],
+                                             "reason": known["reason"], "locations": sorted(locations)})
+                    continue
+                matched_scripts += len(locations)
+                matched_in_libraries += len(of_libraries)
+                for version in known.get("versions") or [known["version"]]:
+                    for location in locations:
+                        # In a web jar (org.webjars:select2) as well: the advisories of what is in it are those of the npm package.
+                        components.add("npm", known["name"], version, method=known["method"], confidence=known["confidence"],
+                                       location=location, scope="runtime", contained_in=in_libraries.get(location))
+        with_a_release = sum(any(isinstance(hit, dict) and hit["name"] and (hit.get("version") or hit.get("versions")) for hit, _ in one)
+                             for one in found)
+        log(f"scripts matched to npm releases: {with_a_release}"
             f" of {len(script_list)} looked up; {len(project_scripts)} project files not looked up")
     if walker.skipped_caches:
         log(f"skipped {len(walker.skipped_caches)} build cache director"
@@ -1567,12 +1665,15 @@ def scan(inputs: list[Path], net: Net, options: Options, log=None, db=None, cand
                              else _environment_is_for(lock, copy))
     installed = {posixpath.dirname(at): package for package, at in npm_sightings if posixpath.basename(at) == "package.json"}
     libraries = {at: verdicts[sha1]["coordinate"] for sha1, jar in jars.items() if is_third_party(sha1) for at in jar.locations}
-    for digest, entry in [*scripts.items(), *in_packages.items()]:
-        hit = released_as.get(digest) or {}
-        for name, version in sorted(entry["traces"]):
-            if name == hit.get("name") or options.first_party_npm and name.startswith(options.first_party_npm):
+    for digest, left, locations in [*((digest, entry["script"].traces, entry["locations"]) for digest, entry in scripts.items()),
+                                    *(("", entry["traces"], entry["locations"]) for entry in in_packages.values())]:
+        for name, version in sorted(left):
+            if options.first_party_npm and name.startswith(options.first_party_npm):
                 continue
-            for location in entry["locations"]:
+            for location in locations:
+                hit = released_as.get((digest, location)) or {}
+                if name == hit.get("name"):
+                    continue
                 scope, holder, named = "runtime", None, ""
                 if of_jars := [libraries[parent] for parent in containers(location) if parent in libraries]:
                     # Of a web jar too (org.webjars:jquery): the advisories of what is in it are those of the npm package.
@@ -1678,7 +1779,7 @@ def scan(inputs: list[Path], net: Net, options: Options, log=None, db=None, cand
         warnings.append(f"{unknown_offline} jar{'' if unknown_offline == 1 else 's'} not identified offline: "
                         + HASH_INDEX_MISSING)
     unread = {*walker.not_read, *not_read, *python.installed_not_read}
-    of_scripts = {at for item in items if item["ecosystem"] == "npm" and item["confidence"] != "declared" for at in item["locations"]}
+    of_scripts = {at for item in items if item["ecosystem"] == "npm" for at in item["locations"]}
     items.sort(key=lambda c: (c["ecosystem"], c["name"], c["version"]))
     for item in items:
         item["locations"].sort()
@@ -1711,6 +1812,10 @@ def scan(inputs: list[Path], net: Net, options: Options, log=None, db=None, cand
         "unidentified": sorted(unidentified, key=lambda x: x["filename"]),
         "unmatched_scripts": sorted(set(unmatched_scripts)),
         "bundled_scripts": sorted(set(bundled_scripts)),
+        # What nothing matches in a published library is the library's own: listed for compare only.
+        "unmatched_library_scripts": sorted(set(unmatched_in_libraries)),
+        # Of those of the first two that say something of themselves, or that a package has among its examples.
+        "script_hints": dict(sorted(script_hints.items())),
         # For compare: what was a script of its own, or in a lock file, may be in one of these now, unseen.
         "packed_scripts": dict(sorted(packed_scripts.items())),
         "script_files": {at: held for at, held in sorted((at, held) for held, entry in [
@@ -1750,6 +1855,9 @@ def scan(inputs: list[Path], net: Net, options: Options, log=None, db=None, cand
     }
     if options.keep_code:
         result["options"]["keep_code"] = True
+    if named_products:
+        result["options"]["products"] = list(options.products)
+        result["products"] = products.look_up(store, named_products, kev_dates, vulnerabilities, candidates)
     scopes, by_a_trace = scopes_of(result), known_by_a_trace(result)
     for entry in vulnerabilities.values():
         entry["dev_only"], entry["trace_only"] = dev_only(entry, scopes), trace_only(entry, by_a_trace)
@@ -1764,6 +1872,11 @@ def scan(inputs: list[Path], net: Net, options: Options, log=None, db=None, cand
         "unmatched": len(result["unmatched_scripts"]),
         "project_files_not_looked_up": len(result["project_scripts"]) - len(own_scripts),
     }
+    if options.scan_js:
+        without_version = sum(at in in_libraries for x in unpinned_scripts for at in x["locations"])
+        result["summary"]["scripts_in_published_jars"] = {
+            "matched": matched_in_libraries, "version_not_determined": without_version,
+            "unmatched": len(result["unmatched_library_scripts"])}
     incomplete = {
         "jars_not_looked_up": sum(1 for u in result["unidentified"] if lookup_failed(u)),
         "scripts_not_looked_up": scripts_not_looked_up,
@@ -1783,9 +1896,13 @@ def scan(inputs: list[Path], net: Net, options: Options, log=None, db=None, cand
     }
     result["summary"]["incomplete"] = {k: v for k, v in incomplete.items() if v}
     result["summary"]["candidates"] = candidate_summary
+    if named_products:
+        result["summary"]["products"] = products.summarize(result["products"])
+    if application := products.told(result):
+        result["summary"]["application"] = {"not_checked": application, "hint": products.HINT}
     if reach_summary is not None:
         result["summary"]["reachability"] = reach_summary
-    final = _printable(result)
+    final = printable(result)
     if options.keep_code and code_dir is not None:
         store_delivery = delivery
         if store_delivery is None:
@@ -1799,22 +1916,6 @@ def scan(inputs: list[Path], net: Net, options: Options, log=None, db=None, cand
         recorder.add_packages(final)
         recorder.write(files_dir, final)
     return final
-
-
-_UNPAIRED = re.compile(r"[\ud800-\udfff]")
-
-
-def _printable(value):
-    """The result with every half of a surrogate pair replaced. A file name that is not UTF-8 reaches Python
-    as such halves, and a string holding one can be neither written to a file nor printed: the scan would end
-    with no result at all over the name of one file."""
-    if isinstance(value, str):
-        return value if value.isascii() else _UNPAIRED.sub("\ufffd", value)
-    if isinstance(value, list):
-        return [_printable(v) for v in value]
-    if isinstance(value, dict):
-        return {_printable(k): _printable(v) for k, v in value.items()}
-    return value
 
 
 def _candidates_unavailable(options: Options, store) -> str | None:

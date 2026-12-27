@@ -160,6 +160,42 @@ jar 里有其中一部分类的不标记：修复常常顺带改了各模块共�
 
 后面几列给出该组件对是怎么来的（学到的关联、为迁移坐标学到的关联、OSV 归到另一个模块的 CVE 经学到的关联、记录点名、厂商公告点名，或 [CNA 记录](#nvd-之前cna-的记录)的某种落法）、版本由谁判定，CNA 的名称、其记录写的产品名和发布日期，厂商公告点名的模块、修复改动的类（及其中该 jar 有的类、读取所依据的提交），以及上述各项标记。
 
+## 应用本身：`--product`
+
+交付的东西本身往往就是一个产品，有自己的 CVE。公告指名的是包，应用只有作为包发布过才查得到公告；NVD 的记录又只查与组件关联上的那些产品。应用没有按产品查过时，摘要会写明：
+
+```
+application  none of the components is known to be the application itself; NVD's records about a product were looked up only for the 6 that components are linked with
+             if NVD has it as a product, --product vendor:product:version checks that (binwitness products TEXT finds the name)
+```
+
+哪个是应用本身，按位置判断：含 `BOOT-INF` 或 `WEB-INF` 的、第一方 jar、以及单独交付的那一个 jar。应用就是某个组件且该组件关联到了 CPE 时不提示，交付的只有库时也不提示。同一句话也写在 `components.csv`（`vulnerabilities as a product` 列）、`binwitness.json` 的 `summary.application` 和 MCP 服务的 `overview` 里。
+
+NVD 里它叫什么，从不按名字猜，因为重名很多。由你来指定：
+
+```
+$ binwitness products xxl
+    24 records  xuxueli:xxl-job
+     2 records  xuxueli:xxl-api
+...
+$ binwitness scan delivery.zip -o out --product xuxueli:xxl-job:2.4.0
+...
+product      xuxueli:xxl-job 2.4.0, named by the user: 11 of its 24 NVD records cover this version, not counted above: critical 1, high 4, medium 5, low 1
+             of these: by a range without a first version 8
+```
+
+`--product` 的写法是 `厂商:产品:版本`，也可以用 CPE 2.3 名称，可以给多个。它需要 `nvd` 数据集。数据集里没有的名字会被拒绝，并列出相近的名字：查不到记录看上去会像没有漏洞。没法与记录里的版本范围比较的版本也会被拒绝，例如 `9,4,0`、`release-9.4.0`。
+
+查到的内容自成一组，在 `binwitness.json` 的 `products` 里：不计入发现，不参与 `--fail-on`，也不写进 SBOM，因为 NVD 的范围常比实际受影响的宽。`vulnerabilities.csv` 里这些行的 `affects` 写有 `product named by the user`。每条记录都列出覆盖该版本的范围，以及要留意的地方：
+
+| 标记 | 含义 |
+|---|---|
+| `no_first_version` | 范围没写起始版本，更早的版本不论是否受影响都被盖住 |
+| `only_together_with_another_product` | NVD 只在与另一产品同时出现、或运行在某个平台上时才列出 |
+| `disputed` | 该 CVE 有争议 |
+
+记录同时是某个组件的发现或候选时，会写明是哪个组件（`also_of`），在 `vulnerabilities.csv` 里仍只占一行。没写版本的记录单独列出（`records_without_version`）。产品的漏洞不分析应用代码是否可达。两次扫描都指定了同一产品时，[`compare`](comparing.md) 会比较它的漏洞。
+
 ## 新 CVE 往往先出现在候选里
 
 新 CVE 也往往先出现在候选里。CVE 带着 CPE 发布后，常常要过几周甚至几个月才有公告指名到包。

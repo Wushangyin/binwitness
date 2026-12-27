@@ -16,7 +16,8 @@ from dataclasses import dataclass, field
 from binwitness import classfile, codestore, disassembly, masking
 from binwitness.context import digest
 
-# Raised when the same query can give another answer: a stored review says by which it was made.
+# Raised when a query that was understood can get another answer: a stored review says by which it was made. One that was
+# misread and is understood now is not such a query: made again, it shows that the review's answer was wrong.
 VERSION = 2
 LEVELS = ("library", "masked", "full")
 KINDS = ("call", "type", "string", "class", "config", "file")
@@ -28,6 +29,8 @@ NAMES_SHOWN = 20
 LIBRARIES = "libraries"         # as a unit: all of them
 MASKED_VIEW = "the masked view was searched, which leaves out names and values"
 NOT_DECODED = "configuration files in an encoding that is not known"
+_NO_LAUNCHER = ("the classes that start a Spring Boot jar (org.springframework.boot.loader) were not searched: the version of "
+                "binwitness that wrote this code store did not keep them")
 NOT_HELD = "is not in the code store, so what it extends is not known"
 AT_MASKED = ("call", "type", "config", "file")
 
@@ -48,7 +51,21 @@ _PLATFORM_ONLY = ("java/", "jdk/", "sun/", "com/sun/", "javax/crypto/", "javax/m
                   "javax/xml/stream/", "javax/xml/xpath/", "javax/xml/validation/", "org/w3c/dom/", "org/xml/sax/")
 _OBJECT = "java/lang/Object"
 _STAND_IN_AT_THE_END = re.compile(r"(?:\b[CJKPR]|\.[mf])[1-9]\d*$", re.IGNORECASE)
-_METHOD = re.compile(r"(?P<owner>[^\s()#]+)(?:#|\.)(?P<name>[^\s().#/;\[]+)(?P<descriptor>\(\S*\)\S*)?")
+# As Java, javadoc, javap and a method reference write it.
+_METHOD = re.compile(r"(?P<owner>[^\s()#:]+)(?:#|\.|::)(?P<name>\"?<(?:cl)?init>\"?|[^\s().#/;\[\]:<>*?,\"']+)"
+                     r"(?::?\s*\((?P<parameters>[^()]*)\)(?P<returned>\S*))?")
+_CALL_WRITTEN = ("a query of kind call is class.method, with what it takes or without: org.example.Foo.bar, "
+                 "org.example.Foo.bar(java.lang.String, int) or the whole descriptor, org.example.Foo.bar(Ljava/lang/String;I)V; "
+                 "org.example.Foo.<init> is a call of the class itself, with new")
+_TYPE_WRITTEN = "a query of kind type is the full name of one class: org.example.Foo, or org.example.Foo$Bar"
+_FIELD_TYPE = r"\[*(?:[BCDFIJSZ]|L[^\s;,\[()<>/]+(?:/[^\s;,\[()<>/]+)*;)"
+_JAVA_TYPE = re.compile(r"(?:final\s+)?(?P<name>[\w$]+(?:\.[\w$]+)*)(?P<arrays>(?:\s*\[\s*\])*)(?P<more>\s*\.\.\.)?"
+                        r"(?:\s+[\w$]+(?P<behind>(?:\s*\[\s*\])*))?")
+_PRIMITIVES = {"byte": "B", "char": "C", "double": "D", "float": "F", "int": "I", "long": "J", "short": "S", "boolean": "Z"}
+# What a class's name has in front where it is given as the file it is in: these may be packages as well ...
+_PLACE_OF_CLASSES = re.compile(r"(?:(?:^|(?<=/))(?:(?:WEB|BOOT)-INF/)?(?:classes|java|kotlin|groovy|scala)|!|(?<=/)versions/\d+)/")
+# ... and these are not.
+_NO_PACKAGE = re.compile(r".*(?:(?:^|/)(?:(?:WEB|BOOT)-INF/classes|src/\w+/(?:java|kotlin|groovy|scala))|!|/versions/\d+)/(?=.*/)")
 _NOT_PUBLIC = ("this query is not offered at this access level: it takes a class of a library that is verified as published, "
                "or of the Java platform; anything else needs 'full'")
 
@@ -133,15 +150,33 @@ class _Search:
         else:
             scope = store.unit_name(self.units[0])
         self.answer = Answer(kind, query, scope, tuple(self.units or ()))
+        if kind in ("call", "type", "class") and query.startswith("@") and query.strip("@"):
+            self.query = query.lstrip("@")
+            self.answer.notes.append("an annotation is looked for by its name, without the @")
         self.reader = store.reader()
 
     def run(self) -> Answer:
         with self.reader:
             getattr(self, f"_{self.kind}")()
+        if not self.answer.hits and not self.answer.late:
+            self._found_nothing()
         self.answer.hits.sort(key=lambda hit: (hit.get("rank", 0), not hit.get("application", True), *(
             str(hit.get(k) or "") for k in ("class", "resource", "file", "unit", "method", "descriptor")),
             hit.get("at") or 0, hit.get("line") or 0))
         return self.answer
+
+    def _found_nothing(self):
+        """A query in a form that this kind does not take must not get the answer that there is none."""
+        if self.kind in ("call", "type"):
+            return      # read as they are, or refused before
+        if len(self.query) > 2 and self.query[0] == self.query[-1] and self.query[0] in "\"'`":
+            raise SearchRefused("the query is looked for as it is written: give it without the quotes")
+        if self.kind == "class" and re.search(r"[\s;\[\]()<>*?,#:]", self.query.strip("*")):
+            raise SearchRefused("a query of kind class is a part of a class's name and nothing else")
+        if self.kind == "file" and re.search(r"[*?]", self.query.strip("*")):
+            raise SearchRefused("a query of kind file is a part of a file's name, written without * and ?")
+        if self.kind in ("string", "config") and re.search(r"[*|\\]", self.query):
+            self.answer.notes.append("the query was looked for as it is written, not as a pattern")
 
     # ---- what is read
 
@@ -187,8 +222,7 @@ class _Search:
             self.answer.classes += 1
             yield unit, "", application, data
         for unit in self.units or ():
-            if not_whole(self.store, unit):
-                self._gap(unit, "of its libraries' classes only those that findings are about are in the code store")
+            self._note_not_whole(unit)
             jar = unit.partition("!")[0]
             if unit not in store.whole_jars or jar != unit and jar in self.units:
                 continue
@@ -225,6 +259,12 @@ class _Search:
                 self.answer.classes += 1
                 yield holder, entry, application, data
 
+    def _note_not_whole(self, unit: str):
+        if not_whole(self.store, unit):
+            self._gap(unit, "of its libraries' classes only those that findings are about are in the code store")
+        elif lacks_launcher(self.store, unit) and _NO_LAUNCHER not in self.answer.notes:
+            self.answer.notes.append(_NO_LAUNCHER)
+
     def _late(self, unit: str) -> bool:
         if time.monotonic() < self.until:
             return False
@@ -249,6 +289,119 @@ class _Search:
             self._gap(unit, "annotations that cannot be read", parsed.unread_annotations)
         return parsed
 
+    def _named(self, written: str, ask: str) -> str:
+        """The class that a query names, in a class file's words. What is told of it here depends on the text and on what is
+        published only: at a level that may not know the application's classes, a right guess is answered as a wrong one is."""
+        name = written.removesuffix(".class")
+        if name.startswith("L") and name.endswith(";"):
+            name = name[1:-1]
+        if not re.fullmatch(r"[^\s;\[\]()<>*?,\"'#:/.]+(?:[/.][^\s;\[\]()<>*?,\"'#:/.]+)*", name):
+            raise SearchRefused(ask)
+        as_given = "/" in name
+        found, taken = self._there(name), name
+        if not found and name.endswith(".java") and not self._is_package(name):
+            taken = name.removesuffix(".java")
+            found = self._there(taken)
+        if not found and as_given:
+            inside = [taken[place.end():] for place in _PLACE_OF_CLASSES.finditer(taken)]
+            java = masking.java_names()[0]
+            found = next(filter(None, (self._there(rest) or rest in java and rest for rest in inside)), None)
+            taken = _NO_PACKAGE.sub("", taken)
+        if (read_as := found or _slashed(taken)) != _slashed(name):
+            self.answer.notes.append(f"{_dotted(name)} was taken as {_dotted(read_as)}" if found or not self.public_only else
+                                     "the query was taken without what is written around the name of the class")
+        if found:
+            return found
+        name = read_as
+        parts = name.split("/")
+        if len(parts) == 1:
+            there = some(similar(self.store, name, self.level))
+            raise SearchRefused(f"{ask}; the query has no package, and with one there are: {there}", there)
+        self._refuse_what_is_no_class(taken, ask)
+        if as_given:
+            return name
+        nested = _nested(name)
+        first = next((at for at, part in enumerate(parts, 1) if part[0].isupper()), None)
+        if first is None:
+            if _platform(name):
+                raise SearchRefused(f"{ask}; {_dotted(name)} is a package")
+            return name
+        if first == len(parts):
+            return name
+        if parts[first - 1].isupper():      # sun.awt.X11 is a package
+            raise SearchRefused(f"{ask}; the query can be read as more than one class: write the package with /, and with $ a class "
+                                f"that is inside another, as in org/example/Foo$Bar")
+        if _platform(name) and any(part[0].islower() for part in parts[first:]):
+            raise SearchRefused(f"{ask}; {_dotted(name)} is not one: a method is what kind call takes")
+        found = nested[-first]
+        self.answer.notes.append(f"{_dotted(name)} was taken as {_dotted(found)}")
+        return found
+
+    def _shown(self, name: str) -> str:
+        """A class that is not held. The name read out of a query is masked where it is right, which would tell a guess."""
+        return _dotted(name) if not self.public_only or _dotted(name) == self.query else "the class"
+
+    def _there(self, name: str) -> str | None:
+        """The class there is that a name means: Java writes a nested one with a dot, a class file with a dollar sign."""
+        slashed = _slashed(name)
+        return next(filter(self._held, (slashed, *_nested(slashed))), None)
+
+    def _is_package(self, name: str) -> bool:
+        slashed = name.replace(".", "/")
+        return slashed in masking.java_names()[1] or any(
+            other.startswith(f"{slashed}/") for other in held_names(self.store, self.level))
+
+    def _refuse_what_is_no_class(self, name: str, ask: str):
+        """There is no such class, and of some names what there is shows that they are written wrong."""
+        folded, java, slashed = _folded(name), masking.java_names()[0], _slashed(name)
+        if slashed in java or "/" not in name and any(nested in java for nested in _nested(slashed)):
+            return
+        self._refuse_other_capitals(ask, {other for other in held_names(self.store, self.level) | java if _folded(other) == folded})
+        if self._is_package(name):
+            raise SearchRefused(f"{ask}; {_dotted(name)} is a package", _dotted(name))
+        parts = re.split("[/.]", name)
+        for at in range(len(parts) - 1, 1, -1):
+            if parts[at][0].islower() and (outer := self._there(".".join(parts[:at]))):
+                raise SearchRefused(f"{ask}; {_dotted(outer)} is a class, and has no class of that name inside it: a method is "
+                                    f"what kind call takes", _dotted(outer))
+
+    @staticmethod
+    def _refuse_other_capitals(ask: str, there: set[str]):
+        """``there``: names that differ from the query in capital letters only."""
+        if there:
+            shown = some(sorted(map(_dotted, there)))
+            raise SearchRefused(f"{ask}; there is none of this name; what has the same letters is written {shown}", shown)
+
+    def _method_named(self, owner: str, name: str, has_parameters: bool) -> tuple[str, str]:
+        """The class and the method that a query of kind call names; a constructor may be written as Java has it."""
+        package, as_written = owner.replace(".", "/"), name
+        if name[0].isupper() and self._held(package) and self._held(f"{package}${name}") and not self._declares(package, name):
+            if not has_parameters:
+                raise SearchRefused(f"{_CALL_WRITTEN}; {_dotted(owner)}.{name} is a class, which kind type takes")
+            owner, name = f"{package}${name}", "<init>"
+        elif name[0].isupper() and not self._held(package):
+            capitals = any(part[0].isupper() for part in package.split("/") if part)
+            if self._held(f"{package}/{name}") or not capitals and _platform(f"{package}/") or \
+                    capitals and package.startswith(("java/", "javax/")) and name != re.split(r"[/$]", package)[-1]:
+                if not has_parameters:
+                    raise SearchRefused(f"{_CALL_WRITTEN}; {_dotted(owner)}.{name} is a class, which kind type takes")
+                owner, name = f"{owner}.{name}", "<init>"
+        found = self._named(owner, _CALL_WRITTEN)
+        if name in ("new", re.split(r"[/$]", found)[-1]) and not self._declares(found, name):
+            name = "<init>"
+        if name != as_written:
+            self.answer.notes.append(f"the constructor of {_dotted(found)} was searched for")
+        return found, name
+
+    def _declares(self, owner: str, name: str) -> bool:
+        return any(method[0] == name for outline in self._family_of(owner).outlines(owner) for method in outline.methods)
+
+    def _family_of(self, owner: str) -> _Family:
+        return _Family(self.store, self.reader, owner, self.public_only)
+
+    def _held(self, name: str) -> bool:
+        return any(not self.public_only or self.store.units[unit].get("published") for unit in self.store.units_holding(name))
+
     def _note_other_classes(self):
         if self.units is None and self.store.whole_jars:
             self.answer.notes.append(f"the code of the libraries was not searched, which can do the same: unit {LIBRARIES!r} "
@@ -259,41 +412,56 @@ class _Search:
     def _call(self):
         matched = _METHOD.fullmatch(self.query)
         if not matched:
-            raise SearchRefused("a query of kind call is class.method, with the descriptor or without: "
-                                "org.example.Foo.bar or org.example.Foo.bar(Ljava/lang/String;)V")
-        owner, name, descriptor = matched["owner"].replace(".", "/"), matched["name"], matched["descriptor"]
-        if name == "<clinit>":
+            raise SearchRefused(_CALL_WRITTEN)
+        written = matched["name"].strip('"')      # javap has quotes around <init>
+        if written == "<clinit>":
             raise SearchRefused("no code calls <clinit>; a search of kind type finds what initializes the class")
+        given = _Parameters(matched["parameters"], matched["returned"]) if matched["parameters"] is not None else None
+        owner, name = self._method_named(matched["owner"], written, given is not None)
         self._only_public(owner)
-        family = _Family(self.store, self.reader, owner, self.public_only)
+        family = self._family_of(owner)
         declared = family.methods(owner, name)
+        asked = [method for method in declared if given is None or given.fit(method[1])]
         if family.held(owner):
             if not declared:
-                there = sorted({m[0] for m in family.outlines(owner)[0].methods if not m[2] & 0x1000} - {"<clinit>"})
-                if not family.missing(owner) - {_OBJECT}:
-                    raise SearchRefused(f"{_dotted(owner)} has no method {name}; it declares: {some(there)}", some(there))
+                there = some(sorted({m[0] for m in family.outlines(owner)[0].methods if not m[2] & 0x1000} - {"<clinit>"},
+                                    key=lambda other: (other.lower() != name.lower(), other)))
+                whole = not family.missing(owner) - {_OBJECT} and not (self.public_only and any(
+                    not is_public(self.store, above) for above in family.above(owner)[0]))
+                # A hit through a class of the application that extends it would tell that a name of a method there is right.
+                if whole or self.public_only and not self.library:
+                    raise SearchRefused(f"{_dotted(owner)} has no method {name}"
+                                        f"{'' if whole else ' of its own, and not all that is above it is known: name the class that has it'}"
+                                        f"; it declares: {there}", there)
                 self.answer.notes.append(f"{_dotted(owner)} does not declare {name}, and what it extends is not all in the "
                                          f"delivery")
-            elif descriptor and descriptor not in {d for _, d, _ in declared}:
+            elif not asked:
                 there = some(sorted({d for _, d, _ in declared}))
-                raise SearchRefused(f"{_dotted(owner)}.{name} has no descriptor {descriptor}; it has: {there}", there)
+                raise SearchRefused(f"{_dotted(owner)}.{name} has no descriptor {given}; it has: {there}", there)
         elif not _platform(owner):
             self._gap("", f"{_dotted(owner)} {NOT_HELD}")
         elif self.public_only and not self.library:
             self._known_of_platform(name)
-        asked = [method for method in declared if not descriptor or method[1] == descriptor]
         # Neither a constructor, a static method nor a private one is what a call through a supertype runs.
         dispatched = name != "<init>" and not (asked and all(flags & 0x000A for _, _, flags in asked))
         inherited = name != "<init>" and not (asked and all(flags & 0x0002 for _, _, flags in asked))
         # For a method whose parameters are narrower than its supertype's, the compiler adds one that calls it.
         bridges = {d for outline in family.outlines(owner) for n, d, flags in outline.methods if n == name and flags & 0x0040}
-        parameters = {_parameters(d) for d in (descriptor, *bridges)} if descriptor else {_parameters(d) for _, d, _ in declared}
+        parameters = {_parameters(d) for d in (*(d for _, d, _ in asked), *bridges)}
+        if given and not declared and given.descriptor:
+            parameters.add(_parameters(given.descriptor))
+        # Of a class that is not there it is not known which methods it has: what Java's way of writing means shows in the calls.
+        guess = given if given and not declared else None
         needle, itself = classfile.text_constant(name), classfile.text_constant(owner)
+        folded, in_other_capitals = b"" if declared or name == "<init>" else needle.lower(), set()
         # A class that names neither the queried one nor these parameters has no call that counts.
         described = [] if name == "<init>" else [classfile.encoded(one) for one in parameters] or [b""]
+        others, related, others_unresolved = set(), set(), set()
         self._recorded_gaps("class", "jar")
         self._note_other_classes()
         for unit, entry, application, data in self._class_files():
+            if folded and folded in data.lower():
+                in_other_capitals |= self._called_in_other_capitals(unit, data, name, family)
             if needle not in data or itself not in data and not any(one in data for one in described):
                 continue
             try:
@@ -303,15 +471,23 @@ class _Search:
                 continue
             how, unknown = {}, set()
             for ref in refs:
+                if guess and self.public_only and not self.library and not self._all_public(_parameters(ref[2])):
+                    continue        # a class of the application's that is guessed right must not get another answer
                 if ref[0] == owner:
-                    if not descriptor or ref[2] == descriptor or ref[2] in bridges:
+                    if given is None or given.fit(ref[2]) or ref[2] in bridges:
                         how[ref] = "the class itself"
-                elif name != "<init>" and (not parameters or _parameters(ref[2]) in parameters):
+                    elif guess:
+                        others.add(ref[2])
+                elif name != "<init>" and (_parameters(ref[2]) in parameters or not parameters):
                     relation = family.relation(ref[0])
+                    fits = not guess or guess.fit_parameters(ref[2])
                     if relation == "subtype" and inherited or relation == "supertype" and dispatched:
-                        how[ref] = relation
+                        if fits:
+                            how[ref] = relation
+                        else:
+                            related.add(ref[2])
                     elif relation is None and dispatched:
-                        self.answer.unresolved.add(ref[0])
+                        (self.answer.unresolved if fits else others_unresolved).add(ref[0])
                     elif relation is None and inherited and family.can_extend(ref[0]):
                         unknown.add(ref)
             if (how or unknown) and (parsed := self._taken_apart(unit, data, names)) is not None:
@@ -326,6 +502,38 @@ class _Search:
                                 continue
                             self._add_call(unit, entry, application, parsed.name, method, instruction, ref, how[ref],
                                            made, family)
+        if not self.answer.hits and not self.answer.late and not others:
+            self._refuse_other_capitals(_CALL_WRITTEN, {f"{owner}.{other}" for other in in_other_capitals})
+        if guess and not self.answer.late:
+            self._told_of_others(f"{_dotted(owner)}.{name}", guess, others, related, others_unresolved)
+
+    def _called_in_other_capitals(self, unit: str, data: bytes, name: str, family: _Family) -> set[str]:
+        """Of a class that is not there, what calls it shows how a method's name is written."""
+        found = set()
+        for other in {text for text in self._texts(unit, data).values() if text != name and text.lower() == name.lower()}:
+            try:
+                owners = {ref[0] for ref in classfile.calls_of(data, other)[0]}
+            except classfile.Malformed:
+                continue        # told of by who asks for the calls themselves
+            if any(owner == family.name or self._may_be_told(owner) and family.relation(owner) != "none" for owner in owners):
+                found.add(other)
+        return found
+
+    def _told_of_others(self, method: str, given: _Parameters, others: set[str], related: set[str], unresolved: set[str]):
+        """Nothing says which methods a class has that the delivery lacks. When it is called with other parameters only, those
+        asked for may be written wrong, as add(java.lang.String) for a list of texts: that there is no such call is said of a
+        whole descriptor only."""
+        there = some(sorted(d for d in others or related if not self.public_only or self._all_public(d)))
+        if not self.answer.hits:
+            if (others or related) and not given.descriptor:
+                raise SearchRefused(f"no call of {method} here has the descriptor {given}: that there is none is the answer for a "
+                                    f"whole descriptor only, as (Ljava/lang/String;I)V is; those there are have: {there}", there)
+            if given.descriptor and any(given.fit_parameters(other) or _loosely(other) == _loosely(given.descriptor) for other in others):
+                raise SearchRefused(f"no call of {method} here has the descriptor {given}; those there are have: {there}", there)
+            if not given.descriptor:
+                self.answer.unresolved |= unresolved
+        if others:
+            self.answer.notes.append(f"{method} is called with other parameters than those asked for: {there}")
 
     def _add_call(self, unit, entry, application, name, method, instruction, ref, relation, made, family):
         hit = {"class": name, "unit": unit, "application": application, "method": method.name,
@@ -345,6 +553,13 @@ class _Search:
     def _only_public(self, name: str):
         if self.public_only and not self.library and not is_public(self.store, name):
             raise NotPublic(_NOT_PUBLIC)
+
+    def _may_be_told(self, name: str) -> bool:
+        """Whether a class that was come upon may be named: what a published library refers to is published with it."""
+        return not self.public_only or self.library or is_public(self.store, name)
+
+    def _all_public(self, descriptor: str) -> bool:
+        return all(is_public(self.store, name) for name in re.findall(r"L([^;]+);", descriptor))
 
     def _known_of_platform(self, name: str):
         """Refuse a method that nothing published shows to be the platform's: a hit through a class of the application that
@@ -377,19 +592,26 @@ class _Search:
     # ---- type, string
 
     def _type(self):
-        name = _class_name(self.query)
+        name = self._named(self.query, _TYPE_WRITTEN)
         self._only_public(name)
         if not _platform(name) and not (is_public(self.store, name) if self.public_only else self.store.units_holding(name)):
-            self.answer.notes.append(f"{_dotted(name)} is not in the code store: check the name")
+            self.answer.notes.append(f"{self._shown(name)} is not in the code store: check the name")
         dotted = _dotted(name)
         needles = {classfile.encoded(name), classfile.encoded(dotted)}
         named = _whole(name, dotted)
+        # A class that the delivery lacks: what refers to it, or to those in a package, shows how it is written.
+        folded = set() if self._held(name) else {needle.lower() for needle in needles}
+        meant, is_package = set(), False
         self._recorded_gaps("class", "jar", *(() if self.library else ("resource",)))
         self._note_other_classes()
         for unit, entry, application, data in self._class_files():
-            if not any(needle in data for needle in needles):
+            if not any(needle in data for needle in needles) and not (folded and any(one in data.lower() for one in folded)):
                 continue
-            texts = {at for at, text in self._texts(unit, data).items() if named.search(text)}
+            held = self._texts(unit, data)
+            if folded and not self.answer.hits:
+                meant |= {other.replace(".", "/") for text in held.values() for other in _whole(name, dotted, folded=True).findall(text)}
+                is_package = is_package or any(_below(name).search(text) for text in held.values())
+            texts = {at for at, text in held.items() if named.search(text)}
             if not texts or (parsed := self._taken_apart(unit, data, texts)) is None or parsed.name == name:
                 continue
             places = _places(parsed, name, named)
@@ -401,6 +623,13 @@ class _Search:
                            "only: a catch clause, a throws clause, debugging data or an annotation not kept at run time"}, entry)
         if not self.library:
             self._lines(named.search, name_is_public=True)
+        if not self.answer.hits and not self.answer.late:
+            if is_package:
+                raise SearchRefused(f"{_TYPE_WRITTEN}; {dotted} is a package", dotted)
+            self._refuse_other_capitals(_TYPE_WRITTEN, {
+                other for other in meant - {name} if self._may_be_told(other)})
+        if not self.answer.hits and _platform(name):
+            self.answer.notes.append(f"nothing that was read names {self._shown(name)}: check the name")
 
     def _string(self):
         wanted = self.query.lower()
@@ -424,15 +653,19 @@ class _Search:
     # ---- class, file, config
 
     def _class(self):
-        wanted = self.query.strip("*").replace("/", ".").lower()
+        written = self.query.strip("*")
+        if written[:1] in ("L", "l") and written.endswith(";"):
+            written = written[1:-1]
+        written = written.removesuffix(".class") or written
         self._recorded_gaps("jar", "class")
         units = self.store.units if self.units is None else self.units
         held = {(meta["unit"], meta["class"]): "" for meta in self.store.classes.values()}
         for unit, entries in self.store.entries_in_jars().items():
             held.update({(unit, name): entry for name, entry in entries.items()})
         for unit, meta in self.store.units.items():
-            if unit in units and (meta.get("published") or not self.public_only) and not_whole(self.store, unit):
-                self._gap(unit, "of its libraries' classes only those that findings are about are in the code store")
+            if unit in units and (meta.get("published") or not self.public_only):
+                self._note_not_whole(unit)
+        among = []
         for (unit, name), entry in held.items():
             if unit not in units or self.public_only and not self.store.units[unit].get("published"):
                 continue
@@ -440,13 +673,43 @@ class _Search:
             if application and self.all_libraries:
                 continue
             self.answer.classes += 1
+            among.append((unit, name, entry, application))
+        # As it is written, else without what is around the class's name, as in the path of a file: /org/example/Foo.java.
+        path = written.replace("\\", "/")
+        bare = path.strip("/.").removesuffix(".java") or path
+        readings = [path, path.strip("/."), bare, *(bare[place.end():] for place in _PLACE_OF_CLASSES.finditer(bare))]
+        classes = {f".{_folded(name)}" for _, name, *_ in among}
+        if path != bare and any(name.endswith(f".{_folded(bare)}") for name in classes) and not any(
+                name.endswith(f".{_folded(path)}") for name in classes):
+            readings = [bare]       # "org.example.Foo.java" is in the name of org.example.Foo$JavaHelper as well
+        for reading in dict.fromkeys(filter(None, readings)):
+            self._classes_with(_dotted(reading).lower(), among)
+            if self.answer.hits:
+                if reading != path:
+                    self.answer.notes.append(f"{written} was taken as {_dotted(reading)}")
+                return
+        asked = f"{re.sub(r'[/$]', '.', bare)}."
+        for name in sorted({name for _, name, *_ in among if "/" in name}):
+            outer = _folded(name) + "."
+            if asked.lower().startswith(outer) and asked[len(outer):len(outer) + 1].islower():
+                raise SearchRefused(f"a query of kind class is a part of a class's name and nothing else; {_dotted(name)} is one: a "
+                                    f"method is what kind call takes", _dotted(name))
+
+    def _classes_with(self, wanted: str, among: list[tuple[str, str, str, bool]]):
+        nested = []
+        for unit, name, entry, application in among:
             if wanted in _dotted(name).lower():
                 simple = name.rpartition("/")[2].lower()
                 self._add({"class": name, "unit": unit, "application": application,
                            "rank": 0 if wanted in (_dotted(name).lower(), simple) else 1 if wanted in simple else 2}, entry)
+            elif not wanted.endswith(".") and wanted in _dotted(name).lower().replace("$", "."):
+                nested.append(({"class": name, "unit": unit, "application": application}, entry))
+        if not self.answer.hits:        # Java writes a nested class with a dot
+            for hit, entry in nested:
+                self._add(hit, entry)
 
     def _file(self):
-        wanted = self.query.lower().lstrip("/")
+        wanted = self.query.lower().replace("\\", "/").strip("*").removeprefix("./").lstrip("/")
         if self.public_only and not self.library and wanted not in masking.PUBLIC_FILES:
             raise SearchRefused("at 'masked' access a search of kind file takes the exact name of a file that frameworks "
                                 f"define, one of: {', '.join(sorted(masking.PUBLIC_FILES))}")
@@ -464,14 +727,21 @@ class _Search:
         for left in self.store.left_out:
             if left["kind"] == "resource" and self.store.units.get(left["unit"], {}).get("kind") == "config":
                 listed.setdefault(left["unit"], []).append(left["name"])
+        with_its_folder = []
         for unit, names in listed.items():
             if self.units is not None and unit not in self.units:
                 continue
+            folders = [] if self.public_only else _folders(self.store.units[unit])
             for name in names:
                 self.answer.files += 1
-                if wanted == name.lower().rsplit("/", 1)[-1] if self.public_only and not self.library else wanted in name.lower():
+                fits = wanted in name.lower() if self.library or not self.public_only else wanted == name.lower().rsplit("/", 1)[-1]
+                if fits or any(wanted.replace("!/", "/") in f"{folder}{name}".lower() for folder in folders):
                     key = readable.get((unit, name)) or readable.get((unit, codestore.logical_resource_path(name)))
-                    self.answer.hits.append({"file": name, "unit": unit, **({"resource": key} if key else {})})
+                    (self.answer.hits if fits else with_its_folder).append(
+                        {"file": name, "unit": unit, **({"resource": key} if key else {})})
+        # A file's path in the delivery has more in front than its path in the jar or below the application's folder.
+        if not self.answer.hits and "/" in wanted:
+            self.answer.hits.extend(with_its_folder)
 
     def _config(self):
         if self.library:
@@ -482,12 +752,17 @@ class _Search:
             whole = re.compile(re.escape(wanted) + r"(?!\d)")       # K1 is another setting than K10
             self._lines(lambda text: bool(whole.search(text.lower())))
         else:
-            self._lines(lambda text: wanted in text.lower() or bool(loose) and loose in _loose(text))
+            # A YAML file has "port: 8080" where a properties file has "port=8080".
+            alike = loose.replace(":", "=")
+            self._lines(lambda text: wanted in text.lower() or bool(loose) and loose in _loose(text),
+                        lambda text: "=" in alike and not self.public_only and alike in _loose(text).replace(":", "="))
         if self.public_only:
             # Of the view that is searched, the names and values that are left out are not known.
             self._gap("", MASKED_VIEW)
 
-    def _lines(self, matches, name_is_public: bool = False):
+    def _lines(self, matches, or_else=None, name_is_public: bool = False):
+        """``or_else``: what counts where nothing matches."""
+        otherwise = []
         for key, meta in self.store.resources.items():
             if self.units is not None and meta["unit"] not in self.units:
                 continue
@@ -505,13 +780,65 @@ class _Search:
             keys = _yaml_keys(lines) if meta["path"].lower().endswith((".yml", ".yaml")) else {}
             before = len(self.answer.hits)
             for number, line in lines:
-                if matches(line) or number in keys and matches(keys[number]):
-                    self.answer.hits.append({"resource": key, "unit": meta["unit"], "line": number,
-                                             "text": _around(line.strip(), self.query.lower()),
-                                             **({"key": keys[number].split(": ", 1)[0]} if number in keys else {})})
+                for way, hits in ((matches, self.answer.hits), (or_else, otherwise)):
+                    if way and (way(line) or number in keys and way(keys[number])):
+                        hits.append({"resource": key, "unit": meta["unit"], "line": number,
+                                     "text": _around(line.strip(), self.query.lower()),
+                                     **({"key": keys[number].split(": ", 1)[0]} if number in keys else {})})
+                        break
             if self.public_only and name_is_public and before == len(self.answer.hits) and matches(text):
                 # As of a class that this level may not read: that the jar names it, and not where.
                 self.answer.hits.append({"unit": meta["unit"], "hidden": True})
+        if not self.answer.hits:
+            self.answer.hits.extend(otherwise)
+
+
+class _Parameters:
+    """What a query says in parentheses: a descriptor, or types as Java writes them, where a package may be missing. How Java's
+    names are to be written as a descriptor is not guessed: the methods that there are are compared with them."""
+
+    def __init__(self, parameters: str, returned: str):
+        self.descriptor = None      # with the type returned: this method and no other
+        self._written = f"({parameters}){returned}"
+        self._start, self._types = f"({''.join(parameters.split())}".replace(".", "/"), None
+        as_descriptor = bool(re.fullmatch(rf"\((?:{_FIELD_TYPE})*", self._start))
+        if returned:
+            returned = returned.replace(".", "/")
+            if not as_descriptor or not re.fullmatch(rf"V|{_FIELD_TYPE}", returned):
+                raise SearchRefused(_CALL_WRITTEN)
+            self.descriptor = f"{self._start}){returned}"
+            return
+        while (plain := re.sub(r"<[^<>]*>", "", parameters)) != parameters:
+            parameters = plain
+        types = [_JAVA_TYPE.fullmatch(one.strip()) for one in parameters.split(",")] if parameters.strip() else []
+        if all(types):
+            self._types = [(one["name"].replace("$", "."),
+                            (one["arrays"] + (one["behind"] or "")).count("[") + bool(one["more"])) for one in types]
+        elif not as_descriptor:
+            raise SearchRefused(_CALL_WRITTEN)
+
+    def __str__(self):
+        return self._written
+
+    def fit(self, descriptor: str) -> bool:
+        return descriptor == self.descriptor if self.descriptor else self.fit_parameters(descriptor)
+
+    def fit_parameters(self, descriptor: str) -> bool:
+        if _parameters(descriptor) == self._start:
+            return True
+        there = re.findall(_FIELD_TYPE, _parameters(descriptor))
+        return self._types is not None and len(there) == len(self._types) and all(map(self._is, there, self._types))
+
+    @staticmethod
+    def _is(there: str, written: tuple[str, int]) -> bool:
+        name, arrays = written
+        one = there.lstrip("[")
+        if len(there) - len(one) != arrays:
+            return False
+        if not one.startswith("L"):
+            return _PRIMITIVES.get(name) == one
+        full = one[1:-1].replace("/", ".").replace("$", ".")
+        return full == name or full.endswith(f".{name}")
 
 
 class _Family:
@@ -519,23 +846,24 @@ class _Family:
 
     def __init__(self, store: codestore.CodeStore, reader: codestore.ClassReader, name: str, public_only: bool):
         self.store, self.reader, self.name, self.public_only = store, reader, name, public_only
-        self._outlines: dict[str, list[classfile.Outline]] = {}
+        self._outlines: dict[tuple[str, bool], list[classfile.Outline]] = {}
         self._above: dict[str, tuple[set[str], set[str]]] = {}
         self._relations: dict[str, str | None] = {}
 
-    def outlines(self, name: str) -> list[classfile.Outline]:
-        if name not in self._outlines:
+    def outlines(self, name: str, to_be_told: bool = False) -> list[classfile.Outline]:
+        """``to_be_told``: a copy that the application changed, and a class of its own, have methods which a refusal must not name."""
+        published = self.public_only and (to_be_told or name == self.name)
+        if (name, published) not in self._outlines:
             found = []
             for unit in self.store.units_holding(name):
-                # A copy that the application changed has methods which a refusal must not name.
-                if self.public_only and name == self.name and not self.store.units[unit].get("published"):
+                if published and not self.store.units[unit].get("published"):
                     continue
                 try:
                     found.append(self.reader.outline(unit, name))
                 except codestore.StoreError:
                     continue
-            self._outlines[name] = found
-        return self._outlines[name]
+            self._outlines[name, published] = found
+        return self._outlines[name, published]
 
     def held(self, name: str) -> bool:
         return bool(self.outlines(name))
@@ -563,7 +891,7 @@ class _Family:
     def methods(self, owner: str, name: str) -> list[tuple[str, str, int]]:
         """The methods of the name that the class declares or inherits."""
         return [method for of in (owner, *(sorted(self.above(owner)[0]) if name != "<init>" else ()))
-                for outline in self.outlines(of) for method in outline.methods if method[0] == name]
+                for outline in self.outlines(of, to_be_told=True) for method in outline.methods if method[0] == name]
 
     def relation(self, other: str) -> str | None:
         """Whether ``other`` is a "subtype" or a "supertype" of the class asked about, "none", or None: not known."""
@@ -616,10 +944,25 @@ class _Family:
 
 def not_whole(store: codestore.CodeStore, unit: str) -> bool:
     """Whether a unit has classes of libraries that the store does not hold, though nothing was left out of it."""
+    meta, beside = store.units[unit], store.beside_the_application[unit]
+    if unit in store.whole_jars or meta.get("kind") == "config" or meta.get("application") is True:
+        return False
+    if meta.get("class_files") == (len(meta["application"]) if meta["application"] else 0) + beside:
+        return False
+    # A jar packed by Spring Boot that was not kept whole has the launcher beside the application, and no other class.
+    if meta.get("packed") and meta.get("kind") == "jar" and beside or lacks_launcher(store, unit):
+        return False
+    return not any(left["unit"] == unit and left["kind"] == "jar" for left in store.left_out)
+
+
+def lacks_launcher(store: codestore.CodeStore, unit: str) -> bool:
+    """Whether all that the store lacks of a jar packed by Spring Boot are the classes that start it, which versions before
+    1.15.0 did not keep. With any other class that is not the application's the jar was kept whole, or is told as left out."""
     meta = store.units[unit]
-    return (unit not in store.whole_jars and meta.get("kind") != "config" and meta.get("application") is not True
-            and meta.get("class_files") != (len(meta["application"]) if meta["application"] else 0)
-            and not any(left["unit"] == unit and left["kind"] == "jar" for left in store.left_out))
+    return bool(store.accounts_for_gaps and meta.get("packed") and meta.get("kind") == "jar" and unit not in store.whole_jars
+                and isinstance(meta.get("application"), list) and meta["application"] and not store.beside_the_application[unit]
+                and (meta.get("class_files") or 0) > len(meta["application"])
+                and not any(left["unit"] == unit and left["kind"] == "jar" for left in store.left_out))
 
 
 def resolve_units(store: codestore.CodeStore, text: str, level: str) -> list[str]:
@@ -664,6 +1007,14 @@ def _coordinates(purl: str | None) -> set[str]:
     return {purl, purl.partition("@")[0], artifact, f"{group}:{artifact}", f"{group}:{artifact}:{version}"}
 
 
+def _folders(unit: dict) -> list[str]:
+    """What is in front of the names of a unit's files where the delivery has it."""
+    places = [place.replace("!/", "/") for place in unit.get("locations") or ()]
+    if unit.get("kind") == "config":        # its files' names begin with its own
+        return [place[:len(place) - len(place.rpartition("/")[2])] for place in places]
+    return [f"{place}/" for place in places]
+
+
 def is_public(store: codestore.CodeStore, name: str) -> bool:
     """Whether a class's name is one that anybody may know: of a jar verified as published, or of the Java platform."""
     if not store.masker.is_kept_class(name):
@@ -687,13 +1038,17 @@ def copies(store: codestore.CodeStore, name: str, level: str, unit: str | None =
     return sorted(found, key=lambda u: (u, name) not in store.chain_steps)
 
 
-def similar(store: codestore.CodeStore, name: str, level: str) -> list[str]:
-    """Classes there are with the simple name of one there is not; below ``full`` those of published libraries only."""
-    simple = name.rpartition("/")[2].lower()
+def held_names(store: codestore.CodeStore, level: str) -> set[str]:
+    """The classes there are; below ``full`` those of published libraries only."""
     held = {(meta["unit"], meta["class"]) for meta in store.classes.values()}
     held |= {(unit, other) for unit, entries in store.entries_in_jars().items() for other in entries}
-    names = {other for unit, other in held if level == "full" or store.units[unit].get("published")}
-    return sorted(_dotted(other) for other in names if other.rpartition("/")[2].lower() == simple
+    return {other for unit, other in held if level == "full" or store.units[unit].get("published")}
+
+
+def similar(store: codestore.CodeStore, name: str, level: str) -> list[str]:
+    """Classes there are with the simple name of one there is not."""
+    simple = name.rpartition("/")[2].lower()
+    return sorted(_dotted(other) for other in held_names(store, level) if other.rpartition("/")[2].lower() == simple
                   or simple in other.rpartition("/")[2].lower().split("$"))
 
 
@@ -707,9 +1062,31 @@ def _dotted(name: str) -> str:
     return name.replace("/", ".")
 
 
+def _slashed(name: str) -> str:
+    """As a class file has it; what has a dot behind a package written with / is a nested class."""
+    package, slash, simple = name.rpartition("/")
+    return f"{package}/{simple.replace('.', '$')}" if slash else name.replace(".", "/")
+
+
+def _nested(name: str) -> list[str]:
+    """The nested classes that a name written with nothing but dots can mean, the innermost first."""
+    parts = name.split("/")
+    return ["/".join(parts[:at]) + "$" + "$".join(parts[at:]) for at in range(len(parts) - 1, 0, -1)]
+
+
+def _folded(name: str) -> str:
+    """A name without what may be written in more than one way or is easily written wrong."""
+    return re.sub(r"[/$]", ".", name).lower()
+
+
 def _parameters(descriptor: str) -> str:
     """Without the type returned: an override may return a subtype of it."""
     return descriptor.partition(")")[0]
+
+
+def _loosely(descriptor: str) -> str:
+    """However a nested class is written, as Map.Entry or as Map$Entry."""
+    return re.sub(r"[/$]", ".", descriptor)
 
 
 def some(names: list[str]) -> str:
@@ -717,19 +1094,18 @@ def some(names: list[str]) -> str:
     return ", ".join(names[:NAMES_SHOWN]) + (f" and {more} more" if more > 0 else "") if names else "none"
 
 
-def _class_name(query: str) -> str:
-    name = query.removesuffix(".class").replace(".", "/")
-    if name.startswith("L") and name.endswith(";"):
-        name = name[1:-1]
-    if not re.fullmatch(r"[^\s;\[()#/]+(?:/[^\s;\[()#/]+)*", name):
-        raise SearchRefused("a query of kind type is the full name of a class: org.example.Foo, or org.example.Foo$Bar")
-    return name
+# "Lorg/example/Foo;" is the name in a descriptor.
+_BEFORE_A_NAME = r"(?:(?<![\w$./])|(?<=[\[()<;:*+\-BCDFIJSZV]L)|(?<=^L))"
 
 
-def _whole(*names: str) -> re.Pattern:
+def _whole(*names: str, folded: bool = False) -> re.Pattern:
     either = "|".join(map(re.escape, names))
-    # "Lorg/example/Foo;" is the name in a descriptor.
-    return re.compile(rf"(?:(?<![\w$./])|(?<=[\[()<;:*+\-BCDFIJSZV]L)|(?<=^L))(?:{either})(?![\w$/]|\.\w)")
+    return re.compile(rf"{_BEFORE_A_NAME}(?:{either})(?![\w$/]|\.\w)", re.IGNORECASE if folded else 0)
+
+
+def _below(package: str) -> re.Pattern:
+    """A class in the package, as a class file refers to it."""
+    return re.compile(rf"{_BEFORE_A_NAME}{re.escape(package)}/[\w$]")
 
 
 def _loose(text: str) -> str:
