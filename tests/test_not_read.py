@@ -462,8 +462,8 @@ def folder_of_links(files: dict, links: dict, top) -> None:
         (top / name).write_bytes(data)
     for name, target in links.items():
         (top / name).parent.mkdir(parents=True, exist_ok=True)
-        try:
-            (top / name).symlink_to(target.replace("/", "\\") if os.name == "nt" else target, target_is_directory=True)
+        try:        # Windows follows its own slashes only, and opens no file by a link that was made as one to a folder
+            (top / name).symlink_to(target.replace("/", os.sep), target_is_directory=not ((top / name).parent / target).is_file())
         except OSError:
             without_links()
 
