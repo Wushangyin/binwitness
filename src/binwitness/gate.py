@@ -313,13 +313,15 @@ def _open(switches: Switches, new: dict, old: dict | None, no_exploit_data: bool
     """Why the gate cannot say that nothing else counts, but for single findings."""
     out, scan = [], "the scan" if old is None else "the new scan"
     if unchecked := _unchecked(new):
-        out.append(("not-everything-checked", f"{scan} could not check everything: {', '.join(gap.what for gap in unchecked)}"))
+        out.append(("not-everything-checked", f"{scan} could not check everything: {', '.join(gap.what for gap in unchecked)}"
+                    + (f" ({command})" if (command := coverage.to_install(new, [gap.name for gap in unchecked])) else "")))
     # What a war states of itself says nothing of what is to be in it.
     elif not ((new.get("summary") or {}).get("jars") or {}).get("distinct_files") and all(
             item.get("evidence") and all(evidence["method"] == STATED_OF_ITSELF for evidence in item["evidence"]) for item in new["components"]):
         out.append(("nothing-to-check", f"{scan} found nothing to check"))
     if switches.kev and no_exploit_data:
-        out.append(("no-exploit-data", f"{scan} could not look up what is known to be exploited (CISA KEV)"))
+        out.append(("no-exploit-data", f"{scan} could not look up what is known to be exploited (CISA KEV)"
+                    + (f" ({command})" if (command := coverage.to_install(new, ["kev_catalog_unavailable"])) else "")))
     if old is not None and (more := _left_out(old["options"], new["options"])):
         out.append(("leaves-out-more", f"the new scan was told to leave out more than the old one ({'; '.join(more)})"))
     return [{"code": code, "text": text, **({"listed_in": sorted({gap.field for gap in unchecked})} if code == "not-everything-checked" else {})}

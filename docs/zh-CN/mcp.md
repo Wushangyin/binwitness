@@ -54,7 +54,7 @@ Claude Desktop、Cursor 等用 `mcpServers` JSON 文件配置的客户端填同�
 | `get_component` | 按 purl 或完整名称查一个组件：证据、文件、带修复版本和建议的发现、升级建议、npm 包和 Python 包由谁带入；出现位置按需给出。只给名称的一部分时，列出包含它的名称，不会把其中某个当作答案 | 无 |
 | `get_vulnerability` | 一条发现及其 OSV 记录：详情、受影响范围、参考链接；已有审阅记录时一并附带 `reviews`；也可以是用户指定的产品的一条 CVE，附 NVD 的记录。`full` 级别下，`scripts` 给出以脚本文件形式存在的库在哪里、[哪些页面引用了它](#脚本和页面) | 本地数据集没有该记录且允许联网时，向 OSV 发送公告编号 |
 | `upgrade_plan` | [`upgrades.csv`](upgrades.md#按顺序列出upgradescsv) 里的步骤，次序相同：移除、升级、替换，或为内嵌组件更换宿主，用户指定的产品也在内；每一步写明能消除什么、还剩什么及原因、跨几条版本线，以及注意事项，npm 包和 Python 包还写明由谁带入。一个发布族是一步，`per_member` 只列有自己的目标或还剩发现的成员 | 无 |
-| `list_candidates` | 本次扫描的 [NVD 候选](candidates.md)，有未标记组件的排在前面，再按严重程度排列，可按文本（组件、CPE 或 CNA 记录写的产品名）、严重度筛选，或去掉有争议的 | 无 |
+| `list_candidates` | 本次扫描的 [NVD 候选](candidates.md)，有未标记组件的排在前面，再按严重程度排列，可按文本（组件、CPE 或 CNA 记录写的产品名）、严重度筛选，或去掉有争议的；并给出[无法归属到模块的公告](candidates.md#无法归属到模块的公告) | 无 |
 | `get_candidate` | 一条候选：截至上次同步的 NVD 记录，NVD 还没配 CPE 时则是 CNA 的记录（状态、描述、CVSS、CWE、参考链接、CNA 及其日期）、它落到的组件及版本范围和由谁判定、每个组件的标记、每个 CPE 是怎么学到的，以及把它当作发现之前要核对什么 | 无 |
 | `crosscheck` | 拿另一个扫描工具的导出结果与某次扫描核对归类，完整报告存盘 | 与 `crosscheck` 相同；`--lookup local` 时不提供 |
 | `get_chain` | 一条发现及对应组件的可达性调用链，含类信息和每步边的原因（`masked` 时同步脱敏） | 无 |

@@ -207,6 +207,121 @@ def test_a_component_that_is_the_application_says_so_over_mcp(tmp_path, world): 
     assert "as_a_product" not in service.get_component(scan_id, "org.example:lib")["component"]
 
 
+# ---- it is no component ----
+
+NOT_LISTED = "the name of its package is on no public list, so there are no advisories of that to look up"
+
+
+def its_own(result):
+    return [(one["name"], one["version"], one["why_no_component"], one["locations"]) for one in result["applications"]]
+
+
+@pytest.mark.judged("org.example:lib")
+@pytest.mark.parametrize("entries, at", [
+    ({"shop.jar": boot(("com.shop", "shop", "3.1"))}, "shop.jar"),
+    ({"shop.war": make_zip({"WEB-INF/lib/lib-1.0.jar": LIB, **of_pom("com.shop", "shop", "3.1")})},
+     "shop.war!/META-INF/maven/com.shop/shop/pom.properties"),
+    ({"shop/WEB-INF/lib/lib-1.0.jar": LIB, **{f"shop/{at}": text for at, text in of_pom("com.shop", "shop", "3.1").items()}},
+     "shop/META-INF/maven/com.shop/shop/pom.properties"),
+], ids=["a jar", "a war", "an unpacked war"])
+def test_what_was_delivered_is_no_component_of_itself(tmp_path, world, entries, at):  # noqa: F811
+    result = scan_of(tmp_path, entries, world)
+    assert [item["name"] for item in result["components"]] == ["org.example:lib"]
+    assert its_own(result) == [("com.shop:shop", "3.1", "name-not-public", [f"delivery/{at}"])]
+    said = f"com.shop:shop 3.1: {NOT_LISTED}; {NO_PRODUCT}"
+    assert result["summary"]["application"]["not_checked"] == [said] and f"\napplication  {said}\n" in render_summary(result)
+    *_, row = table(result, tmp_path, "components.csv")
+    assert (row["ecosystem"], row["name"], row["confidence"]) == ("APPLICATION", "com.shop:shop 3.1", "name-not-public")
+    # A jar is a file of the delivery, and stays one in the SBOM.
+    files = {part["name"]: part["type"] for part in json.loads((tmp_path / "out" / "sbom.cdx.json").read_text("utf-8"))["components"]}
+    assert files == {"lib": "library", **({"shop.jar": "file"} if at == "shop.jar" else {})}
+    service, scan_id = opened(tmp_path, result)
+    assert service.overview(scan_id)["application"]["not_checked"] == [said]
+
+
+@pytest.mark.judged("org.example:lib", "com.shop:shop")
+def test_an_application_that_is_published_as_a_package_is_a_component(tmp_path, world):  # noqa: F811
+    """There are advisories of such."""
+    result = scan_of(tmp_path, {"shop.jar": boot(("com.shop", "shop", "3.1"))}, world)
+    assert [item["name"] for item in result["components"]] == ["com.shop:shop", "org.example:lib"] and not its_own(result)
+
+
+@pytest.mark.judged("org.example:lib")
+def test_what_is_a_part_of_another_application_is_a_component_there(tmp_path, world):  # noqa: F811
+    tool = boot(("com.shop", "tool", "1.0"))
+    result = scan_of(tmp_path, {
+        "shop.jar": boot(("com.shop", "shop", "3.1"), **{"BOOT-INF/lib/tool-1.0.jar": tool, "BOOT-INF/lib/client-2.0.jar": make_jar(
+            "com.shop", "client", "2.0"), "BOOT-INF/lib/inner.war": make_zip({"WEB-INF/web.xml": "<web-app/>", **of_pom("com.shop", "inner", "1.0")})}),
+        "tool.jar": tool, "beside-1.0.jar": make_jar("com.shop", "beside", "1.0")}, world)
+    assert [item["name"] for item in result["components"]] == [
+        "com.shop:beside", "com.shop:client", "com.shop:inner", "com.shop:tool", "org.example:lib"]
+    assert [name for name, *_ in its_own(result)] == ["com.shop:shop"]
+
+
+@pytest.mark.judged("org.example:lib")
+def test_of_several_names_in_a_war_nothing_tells_which_is_its_own(tmp_path, world):  # noqa: F811
+    war = make_zip({"WEB-INF/lib/lib-1.0.jar": LIB, **of_pom("com.shop", "shop", "3.1"), **of_pom("com.shop", "overlay", "1.0")})
+    result = scan_of(tmp_path, {"shop.war": war}, world)
+    assert [item["name"] for item in result["components"]] == ["com.shop:overlay", "com.shop:shop", "org.example:lib"] and not its_own(result)
+
+
+@pytest.mark.judged("org.example:lib")
+def test_a_jar_that_is_all_there_was_to_scan_is_no_component_of_itself(tmp_path, world):  # noqa: F811
+    def alone(jar, **options):
+        path = tmp_path / "solo-1.0.jar"
+        path.write_bytes(jar)
+        net = Net(cache_dir=tmp_path / "cache", offline=True, transport=never, sleep=lambda s: None)
+        return scan([path], net, Options(licenses=False, upgrades=False, **options), log=lambda m: None, db=world)
+    result = alone(make_jar("com.shop", "solo", "1.0", extra={"com/shop/Solo.class": make_class("com/shop/Solo")}))
+    assert result["components"] == [] and its_own(result) == [("com.shop:solo", "1.0", "name-not-public", ["solo-1.0.jar"])]
+    assert [jar["coordinate"] for jar in result["first_party"]] == ["com.shop:solo:1.0"]
+    # A library that is published is what the scan is about.
+    result = alone(LIB)
+    assert [item["name"] for item in result["components"]] == ["org.example:lib"] and result["applications"] == []
+
+
+@pytest.mark.judged("org.example:lib")
+def test_a_war_of_the_users_own_group_is_told_with_its_name(tmp_path, world):  # noqa: F811
+    war = make_zip({"WEB-INF/lib/lib-1.0.jar": LIB, **of_pom("com.shop", "shop", "3.1")})
+    result = scan_of(tmp_path, {"shop.war": war}, world, first_party_groups=("com.shop",))
+    assert [why for _, _, why, _ in its_own(result)] == ["first-party"]
+    assert products.told(result) == [f"com.shop:shop 3.1: it is first-party, so advisories of a package were not looked up; {NO_PRODUCT}"]
+
+
+@pytest.mark.judged("org.example:lib")
+def test_a_scan_of_an_older_version_listed_it_and_nothing_was_removed(tmp_path, world, monkeypatch):  # noqa: F811
+    from binwitness.maven_names import Public
+
+    entries = {"shop.jar": boot(("com.shop", "shop", "3.1"))}
+    new = scan_of(tmp_path, entries, world, name="new")
+    with monkeypatch.context() as patch:
+        patch.setattr(Public, "why_not", lambda self, *_, **__: None)
+        old = scan_of(tmp_path, entries, world, name="old")
+        beside = scan_of(tmp_path, {**entries, "web.war": make_zip({"WEB-INF/lib/shop.jar": entries["shop.jar"]})}, world, name="beside")
+    assert [item["name"] for item in old["components"]] == ["com.shop:shop", "org.example:lib"]
+    nothing = {"added": [], "removed": [], "changed": []}
+    assert comparison.compare_results(old, new)["components"] == nothing == comparison.compare_results(new, old)["components"]
+    # What is called the same and lies elsewhere is a library: another version of it, or one with a version that is told to change.
+    library = {"purl": "pkg:maven/com.shop/shop@2.0", "ecosystem": "maven", "name": "com.shop:shop", "version": "2.0", "locations": [
+        "old/lib/shop.jar"], "scope": "runtime", "files": [], "contained_in": [], "evidence": [], "license": None, "vulnerabilities": []}
+    with_it = {**old, "components": [*old["components"], library]}
+    assert comparison.compare_results(with_it, new)["components"] == {**nothing, "removed": ["pkg:maven/com.shop/shop@2.0"]}
+    assert comparison.compare_results(new, with_it)["components"] == {**nothing, "added": ["pkg:maven/com.shop/shop@2.0"]}
+    # The next version of it is still the application, and so is one that was all there was to scan.
+    [item] = [item for item in old["components"] if item["name"] == "com.shop:shop"]
+    other = {**item, "purl": "pkg:maven/com.shop/shop@3.0", "version": "3.0"}
+    for name, inputs in (("old/shop-3.0.jar", old["inputs"]), ("before.jar", [{"name": "before.jar", "type": "file"}])):
+        was = {**old, "inputs": inputs, "components": [{**other, "locations": [name]}]}
+        assert "pkg:maven/com.shop/shop@3.0" not in comparison.compare_results(was, new)["components"]["removed"]
+    # Where it was a library of another application, that is gone.
+    assert comparison.compare_results(beside, new)["components"]["removed"] == ["pkg:maven/com.shop/shop@3.1"]
+    # Where it had a finding, what became of that is told.
+    old["vulnerabilities"]["GHSA-shop"] = {"id": "GHSA-shop", "aliases": [], "severity": "HIGH", "affects": {"pkg:maven/com.shop/shop@3.1": {}}}
+    found = comparison.compare_results(old, new)
+    assert [(finding["id"], finding["package"], finding["status"], finding["reason"]) for finding in found["findings"]] == [
+        ("GHSA-shop", "com.shop:shop", "unconfirmed", "not-checked")]
+
+
 # ---- the names -----------------------------------------------------------------------------------------------
 
 @pytest.mark.parametrize("text, expected", [

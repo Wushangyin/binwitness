@@ -172,6 +172,25 @@ def test_calls_that_run_side_by_side_are_counted_as_they_end():
     assert said == [f"cvelist: {n} of 4 records fetched" for n in (1, 2, 3, 4)]
 
 
+def test_a_step_of_a_scan_says_how_far_it_is_every_half_a_minute_and_nothing_when_it_is_over_sooner(clock):
+    said = []
+    step = progress.Step(said.append, lambda done: f"{done} of 7 done")
+    double = step.counting(lambda number: number * 2)
+    for number, seconds in enumerate((10, 10, 9, 1, 5, 30, 29)):
+        clock.now += seconds
+        assert double(number) == number * 2
+    assert said == ["4 of 7 done", "6 of 7 done"]
+
+
+def test_a_call_that_fails_is_one_that_is_over(clock):
+    said = []
+    step = progress.Step(said.append, lambda done: f"{done} done")
+    clock.now += progress.SAID_EVERY
+    with pytest.raises(ValueError):
+        step.counting(int)("x")
+    assert said == ["1 done"]
+
+
 def test_a_ci_job_with_a_terminal_gets_lines(monkeypatch):
     monkeypatch.setenv("CI", "true")
     assert not isinstance(progress.to(Terminal()), Bar)

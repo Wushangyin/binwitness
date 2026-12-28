@@ -319,11 +319,12 @@ def _own_names(result: dict, verified_filenames: set[str]) -> tuple[set[str], se
     jars |= {posixpath.basename(entry["name"]) for entry in result.get("inputs") or ()
              if (entry.get("name") or "").lower().endswith(ARCHIVE_SUFFIXES)}
     kept_back = {(entry["ecosystem"], entry["package"]) for entry in result.get("kept_back") or ()}
+    delivered = {one["purl"] for one in result.get("applications") or ()}
     components = result.get("components") or ()
     purls = {component["purl"] for component in components
              if not _is_public_coordinate(component, verified_filenames)
              or (component["ecosystem"], component["name"]) in kept_back and not component.get("vulnerabilities")}
-    return jars, purls | _named_by_the_ways(components, {(one["ecosystem"], one["name"]) for one in components if one["purl"] not in purls})
+    return jars, purls | delivered | _named_by_the_ways(components, {(one["ecosystem"], one["name"]) for one in components if one["purl"] not in purls})
 
 
 def _named_by_the_ways(components: Iterable[dict], public: set[tuple[str, str]]) -> set[str]:

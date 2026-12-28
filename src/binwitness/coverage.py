@@ -9,6 +9,7 @@ from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 
 from binwitness import maven_names, registries, uncovered, vulns
+from binwitness.localdb import OSV_DATASET
 from binwitness.scan import lookup_failed
 from binwitness.uncovered import counted, shortened
 
@@ -40,6 +41,9 @@ INCOMPLETE = {
 # What a gate cannot vouch for: components that the scan could not name, or could not look up.
 UNCHECKED = ("jars_not_looked_up", "scripts_not_looked_up", "files_not_read", "lockfiles_not_read", "vulnerabilities_not_checked",
              "names_not_sent")
+# The local datasets that such a lookup can do without a network.
+_DATASETS = {**dict.fromkeys(("vulnerabilities_not_checked", "names_not_sent"), tuple(OSV_DATASET.values())), "kev_catalog_unavailable": ("kev",),
+             **dict.fromkeys(("jars_not_looked_up", "jar_files_not_compared", "upgrade_versions_not_checked"), ("maven-hashes",))}
 # The field of binwitness.json that lists them; the warnings say of the others what went wrong.
 _FIELDS = {"jars_not_looked_up": "unidentified", "scripts_not_looked_up": "scripts_not_looked_up", "files_not_read": "not_read",
            "lockfiles_not_read": "not_read", "vulnerabilities_not_checked": "components", "names_not_sent": "kept_back",
@@ -201,8 +205,16 @@ def incomplete(result: dict) -> list[Gap]:
         if not number:
             continue
         text = INCOMPLETE.get(name, name.replace("_", " ") + ": {n}").format(n=number)
-        out.append(Gap(STOPS_A_GATE if name in UNCHECKED else INCOMPLETE_ALONE, name, text, int(number), text, field=_FIELDS.get(name, "warnings")))
+        out.append(Gap(STOPS_A_GATE if name in UNCHECKED else INCOMPLETE_ALONE, name, text, int(number), text, field=_FIELDS.get(name, "warnings"),
+                       follows=to_install(result, [name])))
     return out
+
+
+def to_install(result: dict, gaps: Iterable[str] = tuple(_DATASETS)) -> str:
+    """The command that installs the datasets which would have closed these gaps, and which the scan did not have."""
+    of_use = {dataset for gap in gaps for dataset in _DATASETS.get(gap, ())}
+    lacking = [name for name in (result.get("summary") or {}).get("datasets_to_install") or () if name in of_use]
+    return f"binwitness db sync {' '.join(lacking)} installs data that this scan did not have" if lacking else ""
 
 
 def others(result: dict) -> list[Gap]:
@@ -215,6 +227,8 @@ def others(result: dict) -> list[Gap]:
     known = (result.get("summary") or {}).get("dependencies") or {}
     if number := known.get("not_known", 0) + (known.get("merged_libraries") or {}).get("not_known", 0):
         out.append(Gap(NOT_KNOWN, "dependencies", what := f"what {counted(number, 'jar')} depend{'s' if number == 1 else ''} on", number, what, field="components"))
+    if images := result.get("images"):
+        out.append(_at(images, OUT_OF_SCOPE, "images", f"the packages of the operating system in {counted(len(images), 'container image')}"))
     return out + [gap for gap in not_asked(result) if gap.name == BY_NAME]
 
 

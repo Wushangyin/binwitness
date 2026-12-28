@@ -65,6 +65,12 @@ OCI_MANIFEST = "application/vnd.oci.image.manifest.v1+json"
 CENTRAL_INDEX = "https://repo1.maven.org/maven2/.index"
 INDEX_PROPERTIES = f"{CENTRAL_INDEX}/nexus-maven-repository-index.properties"
 RECENT_FILE = "maven-hashes-recent.sqlite"
+# What the weekly additions are searched by besides a file's hash.
+RECENT_INDEXES = ("CREATE INDEX IF NOT EXISTS {schema}hashes_artifact ON hashes(artifact_id, group_id, version)",
+                  "CREATE INDEX IF NOT EXISTS {schema}hashes_release ON hashes(group_id, version)")
+# A copy synced before 1.19.0 lacks those indexes, and a scan does not write to it: after this many searches through
+# the whole of it, the names in it are copied to memory and indexed there, which takes as long as some 25 searches.
+SEARCHES_UNINDEXED = 25
 # Beyond this many changed records, downloading the whole archive again is quicker than fetching each one.
 INCREMENTAL_LIMIT = 5000
 # Records deleted from OSV outright (rare; withdrawal is the usual way) never appear in the change list, so
@@ -639,10 +645,12 @@ class LocalDb:
         self.directory = Path(directory or default_db_dir())
         self._lock = threading.Lock()
         self._connections: dict[str, sqlite3.Connection] = {}
+        self._unindexed: int | None = None    # searches left before the additions' names are indexed; None: no need
         self._kev: dict[str, str] | None = None
         self._advisories: dict[str, dict] | None = None
         self._advised: dict[str, list[str]] | None = None
         self._fixes: dict | None = None
+        self._commit_citations: Counter | None = None
         self._known: dict[str, bool] = {}
         self.used: set[str] = set()
         self.state = self._read_state()
@@ -667,11 +675,38 @@ class LocalDb:
     def _rows(self, name: str, sql: str, parameters: tuple, path: Path | None = None) -> list:
         path = path or self.path(name)
         with self._lock:
-            connection = self._connections.get(str(path))
-            if connection is None:
-                connection = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True, check_same_thread=False)
-                self._connections[str(path)] = connection
             self.used.add(name)
+            return self._connection(path).execute(sql, parameters).fetchall()
+
+    def _connection(self, path: Path) -> sqlite3.Connection:
+        connection = self._connections.get(str(path))
+        if connection is None:
+            connection = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True, check_same_thread=False)
+            self._connections[str(path)] = connection
+            if path.name == RECENT_FILE:
+                made = {name for (name,) in connection.execute("SELECT name FROM sqlite_master WHERE type = 'index'")}
+                self._unindexed = None if {"hashes_artifact", "hashes_release"} <= made else SEARCHES_UNINDEXED
+        return connection
+
+    def _added(self, sql: str, parameters: tuple) -> list:
+        """Rows of the weekly additions, searched by name. Ordered by rowid where the order of the rows is to be that
+        of the additions: an index has its own."""
+        path = self._recent()
+        if path is None:
+            return []
+        with self._lock:
+            connection = self._connection(path)
+            if self._unindexed is not None:
+                self._unindexed -= 1
+                if self._unindexed < 0:
+                    # A temporary table goes before the file's own of the same name.
+                    connection.execute("PRAGMA temp_store = MEMORY")
+                    connection.execute("CREATE TEMP TABLE hashes AS SELECT group_id, artifact_id, version "
+                                       "FROM main.hashes ORDER BY rowid")
+                    for index in RECENT_INDEXES:
+                        connection.execute(index.format(schema="temp."))
+                    self._unindexed = None
+            self.used.add("maven-hashes")
             return connection.execute(sql, parameters).fetchall()
 
     def _recent(self) -> Path | None:
@@ -692,7 +727,7 @@ class LocalDb:
         rows = self._rows("maven-hashes", "SELECT a.group_id, a.artifact_id, i.version FROM indices i "
                           "JOIN artifacts a ON a.id = i.artifact_id WHERE i.sha1 = ?", (key,))
         if self._recent():
-            rows += self._rows("maven-hashes", "SELECT group_id, artifact_id, version FROM hashes WHERE sha1 = ?",
+            rows += self._rows("maven-hashes", "SELECT group_id, artifact_id, version FROM main.hashes WHERE sha1 = ?",
                                (key,), self._recent())
         return list(dict.fromkeys(tuple(r) for r in rows))
 
@@ -741,16 +776,13 @@ class LocalDb:
         if not self.has("maven-hashes"):
             return []
         rows = self._rows("maven-hashes", "SELECT group_id FROM artifacts WHERE artifact_id = ?", (artifact,))
-        if self._recent():
-            rows += self._rows("maven-hashes", "SELECT DISTINCT group_id FROM hashes WHERE artifact_id = ?",
-                               (artifact,), self._recent())
+        rows += self._added("SELECT DISTINCT group_id FROM hashes WHERE artifact_id = ?", (artifact,))
         return sorted({g for (g,) in rows})
 
     def maven_artifacts(self) -> set[tuple[str, str]]:
         """Every (groupId, artifactId) that has a jar in the hash index."""
         rows = self._rows("maven-hashes", "SELECT group_id, artifact_id FROM artifacts", ())
-        if self._recent():
-            rows += self._rows("maven-hashes", "SELECT DISTINCT group_id, artifact_id FROM hashes", (), self._recent())
+        rows += self._added("SELECT DISTINCT group_id, artifact_id FROM hashes", ())
         return set(rows)
 
     def osv_attribution(self, cves) -> dict[str, set[tuple[str, str]]]:
@@ -799,9 +831,8 @@ class LocalDb:
         """Versions of an artifact that have a jar in the hash index: as of the index, not of today."""
         rows = self._rows("maven-hashes", "SELECT DISTINCT i.version FROM indices i JOIN artifacts a "
                           "ON a.id = i.artifact_id WHERE a.artifact_id = ? AND a.group_id = ?", (artifact, group))
-        if self._recent():
-            rows += self._rows("maven-hashes", "SELECT DISTINCT version FROM hashes WHERE group_id = ? "
-                               "AND artifact_id = ?", (group, artifact), self._recent())
+        rows += self._added("SELECT version FROM hashes WHERE artifact_id = ? AND group_id = ? ORDER BY rowid",
+                            (artifact, group))
         return list(dict.fromkeys(version for (version,) in rows))
 
     def maven_released(self, group: str, version: str) -> bool:
@@ -809,8 +840,7 @@ class LocalDb:
         # CROSS JOIN: the groupId first, or SQLite goes through every file there is.
         return bool(self._rows("maven-hashes", "SELECT 1 FROM artifacts a CROSS JOIN indices i ON i.artifact_id = a.id "
                                "WHERE a.group_id = ? AND i.version = ? LIMIT 1", (group, version))
-                    or self._recent() and self._rows("maven-hashes", "SELECT 1 FROM hashes WHERE group_id = ? AND version = ? "
-                                                     "LIMIT 1", (group, version), self._recent()))
+                    or self._added("SELECT 1 FROM hashes WHERE group_id = ? AND version = ? LIMIT 1", (group, version)))
 
     def data_as_of(self, name: str) -> str | None:
         return self._held(name).get("data_as_of")
@@ -940,6 +970,20 @@ class LocalDb:
                 self._fixes = json.loads(self.path("fixes").read_text("utf-8"))
             self.used.add("fixes")
         return fixes.fix_of(self._fixes["records"].get(cve), self._fixes["commits"])
+
+    def fixed_alone(self, cve: str) -> list[set[str]]:
+        """The classes in :meth:`fix_of`, by commit, of the commits that no other CVE's record cites: one commit of Netty fixes
+        eight flaws, in 34 classes of several modules."""
+        if not self.fix_of(cve):
+            return []
+        with self._lock:
+            if self._commit_citations is None:
+                self._commit_citations = Counter(key for entry in self._fixes["records"].values()
+                                                 for key in {*(entry.get("commits") or ())})
+        entry = self._fixes["records"][cve]
+        alone = [fixes.fix_of(entry | {"commits": [key]}, self._fixes["commits"]) for key in entry.get("commits") or ()
+                 if self._commit_citations[key] == 1]
+        return [set(one["classes"]) for one in alone]
 
     def fix_commit(self, key: str) -> dict | None:
         """The dataset's read of one commit (``owner/name@sha``): its main-code classes, or why it was not read;
@@ -1980,7 +2024,8 @@ class LocalDb:
             connection.executescript(
                 "CREATE TABLE IF NOT EXISTS hashes(sha1 BLOB, group_id TEXT, artifact_id TEXT, version TEXT, "
                 "classifier TEXT, UNIQUE(sha1, group_id, artifact_id, version, classifier));"
-                "CREATE INDEX IF NOT EXISTS hashes_sha1 ON hashes(sha1);")
+                "CREATE INDEX IF NOT EXISTS hashes_sha1 ON hashes(sha1);"
+                + "".join(f"{index.format(schema='')};" for index in RECENT_INDEXES))
             for number in pending:
                 chunk = self._scratch() / f"central-index-{chain}-{number}.gz"
                 try:

@@ -30,7 +30,7 @@ from binwitness import classfile, disassembly
 from binwitness.archive import CONFIG_FOLDERS, as_written, printable
 from binwitness.places import ARCHIVE_TOKEN, PLACE_TOKEN, Places, archive_suffix
 from binwitness.public_names import (
-    JAVA_CLASSES, JAVA_EE_PACKAGES, KEY_WORDS, NAMESPACE_WORDS, PLATFORM_PACKAGES, XML_PREFIXES, XML_WORDS,
+    JAVA_EE_PACKAGES, KEY_WORDS, NAMESPACE_WORDS, PLATFORM_PACKAGES, XML_PREFIXES, XML_WORDS, java_classes,
 )
 
 NAMES_FORMAT = 1
@@ -322,14 +322,8 @@ def _is_public_file(filename: str) -> bool:
 @functools.cache
 def java_names() -> tuple[frozenset[str], frozenset[str]]:
     """The classes of the Java platform, and its packages with those above them."""
-    classes, packages, package = set(), set(JAVA_EE_PACKAGES), ""
-    for word in JAVA_CLASSES.split():
-        if word.endswith(":"):
-            package = word[:-1]
-            packages.add(package)
-        else:
-            classes.add(f"{package}/{word}")
-    return frozenset(classes), frozenset(above for name in packages for above in _package_prefixes(name))
+    packages = {*JAVA_EE_PACKAGES, *(name.rpartition("/")[0] for name in java_classes())}
+    return java_classes(), frozenset(above for name in packages for above in _package_prefixes(name))
 
 
 def _is_public_word(word: str, words: frozenset[str]) -> bool:

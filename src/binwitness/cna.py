@@ -151,10 +151,19 @@ def claims(entry: dict) -> bool:
     return entry["default"] == "affected" or any(v.get("status") == "affected" for v in entry["versions"])
 
 
+def clears(entry: dict) -> bool:
+    """Whether an entry says any version is not affected."""
+    return entry["default"] == "unaffected" or any(v.get("status") == "unaffected" for v in entry["versions"])
+
+
+def of_the_vendor(entry: dict) -> bool:
+    """A CNA entry of something that may be a Maven package: not one whose collection is another registry (npm, PyPI)."""
+    return entry["source"] == "cna" and not OTHER_REGISTRY.search(entry["repository"])
+
+
 def usable(entry: dict) -> bool:
-    """A CNA entry that claims affected versions of something that may be a Maven package: not one whose
-    collection is another registry (npm, PyPI)."""
-    return entry["source"] == "cna" and claims(entry) and not OTHER_REGISTRY.search(entry["repository"])
+    """One of those that claims affected versions."""
+    return claims(entry) and of_the_vendor(entry)
 
 
 def package_of(entry: dict) -> tuple[str, str] | None:
@@ -206,16 +215,18 @@ def facets(record: dict) -> tuple[set[str], set[tuple[str, str]], set[str]]:
     return keys, packages, cpes
 
 
-def entries_for(record: dict, basis: str, via: str, name: str, known: Callable[[str], bool]) -> list[dict]:
+def entries_for(record: dict, basis: str, via: str, name: str, known: Callable[[str], bool], says: Callable[[dict], bool] = claims) -> list[dict]:
     """The entries of a record by which it reached a package: those naming a build of its module (cna_package),
     carrying the CPE (cna_cpe) or the product name (cna_learned). ``known``: whether a package exists, for
-    coordinates read from a repository URL."""
+    coordinates read from a repository URL. ``says``: what an entry has to say to count."""
     out = []
     for entry in record.get("affected") or []:
+        if not says(entry):
+            continue
         if basis == "cna_cpe":
-            if claims(entry) and via in {cpe_product(c) for c in entry["cpes"]}:
+            if via in {cpe_product(c) for c in entry["cpes"]}:
                 out.append(entry)
-        elif usable(entry):
+        elif of_the_vendor(entry):
             if basis == "cna_learned" and key_of(entry["vendor"], entry["product"]) == via:
                 out.append(entry)
             elif basis == "cna_package":
@@ -359,6 +370,34 @@ def status_of(entry: dict, version: str, ecosystem: str = "maven") -> str | None
     return None
 
 
+def stated_status(entry: dict, version: str, ecosystem: str = "maven") -> str | None:
+    """"affected" or "unaffected" where the entry says so of the version itself: by naming it, or by a range that covers it
+    and, for "affected", says where it begins. None where only the default status does, or a range from the first version on."""
+    covering = [(status, item) for status, item in _ranges(entry) if _covers(item, ecosystem, version)]
+    if any(status == "unaffected" for status, _ in covering):
+        return "unaffected"
+    return "affected" if any(status == "affected" and (item.start if isinstance(item, Range) else
+                                                       VERSIONISH.match(item) or ">" in item)
+                             for status, item in covering) else None
+
+
+def entries_about(record: dict | None, cpe: str, name: str, known: Callable[[str], bool]) -> list[dict]:
+    """The entries of a record about a package, those as well that only say what is not affected: all of them when the record is
+    about one product, else those that carry the CPE or name a build of its module."""
+    def says(entry: dict) -> bool:
+        return claims(entry) or clears(entry)
+
+    given = (record or {}).get("affected") or []
+    # A record that calls no version of anything affected has it the wrong way round: "0 to 1.11.0: unaffected" is all that
+    # CVE-2023-22602 says, which Shiro fixed in 1.11.0.
+    if not any(claims(e) for e in given if e["source"] == "cna"):
+        return []
+    entries = [e for e in given if says(e) and of_the_vendor(e)]
+    if len({_product_named(e) for e in entries}) == 1:
+        return entries
+    return [e for basis in ("cna_cpe", "cna_package") for e in entries_for(record or {}, basis, cpe, name, known, says)]
+
+
 def told(statuses) -> str | None:
     """What several entries for the same package say together: affected when any says so, unaffected when all
     do; otherwise they do not tell."""
@@ -380,11 +419,15 @@ def start_of(ranges: list[Range | str], version: str, ecosystem: str = "maven") 
     return next((s for s in found if s), "")
 
 
+def _product_named(entry: dict) -> tuple[str, str, str]:
+    return entry["vendor"].lower(), entry["product"].lower(), entry["package"].lower()
+
+
 def one_product_ranges(record: dict | None) -> list[Range | str]:
     """The affected versions a CNA's record gives, when all of it is about one product: the versions of a record
     that lists several (a vendor's quarterly update) belong to no one of them without its name."""
     entries = [e for e in (record or {}).get("affected") or [] if usable(e)]
-    if len({(e["vendor"].lower(), e["product"].lower(), e["package"].lower()) for e in entries}) != 1:
+    if len({_product_named(e) for e in entries}) != 1:
         return []
     return affected_ranges(entries)
 

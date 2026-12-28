@@ -7,9 +7,10 @@ import re
 import pytest
 
 from binwitness import cli, coverage, gate, output, reachability, registries, uncovered
+from binwitness.mcp_server import Config, Service
 from binwitness.net import Net, NetError
 
-from helpers import ScriptedTransport
+from helpers import ScriptedTransport, make_image
 from test_cli import npm_scan
 from test_comparison import result
 from test_gate import HIGH, found, scan
@@ -287,6 +288,39 @@ def test_without_a_network_the_advice_is_given_once_and_last(tmp_path):
 
 
 # ---- counts that say nothing, and those of other versions ----
+
+def test_the_command_for_a_missing_dataset_is_beside_what_it_would_have_answered():
+    document = result(["npm:a@1.0.0?", "pypi:b@1.0?"], incomplete={"vulnerabilities_not_checked": 2, "licenses_not_looked_up": 2, "kev_catalog_unavailable": 1})
+    document["summary"]["datasets_to_install"] = ["osv-npm", "osv-pypi", "kev"]
+    told = {gap.name: gap.follows for gap in coverage.incomplete(document)}
+    assert told == {"vulnerabilities_not_checked": "binwitness db sync osv-npm osv-pypi installs data that this scan did not have", "licenses_not_looked_up": "",
+                    "kev_catalog_unavailable": "binwitness db sync kev installs data that this scan did not have"}
+    [why] = [one["text"] for one in gate.evaluate(gate.Switches(severity="high"), document)["cannot_tell"]]
+    assert why == ("the scan could not check everything: vulnerabilities not checked for 2 components "
+                   "(binwitness db sync osv-npm osv-pypi installs data that this scan did not have)")
+
+
+def test_of_an_image_it_is_said_that_the_packages_of_its_system_were_not_looked_at(tmp_path, capsys):
+    """In no table: a program may go by their having no last row where all was looked up."""
+    image, out = tmp_path / "app.tar", tmp_path / "out"
+    image.write_bytes(make_image([{"etc/os-release": "ID=debian", "srv/package-lock.json": json.dumps({"lockfileVersion": 3, "packages": {
+        "node_modules/server": {"version": "1.0.0"}}})}], tag="shop:1"))
+    arguments = npm_scan(tmp_path, {}, {"server": False})
+    folder = arguments[1]
+    assert cli.main([arguments[0], str(image), *arguments[2:], "--fail-on", "high"]) == 0
+    printed = capsys.readouterr()
+    said = "the packages of the operating system in 1 container image: app.tar!/<shop:1>"
+    assert f"\nOUT OF SCOPE {said} (Trivy and Syft read them)\n" in printed.out and f"OUT OF SCOPE: {said} (images)" in printed.err
+    document = json.loads((out / "binwitness.json").read_text("utf-8"))
+    assert document["images"] == ["app.tar!/<shop:1>"] and [item["name"] for item in document["components"]] == ["server"]
+    assert "images" not in {gap.name for gap in coverage.gaps(document)} and "OUT OF SCOPE" not in (out / "components.csv").read_text("utf-8-sig")
+    service = Service(Config(results=tmp_path / "results", lookup="local"), net=Net(cache_dir=tmp_path / "c", offline=True))
+    assert service.overview(service.open_result(str(out))["scan_id"])["coverage"]["container_images"] == 1
+    assert cli.main(["report", str(out)]) == 0
+    assert "The packages of the operating system in 1 container image" in (out / "report.html").read_text("utf-8")
+    assert cli.main([arguments[0], folder, *arguments[2:]]) == 0
+    assert "OUT OF SCOPE" not in capsys.readouterr().out and json.loads((out / "binwitness.json").read_text("utf-8"))["images"] == []
+
 
 def test_a_count_of_none_is_no_gap():
     document = scan(incomplete={"files_not_read": 0, "licenses_not_looked_up": 0})

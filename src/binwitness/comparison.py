@@ -10,12 +10,13 @@ import json
 import posixpath
 import re
 from collections import Counter, defaultdict
-from collections.abc import Callable, Collection, Iterable, Iterator
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping
 from fnmatch import fnmatch
 from functools import cached_property
 from pathlib import Path
+from types import MappingProxyType
 
-from binwitness import __version__, coverage, pypi, remedies, staticjs
+from binwitness import __version__, coverage, maven_names, pypi, remedies, staticjs
 from binwitness.archive import LOCKFILES, NOT_ARCHIVES
 from binwitness.conditions import requirement
 from binwitness.output import _listing, _Sheet
@@ -114,12 +115,20 @@ def load(path: Path) -> dict:
 class _Scan:
     """One result, indexed by package: (ecosystem, name)."""
 
-    def __init__(self, result: dict):
+    def __init__(self, result: dict, delivered: Mapping[str, Collection[str]] = MappingProxyType({})):
+        """``delivered``: by name, where what was delivered itself lay in either scan, without the versions in the names of files
+        and folders. Versions before 1.19.0 listed it among its own components, and so does a scan that could not look it up, or
+        whose lists have its name."""
         self.result = result
         self.scopes, self.by_a_trace = scopes_of(result), known_by_a_trace(result)
         self.components: dict[tuple[str, str], dict[str, dict]] = {}
         named = {}
+        told_of = {ref for entry in (*result["vulnerabilities"].values(), *(result.get("candidates") or {}).values()) for ref in entry["affects"]}
+        whole_inputs = {one["name"] for one in result["inputs"]}
         for item in result["components"]:
+            if (places := delivered.get(item["name"])) and item["purl"] not in told_of and all(
+                    at in whole_inputs or _whatever_version(result, at) in places for at in item["locations"]):
+                continue
             package = named[item["purl"]] = (item["ecosystem"], item["name"])
             self.components.setdefault(package, {})[item["version"]] = item
         # What a file is identified as, by its digest.
@@ -195,8 +204,10 @@ class _Scan:
 
     @cached_property
     def taken_for_own(self) -> set[tuple[str, str]]:
-        """The packages that the scan found and did not look up, for they are from a host that has no public ones."""
-        return {(entry["ecosystem"], entry["package"]) for entry in self.result.get("kept_back") or [] if entry["status"] == OWN}
+        """The packages that the scan found and did not look up, for they are from a host that has no public ones, or what was
+        delivered itself, under a name that is on no public list."""
+        return {(entry["ecosystem"], entry["package"]) for entry in self.result.get("kept_back") or [] if entry["status"] == OWN} | {
+            ("maven", one["name"]) for one in self.result.get("applications") or () if one["why_no_component"] == maven_names.NAME}
 
     def delivers(self, package: tuple[str, str], versions: set[str]) -> list[dict]:
         """The components of the package at one of the versions, however it is written ("3.2" and "3.2.0")."""
@@ -204,6 +215,11 @@ class _Scan:
 
     def has_file_of(self, items: list[dict]) -> bool:
         return any(digest in self.identified for item in items for digest in _digests(item))
+
+
+def _whatever_version(result: dict, location: str) -> str:
+    """Where something lies, as it is called in the delivery of any version."""
+    return "/".join(VERSION_IN_NAME.sub("", part.lower()) for part in (*folder_in(result, location).split("/"), posixpath.basename(location)))
 
 
 def _digests(item: dict) -> set[str]:
@@ -221,7 +237,11 @@ def compare_results(old: dict, new: dict) -> dict:
     for name, result in (("old", old), ("new", new)):
         if not result["options"].get("vulnerabilities", True):
             raise ValueError(f"the {name} scan did not look up vulnerabilities (--no-vulns)")
-    before, after = _Scan(old), _Scan(new)
+    delivered: dict[str, set[str]] = defaultdict(set)
+    for result in (old, new):
+        for one in result.get("applications") or ():
+            delivered[one["name"]] |= {_whatever_version(result, at) for at in one["locations"]}
+    before, after = _Scan(old, delivered), _Scan(new, delivered)
     same = _same_findings(old["vulnerabilities"], new["vulnerabilities"])
     same_folders = _same_folders(new, old)
     lost = _not_covered_only_in(new, old, same_folders)
@@ -1073,7 +1093,7 @@ def _same_folders(one: dict, other: dict) -> dict[str, str]:
 def _tree(result: dict) -> dict[str, set[str]]:
     """The names in every folder that leads to something the scan found."""
     tree: dict[str, set[str]] = defaultdict(set)
-    listed = [item["locations"] for item in result["components"]]
+    listed = [item["locations"] for item in (*result["components"], *(result.get("applications") or ()))]
     listed += [found_at for kind in ("not_covered", "covered_from_elsewhere", "missing_dependencies", "not_covered_asks") for found_at in (result.get(kind) or {}).values()]
     listed += [entry.get("locations") or () for kind in ("unidentified", "outside_registry", "version_from_elsewhere", "from_a_folder", "kept_back",
                                                              "scripts_without_version")

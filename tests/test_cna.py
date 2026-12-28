@@ -255,6 +255,34 @@ def osv_ranges(cve, name, *events):
     return record
 
 
+@pytest.mark.parametrize("said, status", [
+    ([v("1.5")], "affected"), ([v("1.0", lessThan="2.0")], "affected"), ([v(">= 1.0, < 2.0")], "affected"),
+    ([v("1.5", "unaffected"), v("1.0", lessThan="2.0")], "unaffected"),
+    # A range from the first version on, and the default status, say nothing of this one.
+    ([v("0", lessThan="2.0")], None), ([v("< 2.0")], None), ([v("3.0", lessThan="4.0")], None), ([], None)])
+def test_a_record_says_of_a_version_itself_whether_it_is_affected(said, status):
+    [entry] = cna.trim(cve5("CVE-2026-0001", affected("Acme", "Net", *said, default="unaffected")))["affected"]
+    assert cna.stated_status(entry, "1.5") == status
+
+
+def test_all_of_a_record_about_one_product_is_about_the_package_and_of_several_only_what_names_it():
+    def about(*entries):
+        record_ = cna.trim(cve5("CVE-2026-0001", *entries))
+        return [e["product"] for e in cna.entries_about(record_, "", "org.acme:net-core", lambda name: True)]
+    line = v("1.0", lessThan="2.0")
+    assert about(affected("Acme", "Net", line), affected("Acme", "Net", v("3.0", lessThan="4.0"))) == ["Net", "Net"]
+    assert about(affected("Acme", "Net", line), affected("Acme", "Mail", line)) == []
+    named = affected("Acme", "Core", line, packageName="org.acme:net-core", collectionURL="https://repo.maven.apache.org/maven2")
+    assert about(named, affected("Acme", "Mail", line)) == ["Core"]
+    # What an entry says is not affected is said of its product too, and makes the record one about two.
+    cleared = affected("Acme", "Core", default="unaffected", packageName="org.acme:net-core", collectionURL="https://repo.maven.apache.org/maven2")
+    assert about(cleared, affected("Acme", "Mail", line)) == ["Core"] and about(affected("Acme", "Net", default="unaffected"), affected("Acme", "Mail", line)) == []
+    assert about(affected("Acme", "Net", line), affected("Acme", "n/a", default="unknown")) == ["Net"]
+    # One that calls nothing affected has it the wrong way round.
+    fixed_later = affected("Acme", "Net", v("0", lessThan="1.11.0", status="unaffected"), default="unaffected")
+    assert about(fixed_later) == [] and about(fixed_later, affected("Acme", "Net", line)) == ["Net", "Net"]
+
+
 @pytest.mark.parametrize("osv_events, cna_versions, meet", [
     ([{"introduced": "0"}, {"fixed": "0.5"}], [v("0", lessThan="0.5")], True),
     # The same fix, spelled two ways, and with no bound in common.
@@ -495,7 +523,7 @@ def test_cna_records_reach_the_jars_nvd_cannot_tell_of_yet(cna_world):
     assert summary["data_as_of"]["cvelist"] == "2026-10-30T01:00:00Z"
 
 
-def test_a_cpe_in_a_cnas_record_carries_a_cve_osv_attributes_to_the_release_as_a_whole(tmp_path, monkeypatch):
+def test_a_cve_osv_attributes_to_the_release_as_a_whole_is_told_of_where_only_a_cnas_record_has_the_cpe(tmp_path, monkeypatch):
     # OSV attributes CVE-2026-2101 to org.acme.web:web, a POM without a jar; NVD has not analysed it yet, and the
     # CNA's record gives the CPE the family's jars learned.
     monkeypatch.setattr(nvd, "FIRST_YEAR", YEAR)
@@ -517,17 +545,17 @@ def test_a_cpe_in_a_cnas_record_carries_a_cve_osv_attributes_to_the_release_as_a
     def packaging(name, version):
         asked.append((name, version))
         return "pom"
-    table, _, summary = nvd.attach(LocalDb.open(tmp_path / "db"), FAMILY_ITEMS, FAMILY_FINDINGS, {},
-                                   {"maven": "osv-maven"}, None, FAMILY_LISTINGS, packaging=packaging)
-    core = FAMILY_ITEMS[0]["purl"]
-    entry = table["CVE-2026-2101"]
-    assert entry["record_from"] == "cna" and list(entry["affects"]) == [core]
-    pair = entry["affects"][core]
-    assert {k: pair[k] for k in ("cpe", "versions", "basis", "versions_from", "sibling", "sibling_evidence")} == {
-        "cpe": "acme:web", "versions": "< 2.0", "basis": "sibling", "versions_from": "osv", "sibling": "umbrella",
-        "sibling_evidence": "main_module"}
+    unplaced = {}
+    table, _, summary = nvd.attach(LocalDb.open(tmp_path / "db"), FAMILY_ITEMS, FAMILY_FINDINGS, {}, {"maven": "osv-maven"}, None,
+                                   FAMILY_LISTINGS, packaging=packaging, unplaced_advisories=unplaced)
+    assert "CVE-2026-2101" not in table
     assert asked == [("org.acme.web:web", "1.0")]
-    assert summary["pairs_left_out"]["sibling_on_another_module"] == 2
+    assert summary["pairs_left_out"]["sibling_module_undetermined"] == 3
+    # One row, though the family's modules delivered are of two groupIds.
+    row, = unplaced["listed"]
+    assert [(p["name"], p["jar"]) for p in row["packages"]] == [("org.acme.web:web", "pom")]
+    assert [a["id"] for a in row["advisories"]] == ["CVE-2026-2101"]
+    assert {c["name"] for c in row["components"]} == {i["name"] for i in FAMILY_ITEMS if i["name"].startswith("org.acme.web")}
 
 
 def test_a_package_read_from_a_repository_url_is_known_by_a_jar_that_is_its_published_artifact(cna_world):

@@ -93,10 +93,18 @@ CANDIDATE_NOTE = ("Candidates are CVE records that no advisory in the local OSV 
                   "reaches a component through a CPE (an NVD product name) learned from the CVEs OSV does attribute "
                   "to it, and NVD's version range for that CPE; or, for a record NVD has given no CPE yet, through "
                   "what its CNA's own record names (a package, a CPE, or a product name learned the same way) and "
-                  "the CNA's versions; or through a vendor's advisory that names the module, with its versions. "
+                  "the CNA's versions; or through a vendor's advisory that names the module, with its versions; or "
+                  "through OSV's advisory for another module of its project; or where NVD's versions for the package "
+                  "hold the component's and OSV's do not. "
                   "They are leads for manual review: they are not findings, are not counted with them, and a "
                   "product name can stand for something (a server, a driver for another language) wider than the "
                   "component.")
+UNPLACED_NOTE = ("Advisories on the project of a delivered library whose own coordinate was not delivered (a parent POM, a module "
+                 "renamed or split off), where nothing tells which module has the flaw. They are neither findings nor candidates. "
+                 "packages: what the advisory names, and whether that has a jar. components: what was delivered, with the parent "
+                 "POMs that it states (not at masked access); same_project true means that those lead to the advisory's coordinate, "
+                 "null that it is not known. Read the vendor's advisory and tell the user whether a module delivered has the flawed code, or that it "
+                 "stays open.")
 CANDIDATE_LEAD = ("A lead for manual review, not a finding and not counted with them: no advisory in the local OSV data "
                   "attributes this CVE to the package. list_candidates says how candidates are matched.")
 # What to check of a candidate, each with the terms it explains: a field that is set, or a field and its value.
@@ -129,13 +137,21 @@ CANDIDATE_JUDGING = [
     ("basis advisory_direct", "basis advisory_direct means NVD has given the record no CPE yet, and the vendor's advisory "
                               "names the module, with versions of its own."),
     ("basis sibling", "basis sibling means OSV attributes the CVE to another module of the project (attributed_to) whose "
-                      "advisory lists this version, and the CVE reaches this package through its own CPE link."),
+                      "advisory covers this version, and sibling_evidence tells why it may be in this one."),
+    ("basis ranges_differ", "basis ranges_differ means NVD's versions (versions) hold this one, and those of OSV's advisory for the "
+                            "same package (osv_versions) do not; cna_versions are those of the vendor's own record. OSV is right "
+                            "more often: compare the ranges with the vendor's advisory and with the fix."),
     ("sibling aggregate", "sibling aggregate means that module publishes a jar and this one holds its code "
-                          "(sibling_evidence: fixed_classes, named_classes, or listing for at least half its classes)."),
+                          "(sibling_evidence: fixed_classes, named_classes, or listing for at least half its classes), is another "
+                          "build of it (another_build), is named by the vendor or the record (modules_named), or holds classes that "
+                          "the fix changed while that module's own jar holds none of them (fixed_classes_not_in_sibling)."),
     ("sibling umbrella", "sibling umbrella means that module publishes no jar at this version (it is the project's release "
-                         "as a whole), and the CVE is put on one module: the one the record names (modules_named), the one "
-                         "that holds the classes (fixed_classes, named_classes), or else the project's main module "
-                         "(main_module)."),
+                         "as a whole, or was split off later), and the CVE is put on the module that the vendor or the record names "
+                         "(modules_named) or that holds the classes (fixed_classes, named_classes)."),
+    ("sibling unknown", "sibling unknown means it was not found out whether that module publishes a jar at this version."),
+    ("sibling_not_compared", "sibling_not_compared means the jar holds classes that the fix changed (sibling_evidence "
+                             "fixed_classes_only), and the other module's own were not read, to see that they are its too: read the "
+                             "fix before you rely on it."),
     ("flags", "flags are facts for the reviewer, not verdicts."),
     ("same_flaw_as_a_finding", "same_flaw_as_a_finding: same_flaw_as lists findings of the component whose record refers to "
                                "this CVE or the other way round (a copy of a flaw in another product gets its own CVE)."),
@@ -151,7 +167,7 @@ CANDIDATE_JUDGING = [
                                       "through while the flaw is in a shared module it depends on, so the pair is kept: "
                                       "check which module holds the code the fix changed."),
     ("sibling_module_undetermined", "sibling_module_undetermined means nothing tells which module of the project holds the "
-                                    "flaw: it is put on the main one."),
+                                    "flaw: a binwitness before 1.19 put it on the main one (sibling_evidence main_module)."),
     ("fixed_classes", "fixed_classes are the classes changed by the GitHub commits the record cites as its fix "
                       "(fix_commits; those NVD tagged as the patch when it tagged any, fixed_classes_from says which), by "
                       "their names before the fix."),
@@ -925,9 +941,33 @@ class Service:
                 "corroborated_components": sum(1 for a in affects if a.get("corroborated")),
                 "description": description if len(description) <= DESCRIPTION_BRIEF
                 else description[:DESCRIPTION_BRIEF].rsplit(" ", 1)[0] + " ..."})
+        unplaced = [] if offset else self._unplaced(result, called, wanted, threshold if min_severity else None, masker)
         payload = {"coverage": self._coverage(result, path, masker), "note": CANDIDATE_NOTE, **paging, "candidates": listed,
-                   "next": "get_candidate gives the record, the CPE range and how the CPE was learned"}
-        return masker.scrub_value(payload, _published([row["description"] for row in listed])) if masker else payload
+                   "next": "get_candidate gives the record, the CPE range and how the CPE was learned",
+                   **({"unplaced_advisories": unplaced[:PAGE], "unplaced_advisories_mean": UNPLACED_NOTE,
+                       **({"unplaced_advisories_not_shown": len(unplaced) - PAGE} if len(unplaced) > PAGE else {})} if unplaced else {})}
+        public = _published([row["description"] for row in listed]) | _texts([[row["packages"], row["advisories"]] for row in unplaced])
+        return masker.scrub_value(payload, public) if masker else payload
+
+    @staticmethod
+    def _unplaced(result: dict, called: dict[str, dict], wanted: str, threshold: int | None, masker) -> list[dict]:
+        """The rows of advisories that nothing places on a module, with those of their advisories that were asked for."""
+        rows = []
+        for row in result.get("unplaced_advisories") or ():
+            is_named = any(wanted in p["name"].lower() for p in row["packages"]) or any(
+                _is_called(called.get(c["purl"]) or {"purl": c["purl"], "name": c["name"]}, wanted, masker) for c in row["components"])
+            chosen = [a for a in row["advisories"] if (is_named or wanted in a["id"].lower())
+                      and (threshold is None or rank(a["severity"]) <= threshold)]
+            if chosen:
+                # An application's version may tell whose it is, as its name does.
+                hidden = {c["version"]: _named_as_shown({**c, "ecosystem": "maven"}, masker)["version"] for c in row["components"]
+                          if masker and c["purl"] in masker.purls}
+                chosen = [{**a, "delivered_versions": sorted({hidden.get(v, v) for v in a["delivered_versions"]})} for a in chosen]
+                rows.append({"packages": row["packages"], "advisories": chosen, "components": [
+                    # The parents of a library from a repository of its owner's are the owner's too.
+                    {"component": c["purl"], "same_project": c["same_project"], **({} if masker else {"parents": c["parents"]})}
+                    for c in row["components"]]})
+        return rows
 
     def get_candidate(self, scan_id: str, cve_id: str) -> dict:
         path, result = self._result(scan_id)
@@ -942,6 +982,9 @@ class Service:
             table = result["vulnerabilities"]
             if any(wanted in {k.upper(), *map(str.upper, v["aliases"])} for k, v in table.items()):
                 raise Refused(f"{cve_id} is a finding of this scan, not a candidate; get_vulnerability shows it")
+            if any(a["id"] == wanted for row in result.get("unplaced_advisories") or () for a in row["advisories"]):
+                raise Refused(f"{cve_id} is no candidate: nothing tells which part of the project has the flaw; list_candidates with it "
+                              "as text shows what is known")
             raise Refused(f"{cve_id} is not among this scan's candidates; list_candidates shows them")
         links = result.get("candidate_links") or {}
         named = {c["purl"]: c for c in result["components"]}
@@ -2365,6 +2408,7 @@ class Service:
             "lookups_complete": not incomplete,
             "not_checked": {k: {"count": n, "meaning": coverage.INCOMPLETE.get(k, k).format(n=n)}
                             for k, n in incomplete.items()},
+            **({"to_install": to_install} if (to_install := coverage.to_install(result)) else {}),
             "not_identified": {"unidentified_jars": len(result["unidentified"]),
                                "unmatched_scripts": len(result["unmatched_scripts"]),
                                "bundled_scripts": len(result.get("bundled_scripts") or []),
@@ -2378,6 +2422,8 @@ class Service:
                                    entry["status"] == registries.OWN for entry in result.get("kept_back") or []),
                                "linux_distribution_python_packages": len(result.get("distribution_packages") or []),
                                "first_party_jars": len(result["first_party"])},
+            # In these the packages of the operating system were not looked at.
+            **({"container_images": len(images)} if (images := result.get("images")) else {}),
             # Lookups that were not due: what nothing shows to be public is not sent to public services.
             **({"not_asked": not_asked} if (not_asked := self._not_asked(result)) else {}),
             # Projects whose dependencies are absent, by ecosystem: one binwitness does not read, or a project that
@@ -2501,7 +2547,8 @@ class Service:
                 "pairs_flagged", "pairs_reached_by_name", "pairs_left_out", "links_refused",
                 "links_shared_by_relocation", "relocations_not_read", "siblings_not_read", "components",
                 "components_not_checked_because", "nvd_records_without_cpe", "data_as_of", "corroborated",
-                "pairs_corroborated", "pairs_corroborated_by", "pairs_by_basis", "records_from_cna", "fix_commits")
+                "pairs_corroborated", "pairs_corroborated_by", "pairs_by_basis", "records_from_cna",
+                "records_from_osv", "fix_commits", "pairs_not_told_because", "unplaced_advisories")
         return {"checked": True, **{k: summary[k] for k in keep if summary.get(k) is not None}}
 
     @staticmethod
@@ -2703,6 +2750,9 @@ def _scrub_withheld_error(message: str, result: dict) -> str:
         if isinstance(entry, dict):
             add_name(entry.get("filename"))
             add_name(entry.get("purl"))
+    for entry in result.get("applications") or ():
+        if isinstance(entry, dict):
+            add_name(entry.get("name"))
     for comp in (result.get("components") or ()):
         if isinstance(comp, dict) and not codestore._is_public_coordinate(comp):
             add_name(comp.get("purl"))
@@ -3014,7 +3064,8 @@ def build_server(service: Service):
                  description="CVE records that no advisory in the local OSV data attributes to a package, matched to "
                              "components through a CPE learned from the CVEs OSV does attribute to them, or, while "
                              "NVD has given a record no CPE, through what its CNA's record names; and vendor "
-                             "advisories that name a module: leads for manual review, not findings. Worst first. "
+                             "advisories that name a module: leads for manual review, not findings. Worst first. With "
+                             "them the advisories on a delivered library's project that nothing places on a module. "
                              "Sends nothing.")
     async def list_candidates(scan_id: ScanId,
                               text: Annotated[str | None, Field(description="part of a component's name or purl, of the id, of the "

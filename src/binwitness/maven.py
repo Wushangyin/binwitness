@@ -21,7 +21,7 @@ from binwitness.dependencies import every_name, stated
 from binwitness.jar import own_stem, split_name
 from binwitness.licenses import detect, pom_licenses
 from binwitness.maven_names import CLASSIFIER, EVERYBODY, UNDECIDED, VERSION
-from binwitness.net import Kind, Net, NetError, NotPublic
+from binwitness.net import Kind, Net, NetError, NotPublic, Unreadable
 from binwitness.versions import compare
 
 DEPS_DEV = "https://api.deps.dev/v3"
@@ -92,17 +92,17 @@ def withheld(net: Net, coordinate: tuple[str, str, str], to: str = CENTRAL, clas
 
 def named_for_all(net: Net, coordinate: tuple[str, str, str], filename: str, others: Iterable[str]) -> str:
     """The name of a jar that Maven Central is asked by: ``filename``, unless what that has after the version is nothing that was
-    published. Then one of ``others``, what copies of it are called in the delivery, where that is."""
-    def is_withheld(name):
-        return withheld(net, coordinate, classifier=_classifier(name, coordinate), is_noted=False)
+    published, or that cannot be found out. Then one of ``others``, what copies of it are called in the delivery, where that is."""
+    def is_withheld(name: str) -> str | None:
+        try:
+            return withheld(net, coordinate, classifier=_classifier(name, coordinate), is_noted=False)
+        except NetError:
+            return CLASSIFIER
 
-    try:
-        if is_withheld(filename) != CLASSIFIER:
-            return filename
-        return next((name for name in sorted(others, key=lambda name: (bool(_classifier(name, coordinate)), name)) if not is_withheld(name)),
-                    filename)
-    except NetError:
-        return filename     # to ask by that fails the same way, and is told of
+    if is_withheld(filename) != CLASSIFIER:
+        return filename
+    # To ask by a name that could not be judged fails the same way, and is told of.
+    return next((name for name in sorted(others, key=lambda name: (bool(_classifier(name, coordinate)), name)) if not is_withheld(name)), filename)
 
 
 def find_out_version(net: Net, coordinate: tuple[str, str, str], to: str = DEPS_DEV) -> None:
@@ -492,13 +492,15 @@ def compare_with_published(net: Net, coordinate: tuple[str, str, str], filename:
 
 def published_entries(net: Net, name: str, version: str, repositories: tuple[str, ...] = ()) -> frozenset[str] | None:
     """The file entries of the jar published under ``groupId:artifactId`` at a version, read from its central
-    directory alone; None when no repository has one (the coordinates publish a POM or a distribution only) or its
-    directory cannot be read. ``repositories`` are consulted after Maven Central."""
+    directory alone; None when no repository has one (the coordinates publish a POM or a distribution only).
+    ``repositories`` are consulted after Maven Central. Raises NetError when none has it and one was not asked or did
+    not answer, or when the directory cannot be read."""
     group, artifact = name.split(":", 1)
     failure = None
     for repository in (CENTRAL, *repositories):
         try:
             if repository == CENTRAL and withheld(net, (group, artifact, version)):
+                failure = NotPublic(f"{name} {version} is not known to be public, so it was not asked for")
                 continue
         except NetError as error:
             failure = error
@@ -506,11 +508,14 @@ def published_entries(net: Net, name: str, version: str, repositories: tuple[str
         url = _published_url((group, artifact, version), f"{artifact}-{version}.jar", repository)
         try:
             tail = net.get(url, stable=True, headers={"Range": f"bytes=-{TAIL}"}, kind=ZIP_END)
-        except NotPublic:
+        except NotPublic as error:
+            failure = failure or error
             continue
         if tail is not None:
             directory = _central_directory(net, url, tail)
-            return None if directory is None else frozenset(directory)
+            if directory is None:
+                raise Unreadable(f"{url}: its list of files cannot be read")
+            return frozenset(directory)
     if failure:
         raise failure
     return None

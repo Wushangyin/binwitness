@@ -18,7 +18,7 @@ import urllib.parse
 from collections.abc import Callable, Collection, Iterable, Sequence
 from dataclasses import dataclass, field, replace
 
-from binwitness import maven, outgoing, pypi, vulns
+from binwitness import maven, outgoing, progress, pypi, vulns
 from binwitness.licenses import FAMILIES, UNKNOWN
 from binwitness.localdb import OSV_DATASET
 from binwitness.maven import CENTRAL
@@ -306,11 +306,23 @@ def _that_run(ecosystem: str, version: str, candidates: list[str], hits, severit
     return wider if among_all and (not best or among_all[1] < best[1]) else same
 
 
+def _ascending(ecosystem: str) -> Callable[[str], tuple]:
+    """The key that puts versions in order, two ways of writing one of them (5.2.3 and 5.2.3.RELEASE) as well."""
+    number = functools.cmp_to_key(functools.partial(compare, ecosystem))
+    return lambda version: (number(version), version)
+
+
+def _in_order(ecosystem: str, versions: Iterable[str]) -> list[str]:
+    """In ascending order. Maven's goes round in a circle for some (1.1, 1.1-sp1 and 1.1-0-rc), and what comes out then depends on
+    the order they came in, which of a set is another one in every run."""
+    return sorted(sorted(versions), key=_ascending(ecosystem))
+
+
 def _choices(ecosystem: str, version: str, versions: Iterable[str], hits, severity_of) -> list[str]:
     """What an upgrade is chosen from, in ascending order."""
     on_prerelease = prerelease(ecosystem, version)
     later = (v for v in versions if compare(ecosystem, v, version) > 0 and (on_prerelease or not prerelease(ecosystem, v)))
-    return _that_run(ecosystem, version, sorted(later, key=functools.cmp_to_key(lambda a, b: compare(ecosystem, a, b))), hits, severity_of)
+    return _that_run(ecosystem, version, _in_order(ecosystem, later), hits, severity_of)
 
 
 def severity_left(severities: Iterable[str]) -> dict:
@@ -375,8 +387,7 @@ def advise(ecosystem: str, name: str, version: str, records: list[dict], listing
                                   f"OSV reports {', '.join(ordered(unread))} for it"}
     block["versions_source"] = listing.source
 
-    order = functools.cmp_to_key(lambda a, b: compare(ecosystem, a, b))
-    newer = sorted({v for v in listing.versions if compare(ecosystem, v, version) > 0} - listing.deprecated, key=order)
+    newer = _in_order(ecosystem, {v for v in listing.versions if compare(ecosystem, v, version) > 0} - listing.deprecated)
     own_variant = variant(ecosystem, version)
 
     on_prerelease = prerelease(ecosystem, version)
@@ -441,10 +452,9 @@ def relocated(ecosystem: str, version: str, block: dict, old: _Advisories, new_n
         carried = {k for k in current if (k in new.matched(candidate) if k in new.by_key else k in old.hits(candidate))}
         return frozenset(carried) | (new.matched(candidate) - current)
 
-    order = functools.cmp_to_key(lambda a, b: compare(ecosystem, a, b))
     own_variant = variant(ecosystem, version)
-    pool = _that_run(ecosystem, version, sorted((v for v in set(listing.versions) - listing.deprecated if compare(
-        ecosystem, v, version) > 0 and not prerelease(ecosystem, v)), key=order), hits, severity_of)
+    pool = _that_run(ecosystem, version, _in_order(ecosystem, (v for v in set(listing.versions) - listing.deprecated if compare(
+        ecosystem, v, version) > 0 and not prerelease(ecosystem, v))), hits, severity_of)
     found = _best(pool, hits, severity_of)
     staying = weigh(block["remaining"] + block["introduced"] if block.get("target") else current, severity_of)
     if not found or not found[1] < staying:
@@ -517,7 +527,6 @@ def lower_fixed_versions(ecosystem: str, version: str, target: str, members: Seq
                          ordered: Callable[[Iterable[str]], list[str]]) -> list[dict]:
     """Of each version that an advisory names as fixed and that is lower than ``target``: for which findings, and all that kept it from being
     the target. ``pool``: the versions that were weighed; ``at_target``: the advisories that ``target`` has itself, which speak for no other."""
-    order = functools.cmp_to_key(lambda a, b: compare(ecosystem, a, b))
     current = frozenset().union(*(package.hits(version) for _, package, _ in members))
     lists = {purl: set(listing.versions) for purl, _, listing in members}
     everywhere, withdrawn = {target}.union(*lists.values()), frozenset().union(*(listing.deprecated for _, _, listing in members))
@@ -528,7 +537,7 @@ def lower_fixed_versions(ecosystem: str, version: str, target: str, members: Seq
                 if compare(ecosystem, fixed, target) < 0 and target not in _meant_by(fixed, ecosystem, everywhere):
                     named.setdefault(fixed, set()).add(key)
     out = []
-    for fixed in sorted(named, key=order):
+    for fixed in _in_order(ecosystem, named):
         of_that_number = _meant_by(fixed, ecosystem, everywhere)
         why, there = [], {purl: of_that_number & versions for purl, versions in lists.items()}
         absent: dict[str, list[str]] = {}
@@ -550,7 +559,7 @@ def lower_fixed_versions(ecosystem: str, version: str, target: str, members: Seq
             elif shared and not absent and (shared & released).isdisjoint(pool):
                 why.append(_lower("other-build"))
             # Each is read at a version that it was published at: none at the number alone, where only builds of it are.
-            nearest = {purl: min(found & released & set(pool) or found & released or found & usable or found, key=order)
+            nearest = {purl: _in_order(ecosystem, found & released & set(pool) or found & released or found & usable or found)[0]
                        for purl, versions in there.items() if (found := versions and (shared or versions))}
             having = [(package, nearest[purl]) for purl, package, _ in members if purl in nearest]
             matched = frozenset().union(*(package.matched(at) for package, at in having)) - at_target
@@ -571,7 +580,7 @@ def _severities(members: Iterable[Member]) -> dict[str, str]:
 
 def _last_releases(ecosystem: str, members: Sequence[Member]) -> dict[str, str]:
     """By member, the last version it was published at, those that ended first before the rest."""
-    order = functools.cmp_to_key(lambda a, b: compare(ecosystem, a, b))
+    order = _ascending(ecosystem)
     # Beside the registry's own answers, a list of the index says only what was published when it was made.
     known = [m for m in members if not m[2].source.get("as_of")] or members
     last = {purl: max([v for v in listing.versions if not prerelease(ecosystem, v)] or listing.versions, key=order)
@@ -605,7 +614,7 @@ def family_advice(ecosystem: str, group: str, version: str, members: list[Member
                         f"version, although OSV reports {', '.join(ordered(unread))} for it"}
     if unread:
         block["caveats"].append(caveat("range-unreadable", ids=", ".join(ordered(unread))))
-    order = functools.cmp_to_key(lambda a, b: compare(ecosystem, a, b))
+    order = _ascending(ecosystem)
     lists = [set(listing.versions) - listing.deprecated for _, _, listing in members]
     common = set.intersection(*lists)
     own_variant = variant(ecosystem, version)
@@ -932,18 +941,16 @@ def relocation(net: Net, name: str, version: str, repositories: tuple[str, ...] 
 
 def packaging(net: Net, name: str, version: str, repositories: tuple[str, ...] = ()) -> str | None:
     """The ``<packaging>`` the POM of ``version`` declares, ``jar`` when it declares none; None when no repository
-    has the POM. Raises NetError when none has it and one could not be read. The hash index cannot tell: it files
-    each file under one coordinate, so a version republished elsewhere has no file under its own."""
+    has the POM. Raises NetError when none has it and one could not be read or was not asked. The hash index cannot
+    tell: it files each file under one coordinate, so a version republished elsewhere has no file under its own."""
     group, artifact = name.split(":", 1)
     failure = None
     for repository in (CENTRAL, *repositories):
         try:
             if repository == CENTRAL and maven.withheld(net, (group, artifact, version)):
-                continue
+                raise NotPublic(f"{name} {version} is not known to be public, so it was not asked for")
             body = net.get(f"{repository}/{group.replace('.', '/')}/{artifact}/{version}/{artifact}-{version}.pom",
                            stable=True, kind=maven.POM)
-        except NotPublic:
-            continue
         except NetError as error:
             failure = failure or error
             continue
@@ -1102,8 +1109,9 @@ def attach(net: Net, db, items: list[dict], table: dict, repositories: tuple[str
     ``unopened``: what may hold more components, as the log is to say it."""
     warnings = warnings if warnings is not None else []
     families = families if families is not None else []
+    log = log or (lambda _: None)
     wanted = [item for item in items if item["vulnerabilities"]]
-    if log and wanted and not net.offline:
+    if wanted and not net.offline:
         log(f"upgrade advice: looking for versions to move {len(wanted)} component(s) with findings to")
     grouped, named = _families(items, table), {item["purl"]: item for item in items}
     involved = wanted + [m for members in grouped.values() for m in members if not m["vulnerabilities"]]
@@ -1138,7 +1146,8 @@ def attach(net: Net, db, items: list[dict], table: dict, repositories: tuple[str
                            and not affected(v) for v in versions) for version in used)
         return records, published_versions(net, db, ecosystem, name, repositories, expected, suffice)
 
-    gathered = dict(zip(packages, map_parallel(gather, packages, max(workers, 4))))
+    looking = progress.Step(log, lambda done: f"upgrade advice: the versions of {done} of {len(packages)} packages looked up")
+    gathered = dict(zip(packages, map_parallel(looking.counting(gather), packages, max(workers, 4))))
     there = _Repositories(net, db, repositories)
 
     def advised(item):
@@ -1151,7 +1160,8 @@ def attach(net: Net, db, items: list[dict], table: dict, repositories: tuple[str
             item["purl"] in archives), [item["name"]], [listing])
         return block, listing
 
-    settled = map_parallel(advised, wanted, max(workers, 4))
+    advising = progress.Step(log, lambda done: f"upgrade advice: {done} of {len(wanted)} components done")
+    settled = map_parallel(advising.counting(advised), wanted, max(workers, 4))
     really_there = {item["purl"]: listing for item, (_, listing) in zip(wanted, settled)}
     not_checked = 0
     for item, (block, listing) in zip(wanted, settled):
@@ -1246,7 +1256,7 @@ def attach(net: Net, db, items: list[dict], table: dict, repositories: tuple[str
         for one in block.get("per_member", ()):
             if hints := [x for x in elsewhere[one["component"]] if not x["fixed"].keys().isdisjoint(one["remaining"])]:
                 one["fixed_elsewhere"] = hints
-    if log and wanted:
+    if wanted:
         counts = {v: sum(1 for i in wanted if i["upgrade"]["verdict"] == v) for v in VERDICTS}
         log("upgrade advice: " + ", ".join(f"{v} {n}" for v, n in counts.items() if n)
             + (f"; {len(families)} release famil{'y' if len(families) == 1 else 'ies'} to move together"

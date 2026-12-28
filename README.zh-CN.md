@@ -97,7 +97,7 @@ jar 之间按各自 POM 声明的依赖相连，两份 SBOM 都带这张图。�
 
 ### NVD 候选
 
-有些 CVE 始终没有指名到包的公告，NVD 只按产品（CPE）描述它们。binwitness 从 OSV 已归属到某个包的那些 CVE 学出哪个 CPE 代表这个包，从不拿名称去比，再列出该 CPE 覆盖在用版本的其他记录。装了 `cvelist` 数据集时，NVD 还没配 CPE 的记录也按 CNA 自己发布的内容来读。
+有些 CVE 始终没有指名到包的公告，NVD 只按产品（CPE）描述它们。binwitness 从 OSV 已归属到某个包的那些 CVE 学出哪个 CPE 代表这个包，从不拿名称去比，再列出该 CPE 覆盖在用版本的其他记录。装了 `cvelist` 数据集时，NVD 还没配 CPE 的记录也按 CNA 自己发布的内容来读。公告针对的是同一项目的另一个模块时，有依据表明交付的这个库也有该缺陷的，列为候选；无从判断的，单独列出。
 
 候选是供人工复核的线索，不计入发现及其计数，也不参与 `--fail-on`。它需要本地数据（`binwitness db sync nvd vulns`），没装时摘要会写明候选未检查。见 [NVD 候选](https://github.com/Wushangyin/binwitness/blob/main/docs/zh-CN/candidates.md)。
 

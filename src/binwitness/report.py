@@ -15,7 +15,7 @@ from collections.abc import Iterable, Iterator, Sequence
 from pathlib import Path
 from urllib.parse import quote, urlsplit
 
-from binwitness import __version__, cna, coverage, gate, outgoing, products, reachability, registries, uncovered, upgrades, vulns
+from binwitness import __version__, cna, coverage, gate, outgoing, products, reachability, registries, uncovered, unplaced, upgrades, vulns
 from binwitness.output import brought_in_by, fixed_elsewhere, licenses_of, lower_of, step_notes, step_ways, what_of_it, why_no_license
 from binwitness.plan import HOST, NOT_A_REPLACEMENT, fixed_under, headline, name_of, only_if, other_ways, plan, subject
 from binwitness.reviews import REVIEWS_FILENAME, ReviewError, load_reviews
@@ -25,6 +25,7 @@ from binwitness.vulns import SEVERITIES
 FILE_NAME = "report.html"
 # How many of a long list the page names. How many there are in all is always said, and where the others are.
 LISTED = 20
+ADVISORIES = 8
 PLACES = 3
 KNOWN_BY = {
     "exact": "the file is a published one, byte for byte",
@@ -63,6 +64,7 @@ th { font-weight: bold; }
 .nameless th:nth-child(1) { width: 45%; } .nameless th:nth-child(2) { width: 22%; }
 .accepted th:nth-child(1), .accepted th:nth-child(3) { width: 16%; } .accepted th:nth-child(5) { width: 24%; }
 .candidates th:nth-child(1) { width: 22%; } .candidates th:nth-child(2) { width: 26%; }
+.unplaced th:nth-child(1), .unplaced th:nth-child(2) { width: 34%; }
 .products th:nth-child(1) { width: 17%; } .products th:nth-child(2) { width: 13%; } .products th:nth-child(4) { width: 30%; }
 .components th:nth-child(1) { width: 32%; } .components th:nth-child(2) { width: 17%; } .components th:nth-child(3) { width: 11%; }
 .components th:nth-child(5) { width: 14%; }
@@ -368,7 +370,8 @@ class _Report:
             if gap.name == "scripts_not_looked_up" and len(names or ()) > gap.count:
                 told += f", in {len(names):,} places"
             listed = _names if gap.name in ("vulnerabilities_not_checked", "names_not_sent") else _places_in
-            yield gap.kind, f"{told[0].upper()}{told[1:]}{coverage.remark(gap)}.", listed(names, gap.field) if names else None
+            to_install = f"; {gap.follows}" if gap.follows else ""
+            yield gap.kind, f"{told[0].upper()}{told[1:]}{coverage.remark(gap)}{to_install}.", listed(names, gap.field) if names else None
 
     def _not_in_the_result(self) -> Iterator[tuple]:
         """What names packages that the scan has no version of, or did not look for."""
@@ -481,13 +484,41 @@ class _Report:
         without = (f"{_count(counts['without_link'], 'component')} could not be looked for there, since what NVD calls "
                    f"{'it' if counts['without_link'] == 1 else 'them'} is not known.") if counts["without_link"] else ""
         if not found["total"]:
-            return _element("p", f"Among NVD's records that no advisory ties to a package, none was found that may concern one of these. {without}")
+            return _together(
+                _element("p", f"Among NVD's records that no advisory ties to a package, none was found that may concern one of these. {without}"),
+                self._unplaced())
         severities = _numbers((name.lower(), n) for name, n in found["by_severity"].items())
         return _together(
             _element("p", f"{_count(found['total'], 'CVE record')} ({severities}) may concern a component, but no advisory ties "
                           f"{'it' if found['total'] == 1 else 'them'} to the package, and nobody confirmed it. They are leads for a manual check, are not "
                           "counted among the vulnerabilities, and are listed in ", _code("candidates.csv"), f". {without}"),
-            self._worst_candidates())
+            self._worst_candidates(), self._unplaced())
+
+    def _unplaced(self) -> _Markup | None:
+        """The advisories on a delivered library's project that nothing places on one of its modules."""
+        rows = self.result.get("unplaced_advisories") or []
+        if not rows:
+            return None
+        number, more = sum(len(row["advisories"]) for row in rows), len(rows) - LISTED
+
+        def advisory(one: dict) -> str:
+            return f"{one['id']} ({one['severity'].lower()}{', known to be exploited' if one['kev_date_added'] else ''})"
+
+        def project(row: dict) -> _Markup:
+            return _bullets(_together(_code(p["name"]), f" ({unplaced.JAR_SHORT[p['jar']]})") for p in row["packages"])
+
+        def delivered(row: dict) -> _Markup:
+            return _bullets(_together(_code(f"{c['name']} {c['version']}"), None if c["same_project"] else " (not known whether it is of that project)")
+                            for c in sorted(row["components"], key=lambda c: not c["same_project"]))
+        return _together(
+            _element("p", f"{_count(number, 'more CVE')} {'is' if number == 1 else 'are'} attributed to a project that the delivery holds modules of, "
+                          "and nothing tells which of its modules has the flaw. The vendor's advisory has to be read for each. They are "
+                          "not counted above."),
+            _table("unplaced", ["Named by the advisory", "CVE", "Delivered of the same groupId"], [
+                [project(row), "; ".join(map(advisory, row["advisories"][:ADVISORIES]))
+                 + (f"; and {rest} more" if (rest := len(row["advisories"]) - ADVISORIES) > 0 else ""), delivered(row)]
+                for row in rows[:LISTED]]),
+            _element("p", f"and {more:,} more, in ", _code("binwitness.json")) if more > 0 else None)
 
     def _worst_candidates(self) -> _Markup | None:
         found = sorted((self.result.get("candidates") or {}).values(), key=lambda one: (

@@ -1,6 +1,7 @@
 """Upgrade advice against real advisories and version lists (public OSV records and registry listings, trimmed:
 see tests/data/upgrade/*.json "source")."""
 import functools
+import itertools
 import json
 import re
 from pathlib import Path
@@ -1272,6 +1273,29 @@ def test_a_line_that_the_advisory_does_not_name():
                for name, found in (("lib", records), ("web", [advisory("CVE-2", "0", "3.1", name="org.example:web")]))]
     told = upgrades.lower_fixed_versions("maven", "1.0", "3.1", members, ["2.1", "3.1"], frozenset(), sorted)
     assert [one["why"] for one in told if one["version"] == "2.1"] == [[{"code": "still-has", "ids": ["CVE-2"]}]]
+
+
+@pytest.mark.parametrize("numbers", [("2.1", "2.1.RELEASE", "2.1-ga"), ("2.1-ga", "2.1.RELEASE", "2.1")])
+def test_one_version_that_is_written_in_several_ways_has_its_place_in_the_list(numbers):
+    """Each advisory calls it otherwise, and which of them is read first differs from run to run."""
+    records = [advisory(f"CVE-{index}", "0", number) for index, number in enumerate(numbers)]
+    package = upgrades._Advisories("maven", "org.example:lib", "1.0", records, {}, False)
+    package.fixed = lambda keys, version: {f"CVE-{index}": [number] for index, number in enumerate(numbers)}
+    told = upgrades.lower_fixed_versions("maven", "1.0", "3.0", [("lib", package, Listing(["1.0", "3.0"], frozenset(), {}))], ["3.0"], frozenset(), sorted)
+    assert [one["version"] for one in told] == ["2.1", "2.1-ga", "2.1.RELEASE"]
+
+
+def test_versions_whose_order_goes_round_in_a_circle_are_always_told_in_the_same_one():
+    circle = ["1.1", "1.1-sp1", "1.1-0-rc"]
+    assert len({upgrades.compare("maven", one, other) for one, other in zip(circle, [*circle[1:], circle[0]])}) == 1
+    told = set()
+    for order in itertools.permutations(circle):
+        package = upgrades._Advisories("maven", "org.example:lib", "1.0", [advisory("CVE-0", "0", "1.1")], {}, False)
+        package.fixed = lambda keys, version, order=order: {"CVE-0": list(order)}
+        found = upgrades.lower_fixed_versions("maven", "1.0", "3.0", [("lib", package, Listing(["1.0", "3.0"], frozenset(), {}))], ["3.0"], frozenset(), sorted)
+        told.add(tuple(one["version"] for one in found))
+        told.add(tuple(upgrades._in_order("maven", order)))
+    assert len(told) == 1
 
 
 def test_a_family_names_the_members_that_a_lower_version_was_not_published_of(tmp_path):

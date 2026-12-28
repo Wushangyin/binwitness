@@ -12,15 +12,18 @@ no such history gets no candidates, and is counted as such.
 """
 from __future__ import annotations
 
+import functools
 import io
 import json
 import re
 from collections import Counter
 from collections.abc import Callable, Iterable, Iterator
 from dataclasses import asdict, dataclass, replace
+from typing import NamedTuple
 
-from binwitness import cna, fixes, vulns
-from binwitness.net import NetError, map_parallel
+from binwitness import cna, fixes, unplaced, vulns
+from binwitness.net import NetError, OfflineMiss, Unreadable, Withheld, map_parallel
+from binwitness.public_names import JAVA_SE_PACKAGES, java_classes
 from binwitness.versions import compare
 from binwitness.vulns import SEVERITIES
 
@@ -31,7 +34,17 @@ LEFT_OUT = {"names_another_module": "the record names another module",
             "sibling_classes_not_in_jar": "the jar holds none of the code of the module OSV names",
             "sibling_not_read": "the module OSV names could not be read",
             "sibling_not_told": "nothing tells whether the jar holds the code of the module OSV names",
-            "sibling_on_another_module": "the CVE is placed on another module of the project"}
+            "sibling_on_another_module": "the CVE is placed on another module of the project",
+            "sibling_module_undetermined": "nothing tells which module of the project the CVE is in",
+            "osv_range_differs": "NVD's range holds the version, OSV's for the same package does not, and no more says that it is affected"}
+
+# Why nothing could be told of a pair of an advisory and a component (sibling_not_read, sibling_not_told).
+NOT_TOLD = {"offline": "not in the cache, and the scan was offline",
+            "name_not_sent": "its name was not sent, since nothing shows that it is public",
+            "unreadable": "what was published could not be read",
+            "failed": "the service did not answer",
+            "not_published": "nothing is published under that version",
+            "jar_not_opened": "the component's own jar was not opened"}
 
 NVD_FEEDS = "https://nvd.nist.gov/feeds/json/cve/2.0"
 NVD_CVE = "https://nvd.nist.gov/vuln/detail"
@@ -299,6 +312,10 @@ def family(ecosystem: str, name: str) -> str:
     return project(ecosystem, name)
 
 
+def _dicts(listed: object) -> list[dict]:
+    return [one for one in listed if isinstance(one, dict)] if isinstance(listed, list) else []
+
+
 def osv_affected(records: list[dict], ecosystem: str, name: str,
                  cve: str) -> tuple[list[tuple[str, str | None, bool]], set[str]]:
     """What the OSV records of one CVE say of one package: version intervals (introduced, end or None, end
@@ -307,16 +324,34 @@ def osv_affected(records: list[dict], ecosystem: str, name: str,
     for record in records:
         if cve not in cve_ids(record):
             continue
-        for affected in record.get("affected") or []:
-            package = affected.get("package") or {}
-            if package.get("ecosystem") != vulns.OSV_ECOSYSTEM[ecosystem] or package.get("name") != name:
+        for affected in _dicts(record.get("affected")):
+            package = affected.get("package")
+            if not isinstance(package, dict) or package.get("ecosystem") != vulns.OSV_ECOSYSTEM[ecosystem] or package.get("name") != name:
                 continue
-            listed |= set(affected.get("versions") or [])
-            for found in affected.get("ranges") or []:
-                if found.get("type") not in ("ECOSYSTEM", "SEMVER"):
-                    continue
-                intervals.extend(vulns.intervals(ecosystem, found.get("events") or []))
+            listed |= {version for version in affected.get("versions") or [] if isinstance(version, str)}
+            for found in _dicts(affected.get("ranges")):
+                if found.get("type") in ("ECOSYSTEM", "SEMVER"):
+                    intervals.extend(vulns.intervals(ecosystem, _dicts(found.get("events"))))
     return intervals, listed
+
+
+GITHUB = "GitHub_M"     # the short name of GitHub as a CNA, which writes the advisories (GHSA) in OSV too
+
+
+class Advised(NamedTuple):
+    """What OSV's advisories of a CVE say of one package, all of them together."""
+    intervals: list[tuple[str, str | None, bool]]
+    listed: set[str]
+    readable: bool = True       # whether each tells its versions in a form that can be read
+    ids: tuple[str, ...] = ()
+    title: str = ""
+    severity: str = "UNKNOWN"
+
+    def covers(self, ecosystem: str, version: str) -> bool:
+        return _osv_covers(ecosystem, self.intervals, self.listed, version)
+
+
+NOT_ADVISED = Advised([], set())
 
 
 def _osv_covers(ecosystem: str, intervals, listed, version: str) -> bool:
@@ -338,6 +373,12 @@ def _release(version: str | None) -> tuple:
 def _major(version: str | None) -> int | None:
     found = re.match(r"\D*(\d+)", version or "")
     return int(found.group(1)) if found else None
+
+
+def _same_line(start: str | None, version: str) -> bool:
+    """Whether a range begins on the version's own major line: one from an earlier line, or from the first version on, covers
+    the version without anyone having said so of it."""
+    return _major(start) is not None and _major(start) == _major(version)
 
 
 def ranges_meet(ecosystem: str, intervals, listed, found: list[Match]) -> bool | None:
@@ -510,6 +551,11 @@ _COORDINATE = re.compile(r"(?<![\w.:/-])([a-z][\w-]*(?:\.[\w-]+)+):([A-Za-z][\w.
 # A module is published in several builds, told apart by a suffix: bcpkix-jdk18on and bcpkix-fips are both bcpkix.
 _BUILD = re.compile(r"(?:-(?:fips|jdk\d+(?:on|to\d+)?|lts\d+on|jre\d+))+$")
 _ARTIFACT = re.compile(r"(?<![\w./:@-])([a-z][a-z0-9]*(?:[-_.][a-z0-9]+)+)(?![\w-])")
+# The Scala version that a module was built for: kafka_2.13.
+_SCALA_BUILD = re.compile(r"_[23](?:\.\d+)*$")
+# The folder of a module in the project's repository, which is most often named like it: the flaw is in
+# aws-android-sdk-core/src/main/java/com/amazonaws/util/XpathUtils.java.
+_MODULE_FOLDER = re.compile(r"(?<![\w.-])([A-Za-z][\w.-]*)/src/main/")
 _QUALIFIED_CLASS = re.compile(r"(?<![\w.$/])((?:[a-z_][a-z0-9_]*\.){2,}[A-Z][\w$]*)")
 _WORD = re.compile(r"(?<![\w.$])([A-Z][A-Za-z0-9]*[a-z][A-Za-z0-9]*)(?![\w$])")
 # A name followed by one of its members (HTTP2Flusher.terminated, Parser.parse()): a class, however short.
@@ -575,17 +621,20 @@ def _bound_languages(text: str) -> list[str]:
 @dataclass(frozen=True)
 class Naming:
     """What a record's description names: Maven modules, languages, Java classes, other CVEs. ``builds`` are
-    artifactIds named with a build (bcpkix-fips) and no groupId: whose they are is up to the family at hand."""
+    artifactIds named with a build (bcpkix-fips), or as the folder of a source file, and no groupId: whose they are is up
+    to the family at hand."""
     modules: tuple[str, ...]
     builds: tuple[str, ...]
     languages: tuple[str, ...]
     classes: tuple[str, ...]
     cves: frozenset
-    # Two-word names known to be classes, by a member named after them or by a fix that changed a class of
-    # that name: missing from a jar, they count.
+    # Names known to be classes, by a member named after them or by a fix that changed a class of that name: missing
+    # from a jar, one of two words counts as well.
     confirmed: tuple[str, ...] = ()
     # Languages named as bindings: never neutral (Apache Thrift's "all JS bindings").
     bound: tuple[str, ...] = ()
+    # Of the classes, the Java platform's: a jar that lacks one lacks nothing.
+    platform: frozenset[str] = frozenset()
 
     @classmethod
     def of(cls, record: dict | None, is_class=None, fixed: Iterable[str] = ()) -> "Naming":
@@ -594,7 +643,7 @@ class Naming:
         record's fix changed, which make a two-word name count too (MqttEncoder, when no jar at hand has it)."""
         text = (record or {}).get("description") or ""
         modules = tuple(dict.fromkeys(f"{g}:{a}" for g, a in _COORDINATE.findall(text)))
-        builds = tuple(dict.fromkeys(a for a in _ARTIFACT.findall(text) if module_of(a) != a))
+        builds = tuple(dict.fromkeys([a for a in _ARTIFACT.findall(text) if module_of(a) != a] + _MODULE_FOLDER.findall(text)))
         bound = _bound_languages(text)
         languages = tuple(dict.fromkeys(
             [label for label, pattern in _LANGUAGE_PATTERNS.items() if pattern.search(text)] + bound))
@@ -604,7 +653,8 @@ class Naming:
         # source file (UserController.java) is a class's.
         referenced = {w for w, member, call in _MEMBER.findall(text)
                       if call or len(member) >= 5 or any(c.isupper() for c in member) or member == "java"}
-        referenced |= {f.rsplit(".", 1)[-1] for f in fixed}
+        changed = {f.rsplit(".", 1)[-1] for f in fixed}
+        referenced |= changed
         # A bare word counts when it reads as a class name (UrlFilenameViewController), or when it is one in a
         # jar at hand, or is followed by a member; WebFlux or GitHub could as well be a product or a concept.
         words = [w for w in dict.fromkeys(_WORD.findall(text)) if w not in tails and (
@@ -612,7 +662,8 @@ class Naming:
                      w in referenced or is_class is not None and is_class(w)))]
         return cls(modules, builds, languages, tuple(qualified + words),
                    frozenset(_CVE.findall(text)) - {(record or {}).get("id")},
-                   tuple(w for w in words if w in referenced and _humps(w) < CLASS_WORD_HUMPS), tuple(bound))
+                   tuple(w for w in words if w in referenced), tuple(bound),
+                   frozenset(n for n in qualified + words if n not in changed and _is_platform(n)))
 
     def modules_of(self, ecosystem: str, home: str, group_of=None) -> set[str]:
         """The modules named that belong to a family: the record is about those, not the family's others.
@@ -635,24 +686,38 @@ class Naming:
         """(named classes the jar holds, named classes it does not); None for both when its entries are
         unknown. ``unsure``: entries it may or may not hold (a shaded library's, see scan._Listings). A relocated
         (shaded) copy of a class counts as held, and the case of a name is not trusted. The classes it does not
-        hold are none when it holds, or may hold, any of them: a record names the classes a flaw goes through,
-        the JDK's (X509TrustManager) among them."""
+        hold are none when it holds, or may hold, any of them: a record names the classes a flaw goes through too."""
         if classes is None:
             return None, None
         own, maybe = _class_index(classes), _class_index(unsure)
         held, missing, may_hold = [], [], False
         for name in self.classes:
-            # A two-word name missing from the jar says little: BigInteger is the JDK's, not this library's;
-            # unless it is known to be a class (``confirmed``).
+            # A two-word name missing from the jar says little: WebFlux is a product; unless it is known to be a class
+            # (``confirmed``).
             if _holds(own, name):
                 held.append(name)
             elif _holds(maybe, name):
                 may_hold = True
-            elif name.startswith("java."):
-                continue  # only the JDK may define classes in java.*
+            elif name in self.platform:
+                continue
             elif "." in name or _humps(name) >= CLASS_WORD_HUMPS or name in self.confirmed:
                 missing.append(name)
         return held, [] if held or may_hold else missing
+
+
+@functools.cache
+def _platform_simple_names() -> frozenset[str]:
+    return frozenset(name.rsplit("/", 1)[-1].lower() for name in java_classes())
+
+
+def _is_platform(name: str) -> bool:
+    """Whether a name is a class of the Java platform: one that is written with its package only by the whole name, as
+    com.acme.OutOfMemoryError is somebody's own."""
+    if "." in name:
+        return name.startswith(JAVA_SE_PACKAGES) or name.replace(".", "/") in java_classes()
+    known, lowered = _platform_simple_names(), name.lower()
+    # A record writes OutOfMemoryException for the OutOfMemoryError that a flaw ends in.
+    return lowered in known or lowered.endswith("exception") and lowered[:-len("exception")] + "error" in known
 
 
 def _class_index(entries: set[str]) -> tuple[set[str], set[str]]:
@@ -701,6 +766,18 @@ def _folder_runs(entries: set[str]) -> set[str]:
     return runs
 
 
+def _is_fips(name: str) -> bool:
+    return "fips" in name.split(":", 1)[-1].split("-")
+
+
+def _why_unread(answers: list) -> str:
+    """Why a module's jar or POM told nothing, from what reading each of them gave."""
+    for kind, why in ((OfflineMiss, "offline"), (Withheld, "name_not_sent"), (Unreadable, "unreadable"), (NetError, "failed")):
+        if any(isinstance(answer, kind) for answer in answers):
+            return why
+    return "not_published" if None in answers else "jar_not_opened"
+
+
 def _files_at(path: str, index: dict[str, list[str]]) -> set[str]:
     """The class files of an index at a path (lowercase), also below a folder it was relocated (shaded) into."""
     return {e for e in index.get(path.rsplit("/", 1)[-1][:-len(".class")], ()) if e == path or e.endswith("/" + path)}
@@ -725,7 +802,7 @@ def not_looked_for(db, ecosystem: str, datasets: dict[str, str]) -> str | None:
 
 def attach(db, items: list[dict], vulnerabilities: dict, kev_dates: dict, datasets: dict[str, str],
            reason: str | None, listings=None, moved_to=None, jar_entries=None,
-           packaging=None) -> tuple[dict, dict, dict]:
+           packaging=None, parent_of=None, unplaced_advisories: dict | None = None) -> tuple[dict, dict, dict]:
     """(candidates by CVE id, links by purl, summary). ``datasets``: ecosystem -> its OSV dataset name;
     ``reason``: why candidates cannot be looked for at all, if so; ``listings``: the jar entries at hand, with
     ``of(item)`` (the class entries of the jar holding an item, None when unknown), ``has_class(name)`` and,
@@ -733,7 +810,10 @@ def attach(db, items: list[dict], vulnerabilities: dict, kev_dates: dict, datase
     Maven artifact relocates it, as (new name, which POM says so), or None; ``jar_entries(name, version)``: the
     entries of the jar a Maven artifact publishes at a version, None when it publishes none;
     ``packaging(name, version)``: the packaging its POM declares, None when no repository has the POM. All three
-    raise NetError when they cannot be read."""
+    raise NetError when they cannot be read. ``parent_of(name, version)``: the (name, version) of the parent that a Maven
+    artifact's POM states, None when it states none, False when no POM of it is at hand. ``unplaced_advisories``: is given
+    the CVEs of a delivered library's project that nothing places on one of its modules, those ``listed`` and those
+    ``not_listed`` (see :mod:`binwitness.unplaced`)."""
     if reason:
         return {}, {}, {"checked": False, "not_checked": reason}
     linker = Linker(db)
@@ -817,6 +897,22 @@ def attach(db, items: list[dict], vulnerabilities: dict, kev_dates: dict, datase
         facts = naming(ident)
         return facts.placed(*entries(item)) if facts.classes else ([], [])
 
+    def lacks_the_named(ident: str, item: dict) -> bool:
+        """Whether the jar is known to lack the classes the record names. A name that is not known to be a class of the project
+        does not count against a jar with all that the fix changed: records name the classes an exploit uses
+        (org.apache.xbean.propertyeditor.JndiConverter for jackson-databind), or many at once (MessageBodyReaders)."""
+        missing = placed(ident, item)[1]
+        if not missing or set(missing) & set(naming(ident).confirmed):
+            return bool(missing)
+        reaching = commits_reaching(ident, item)
+        return not reaching or any(lacking for _, lacking in reaching)
+
+    def commits_reaching(ident: str, item: dict) -> list[tuple[set[str], set[str]]]:
+        """(classes the jar holds, classes it lacks) for each commit that fixes no other CVE and changed a class the jar holds. One
+        that changed none is of another line of the project (Tomcat 7's org.apache.naming.resources), or of another module."""
+        inside = entries(item)[0]
+        return [(held, classes - held) for classes in db.fixed_alone(ident) if (held := {*(fixes.held(sorted(classes), inside) or ())})]
+
     def hit_of(ident: str, cpe: str, ecosystem: str, version: str) -> Match | None:
         covering = (m for m in map(match_of, (linker.record(ident) or {}).get("matches", []))
                     if m.cpe == cpe and m.covers(ecosystem, version))
@@ -899,18 +995,27 @@ def attach(db, items: list[dict], vulnerabilities: dict, kev_dates: dict, datase
     # distribution that has no jar (org.apache.tomcat:tomcat), or the module the flaw is in when the delivery holds a
     # jar that bundles it (tomcat-catalina's classes in tomcat-embed-core). Such a CVE reaches a component of the
     # family through the CPE linked with it, when the advisory lists the component's version for that coordinate.
-    sibling_affected: dict[str, dict[str, tuple[list, set[str]]]] = {}
-    leads: dict[tuple[str, str, str], dict[str, tuple[dict, str, Link, list[str]]]] = {}
+    advised_versions: dict[tuple[str, str], dict[str, Advised]] = {}
+    leads: dict[tuple[str, str, str], dict[str, tuple[dict, str, Link | None, list[str]]]] = {}
 
-    def listed_for(name: str, ident: str) -> tuple[list, set[str]]:
+    def advised(name: str, ident: str, ecosystem: str = "maven") -> Advised:
         # What the records say of the package, not the records: a family's advisories, held whole, are tens of MB.
-        if name not in sibling_affected:
+        if (ecosystem, name) not in advised_versions:
             by_cve: dict[str, list[dict]] = {}
-            for record in db.osv_records("maven", name):
+            for record in db.osv_records(ecosystem, name):
                 for cve in cve_ids(record):
                     by_cve.setdefault(cve, []).append(record)
-            sibling_affected[name] = {cve: osv_affected(found, "maven", name, cve) for cve, found in by_cve.items()}
-        return sibling_affected[name].get(ident) or ([], set())
+            advised_versions[(ecosystem, name)] = {
+                cve: Advised(*osv_affected(found, ecosystem, name, cve),
+                             not vulns.unreadable_records(found, ecosystem, name),
+                             tuple(r["id"] for r in found), next((s for r in found if (s := r.get("summary"))), ""),
+                             min((vulns.severity(r)[0] for r in found), key=SEVERITIES.index))
+                for cve, found in by_cve.items()}
+        return advised_versions[(ecosystem, name)].get(ident) or NOT_ADVISED
+
+    def osv_versions(names: list[str], ident: str, ecosystem: str = "maven") -> list[cna.Range]:
+        return [cna.Range("" if start == "0" else start, end, inclusive)
+                for name in names for start, end, inclusive in advised(name, ident, ecosystem).intervals]
 
     def siblings(ident: str, item: dict, attributed: set) -> list[str]:
         """The packages of the item's family OSV attributes the CVE to whose advisory lists the item's version;
@@ -921,7 +1026,57 @@ def attach(db, items: list[dict], vulnerabilities: dict, kev_dates: dict, datase
         kin = sorted(n for e, n in attributed if e == "maven" and ":" in n and family("maven", n) == home)
         if any(module_of(n.split(":", 1)[1]) == module for n in kin):
             return []
-        return [n for n in kin if item["version"] in listed_for(n, ident)[1]]
+        return [n for n in kin if item["version"] in advised(n, ident).listed]
+
+    # A coordinate read from a repository URL counts for a package known to exist: OSV or the hash index knows it,
+    # or a jar here is its published artifact (an online scan finds that out without the index); not one that
+    # merely says so in its pom.properties.
+    published = {i["name"] for i in items if i["ecosystem"] == "maven" and i.get("confidence") in ("exact", "content")}
+
+    def known(name: str) -> bool:
+        return name in published or db.known_package(name)
+
+    differing: set[tuple[str, str]] = set()
+
+    def osv_tells_better(ident: str, own: Advised, hits: list[Match], version: str, ecosystem: str) -> bool:
+        """Whether OSV's advisory, which does not cover the version, tells better than NVD where the flaw is on the version's major
+        line: GitHub published the record as well, so that it is no second opinion, and the advisory
+
+        - begins later on that line, and NVD's range just with the line (axios 1.0.0 for a flaw of the HTTP/2 that came with
+          1.13.0), or
+        - ends on that line by then, and NVD's range begins before that end: ws 5.2.3 has the fix, and NVD knows that of 6.2.2
+          alone. A range that begins after the end is of another branch (postgresql 42.4 beside 42.2.27)."""
+        starts = [m.start for m in hits if _same_line(m.start, version)]
+        begins_later = starts and all(len(_release(start)) <= 1 for start in starts) \
+            and any(_same_line(start, version) and vulns.compare(ecosystem, start, version) > 0 for start, *_ in own.intervals)
+        ends_earlier = any(end and _same_line(end, version) and vulns.compare(ecosystem, end, version) <= 0
+                           and any(vulns.compare(ecosystem, m.start or "0", end) < 0 for m in hits) for _, end, _ in own.intervals)
+        return bool(begins_later or ends_earlier) and db.cna_meta([ident]).get(ident, ("",))[0] == GITHUB
+
+    def add_where_osv_differs(ident: str, item: dict, cpe: str, link: Link):
+        """A CVE OSV attributes to the item's own package for other versions, and NVD for the item's too. OSV is right more
+        often, so it is a candidate only where NVD's range is of the item's own major line, or the vendor's record says
+        itself that the version is affected, and where that record does not say that it is not."""
+        ecosystem, name, version = item["ecosystem"], item["name"], item["version"]
+        hits = [m for m in map(match_of, (linker.record(ident) or {}).get("matches", []))
+                if m.cpe == cpe and m.covers(ecosystem, version)]
+        own = advised(name, ident, ecosystem) if hits else NOT_ADVISED
+        # Without an advisory left (withdrawn ones are left out), OSV has judged that the package is not affected.
+        if not (own.intervals or own.listed) or own.covers(ecosystem, version):
+            return
+        differing.add((ident, item["purl"]))
+        hits = sorted((m for m in hits if not m.conditional), key=lambda m: not _same_line(m.start, version))
+        if osv_tells_better(ident, own, hits, version, ecosystem):
+            return
+        vendors = cna.entries_about(cna_record(ident), cpe, name, known) if hits and own.readable else []
+        stated = {cna.stated_status(e, version, ecosystem) for e in vendors}
+        if not hits or not own.readable or "unaffected" in stated \
+                or not (_same_line(hits[0].start, version) or "affected" in stated):
+            return
+        add(ident, item, cpe, hits[0], "ranges_differ", link.single)
+        table[ident]["affects"][item["purl"]] |= {
+            "osv_versions": cna.describe_ranges(osv_versions([name], ident, ecosystem)) or ", ".join(sorted(own.listed)),
+            "cna_versions": cna.describe(vendors)}
 
     item_links: dict[str, dict[str, Link]] = {}
     shared_links: dict[str, dict[str, tuple[str, str]]] = {}
@@ -957,6 +1112,9 @@ def attach(db, items: list[dict], vulnerabilities: dict, kev_dates: dict, datase
                 if ident in own:
                     continue
                 if attributed.get(ident):
+                    if (ecosystem, item["name"]) in attributed[ident]:
+                        add_where_osv_differs(ident, item, cpe, link)
+                        continue
                     kin = siblings(ident, item, attributed[ident])
                     if kin:
                         leads.setdefault((ident, home, item["version"]), {}).setdefault(
@@ -993,13 +1151,6 @@ def attach(db, items: list[dict], vulnerabilities: dict, kev_dates: dict, datase
 
     # The CNAs' own records and the vendors' advisories, for what NVD cannot tell: records it has given no CPE
     # yet, and, where a record or advisory names the package itself, records whose CPEs are not linked with it.
-    # A coordinate read from a repository URL counts for a package known to exist: OSV or the hash index knows it,
-    # or a jar here is its published artifact (an online scan finds that out without the index); not one that
-    # merely says so in its pom.properties.
-    published = {i["name"] for i in items if i["ecosystem"] == "maven" and i.get("confidence") in ("exact", "content")}
-
-    def known(name: str) -> bool:
-        return name in published or db.known_package(name)
     reaching: dict[str, dict[str, list[tuple[str, str]]]] = {}
     for item in items:
         name = item["name"]
@@ -1106,8 +1257,8 @@ def attach(db, items: list[dict], vulnerabilities: dict, kev_dates: dict, datase
     # one coordinate only (the commons-io 2.6 file under a NetBeans module), so a version it lacks is told by the
     # POM's packaging. A sibling without a jar (umbrella) reaches one module of the family at that version, unless OSV
     # attributes the CVE to a module with a jar as well (tomcat with tomcat-embed-core and tomcat-catalina), which
-    # places the flaw: the one the record names, or holds the classes the fix changed or the record names, or else
-    # the family's main module, the one OSV attributes the most CVEs to, flagged: the record does not say which.
+    # places the flaw: the one the record names, or holds the classes the fix changed or the record names. Where nothing
+    # says which, no module is chosen: the CVE is told of with the coordinate OSV names (see binwitness.unplaced).
     jar_versions: dict[str, set[str]] = {}
     reads: dict[tuple[str, str, str], object] = {}
     delivered: dict[str, list[dict]] = {}
@@ -1124,12 +1275,16 @@ def attach(db, items: list[dict], vulnerabilities: dict, kev_dates: dict, datase
                 reads[key] = error
         return reads[key]
 
-    def indexed(name: str, version: str) -> bool:
+    def versions_of(name: str) -> set[str] | None:
+        """The versions the hash index has a jar of; None when it is not installed."""
         if not db.has("maven-hashes"):
-            return False
+            return None
         if name not in jar_versions:
             jar_versions[name] = set(db.maven_versions(*name.split(":", 1)))
-        return version in jar_versions[name]
+        return jar_versions[name]
+
+    def indexed(name: str, version: str) -> bool:
+        return version in (versions_of(name) or ())
 
     def failed(keys) -> bool:
         return any(isinstance(reads.get(key), NetError) for key in keys)
@@ -1155,12 +1310,14 @@ def attach(db, items: list[dict], vulnerabilities: dict, kev_dates: dict, datase
         lowered = {e.lower() for e in classes}
         return lowered, _file_index(lowered)
 
+    def delivered_classes(name: str, version: str) -> set[str] | None:
+        return next((c for item in delivered.get(name, []) if item["version"] == version and (c := entries(item)[0]) is not None), None)
+
     def own_classes(name: str, version: str) -> tuple[set[str], dict] | None:
-        """A sibling's class files: of its jar in the delivery, the same version first, or else as published."""
+        """A sibling's class files: of its jar in the delivery, or else as published. Where neither is to be had, those of
+        another version delivered, unless it has none: that one version is a jar without classes says nothing of another."""
         if (name, version) not in sibling_files:
-            found = next((c for other in sorted(delivered.get(name, []),
-                                                key=lambda i: (i["version"] != version, i["version"]))
-                          if (c := entries(other)[0]) is not None), None)
+            found = delivered_classes(name, version)
             if found is None:
                 listing = read(("entries", name, version))
                 found = None if listing is None or isinstance(listing, NetError) else \
@@ -1168,6 +1325,8 @@ def attach(db, items: list[dict], vulnerabilities: dict, kev_dates: dict, datase
                 if found is not None:
                     # Read once per coordinate and version: what is kept of it is its classes, indexed below.
                     reads[("entries", name, version)] = None
+            if found is None:
+                found = next((c for other in sorted(delivered.get(name, []), key=lambda i: i["version"]) if (c := entries(other)[0])), None)
             sibling_files[(name, version)] = indexed_files(found)
         return sibling_files[(name, version)]
 
@@ -1215,82 +1374,297 @@ def attach(db, items: list[dict], vulnerabilities: dict, kev_dates: dict, datase
             return "listing"
         return None if unknown else False
 
-    def add_sibling(ident: str, item: dict, cpe: str, link: Link, kin: list[str], kind: str, how: str):
-        entry = table.get(ident) or table.setdefault(ident, candidate_of(ident))
-        ranges = [cna.Range("" if start == "0" else start, end, inclusive)
-                  for name in kin for start, end, inclusive in listed_for(name, ident)[0]]
+    def add_sibling(ident: str, item: dict, cpe: str, link: Link | None, kin: list[str], kind: str, how: str):
+        if ident not in table:
+            table[ident] = candidate_of(ident)
+            if linker.record(ident) is None and not cna_record(ident):
+                told = [advised(n, ident) for n in kin]
+                table[ident] |= {"severity": min((a.severity for a in told), key=SEVERITIES.index),
+                                 "description": next((a.title for a in told if a.title), "")}
         # OSV often writes a module's range from the first version where the vendor's record names the line.
-        hit = hit_of(ident, cpe, "maven", item["version"])
-        begins = cna.start_of(ranges, item["version"]) or (hit.start if hit else "")
-        entry["affects"][item["purl"]] = {
+        ranges, hit = osv_versions(kin, ident), hit_of(ident, cpe, "maven", item["version"])
+        # Several may cover the version, in no order: one that begins on its own major line tells most.
+        start = next((s for s in cna.starts_of(ranges, item["version"]) if _same_line(s, item["version"])), None) \
+            or cna.start_of(ranges, item["version"]) or (hit.start if hit else "")
+        table[ident]["affects"][item["purl"]] = {
             "cpe": cpe, "versions": cna.describe_ranges(ranges), "conditional": False, "basis": "sibling",
-            "single_cve_link": link.single, "versions_from": "osv", "below_listed_lines": False, "cna_product": "",
-            "sibling": kind, "attributed_to": kin, "sibling_evidence": how, "_start": begins}
+            "single_cve_link": link.single if link else False, "versions_from": "osv", "below_listed_lines": False,
+            "cna_product": "", "sibling": kind, "attributed_to": kin, "sibling_evidence": how,
+            "_start": start}
+
+    def named_by(ident: str, item: dict) -> str | None:
+        """What names the item's own module, in any build: the vendor's "advisory", a "coordinate" that the vendor's record gives
+        with versions, this one among them, or the "text" of the record. A coordinate says nothing of a jar that is known to hold
+        none of what the fix changed: org.apache.avro:avro stands for the project where the flaw is in avro-compiler."""
+        home, module = family("maven", item["name"]), module_of(item["name"].split(":", 1)[1])
+
+        def has_it(names: set[str]) -> bool:
+            return any(module_of(n.split(":", 1)[1]) == module for n in names)
+
+        if has_it(advisory_named(ident, "maven", home)):
+            return "advisory"
+        # A range from the first version on will do here, as the versions of OSV's advisory hold this one too.
+        given = cna.entries_for(cna_record(ident) or {}, "cna_package", "", item["name"], known)
+        if any(cna.status_of(e, item["version"]) == "affected" for e in given) and evidence(ident, item) is not False:
+            return "coordinate"
+        return "text" if has_it(modules_named(ident, "maven", home)) else None
+
+    def cleared(ident: str, item: dict) -> bool:
+        """Whether the vendor's advisory names the item's module and other versions, or its record says that the version is
+        not affected."""
+        if named_by(ident, item) == "advisory" and cna.advisory_status(db.advisory(ident), item["version"]) == "unaffected":
+            return True
+        return "unaffected" in {cna.stated_status(e, item["version"])
+                                for e in cna.entries_about(cna_record(ident), "", item["name"], known)}
+
+    def holds_the_fix(ident: str, item: dict) -> bool:
+        """Whether the jar holds classes the fix changed and nothing in it speaks against its being the flawed one."""
+        fixed = (db.fix_of(ident) or {}).get("classes")
+        return bool(fixed and fixes.held(sorted(fixed), entries(item)[0])) and not lacks_the_named(ident, item)
+
+    def holds_the_whole_fix(ident: str, item: dict) -> bool:
+        """Whether the jar holds what each commit that reaches it changed, as far as it had been written: of the classes it lacks
+        it has the packages. One that holds the pattern matcher (shiro-core) and has no package of the filter (shiro-web) does
+        not, nor does Netty 4.0's HTTP codec for a flaw in HTTP/2, whose fix changed the parser of HTTP/1 as well. Of a commit that
+        fixes several CVEs, a class tells nothing without the jar of the module that has the flaw: with HTTP/3's (netty-codec-http3)
+        one fixed the Bzip2 decompressor (netty-codec)."""
+        reaching = commits_reaching(ident, item)
+        if not reaching or lacks_the_named(ident, item):
+            return False
+        folders = {entry.rsplit("/", 1)[0] for entry in entries(item)[0] if "/" in entry}
+        return all(any(folder == at or folder.endswith("/" + at) for folder in folders)
+                   for at in {name.rpartition(".")[0].replace(".", "/") for _, lacking in reaching for name in lacking})
+
+    def unlike(ident: str, item: dict, whole: list[str], version: str) -> bool:
+        """Whether one of the siblings' jars that could be read holds a class of the fix, or one the record names, that the
+        item's does not."""
+        inside = files_inside.get(item["purl"])
+        classes = [*((db.fix_of(ident) or {}).get("classes") or []), *naming(ident).classes]
+        return bool(inside) and any(not _files_at(f, inside[1]) for n in whole if (theirs := own_classes(n, version))
+                                    for name in classes for f in _files_of(name, theirs[1]))
+
+    # OSV's advisories for the item's own groupId, whether a CPE leads to them or not: a module is renamed, or split from
+    # another, and has none of the CVEs a CPE is learned from. What a CPE vouches for in part above has to be shown here: OSV,
+    # the vendor or the record names this very module, in another build maybe, or its jar holds classes the fix changed.
+    of_project: dict[str, dict[str, set]] = {}
+    builds: set[tuple[str, str]] = set()
+    releases: dict[tuple[str, str, str], unplaced.Release] = {}
+
+    def unsettled(ident: str, item: dict, kin: list[str], is_linked: bool = False):
+        for group in sorted({project("maven", n) for n in kin}):
+            key = (ident, group, item["version"])
+            found = releases.get(key) or unplaced.Release(*key, [], [], frozenset())
+            releases[key] = found._replace(items=found.items + [item], names=sorted({*found.names, *(n for n in kin if n.startswith(group))}),
+                                           linked=found.linked | ({item["purl"]} if is_linked else set()))
+
+    def given_up(name: str, ident: str, version: str, of_group: list[str]) -> bool:
+        """Whether a coordinate covers the version only because its range has no end, where another of the group tells that the
+        version's major line was fixed by then: io.netty:netty had its last version in 2012, and 4.1.68 fixed netty-codec."""
+        own = advised(name, ident)
+        if version in own.listed or any((start, end) != ("0", None) and vulns.covers_version("maven", [(start, end, inclusive)], version)
+                                        for start, end, inclusive in own.intervals):
+            return False
+        return any(end and _same_line(end, version) and vulns.compare("maven", end, version) <= 0
+                   for n in of_group if n != name for _, end, _ in advised(n, ident).intervals)
+
+    fixed_since: set[tuple[str, str, str]] = set()   # (CVE, coordinate given up, version)
+    for item in items:
+        name, version, purl = item["name"], item["version"], item["purl"]
+        if purl not in item_links or item["ecosystem"] != "maven" or ":" not in name or not version:
+            continue
+        own, home, group = _own_ids(item, vulnerabilities), family("maven", name), project("maven", name)
+        module = module_of(name.split(":", 1)[1])
+        if group not in of_project:
+            of_project[group] = db.osv_attribution(db.osv_project_cves("maven", group))
+        for ident, attributed_to in sorted(of_project[group].items()):
+            if ident in own or purl in table.get(ident, {}).get("affects", {}) or purl in leads.get((ident, home, version), {}) \
+                    or ("maven", name) in attributed_to:
+                continue
+            # Those of a FIPS edition are numbered on their own: bc-fips 1.0.2 is not below 1.79.
+            of_group = sorted(n for e, n in attributed_to if e == "maven" and n.startswith(group)
+                              and _is_fips(n) == _is_fips(name))
+            kin = [n for n in of_group if advised(n, ident).covers("maven", version)]
+            past = {n for n in kin if given_up(n, ident, version, of_group)}
+            kin = [n for n in kin if n not in past]
+            others = [n for n in of_group if n not in past and module_of(n.split(":", 1)[1]) == module]
+            if others:
+                kin = [n for n in others if n in kin]   # OSV's own judgement on the module
+            if not kin:
+                if past and not others:
+                    unsettled(ident, item, sorted(past))
+                    fixed_since |= {(ident, n, version) for n in past}
+                continue
+            if others:
+                builds.add((ident, purl))
+            if (others or named_by(ident, item) or holds_the_fix(ident, item)) and not cleared(ident, item):
+                leads.setdefault((ident, home, version), {})[purl] = (item, "", None, kin)
+            else:
+                unsettled(ident, item, kin)
+
+    def is_past(name: str, version: str, found: dict[str, tuple]) -> bool:
+        """Whether the hash index would have a jar of the version, for it has one of the coordinate and is not from before
+        that version came out: it has a later one, or that version of what was delivered."""
+        of_it = versions_of(name)
+        return bool(of_it) and (any(vulns.compare("maven", one, version) > 0 for one in of_it)
+                                or any(version in (versions_of(item["name"]) or ()) for item, *_ in found.values()))
 
     coordinates = sorted({(n, v) for (_, _, v), found in leads.items() for *_, kin in found.values() for n in kin})
     map_parallel(read, [("packaging", n, v) for n, v in coordinates if not indexed(n, v)], RELOCATION_READERS)
     kinds = {key: has_jar(*key) for key in coordinates}
     unread = {("entries", n, version) for (_, _, version), found in leads.items() for item, *_, kin in found.values()
               if entries(item)[0] is not None for n in kin
-              if kinds[(n, version)] and not any(entries(other)[0] is not None for other in delivered.get(n, []))}
+              if kinds[(n, version)] and delivered_classes(n, version) is None}
     map_parallel(read, sorted(unread), RELOCATION_READERS)
+    # A jar without a class has no flaw: reactor-netty is one from 1.0 on, and brings in reactor-netty-http. Nor has a jar
+    # that was never published: reactor-netty-http before 1.0.
+    empty = {(n, v) for n, v in coordinates if kinds[(n, v)] and (("entries", n, v) in unread or n in delivered)
+             and (theirs := own_classes(n, v)) and not theirs[0]}
+    unpublished = {(n, v) for (ident, _, v), found in leads.items() for *_, kin in found.values() for n in kin if kinds[(n, v)] is None
+                   and (reads.get(("packaging", n, v), ...) is None or v not in advised(n, ident).listed and is_past(n, v, found))}
+    kinds |= dict.fromkeys(empty | unpublished, False)
+    unread_because: Counter = Counter()
     for (ident, home, version), found in sorted(leads.items()):
         reached = [(item, cpe, link, kin) for item, cpe, link, kin in found.values()
                    if item["purl"] not in table.get(ident, {}).get("affects", {})]
-        rest = []
-        for item, cpe, link, kin in reached:
-            outcome = None
-            whole = [n for n in kin if kinds[(n, version)]]
-            if whole:
-                how = aggregate(ident, item, whole, version)
-                if how:
-                    add_sibling(ident, item, cpe, link, whole, "aggregate", how)
-                    continue
-                outcome = "sibling_classes_not_in_jar" if how is False else \
-                    "sibling_not_read" if failed(("entries", n, version) for n in whole) else "sibling_not_told"
-            bare = [n for n in kin if kinds[(n, version)] is False]
-            if bare:
-                rest.append((item, cpe, link, bare))
-            elif outcome:
-                left_out[outcome] += 1
-            elif any(kinds[(n, version)] is None for n in kin):
-                not_read = failed(("packaging", n, version) for n in kin)
-                left_out["sibling_not_read" if not_read else "sibling_not_told"] += 1
-        if not rest or any(kinds[(n, version)] for *_, kin in found.values() for n in kin) \
-                or ident in found_on.get((home, version), ()):
-            # The flaw is placed on a module with a jar, or on one of the delivery's of that version by a finding (an
-            # online lookup may know an attribution the local copy lacks): the release's CVE stays off the family's
-            # other modules. A finding of another line (Netty 3's netty jar) places nothing in this one.
-            left_out["sibling_on_another_module"] += len(rest)
-            continue
-        # The umbrella coordinate itself (xxl-job) speaks for every module it begins (xxl-job-core) and says nothing.
+        # On one of the delivery's modules of that version by a finding (an online lookup may know an attribution the local
+        # copy lacks). A finding of another line (Netty 3's netty jar) places nothing in this one.
+        placed_by_a_finding = ident in found_on.get((home, version), ())
+        # The coordinate OSV gives the flaw says nothing new where the record or the vendor names it too: neither an umbrella
+        # (xxl-job), which speaks for every module it begins (xxl-job-core), nor a module (spring-security-crypto) for a jar that
+        # holds its classes.
         stated = (modules_named(ident, "maven", home) | advisory_named(ident, "maven", home)) \
             - {n for *_, kin in found.values() for n in kin}
-        if stated:
-            chosen = [(r, "modules_named") for r in rest if speaks_for(stated, r[0]["name"]) or placed(ident, r[0])[0]]
-            if not chosen:
-                left_out["names_another_module"] += len(rest)
+        rest = []
+
+        def leave_out(why: str, *of: tuple):
+            left_out[why] += sum(1 for _, _, link, _ in of if link)
+            for item, *_ in of:
+                unsettled(ident, item, found[item["purl"]][3])
+
+        for one in reached:
+            item, cpe, link, kin = one
+            whole = [n for n in kin if kinds[(n, version)]]
+            bare = [n for n in kin if kinds[(n, version)] is False]
+            how = aggregate(ident, item, whole, version) if whole else None
+            if how:
+                add_sibling(ident, item, cpe, link, whole, "aggregate", how)
                 continue
-        else:
-            chosen = [(r, how) for r in rest if (how := evidence(ident, r[0]))]
-            if not chosen:
-                main = min(rest, key=lambda r: (-len(db.osv_cves("maven", r[0]["name"])), r[0]["name"]))
-                # Not where the fix's classes, or the classes the record names, are known to be missing from it:
-                # the flaw is in a module the delivery does not hold.
-                if evidence(ident, main[0]) is False or placed(ident, main[0])[1]:
-                    left_out["sibling_classes_not_in_jar"] += len(rest)
-                    continue
-                chosen = [(main, "main_module")]
-        left_out["sibling_on_another_module"] += len(rest) - len(chosen)
+            is_open = not placed_by_a_finding and not cleared(ident, item)
+            if is_open and (ident, item["purl"]) in builds and evidence(ident, item) is not False and not lacks_the_named(ident, item):
+                add_sibling(ident, item, cpe, link, kin, "aggregate" if whole else "umbrella" if bare else "unknown", "another_build")
+                continue
+            who = named_by(ident, item) if is_open else None
+            if who in ("advisory", "coordinate") or who and how is None:
+                add_sibling(ident, item, cpe, link, kin, "aggregate" if whole else "umbrella" if bare else "unknown", "modules_named")
+                continue
+            if bare:
+                rest.append((item, cpe, link, bare))
+                continue
+            keys = [("entries" if kinds[(n, version)] else "packaging", n, version) for n in kin]
+            # spring-web holds all that was fixed for CVE-2026-41839, and spring-webflux, which OSV and Spring name, none of it.
+            if (how is False or failed(keys)) and is_open and holds_the_whole_fix(ident, item) \
+                    and (not stated or speaks_for(stated, item["name"])) and not unlike(ident, item, whole, version):
+                add_sibling(ident, item, cpe, link, kin, "aggregate" if whole else "unknown",
+                            "fixed_classes_only" if failed(keys) else "fixed_classes_not_in_sibling")
+                continue
+            if how is False:
+                leave_out("sibling_classes_not_in_jar", one)
+                continue
+            if link:
+                unread_because[_why_unread([reads.get(key) for key in keys])] += 1
+            leave_out("sibling_not_read" if failed(keys) else "sibling_not_told", one)
+        if not rest:
+            continue
+        if placed_by_a_finding or any(kinds[(n, version)] for *_, kin in found.values() for n in kin):
+            # The flaw is placed: on a module with a jar, or by a finding. The release's CVE stays off the family's others.
+            leave_out("sibling_on_another_module", *rest)
+            continue
+        chosen = [(r, how) for r in rest if not cleared(ident, r[0]) and (how := evidence(ident, r[0]))
+                  and (r[2] and not (empty | unpublished).intersection((n, version) for n in r[3])
+                       or how == "fixed_classes" and holds_the_whole_fix(ident, r[0]))
+                  and (not stated or speaks_for(stated, r[0]["name"]) or how == "named_classes")]
         for (item, cpe, link, kin), how in chosen:
             add_sibling(ident, item, cpe, link, kin, "umbrella", how)
+        if chosen:
+            leave_out("sibling_on_another_module", *(r for r in rest if not any(r is one for one, _ in chosen)))
+        elif stated and not any(speaks_for(stated, r[0]["name"]) for r in rest):
+            leave_out("names_another_module", *rest)
+        elif all(evidence(ident, r[0]) is False or lacks_the_named(ident, r[0]) for r in rest):
+            # The fix's classes, or those the record names, are known to be missing: the flaw is in a module the delivery
+            # does not hold.
+            leave_out("sibling_classes_not_in_jar", *rest)
+        else:
+            left_out["sibling_module_undetermined"] += sum(1 for r in rest if r[2])
+            for item, _, link, kin in rest:
+                unsettled(ident, item, kin, bool(link))
     sibling_unread = {key[1:] for key, found in reads.items() if isinstance(found, NetError)}
+    left_out["osv_range_differs"] = sum(1 for ident, purl in differing if purl not in table.get(ident, {}).get("affects", {}))
+    if unplaced_advisories is not None:
+        attribution = db.osv_attribution({ident for ident, _, _ in releases})
+        told = {*table, *(ident for item in items for ident in _own_ids(item, vulnerabilities))}
+        holders: dict[tuple[str, str], list[dict]] = {}
+        for name in delivered:
+            if ":" in name:
+                holders.setdefault((project("maven", name), module_of(name.split(":", 1)[1])), []).extend(delivered[name])
+
+        def reason_for(release: unplaced.Release) -> str | None:
+            if release.ident in told:
+                return "told_already"
+            if all((release.ident, n, release.version) in fixed_since for n in release.names):
+                return "version_not_affected"
+            if release.linked:
+                return None
+            of_group = sorted(n for e, n in attribution.get(release.ident, ()) if e == "maven" and n.startswith(release.group))
+            held = [item for n in of_group for item in holders.get((release.group, module_of(n.split(":", 1)[1])), ())]
+            # Another build of the module, at a version that is covered: what kept it from being a candidate.
+            of_release = {item["purl"] for item in release.items}
+            why = [why for item in held if item["purl"] in of_release and (why := reason_for_item(release, item))]
+            return min(why, key=list(unplaced.NOT_LISTED).index) if why else "module_delivered" if held else None
+
+        def reason_for_item(release: unplaced.Release, item: dict) -> str | None:
+            ident, home = release.ident, family("maven", item["name"])
+            stated = (modules_named(ident, "maven", home) | advisory_named(ident, "maven", home)) - set(release.names)
+            if stated and not speaks_for(stated, item["name"]):
+                return "names_another_module"
+            if item["purl"] not in release.linked and cleared(ident, item):
+                return "version_not_affected"
+            if evidence(ident, item) is False or lacks_the_named(ident, item):
+                return "fixed_classes_not_delivered"
+            return None
+
+        def jar_states(pairs: set[tuple[str, str]]) -> dict[tuple[str, str], str]:
+            map_parallel(read, [("packaging", *pair) for pair in sorted(pairs) if not versions_of(pair[0])], RELOCATION_READERS)
+            return {pair: jar_state(*pair) for pair in pairs}
+
+        def jar_state(name: str, version: str) -> str:
+            if versions := versions_of(name):
+                return "jar" if version in versions else "other_versions_only"
+            kind = read(("packaging", name, version))
+            if isinstance(kind, str):
+                return "pom" if kind == "pom" else "jar"
+            return "not_told" if versions is None else "none_known"
+
+        def compare(item: dict, name: str) -> unplaced.Project:
+            return unplaced.compared((item["name"], item["version"]), name, parent_of or (lambda *_: False),
+                                     isinstance(reads.get(("packaging", name, item["version"])), str), _same_line)
+
+        def released_with(item: dict, name: str) -> bool:
+            # Of one that was renamed, flink-runtime_2.11 to flink-runtime, the versions tell nothing.
+            return _SCALA_BUILD.sub("", item["name"]) == name \
+                or unplaced.is_released_with(versions_of(name) or (), versions_of(item["name"]) or (), item["version"])
+
+        listed, counted = unplaced.sorted_out(
+            [releases[key] for key in sorted(releases)], reason_for, reason_for_item, versions_of, jar_states, compare, released_with,
+            advised, _same_line,
+            lambda names, ident: cna.describe_ranges(osv_versions(names, ident))
+            or ", ".join(sorted({v for name in names for v in advised(name, ident).listed})), kev_dates)
+        unplaced_advisories |= {"listed": listed, "not_listed": counted}
 
     named = {item["purl"]: item for item in items}
     meta = db.cna_meta(table) if db.has("cvelist") else {}
     for ident, entry in table.items():
         facts = naming(ident)
-        entry["record_from"] = "nvd" if linker.record(ident) is not None else "cna"
+        entry["record_from"] = "nvd" if linker.record(ident) is not None else "cna" if cna_record(ident) else "osv"
         entry["cna"], entry["cna_published"], entry["cna_updated"] = meta.get(ident) or (None, None, None)
         modules = sorted({m for (i, _), found in named_in.items() if i == ident for m in found} - set(facts.modules))
         entry["modules_named"], entry["languages_named"] = [*facts.modules, *modules], list(facts.languages)
@@ -1342,7 +1716,9 @@ def attach(db, items: list[dict], vulnerabilities: dict, kev_dates: dict, datase
             "advisory_names_another_module": sum(1 for a in pairs if a["advisory_names_another_module"]),
             "fixed_classes_not_in_jar": sum(1 for a in pairs if a["fixed_classes_not_in_jar"]),
             "below_listed_lines": sum(1 for a in pairs if a["below_listed_lines"]),
-            "sibling_module_undetermined": sum(1 for a in pairs if a.get("sibling_evidence") == "main_module"),
+            # Until 1.18 such a CVE went to the project's main module; now it is told of apart (binwitness.unplaced).
+            "sibling_module_undetermined": 0,
+            "sibling_not_compared": sum(1 for a in pairs if a.get("sibling_evidence") == "fixed_classes_only"),
         },
         "corroborated": sum(1 for c in table.values() if any(a["corroborated"] for a in c["affects"].values())),
         "pairs_corroborated": sum(1 for a in pairs if a["corroborated"]),
@@ -1353,6 +1729,7 @@ def attach(db, items: list[dict], vulnerabilities: dict, kev_dates: dict, datase
         "pairs_by_basis": dict(sorted(Counter(a["basis"] for a in pairs).items())),
         "pairs_versions_from": dict(sorted(Counter(a["versions_from"] for a in pairs).items())),
         "records_from_cna": sum(1 for c in table.values() if c["record_from"] == "cna"),
+        "records_from_osv": sum(1 for c in table.values() if c["record_from"] == "osv"),
         "pairs_left_out": {k: n for k, n in sorted(left_out.items()) if n},
         "links_refused": {"version_ranges_apart": len(refused)},
         "links_shared_by_relocation": [{"component": purl, "learned_for": other, "relocated_by": by}
@@ -1360,6 +1737,7 @@ def attach(db, items: list[dict], vulnerabilities: dict, kev_dates: dict, datase
                                                                       shared_links.items() for other, by in moved.values()})],
         "relocations_not_read": len(relocations_unread),
         "siblings_not_read": len(sibling_unread),
+        "pairs_not_told_because": dict(sorted(unread_because.items())),
         "components": {"with_link": linked, "without_link": without, "not_checked": sum(not_checked.values())},
         "components_not_checked_because": dict(not_checked),
         "nvd_records_without_cpe": db.nvd_without_cpe(),
@@ -1388,9 +1766,9 @@ def _corroborated(candidate: dict, pair: dict, version: str, starts: list[str]) 
             or pair["advisory_names_another_module"] or pair["other_language_only"] or pair["related_findings"] \
             or pair["classes_not_in_jar"] and not pair["classes_in_jar"]:
         return None
-    if pair["basis"] == "sibling" and pair["sibling_evidence"] != "fixed_classes":
+    if pair["basis"] == "ranges_differ" or pair["basis"] == "sibling" and pair["sibling_evidence"] != "fixed_classes":
         return None
-    if not any(_major(s) is not None and _major(s) == _major(version) for s in starts):
+    if not any(_same_line(s, version) for s in starts):
         return None
     # A reviewed advisory already places a sibling's CVE in the project: any commit its record cites, the fix or
     # the change that brought the flaw in, tells which of the project's classes it is about.
@@ -1490,6 +1868,8 @@ def flags_of(affected: dict) -> list[str]:
         flags.append("fixed_classes_not_in_jar")
     if affected.get("below_listed_lines"):
         flags.append("below_listed_lines")
-    if affected.get("sibling_evidence") == "main_module":
+    if affected.get("sibling_evidence") == "main_module":       # of a result from before 1.19
         flags.append("sibling_module_undetermined")
+    if affected.get("sibling_evidence") == "fixed_classes_only":
+        flags.append("sibling_not_compared")
     return flags

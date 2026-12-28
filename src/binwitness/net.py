@@ -99,6 +99,10 @@ class NotPublic(Withheld):
     """Nothing shows that what it names is public, and it would go to a public service."""
 
 
+class Unreadable(NetError):
+    """An answer came, and what it should hold cannot be read from it."""
+
+
 class NotFollowed(NotPublic):
     """A host that may be asked sent the request on to a public service."""
 

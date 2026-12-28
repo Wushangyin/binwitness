@@ -201,6 +201,20 @@ Maven Central's search service, which `--class-search` relies on, holds some req
 before it answers; binwitness sends it two at a time and asks again after 8 seconds. A rerun from cache takes
 seconds, and common libraries looked up for one delivery are already cached for the next.
 
+### A large delivery takes minutes and memory without a network too
+
+What does not wait for the network is mostly spent on reading the class files and on the search from each application's entry points
+for what the advisories are about. Measured with 1.19.0 on 16 cores, with `--lookup local` and all datasets installed:
+
+| Input | | Time | Most memory |
+|---|---|---|---|
+| `rdf4j-4.3.11.war` | 149 different jars | 12 s | 0.2 GB |
+| 10 archives, 1.1 GB | 1,102 different jars, 8 applications | 2 and a half minutes | 0.7 GB |
+| 19 archives, 2.2 GB | 2,045 different jars, 16 applications | 6 minutes | 1.5 GB |
+
+Most of a scan runs on one core. `--no-reachability` leaves out the greater part of both time and memory, and the reachability with it.
+A step that takes longer than half a minute says every half a minute how far it is.
+
 ### Online services can be down or rate-limited
 
 A failed lookup is retried with backoff for about a minute and then recorded as a warning, so a scan does not

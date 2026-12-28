@@ -94,9 +94,10 @@ def test_a_package_that_only_a_host_with_nothing_public_has_is_taken_for_the_del
 
 def test_one_from_a_host_that_has_public_packages_as_well_is_said_to_be_not_checked(tmp_path):
     files = {"package-lock.json": lock([("corp-billing", "1.0.0"), ("lodash", "4.17.20")], CORP)}
-    result, sent = scanned(tmp_path, files)
+    result, sent = scanned(tmp_path, files, lookup="auto")
     assert not mentions(sent, "corp-billing", CORP)
     assert named(result) == {"corp-billing", "lodash"} and incomplete(result)["names_not_sent"] == 1
+    assert result["summary"]["datasets_to_install"] == ["osv-npm"]    # what looks it up without sending the name
     assert "vulnerabilities_not_checked" not in incomplete(result)
     held = {item["name"]: item["vulnerabilities_checked"] if "vulnerabilities_checked" in item else True for item in result["components"]}
     assert held == {"corp-billing": False, "lodash": True}

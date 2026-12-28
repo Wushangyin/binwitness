@@ -5,8 +5,9 @@ import functools
 import itertools
 import math
 import re
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 
+from binwitness import progress
 from binwitness.net import Kind, Net, NetError, map_parallel
 from binwitness.outgoing import about
 from binwitness.versions import compare, java_build, pypi_key, without_variant
@@ -49,7 +50,8 @@ def public(ecosystem: str, version: str) -> str:
     return version.split("+", 1)[0] if ecosystem == "pypi" else version
 
 
-def query(net: Net, packages: list[tuple[str, str, str]], workers: int = 16) -> tuple[dict, list[str], set]:
+def query(net: Net, packages: list[tuple[str, str, str]], workers: int = 16,
+          log: Callable[[str], None] = lambda _: None) -> tuple[dict, list[str], set]:
     """(ecosystem, name, version) -> full OSV records, the failures as messages, and the packages whose
     answer is incomplete because a lookup failed: an empty list for those means "not checked", not "clean".
 
@@ -124,7 +126,8 @@ def query(net: Net, packages: list[tuple[str, str, str]], workers: int = 16) -> 
     # Those the cache holds older than OSV has listed them since: what they say is given, and may no longer be so.
     outdated: set[tuple[str, str]] = set()
     records, missing = {}, set()
-    for hit, record in zip(unique, map_parallel(_guard(fetch), unique, workers)):
+    fetching = progress.Step(log, lambda done: f"vulnerabilities: {done} of {len(unique)} OSV records read")
+    for hit, record in zip(unique, map_parallel(fetching.counting(_guard(fetch)), unique, workers)):
         if isinstance(record, Exception):
             failures.append(f"OSV record {hit[0]}: {record}")
             missing.add(hit[0])

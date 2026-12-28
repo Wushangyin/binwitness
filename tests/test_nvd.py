@@ -279,6 +279,9 @@ def test_a_build_named_without_its_group_is_read_as_its_module():
                                           "x-forwarded-for header and org.acme.crypto:acmail-jdk14, is affected."})
     # A word without a build (x-forwarded-for) is not a module; a coordinate is one already.
     assert facts.builds == ("acpkix-fips",) and facts.modules == ("org.acme.crypto:acmail-jdk14",)
+    # The folder a source file is in is most often named like the module.
+    folder = nvd.Naming.of({"description": "This affects XpathUtils of the file sdk/acme-android-core/src/main/java/org/acme/XpathUtils.java."})
+    assert folder.builds == ("acme-android-core",) and folder.classes == ("XpathUtils",)
     groups = {"acpkix-fips": "org.acme.crypto"}.get
     assert facts.modules_of("maven", "org.acme.crypto:", groups) == {"org.acme.crypto:acmail-jdk14",
                                                                      "org.acme.crypto:acpkix-fips"}
@@ -342,10 +345,28 @@ def test_a_short_name_is_a_class_when_a_member_of_it_or_a_fix_says_so():
     facts = nvd.Naming.of({"description": text}, fixed=["org.acme.web.mqtt.FrameCodec"])
     assert facts.classes == ("javax.net.ssl.X509TrustManager", "Http2Flusher", "MqttDecoder", "FrameCodec")
     assert facts.confirmed == ("Http2Flusher", "MqttDecoder", "FrameCodec")
-    # Missing from a jar, they count; a class of the JDK's own packages never does.
+    # Missing from a jar, they count; a class of the JDK's never does.
     jdk = nvd.Naming.of({"description": "java.security.KeyStore and Http2Flusher.terminated let a peer in."})
     assert jdk.placed({"org/acme/web/Server.class"}) == ([], ["Http2Flusher"])
-    assert facts.placed({"org/acme/web/Server.class"}) == ([], list(facts.classes))
+    assert facts.placed({"org/acme/web/Server.class"}) == ([], ["Http2Flusher", "MqttDecoder", "FrameCodec"])
+
+
+@pytest.mark.parametrize("named, fixed, missing", [
+    ("a denial of service via an OutOfMemoryError", (), []),
+    ("an OutOfMemoryException could occur", (), []),        # as Tomcat's record of CVE-2020-13934 has it
+    ("javax.net.ssl.X509TrustManager and ProcessBuilder.start() are reached", (), []),
+    ("javax.imageio.stream.FileCacheImageInputStream and javax.swing.text.html.HTMLEditorKit are created", (), []),
+    ("org.ietf.jgss.GSSContext and javax.smartcardio.CardTerminal are left open", (), []),
+    ("javax.servlet.http.PushBuilder is used", (), ["javax.servlet.http.PushBuilder"]),      # a library's, as published for each version
+    # By the whole name it is somebody's own, and so is what the fix changed, and a package that only begins like the JDK's.
+    ("a com.acme.OutOfMemoryError is thrown", (), ["com.acme.OutOfMemoryError"]),
+    ("the ThreadLocalRandom is seeded with the time", ("io.acme.internal.ThreadLocalRandom",), ["ThreadLocalRandom"]),
+    ("javax.acme.TrustManagerHolder keeps it", (), ["javax.acme.TrustManagerHolder"]),
+    ("an InvalidDestinationException is swallowed", (), ["InvalidDestinationException"]),
+])
+def test_a_class_of_the_java_platform_is_missing_from_no_jar(named, fixed, missing):
+    facts = nvd.Naming.of({"description": f"In Acme Web {named}."}, fixed=fixed)
+    assert facts.classes and facts.placed({"org/acme/web/Server.class"}) == ([], missing)
 
 
 # ---- syncing ------------------------------------------------------------------------------------------
@@ -646,36 +667,51 @@ def poms_asked(asked, offline=False):
     return packaging, published
 
 
-def test_a_cve_osv_attributes_to_another_module_reaches_the_jar_that_holds_it_or_one_module(srv_world):
-    asked = []
+def rows_of(unplaced):
+    """{coordinates: CVEs} of the advisories listed, and {CVE: reason} of those only counted."""
+    return ({tuple(p["name"].split(":")[1] for p in row["packages"]): [a["id"] for a in row["advisories"]] for row in unplaced["listed"]},
+            {one["id"]: one["reason"] for one in unplaced["not_listed"]})
+
+
+def test_a_cve_osv_attributes_to_another_module_reaches_the_jar_that_holds_it_or_is_told_of_with_that_module(srv_world):
+    asked, unplaced = [], {}
     packaging, published = poms_asked(asked)
     table, _, summary = nvd.attach(srv_world, SRV_ITEMS, {}, {}, {"maven": "osv-maven"}, None, SRV_LISTINGS,
-                                   jar_entries=published, packaging=packaging)
+                                   jar_entries=published, packaging=packaging, unplaced_advisories=unplaced)
     core, jasper, embed = (i["purl"] for i in SRV_ITEMS)
 
     def pairs(ident):
         return {ref: (a["sibling"], a["sibling_evidence"]) for ref, a in table[ident]["affects"].items()}
-    # srv publishes no jar: its CVE goes to the module the record names, or else to the project's main module.
-    assert pairs("CVE-2025-3101") == {core: ("umbrella", "main_module")}
+    # srv publishes no jar: its CVE goes to the module the record names, and to none where nothing says which.
     assert pairs("CVE-2025-3104") == {jasper: ("umbrella", "modules_named")}
     # srv-catalina does: its CVEs go to the jar that holds its classes, as the record names them or by listing;
     # not to srv-core, which holds a class the record names that is not srv-catalina's (ValveBase).
     assert pairs("CVE-2025-3102") == {embed: ("aggregate", "listing")}
     assert pairs("CVE-2025-3108") == {embed: ("aggregate", "named_classes")}
+    # OSV has the advisory of another build of srv-core only: the module is the same.
+    assert pairs("CVE-2025-3106") == {core: ("aggregate", "another_build")}
     # Not: a version srv's advisory does not list; a module whose POM could not be read (srv-unread) or is not
-    # published (srv-gone); for srv-core, a build of its own module, which is OSV's judgement on it, and for the
-    # others that build's classes are not in their jars; srv's CVE that OSV attributes to srv-coyote too, whose
-    # classes no jar holds.
-    assert not {"CVE-2025-3103", "CVE-2025-3105", "CVE-2025-3106", "CVE-2025-3107", "CVE-2025-3109"} & set(table)
-    pair = table["CVE-2025-3101"]["affects"][core]
+    # published (srv-gone); srv's CVE that OSV attributes to srv-coyote too, whose classes no jar holds.
+    assert table.keys() == {"CVE-2025-3102", "CVE-2025-3104", "CVE-2025-3106", "CVE-2025-3108"}
+    pair = table["CVE-2025-3104"]["affects"][jasper]
     assert {k: pair[k] for k in ("cpe", "versions", "basis", "versions_from", "attributed_to")} == {
         "cpe": "acme:srv", "versions": "< 2.0", "basis": "sibling", "versions_from": "osv",
         "attributed_to": ["org.acme.srv:srv"]}
     assert summary["pairs_by_basis"] == {"sibling": 4}
-    assert summary["pairs_flagged"]["sibling_module_undetermined"] == 1
-    assert summary["pairs_left_out"] == {"sibling_classes_not_in_jar": 6, "sibling_not_read": 3, "sibling_not_told": 3,
-                                         "sibling_on_another_module": 7}
-    assert summary["siblings_not_read"] == 1
+    assert summary["pairs_flagged"]["sibling_module_undetermined"] == 0
+    assert summary["pairs_left_out"] == {"names_another_module": 2, "sibling_classes_not_in_jar": 6, "sibling_module_undetermined": 6,
+                                         "sibling_not_read": 3, "sibling_on_another_module": 3}
+    assert summary["siblings_not_read"] == 1 and summary["pairs_not_told_because"] == {"failed": 3}
+    # None of them goes without a word.
+    assert rows_of(unplaced) == (
+        {("srv",): ["CVE-2025-3101"], ("srv-gone",): ["CVE-2025-3107"], ("srv-unread",): ["CVE-2025-3103"]},
+        {"CVE-2025-3105": "range_from_the_first_version", "CVE-2025-3109": "jar_not_delivered",
+         **dict.fromkeys(("CVE-2025-3102", "CVE-2025-3104", "CVE-2025-3106", "CVE-2025-3108"), "told_already")})
+    row = unplaced["listed"][0]
+    assert row["packages"] == [{"name": "org.acme.srv:srv", "jar": "pom", "why": "it publishes a POM and no jar"}]
+    assert [c["purl"] for c in row["components"]] == sorted([core, jasper, embed])
+    assert {k: row["advisories"][0][k] for k in ("advisories", "versions", "delivered_versions")} == {
+        "advisories": ["GHSA-u1"], "versions": "< 2.0", "delivered_versions": ["1.0"]}
     # Each POM and jar directory is read once, and only where the index does not tell (it is not installed here).
     assert sorted(asked) == [
         ("entries", "org.acme.srv:srv-catalina", "1.0"), ("entries", "org.acme.srv:srv-core-jdk18on", "1.0"),
@@ -685,7 +721,7 @@ def test_a_cve_osv_attributes_to_another_module_reaches_the_jar_that_holds_it_or
         ("packaging", "org.acme.srv:srv-gone", "1.0"), ("packaging", "org.acme.srv:srv-unread", "1.0")]
 
 
-def test_the_main_module_is_not_given_a_cve_whose_fix_or_named_classes_it_does_not_hold(tmp_path, monkeypatch):
+def test_a_cve_whose_fix_or_named_classes_are_in_no_jar_delivered_is_only_counted(tmp_path, monkeypatch):
     monkeypatch.setattr(nvd, "FIRST_YEAR", YEAR)
     extra_osv = [listing_osv("GHSA-u11", "CVE-2025-3110", "org.acme.srv:srv", "1.0"),
                  listing_osv("GHSA-u12", "CVE-2025-3111", "org.acme.srv:srv", "1.0")]
@@ -704,15 +740,18 @@ def test_the_main_module_is_not_given_a_cve_whose_fix_or_named_classes_it_does_n
     fixed = {"CVE-2025-3111": {"classes": ["org.acme.srv.transport.ServiceListWriter"]}}
     monkeypatch.setattr(world, "fix_of", lambda ident: fixed.get(ident))
     packaging, published = poms_asked([])
+    unplaced = {}
     table, _, summary = nvd.attach(world, SRV_ITEMS, {}, {}, {"maven": "osv-maven"}, None, SRV_LISTINGS,
-                                   jar_entries=published, packaging=packaging)
-    # The flaw is in a module the delivery does not hold: neither CVE goes to the main module; srv's others still do.
+                                   jar_entries=published, packaging=packaging, unplaced_advisories=unplaced)
+    # The flaw is in a module the delivery does not hold; of srv's others nothing tells that.
     assert not {"CVE-2025-3110", "CVE-2025-3111"} & set(table)
-    assert {a["sibling_evidence"] for a in table["CVE-2025-3101"]["affects"].values()} == {"main_module"}
+    listed, counted = rows_of(unplaced)
+    assert listed[("srv",)] == ["CVE-2025-3101"]
+    assert counted["CVE-2025-3110"] == counted["CVE-2025-3111"] == "fixed_classes_not_delivered"
     assert summary["pairs_left_out"]["sibling_classes_not_in_jar"] == 6 + 2 * len(SRV_ITEMS)
 
 
-def test_a_fix_of_another_line_or_of_one_class_of_several_does_not_keep_the_cve_off_and_a_finding_places_it(
+def test_a_fix_of_another_line_or_of_one_class_of_several_does_not_count_as_missing_and_a_finding_places_the_cve(
         tmp_path, monkeypatch):
     monkeypatch.setattr(nvd, "FIRST_YEAR", YEAR)
     extra_osv = [listing_osv(f"GHSA-u{n}", f"CVE-2025-31{n}", "org.acme.srv:srv", "1.0") for n in (12, 13, 14)]
@@ -735,25 +774,28 @@ def test_a_fix_of_another_line_or_of_one_class_of_several_does_not_keep_the_cve_
 
     def run(items, vulnerabilities):
         packaging, published = poms_asked([])
-        return nvd.attach(world, items, vulnerabilities, {}, {"maven": "osv-maven"}, None, SRV_LISTINGS,
-                          jar_entries=published, packaging=packaging)[0]
+        unplaced = {}
+        table = nvd.attach(world, items, vulnerabilities, {}, {"maven": "osv-maven"}, None, SRV_LISTINGS,
+                           jar_entries=published, packaging=packaging, unplaced_advisories=unplaced)[0]
+        return table, *rows_of(unplaced)
 
     def evidence(table, ident):
         return {ref.split("/")[-1]: a["sibling_evidence"] for ref, a in table.get(ident, {}).get("affects", {}).items()}
-    table = run(SRV_ITEMS, {})
-    assert evidence(table, "CVE-2025-3112") == {"srv-core@1.0": "main_module"}
+    table, listed, _ = run(SRV_ITEMS, {})
     assert evidence(table, "CVE-2025-3113") == {"srv-core@1.0": "named_classes", "srv-jasper@1.0": "named_classes"}
-    assert evidence(table, "CVE-2025-3114") == {"srv-core@1.0": "main_module"}
+    assert listed[("srv",)] == ["CVE-2025-3101", "CVE-2025-3112", "CVE-2025-3114"]
     # A finding of srv-embed (an online lookup knows the attribution) places 3114 there.
     found = [item("org.acme.srv:srv-core"), item("org.acme.srv:srv-jasper"),
              item("org.acme.srv:srv-embed", vulnerabilities=["GHSA-x14"])]
-    table = run(found, {"GHSA-x14": {"aliases": ["CVE-2025-3114"]}})
-    assert "CVE-2025-3114" not in table and evidence(table, "CVE-2025-3112") == {"srv-core@1.0": "main_module"}
-    # A finding of another line (srv-embed 0.9) places nothing in 1.0.
+    table, listed, counted = run(found, {"GHSA-x14": {"aliases": ["CVE-2025-3114"]}})
+    assert "CVE-2025-3114" not in table and listed[("srv",)] == ["CVE-2025-3101", "CVE-2025-3112"]
+    assert counted["CVE-2025-3114"] == "told_already"
+    # A finding of another line (srv-embed 0.9) places nothing in 1.0, where the CVE is told of already all the same.
     other_line = [item("org.acme.srv:srv-core"), item("org.acme.srv:srv-jasper"),
                   item("org.acme.srv:srv-embed", version="0.9", vulnerabilities=["GHSA-x14"])]
-    table = run(other_line, {"GHSA-x14": {"aliases": ["CVE-2025-3114"]}})
-    assert evidence(table, "CVE-2025-3114") == {"srv-core@1.0": "main_module"}
+    table, listed, counted = run(other_line, {"GHSA-x14": {"aliases": ["CVE-2025-3114"]}})
+    assert "CVE-2025-3114" not in table and counted["CVE-2025-3114"] == "told_already"
+    assert listed[("srv",)] == ["CVE-2025-3101", "CVE-2025-3112"]
 
 
 def test_classes_of_a_fix_the_jar_shares_with_the_module_say_nothing_when_the_classes_named_are_not_there(
@@ -775,6 +817,7 @@ def test_classes_of_a_fix_the_jar_shares_with_the_module_say_nothing_when_the_cl
     fixed = {"CVE-2025-3115": {"classes": ["org.acme.srv.catalina.Realm", "org.acme.srv.catalina.StandardEngine"]},
              "CVE-2025-3116": {"classes": ["org.acme.srv.catalina.Realm"]}}
     monkeypatch.setattr(world, "fix_of", lambda ident: fixed.get(ident))
+    monkeypatch.setattr(world, "fixed_alone", lambda ident: [set(fixed[ident]["classes"])] if ident in fixed else [])
     packaging, published = poms_asked([])
     table = nvd.attach(world, SRV_ITEMS, {}, {}, {"maven": "osv-maven"}, None, SRV_LISTINGS,
                        jar_entries=published, packaging=packaging)[0]
@@ -788,21 +831,28 @@ def test_the_hash_index_tells_a_module_has_a_jar_and_offline_the_rest_is_counted
     monkeypatch.setattr(srv_world, "has", lambda name: name == "maven-hashes" or has(name))
     monkeypatch.setattr(srv_world, "maven_versions",
                         lambda group, artifact: ["1.0"] if artifact == "srv-catalina" else [])
-    asked = []
+    asked, unplaced = [], {}
     packaging, published = poms_asked(asked, offline=True)
     table, _, summary = nvd.attach(srv_world, SRV_ITEMS, {}, {}, {"maven": "osv-maven"}, None, SRV_LISTINGS,
-                                   jar_entries=published, packaging=packaging)
+                                   jar_entries=published, packaging=packaging, unplaced_advisories=unplaced)
     # srv-catalina's jar is in the index, so its POM is not read; but its classes cannot be had offline, so not even
-    # the CVE whose record names one of them is placed. srv's packaging cannot be read either.
-    assert table == {}
+    # the CVE whose record names one of them is placed. srv's packaging cannot be read either. What needs neither: a
+    # record that names the module itself, and an advisory of another build of it.
+    assert {ident: [a["sibling_evidence"] for a in c["affects"].values()] for ident, c in table.items()} == {
+        "CVE-2025-3104": ["modules_named"], "CVE-2025-3106": ["another_build"]}
     assert ("packaging", "org.acme.srv:srv-catalina", "1.0") not in asked
     assert ("entries", "org.acme.srv:srv-catalina", "1.0") in asked
-    assert summary["pairs_left_out"] == {"sibling_not_read": 23}
+    assert summary["pairs_left_out"] == {"sibling_not_read": 22} and summary["pairs_not_told_because"] == {"failed": 22}
+    # The index has no jar of srv: its advisories are listed. It has one of srv-catalina, which was not delivered.
+    listed, counted = rows_of(unplaced)
+    assert listed == {("srv", "srv-coyote"): ["CVE-2025-3101", "CVE-2025-3109"], ("srv-gone",): ["CVE-2025-3107"],
+                      ("srv-unread",): ["CVE-2025-3103"]}
+    assert counted["CVE-2025-3102"] == counted["CVE-2025-3108"] == "jar_not_delivered"
     assert summary["siblings_not_read"] == 6
-    assert nvd.siblings_left_out(summary, True) == ("candidates: 23 pairs for CVEs OSV attributes to another module of "
-                                                    "the project left out (sibling_not_read 23); an online scan can "
-                                                    "tell 23 of them")
-    assert nvd.siblings_left_out(summary, False).endswith("(sibling_not_read 23)")
+    assert nvd.siblings_left_out(summary, True) == ("candidates: 22 pairs for CVEs OSV attributes to another module of "
+                                                    "the project left out (sibling_not_read 22); an online scan can "
+                                                    "tell 22 of them")
+    assert nvd.siblings_left_out(summary, False).endswith("(sibling_not_read 22)")
     assert nvd.siblings_left_out({"pairs_left_out": {"names_another_module": 2}}, True) is None
 
 
@@ -850,7 +900,7 @@ def test_candidates_carry_what_their_records_name(family_world):
     assert summary["pairs_flagged"] == {"same_flaw_as_a_finding": 2, "other_language_only": 3,
                                         "named_classes_not_in_jar": 1, "advisory_names_another_module": 0,
                                         "fixed_classes_not_in_jar": 0, "below_listed_lines": 0,
-                                            "sibling_module_undetermined": 0}
+                                        "sibling_module_undetermined": 0, "sibling_not_compared": 0}
     assert summary["pairs_by_basis"] == {"learned": 13, "named": 1} and summary["pairs_versions_from"] == {"nvd": 14}
     assert summary["pairs_reached_by_name"] == 1 and summary["pairs_left_out"] == {"names_another_module": 2}
     assert summary["links_refused"] == {"version_ranges_apart": 3}
@@ -1457,7 +1507,8 @@ def test_what_to_check_of_a_candidate_explains_what_its_record_holds():
     ("classes_not_in_jar", ["a.B"], "named_classes_not_in_jar"),
     ("advisory_names_another_module", True, "advisory_names_another_module"),
     ("fixed_classes_not_in_jar", True, "fixed_classes_not_in_jar"), ("below_listed_lines", True, "below_listed_lines"),
-    ("sibling_evidence", "main_module", "sibling_module_undetermined")])
+    ("sibling_evidence", "main_module", "sibling_module_undetermined"),
+    ("sibling_evidence", "fixed_classes_only", "sibling_not_compared")])
 def test_every_flag_of_a_candidate_is_explained(field, value, flag):
     assert nvd.flags_of({field: value}) == [flag]
     said = " ".join(candidate_judging({**PLAIN, "affects": [{**PLAIN["affects"][0], "flags": [flag]}]}))
@@ -1470,8 +1521,8 @@ def test_every_flag_of_a_candidate_is_explained(field, value, flag):
     ("candidate", "classes_added_by_fix", ["a.C"]), ("candidate", "fix_source_directories", ["java"]),
     ("candidate", "fix_commits_elsewhere", ["https://example.org/c"]), ("affects", "classes_in_jar", ["a.B"]),
     *(("affects", "basis", basis) for basis in ("named", "advisory", "cna_package", "cna_cpe", "cna_learned",
-                                                "advisory_direct", "sibling")),
-    ("affects", "sibling", "aggregate"), ("affects", "sibling", "umbrella"),
+                                                "advisory_direct", "sibling", "ranges_differ")),
+    *(("affects", "sibling", kind) for kind in ("aggregate", "umbrella", "unknown")),
     *(("affects", "versions_from", whose) for whose in ("cna", "advisory", "osv"))])
 def test_every_term_of_a_candidate_is_explained(where, field, value):
     held = PLAIN[where] if where == "candidate" else PLAIN[where][0]
@@ -1571,29 +1622,41 @@ def test_siblings_reach_the_files_and_the_mcp_tools(tmp_path, delivery, world, s
     write_all(result, out)
     rows = {(r["id"], r["component"]): r for r in csv.DictReader((out / "candidates.csv").open(encoding="utf-8-sig"))}
     core, jasper, embed = (i["purl"] for i in SRV_ITEMS)
-    assert (rows[("CVE-2025-3101", core)]["reached by"], rows[("CVE-2025-3101", core)]["versions from"]) == (
+    assert ("CVE-2025-3101", core) not in rows      # nothing tells which module has the flaw
+    # Until 1.18 it was put on the main module; such a result is still read.
+    before = {**result, "candidates": {"CVE-2025-3101": {**table["CVE-2025-3104"], "id": "CVE-2025-3101", "affects": {
+        core: {**table["CVE-2025-3104"]["affects"][jasper], "sibling_evidence": "main_module"}}}}}
+    write_all(before, tmp_path / "before")
+    [old] = csv.DictReader((tmp_path / "before" / "candidates.csv").open(encoding="utf-8-sig"))
+    assert (old["reached by"], old["versions from"], old["module not determined by the record"]) == (
         "learned link; OSV attributes the CVE to org.acme.srv:srv, which publishes no jar at this version: the record "
-        "does not say which module; this is the project's main one", "OSV's advisory for the other module")
-    assert rows[("CVE-2025-3101", core)]["module not determined by the record"] == "yes"
+        "does not say which module; this is the project's main one", "OSV's advisory for the other module", "yes")
+    assert rows[("CVE-2025-3104", jasper)]["reached by"] == (
+        "learned link; OSV attributes the CVE to org.acme.srv:srv, and the record names this module")
+    assert rows[("CVE-2025-3106", core)]["reached by"] == (
+        "OSV attributes the CVE to org.acme.srv:srv-core-jdk18on, another build of this very module")
     assert rows[("CVE-2025-3102", embed)]["reached by"] == (
         "learned link; OSV attributes the CVE to org.acme.srv:srv-catalina, whose code this jar bundles: it holds at "
         "least half of its classes")
     assert rows[("CVE-2025-3102", embed)]["module not determined by the record"] == ""
     text = render_summary(result)
-    assert "learned link, for a CVE OSV attributes to another module of the project 4" in text
-    assert "module not determined by the record 1" in text
-    assert ("the jar holds none of the code of the module OSV names 6, the module OSV names could not be read 3, "
-            "nothing tells whether the jar holds the code of the module OSV names 3, the CVE is placed on another "
-            "module of the project 7") in text
+    assert "(reached by a CVE OSV attributes to another module of the project 4), flagged for review: none" in text
+    assert ("the record names another module 2, the jar holds none of the code of the module OSV names 6, nothing tells which "
+            "module of the project the CVE is in 6, the module OSV names could not be read 3, the CVE is placed on another "
+            "module of the project 3") in text
+    assert ("of 3 more pairs of an advisory and a component nothing was told, since the advisory is about another module of the "
+            "project: the service did not answer (3)") in text
     assert "; 1 POMs or jar listings of other modules not read" in text
     service = Service(Config(results=tmp_path / "results", lookup="local"),
                       net=Net(cache_dir=tmp_path / "c", offline=True, transport=ScriptedTransport({"": never})))
     scan_id = service.open_result(str(out))["scan_id"]
     state = service.overview(scan_id)["candidates"]
-    assert state["siblings_not_read"] == 1 and state["pairs_flagged"]["sibling_module_undetermined"] == 1
-    [affected] = service.get_candidate(scan_id, "CVE-2025-3101")["affects"]
+    assert state["siblings_not_read"] == 1 and state["pairs_not_told_because"] == {"failed": 3}
+    [affected] = service.get_candidate(scan_id, "CVE-2025-3104")["affects"]
     assert (affected["sibling"], affected["attributed_to"], affected["sibling_evidence"], affected["flags"]) == (
-        "umbrella", ["org.acme.srv:srv"], "main_module", ["sibling_module_undetermined"])
+        "umbrella", ["org.acme.srv:srv"], "modules_named", [])
+    old = service.open_result(str(tmp_path / "before"))["scan_id"]
+    assert service.get_candidate(old, "CVE-2025-3101")["affects"][0]["flags"] == ["sibling_module_undetermined"]
 
 
 def test_flags_reach_the_files_and_the_mcp_tools(tmp_path, delivery, world, family_world):  # noqa: F811
@@ -1846,6 +1909,18 @@ def test_osv_intervals_respect_ecosystem_and_events():
                          ("6", "6", True), ("7", "8", False), ("8", None, False)]
     assert nvd.ranges_meet("npm", intervals, listed, [Match("v", "yaml", "1.5", "*", "*")])
     assert not nvd.ranges_meet("npm", intervals, listed, [Match("v", "yaml", "4.5", "*", "*")])
+
+
+@pytest.mark.parametrize("broken", [
+    {"ranges": None}, {"ranges": [None]}, {"ranges": [{"type": "ECOSYSTEM", "events": None}]}, {"ranges": [{"type": "ECOSYSTEM", "events": [None]}]}, None,
+    {"package": None}, {"package": "org.acme:web"}])
+def test_an_advisory_with_a_part_that_is_empty_is_read_for_the_rest(broken):
+    ident = "CVE-2026-1234"
+    advisory = osv("GHSA-test", ident, "org.acme:web")
+    [whole] = advisory["affected"]
+    whole |= {"versions": ["1.5"], "ranges": [{"type": "ECOSYSTEM", "events": [{"introduced": "1"}, {"fixed": "2"}]}]}
+    advisory["affected"] = [broken and {"package": whole["package"], **broken}, whole]
+    assert nvd.osv_affected([advisory], "maven", "org.acme:web", ident) == ([("1", "2", False)], {"1.5"})
 
 
 def test_node_platform_condition_is_local():

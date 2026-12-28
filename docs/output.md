@@ -72,6 +72,10 @@ component, upgrade advice; first-party and unidentified files; warnings; data so
 that tells one scan from the next into the same directory, and `script_files` has the SHA-256 of the scripts that components were
 recognised in.
 
+`applications` lists what was delivered itself, where its own coordinates are [no component](candidates.md#the-application-itself---product):
+`purl`, `name`, `version`, `locations`, and in `why_no_component` either `first-party` (you named it) or `name-not-public` (no public
+list has the package, and it has no finding).
+
 ### `sbom.cdx.json`
 
 CycloneDX 1.5 SBOM with vulnerabilities, identity evidence, occurrences and the [dependency
@@ -179,7 +183,9 @@ that of what a reader has to do:
    cleared in several steps, so the numbers of the steps can add up to more than there are.
 3. The vulnerabilities, each with the components it is in, where they are, how each is known, the version that has the fix and what
    the search for a path found. Records that may concern a component, and that nobody has confirmed, are in a table of their own:
-   the 20 most severe, with the number of the rest, which `candidates.csv` has. They do not count as vulnerabilities.
+   the 20 most severe, with the number of the rest, which `candidates.csv` has. A second table names the
+   [advisories that nothing places](candidates.md#advisories-that-nothing-places) on a module of the delivery. Neither counts as
+   vulnerabilities.
 4. All components with licenses, the data sources with their dates, the options, and what the scan asked of services.
 
 Long lists of files and names stop after 20, the places of one component after 3, with the number of the rest and the field of
@@ -214,7 +220,7 @@ does not tell by what follows from it, in the same words:
 | `INCOMPLETE, and a gate exits with 4 instead of 0` | a lookup of a component's name or of its vulnerabilities was due and came to nothing, a file could not be read, or a name was not sent: there may be vulnerabilities that the result does not have | status 4 if nothing counts |
 | `INCOMPLETE, with no effect on a gate` | the same of something else: licenses, upgrade targets, dependencies, the comparison with the published artifact | no effect; for the KEV catalog, status 4 with `--fail-on-kev` |
 | `NOT KNOWN` | it was looked at and could not be told: jars that no source identifies, scripts that no published package has, packed scripts, Python packages without metadata, names without a version, what a jar depends on | no effect |
-| `OUT OF SCOPE` | binwitness does not look at it, or was told not to: projects that were not built or are of an ecosystem it does not read, packages that a project asks for and the delivery does not have or that come from outside the registry, what was taken for your own, [Maven names that are on no public list](network.md#maven-names-that-are-not-known-to-be-public), and what `--no-vulns` or `--no-upgrades` turned off | no effect |
+| `OUT OF SCOPE` | binwitness does not look at it, or was told not to: projects that were not built or are of an ecosystem it does not read, packages that a project asks for and the delivery does not have or that come from outside the registry, what was taken for your own, [Maven names that are on no public list](network.md#maven-names-that-are-not-known-to-be-public), and what `--no-vulns` or `--no-upgrades` turned off, and the packages of the operating system in a container image | no effect |
 
 A line names one or a few of each and the field of `binwitness.json` that lists them. The number of one kind cannot be added to that of
 another, as one file can be in both.
@@ -231,6 +237,10 @@ When a lookup fails (a service is down, or `--offline` finds nothing cached), a 
 up because [its name may not be public](network.md#packages-from-a-registry-of-your-own), the summary has an `INCOMPLETE` line saying what was not checked, `summary.incomplete` in `binwitness.json` counts it, and each
 component whose vulnerabilities were not looked up has `vulnerabilities_checked: false`. No vulnerabilities there means
 "not checked", not "none". The SBOMs and the tables say so as well, each in the way described above.
+
+Where a [local dataset](datasets.md) that is not installed would have answered an offline scan, or looked up a name that is not sent, the
+line after it has the command: `binwitness db sync osv-pypi installs data that this scan did not have`. The log of a gate and
+`report.html` have it as well, and `summary.datasets_to_install` lists the datasets.
 
 A `not asked` line counts the [Maven names and versions that were not sent](network.md#maven-names-that-are-not-known-to-be-public) because
 no public list has them. The scan counts as complete all the same, and the exit status stays as it is. Their components have

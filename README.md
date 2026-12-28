@@ -128,7 +128,9 @@ graph](https://github.com/Wushangyin/binwitness/blob/main/docs/output.md#depende
 Some CVEs never get an advisory that names a package; NVD describes them only by product (a CPE). binwitness
 learns which CPE stands for a package from the CVEs OSV does attribute to it, never by comparing names, and
 lists the CPE's other records that cover the version in use. With the `cvelist` dataset it also reads records
-NVD has not given a CPE yet, as their CNA published them.
+NVD has not given a CPE yet, as their CNA published them. An advisory on another module of a delivered
+library's project gives a candidate where something shows that the library has the flaw, and is listed apart
+where nothing tells.
 
 Candidates are leads for manual review. They are kept out of the findings, the counts and `--fail-on`. They
 need local copies of the data (`binwitness db sync nvd vulns`); without them the summary says candidates were

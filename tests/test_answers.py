@@ -5,7 +5,7 @@ import hashlib
 import pytest
 
 from binwitness import maven, pypitree, staticjs, upgrades, vulns
-from binwitness.net import Net, NetError
+from binwitness.net import Net, NetError, Unreadable
 from binwitness.scan import Options, scan
 
 from helpers import ScriptedTransport, Served, make_jar
@@ -149,3 +149,15 @@ def test_an_answer_that_does_not_cover_what_was_asked_is_not_kept(tmp_path, answ
     assert not found and incomplete == set(asked) and "not one for every package asked" in failure
     found, failures, incomplete = query({"/querybatch": {"results": [{"vulns": [{"id": "GHSA-1", "modified": record["modified"]}]}]}, "/vulns/GHSA-1": record})
     assert [r["id"] for r in found[asked[0]]] == ["GHSA-1"] and not failures and not incomplete
+
+
+def test_a_published_jar_that_cannot_be_read_is_told_from_a_service_that_did_not_answer(tmp_path):
+    """Asking again is of use for the second alone."""
+    zip64 = bytearray(PUBLISHED)
+    end = PUBLISHED.rindex(b"PK\x05\x06")
+    zip64[end + 8:end + 12] = b"\xff" * 4
+    for served, raised in ((Served(bytes(zip64)), Unreadable), (503, NetError)):
+        net = Net(cache_dir=tmp_path / raised.__name__, transport=ScriptedTransport({"lib-1.0.jar": served}), sleep=lambda seconds: None)
+        with pytest.raises(NetError) as refused:
+            maven.published_entries(net, "org.example:lib", "1.0")
+        assert type(refused.value) is raised

@@ -106,7 +106,7 @@ jar 里的 jar 和压缩包同样会打开。已识别的 jar 里有识别不出
 
 ### war 与解开的 jar
 
-war，以及 war 或 jar 解开后的文件夹，没有仓库能认出的哈希。它按自己带的 `pom.properties` 列出，有几份列几个，依据是 `declared`。没有写全 groupId、artifactId 和版本的，在警告里点名，并计为未读文件。
+war，以及 war 或 jar 解开后的文件夹，没有仓库能认出的哈希。它按自己带的 `pom.properties` 列出，有几份列几个，依据是 `declared`。只有一份、写的包又不能确知是公开的，那就是[应用本身](candidates.md#应用本身--product)，不算组件。没有写全 groupId、artifactId 和版本的，在警告里点名，并计为未读文件。
 
 ### 改名又 shade 了其他库的 jar
 
@@ -297,6 +297,8 @@ PyInstaller 打成单个文件的程序也这样处理，请扫描构建它的�
 ### 容器镜像
 
 支持 `docker save` 的 tar 包和 OCI 镜像布局（打成 tar 或解开成目录均可），多平台镜像的每个平台分别检查，以 tar 包里实际带有的平台为准（`docker save` 会提到它没有打包的平台）。按顺序叠加各层，包括 whiteout 删除标记，所以只检查最终镜像中存在的文件。
+
+操作系统的软件包不在范围内，摘要里有一行 `OUT OF SCOPE` 写明，`binwitness.json` 的 `images` 列出这些镜像。要查这些软件包，请用 Trivy 或 Syft。
 
 JDK/JRE 安装目录（`bin/java` 或 `lib/modules` 旁边有 `release` 文件的目录，或名字符合惯例的目录）里，运行时自己的 jar（`rt.jar`、`tools.jar`）会跳过并计数。其他 jar 照常查询，因为常有人往里面添加库（`jre/lib/ext/bcprov-jdk15on-1.60.jar`）：识别不出的列为未识别；只有里面全是 Java 自己的类（`sun.*`、`com.sun.*` 之类）时，才与运行时自己的一起计数。
 

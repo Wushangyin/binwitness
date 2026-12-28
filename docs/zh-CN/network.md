@@ -43,11 +43,11 @@ jar 和 POM 都写着坐标，从未发布过的模块也一样。一个 `groupI
 
 扫描不会因此标为 `INCOMPLETE`，[门禁](gate.md#退出状态码)也不会因此以 4 退出：没有发布过的模块，不会有公开的公告。这不等于它没有漏洞。
 
-有一种例外：`--maven-mirror` 指定的镜像不提供目录页。这时查不出版本后面还有内容的文件名是否公开，按 SHA-1 又认不出的这类 jar 就不查询，`published` 记为 `unchecked`：扫描标为 `INCOMPLETE`，门禁以 4 退出。它也不算应用自己的代码，[可达性分析](reachability.md)里会少了从它出发的路径。
+有一种例外：`--maven-mirror` 指定的镜像不提供目录页。这时查不出版本后面还有内容的文件名是否公开，按 SHA-1 又认不出的这类 jar 就不查询，`published` 记为 `unchecked`：扫描标为 `INCOMPLETE`，门禁以 4 退出。[可达性分析](reachability.md)把这样的 jar 算作应用自己的代码，与 Maven Central 能证明它没有发布过时一样。
 
 名单里没有的名称也可能是公开的：在名单日期之后才发布，或者从来只发布 war 或 zip、没有 jar。后一种里，没改过的文件能按 SHA-1 认出，改过的认不出。运行 `binwitness db sync maven-hashes osv-maven` 可以更新名称。
 
-使用 `--lookup local` 时不向任何服务查询，也不用名单。只有缓存里留有之前联网扫描的结果时，那次没有发送的这次同样略过，两次结果才一致。
+使用 `--lookup local` 时不向任何服务查询，名单只用来判断交付的应用本身[是不是公开的包](candidates.md#应用本身--product)。只有缓存里留有之前联网扫描的结果时，那次没有发送的这次同样略过，两次结果才一致。
 
 0.1.0 到 1.18.0 会把你自己模块的坐标也发出去，用 `--first-party-group` 指明的除外。必须使用这些版本时，请加 `--lookup local` 扫描。
 

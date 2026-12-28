@@ -10,16 +10,17 @@ a Spring Boot jar, what is in neither) is searched on its own: one cannot call a
 """
 from __future__ import annotations
 
+import functools
 import hashlib
 import heapq
 import json
 import re
 import threading
 from bisect import bisect_left
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass, field, replace
 
-from binwitness import classfile, fixes, nvd
+from binwitness import classfile, fixes, nvd, progress
 from binwitness.net import Net, NetError, OfflineMiss, map_parallel
 from binwitness.outgoing import about
 
@@ -47,7 +48,7 @@ EVIDENCE_TEXT = {
                       "deserializer). Such a step never makes a potential path: it shows "
                       "on what condition a finding with no path found would have one",
 }
-# Edges not drawn for want of evidence are counted instead (see Program.dynamic).
+# Edges not drawn for want of evidence are counted instead (see Program.reflective).
 INSUFFICIENT = "classes using reflection may reach more classes than the name rules can infer"
 FINDINGS = {
     "potential_path": "a chain of classes leads from application code to a class the fix changed (or the "
@@ -79,6 +80,7 @@ NOT_COVERED = (
 )
 # A package alone can plausibly select a small family of plugins. Beyond 32 choices it points too widely.
 PACKAGE_MATCH_MAX = 32
+STEPS_TOLD_MAX = 16     # classes whose steps are kept in words: those of a large one are megabytes
 _SIMPLE_NAME = re.compile(r"[^\W\d]\w*")
 _RUNTIME_PART = re.compile(r"[\w$]+")
 _PLATFORM_PACKAGES = ("java.", "javax.", "jdk.", "sun.", "com.sun.")
@@ -124,8 +126,9 @@ class Unit:
     """The classes, and the resources that may name classes, of one jar or of the files of one application found
     outside any jar."""
 
-    def __init__(self, label: str):
+    def __init__(self, label: str, known: dict | None = None):
         self.label = label
+        self._known = known                           # what its classes share with those of other units: classfile.read
         self.classes: dict[str, classfile.ClassInfo] = {}
         self.paths: dict[str, str] = {}               # class -> the entry or location it was read from
         self.by_path: dict[str, str] = {}             # entry -> the class it holds
@@ -177,7 +180,7 @@ class Unit:
                 self.unreadable[name] = f"larger than {CLASS_MAX} bytes, not read"
                 return
             try:
-                info = classfile.read(data)
+                info = classfile.read(data, self._known)
             # The analysis only annotates: whatever a class file does to the reader, the scan goes on without it.
             except Exception as error:   # noqa: BLE001
                 self.unreadable[name] = str(error) if isinstance(error, classfile.Malformed) else \
@@ -326,6 +329,22 @@ def dotted(name: str) -> str:
     return name.replace("/", ".")
 
 
+class _Part:
+    """What a unit gives the graph of every application that can load it, made once for all of them: a delivery's
+    applications have most of their jars in common."""
+
+    def __init__(self, key: str, unit: Unit):
+        self.copies = {name: ((key, info),) for name, info in unit.classes.items()}
+        subtypes: dict[str, list[str]] = {}
+        for name, info in unit.classes.items():
+            for supertype in dict.fromkeys(info.supertypes):
+                subtypes.setdefault(supertype, []).append(name)
+        # a type -> the unit's classes that extend or implement it
+        self.subtypes = {supertype: tuple(names) for supertype, names in subtypes.items()}
+        self.in_classes_dir = [name for name, path in unit.paths.items() if _CLASSES_DIR.search(path)]
+        self.servlet_annotated = sorted(name for name, info in unit.classes.items() if "servlet annotation" in info.marks)
+
+
 @dataclass
 class Entry:
     kind: str
@@ -343,13 +362,14 @@ class Program:
     applications: dict[str, set[str] | None]
     scope: str | None = None
     web: bool = False   # a servlet container runs it: its libraries' servlet annotations and initializers count
-    copies: dict[str, list[tuple[str, classfile.ClassInfo]]] = field(default_factory=dict)
-    subtypes: dict[str, list[str]] = field(default_factory=dict)
+    copies: dict[str, tuple[tuple[str, classfile.ClassInfo], ...]] = field(default_factory=dict)
+    subtypes: dict[str, Sequence[str]] = field(default_factory=dict)
     services: dict[str, list[tuple[str, str, str]]] = field(default_factory=dict)
     resources: dict[str, list[tuple[str, tuple[str, ...]]]] = field(default_factory=dict)
     entries: dict[str, Entry] = field(default_factory=dict)
-    # class -> (cost, previous class, grade, how, unit of the previous class's copy that the step is read from) of
-    # the best way to it: by bytecode and names only
+    # class -> (cost, previous class, grade, the call that dispatch may take to it, unit of the previous class's copy
+    # that the step is read from) of the best way to it: by bytecode and names only. What the step is in words is
+    # made only for a chain that is shown (see _how).
     best: dict[str, tuple] = field(default_factory=dict)
     # the same with steps down the type hierarchy as well, made only to tell when a missing path would exist
     assumed: dict[str, tuple] = field(default_factory=dict)
@@ -362,29 +382,36 @@ class Program:
     # the units visible to the application but not in it (an EAR's lib/): a parent class loader's, which may load
     # its classes before the application's own
     shared: set[str] = field(default_factory=set)
+    parts: dict[str, _Part] = field(default_factory=dict)   # unit -> its part, of all the delivery's applications
+    # how many classes the search reached, and those of them that use reflection: kept when what it found is let go of
+    reached: int = 0
+    reflective: list[str] = field(default_factory=list)
     _sorted_names: list[str] | None = None
-    _instantiable: set[str] | None = None
+    _told: dict[str, dict[tuple[str, int], str]] = field(default_factory=dict)      # the last used last
     _below: dict[str, list[str]] = field(default_factory=dict)
 
     def __post_init__(self):
         for key, unit in self.units.items():
-            for name, info in unit.classes.items():
-                self.copies.setdefault(name, []).append((key, info))
+            if key not in self.parts:
+                self.parts[key] = _Part(key, unit)
+            copies = self.parts[key].copies
+            again = {name: self.copies[name] + copies[name] for name in self.copies.keys() & copies.keys()}
+            self.copies.update(copies)
+            self.copies.update(again)
             for resource, names in unit.resources.items():
                 self.resources.setdefault(resource, []).append((key, names))
         # A war's class loader, and a Spring Boot jar's, load the classes folder (WEB-INF/classes, BOOT-INF/classes)
         # before any jar: a jar's copy of a class it holds is never loaded.
         if self.scope is not None:
-            for name, held in self.copies.items():
-                first = [(k, i) for k, i in held if _CLASSES_DIR.search(self.units[k].paths.get(name, ""))]
-                kept = first + [(k, i) for k, i in held if k in self.shared and (k, i) not in first]
-                if first and len(kept) < len(held):
-                    self.shadowed[name] = [k for k, i in held if (k, i) not in kept]
-                    self.copies[name] = kept
-        for name, held in self.copies.items():
-            for supertype in {s for _, info in held for s in info.supertypes}:
-                if supertype in self.copies:
-                    self.subtypes.setdefault(supertype, []).append(name)
+            for name in dict.fromkeys(name for key in self.units for name in self.parts[key].in_classes_dir):
+                held = self.copies[name]
+                first = [k for k, _ in held if _CLASSES_DIR.search(self.units[k].paths.get(name, ""))]
+                kept = first + [k for k, _ in held if k in self.shared and k not in first]
+                if len(kept) < len(held):
+                    self.shadowed[name] = [k for k, _ in held if k not in kept]
+                    by_unit = dict(held)
+                    self.copies[name] = tuple((k, by_unit[k]) for k in kept)
+        self._find_subtypes()
         for resource, held in self.resources.items():
             if resource.startswith("META-INF/services/"):
                 service = resource[len("META-INF/services/"):].replace(".", "/")
@@ -395,6 +422,26 @@ class Program:
                             self.services.setdefault(service, []).append(
                                 (target, f"{self.units[key].label}!/{resource}", key))
         self._find_entries()
+
+    def _find_subtypes(self):
+        for key in self.units:
+            for supertype, names in self.parts[key].subtypes.items():
+                if supertype not in self.copies:
+                    continue
+                if self.shadowed:
+                    names = tuple(name for name in names if name not in self.shadowed)
+                known = self.subtypes.get(supertype)
+                if known is None:
+                    self.subtypes[supertype] = names
+                elif isinstance(known, list):
+                    known.extend(names)
+                else:
+                    self.subtypes[supertype] = [*known, *names]
+        # What a copy that is never loaded extends does not count.
+        for name in self.shadowed:
+            for supertype in {s for _, info in self.copies[name] for s in info.supertypes}:
+                if supertype in self.copies:
+                    self.subtypes[supertype] = [*self.subtypes.get(supertype, ()), name]
 
     @property
     def label(self) -> str:
@@ -437,15 +484,15 @@ class Program:
                 seen.append(found)
         return seen
 
-    def edges(self, name: str) -> Iterator[tuple[str, int, str, str]]:
+    def edges(self, name: str, told: bool = True) -> Iterator[tuple[str, int, str, str]]:
         """(next class, grade of the evidence as an index of EVIDENCE, how, the unit whose copy of ``name`` the
         step is read from), without the steps to subtypes (see _dispatched): no other step depends on them, since
-        code that creates a subtype refers to it."""
+        code that creates a subtype refers to it. ``told``: whether to say how, which a search has no use for."""
         held = self.copies.get(name, ())
         # Two jars may hold a class, and which of them is loaded is not known; a multi-release jar holds one per
         # Java version, and which of them runs depends on the Java the application runs on. A step only some copies
         # make is inferred, not confirmed; so is one some make only by a name (a string), the others in their code.
-        found = [(key, entry, list(self._steps(name, info))) for key, merged in held
+        found = [(key, entry, list(self._steps(name, info, told))) for key, merged in held
                  for entry, info in self.units[key].versions.get(name, [(None, merged)])]
         everywhere = confirmed = None
         if len(found) > 1:
@@ -465,11 +512,11 @@ class Program:
         for target, where, key in self.services.get(name, ()):
             yield target, 1, f"is registered as its implementation in {where}", held[0][0]
 
-    def _steps(self, name: str, info: classfile.ClassInfo) -> Iterator[tuple[str, int, str]]:
+    def _steps(self, name: str, info: classfile.ClassInfo, told: bool) -> Iterator[tuple[str, int, str]]:
         """The steps one copy of a class makes: (next class, grade, how)."""
         for owner, members in info.refs.items():
             if owner in self.copies:
-                yield owner, 0, _uses(members, owner in info.made)
+                yield owner, 0, _uses(members, owner in info.made) if told else ""
         # "new" is always followed by a call of the constructor; a class file made otherwise still creates one.
         for made in info.made:
             if made in self.copies and made not in info.refs:
@@ -480,13 +527,15 @@ class Program:
         for owner, members in info.functions.items():
             if owner in self.copies:
                 yield owner, 0, (f"makes a lambda or method reference of its {_listed_members(members)}, which "
-                                 f"runs when the function object made is called")
+                                 f"runs when the function object made is called") if told else ""
         for owner, members in info.handles.items():
             if owner in self.copies:
-                yield owner, 1, f"loads a method handle of its {_listed_members(members)}; no call of it is seen"
+                yield owner, 1, (f"loads a method handle of its {_listed_members(members)}; no call of it is seen"
+                                 if told else "")
         for literal in info.literals:
             if literal in self.copies:
-                yield literal, 1, f"its class literal ({dotted(literal).rsplit('.', 1)[-1]}.class) is taken"
+                yield literal, 1, (f"its class literal ({dotted(literal).rsplit('.', 1)[-1]}.class) is taken"
+                                   if told else "")
         for text in info.names:
             target = self.class_named(text)
             if target and target != name:
@@ -536,8 +585,8 @@ class Program:
                                       'class name made at run time, and it loads classes by name')
 
     def _dispatched(self, held, asked: set[tuple[str, str]], wanted: Callable[[str], bool]
-                    ) -> Iterator[tuple[str, list[str], str, str]]:
-        """(subtype, the classes one of which would have to be created, how, unit) of the classes whose method a call through
+                    ) -> Iterator[tuple[str, list[str], tuple[str, str], str]]:
+        """(subtype, the classes one of which would have to be created, the call, unit) of the classes whose method a call through
         dispatch may run, though no code searched creates them: the subtypes of the type called that declare an instance
         method of the name and descriptor called, and of which, or of a subclass that inherits the method, an instance can be
         made. ``asked``: the methods called by a class that was looked at before, which are left out, and to which those of
@@ -551,16 +600,33 @@ class Program:
                 for subtype in self.below(owner):
                     if subtype in self.best or not wanted(subtype) or not self.declares(subtype, method):
                         continue
-                    makers = self.makers(subtype, method)
-                    if not makers:
-                        continue
-                    called = f"{dotted(owner).rsplit('.', 1)[-1]}.{method.split('(', 1)[0]}"
-                    what = "no code searched creates one" if makers == [subtype] else (
-                        f"it runs on an instance of {dotted(makers[0]).rsplit('.', 1)[-1]}"
-                        + (f" or of {len(makers) - 1} more of its subclasses" if len(makers) > 1 else "")
-                        + ", which no code searched creates")
-                    yield subtype, makers, (f"calls {called} through dispatch, which this subtype overrides; {what}, so "
-                                            f"something outside the analysis would have to"), key
+                    if makers := self.makers(subtype, method):
+                        yield subtype, makers, call, key
+
+    def _steps_told(self, name: str) -> dict[tuple[str, int], str]:
+        """How a class makes its steps, by (next class, grade). The ways to many targets begin with the same few classes."""
+        if (steps := self._told.pop(name, None)) is None:
+            steps = {}
+            for target, grade, how, _ in self.edges(name):
+                steps.setdefault((target, grade), how)
+            if len(self._told) >= STEPS_TOLD_MAX:
+                del self._told[next(iter(self._told))]
+        self._told[name] = steps
+        return steps
+
+    def _how(self, previous: str, name: str, grade: int, call: tuple[str, str] | None) -> str:
+        """The step of a way found from ``previous`` to ``name``, in words."""
+        if call is None:
+            return self._steps_told(previous)[name, grade]
+        owner, method = call
+        makers = self.created_for[previous, name]
+        called = f"{dotted(owner).rsplit('.', 1)[-1]}.{method.split('(', 1)[0]}"
+        what = "no code searched creates one" if makers == [name] else (
+            f"it runs on an instance of {dotted(makers[0]).rsplit('.', 1)[-1]}"
+            + (f" or of {len(makers) - 1} more of its subclasses" if len(makers) > 1 else "")
+            + ", which no code searched creates")
+        return (f"calls {called} through dispatch, which this subtype overrides; {what}, so something outside the "
+                f"analysis would have to")
 
     def declares(self, name: str, method: str) -> bool:
         return any(method in info.declared for _, info in self.copies.get(name, ()))
@@ -604,23 +670,6 @@ class Program:
             found = self._below[name] = sorted(seen)
         return found
 
-    def instantiable(self) -> set[str]:
-        """The classes of which an instance can be made: concrete ones, and those with a concrete subtype."""
-        if self._instantiable is None:
-            found: set[str] = set()
-            for name, held in self.copies.items():
-                if any(info.concrete for _, info in held):
-                    stack = [name]
-                    while stack:
-                        current = stack.pop()
-                        if current in found:
-                            continue
-                        found.add(current)
-                        stack += [s for _, info in self.copies.get(current, ()) for s in info.supertypes
-                                  if s in self.copies]
-            self._instantiable = found
-        return self._instantiable
-
     # ---- entry points ---------------------------------------------------------------------------------------
 
     def _find_entries(self):
@@ -644,9 +693,8 @@ class Program:
                     self._infer(self.class_named(text), f"{kind} declared in {descriptor.rsplit('/', 1)[-1]}",
                                 f"{unit.label}!/{descriptor}")
             if library:
-                for name, info in sorted(unit.classes.items()):
-                    if "servlet annotation" in info.marks:
-                        self._infer(name, "servlet annotation in a library", unit.label)
+                for name in self.parts[key].servlet_annotated:
+                    self._infer(name, "servlet annotation in a library", unit.label)
                 for resource in INITIALIZERS:
                     for token in unit.resources.get(resource, ()):
                         self._infer(self.class_named(token), "ServletContainerInitializer", f"{unit.label}!/{resource}")
@@ -695,50 +743,75 @@ class Program:
     def search(self):
         """The best way to every class from the entry points, by bytecode and names: fewest steps inferred from
         names (an inferred entry point counts as one), then fewest steps (Dijkstra's)."""
-        if not self.searched:
+        if not self.best:
             self.searched = True
-            self.best = self._dijkstra(False)
+            heap = []
+            for name, entry in self.entries.items():
+                cost = (0, 1 if entry.inferred else 0, 0)
+                self.best[name] = (cost, None, None, None, None)
+                heap.append((cost, name))
+            heapq.heapify(heap)
+            settled: set[str] = set()
+            while heap:
+                self._settle(heap, self.best, settled)
+            self.reached = len(self.best)
+            # They may load more classes than the name rules can infer.
+            self.reflective = sorted(name for name in self.best if any(info.dynamic for _, info in self.copies[name]))
+
+    def forget_ways(self):
+        """Lets go of what the searches found, which for many applications is most of the memory a scan takes."""
+        self.best, self.assumed, self.created_for, self._told, self._below = {}, {}, {}, {}, {}
+
+    def forget_classes(self):
+        """Lets go of the graph as well, once nothing more is asked of it."""
+        self.forget_ways()
+        self.copies, self.subtypes, self.services, self.resources, self.parts = {}, {}, {}, {}, {}
+        self._sorted_names = None
 
     def search_assuming(self):
         """The best way to every class with steps down the type hierarchy as well: fewest of those, then of names,
         then of steps."""
         self.search()
-        if not self.assumed:
-            self.assumed = self._dijkstra(True)
-
-    def _dijkstra(self, hierarchy: bool) -> dict[str, tuple]:
-        best: dict[str, tuple] = {}
-        heap = []
-        for name, entry in self.entries.items():
-            cost = (0, 1 if entry.inferred else 0, 0)
-            best[name] = (cost, None, None, None, None)
-            heap.append((cost, name))
-        heapq.heapify(heap)
-        settled: set[str] = set()
+        if self.assumed:
+            return
+        # A way without such a step is better than any with one, so what the other search found stands: this one goes
+        # on from the calls of the classes it settled, in the order in which it settled them.
+        self.assumed = dict(self.best)
+        settled = set(self.best)
         asked: set[tuple[str, str]] = set()
+        heap: list[tuple[tuple[int, int, int], str]] = []
+        for cost, name in sorted((way[0], name) for name, way in self.best.items()):
+            self._assume(name, cost, heap, settled, asked)
         while heap:
-            cost, name = heapq.heappop(heap)
-            if name in settled:
+            if at := self._settle(heap, self.assumed, settled):
+                self._assume(*at, heap, settled, asked)
+
+    def _settle(self, heap: list, best: dict[str, tuple], settled: set[str]) -> tuple[str, tuple[int, int, int]] | None:
+        """Takes the nearest class of ``heap`` and the steps from it (Dijkstra's); None when it was taken before."""
+        cost, name = heapq.heappop(heap)
+        if name in settled:
+            return None
+        settled.add(name)
+        for target, grade, _, key in self.edges(name, told=False):
+            if target in settled:
                 continue
-            settled.add(name)
-            for target, grade, how, key in self.edges(name):
-                if target in settled:
-                    continue
-                step = (cost[0] + (grade == 2), cost[1] + (grade == 1), cost[2] + 1)
-                known = best.get(target)
-                if known is None or step < known[0]:
-                    best[target] = (step, name, grade, how, key)
-                    heapq.heappush(heap, (step, target))
-            if hierarchy:
-                # The classes come in the order of their costs: none that calls a method after another did gives a
-                # better way to what the call may run.
-                step = (cost[0] + 1, cost[1], cost[2] + 1)
-                for target, makers, how, key in self._dispatched(self.copies.get(name, ()), asked, lambda target: (
-                        target not in settled and (target not in best or step < best[target][0]))):
-                    best[target] = (step, name, 2, how, key)
-                    self.created_for[name, target] = makers
-                    heapq.heappush(heap, (step, target))
-        return best
+            step = (cost[0], cost[1] + (grade == 1), cost[2] + 1)
+            known = best.get(target)
+            if known is None or step < known[0]:
+                best[target] = (step, name, grade, None, key)
+                heapq.heappush(heap, (step, target))
+        return name, cost
+
+    def _assume(self, name: str, cost: tuple[int, int, int], heap: list, settled: set[str], asked: set[tuple[str, str]]):
+        # The classes come in the order of their costs: none that calls a method after another did gives a better way
+        # to what the call may run.
+        best = self.assumed
+        step = (cost[0] + 1, cost[1], cost[2] + 1)
+        for target, makers, call, key in self._dispatched(self.copies.get(name, ()), asked, lambda target: (
+                target not in settled and (target not in best or step < best[target][0]))):
+            best[target] = (step, name, 2, call, key)
+            self.created_for[name, target] = makers
+            heapq.heappush(heap, (step, target))
 
     def chain(self, target: str, own: Iterable[str] = (), assumed: bool = False) -> list[dict]:
         """The classes from an entry point to ``target``, each with the unit it is read from: the unit whose copy
@@ -748,7 +821,7 @@ class Program:
         own = set(own)
         name, key = target, next((k for k, _ in self.copies[target] if k in own), None)
         while name is not None:
-            _, previous, grade, how, from_key = found[name]
+            _, previous, grade, call, from_key = found[name]
             held = [k for k, _ in self.copies[name]]
             key = key if key in held else held[0]
             step = {"class": dotted(name), "in": self.where(name, key)}
@@ -757,7 +830,7 @@ class Program:
                 step["also_in"] = others[:3] + ([f"{len(others) - 3} more"] if len(others) > 3 else [])
             if previous is not None:
                 step["evidence"] = EVIDENCE[grade]
-                step["how"] = how
+                step["how"] = self._how(previous, name, grade, call)
             steps.append(step)
             name, key = previous, from_key
         return steps[::-1]
@@ -774,13 +847,10 @@ class Program:
         unit = self.units[key]
         return unit.paths[name] if key.startswith(LOOSE) else unit.label
 
-    def dynamic(self) -> list[str]:
-        """Reached classes using reflection may load more classes than the name rules can infer."""
-        return sorted(name for name in self.best if any(info.dynamic for _, info in self.copies[name]))
-
     def serializable(self, name: str) -> bool:
         """Whether a deserializer could make the class run: it is Serializable, and it or a subtype concrete."""
-        return name in self.instantiable() and bool(self.ancestors(name) & SERIALIZABLE)
+        return bool(self.ancestors(name) & SERIALIZABLE) and any(
+            info.concrete for each in (name, *self.below(name)) for _, info in self.copies.get(each, ()))
 
     def classes_count(self) -> int:
         return len(self.copies)
@@ -919,7 +989,8 @@ class FixReader:
         def read(key):
             with about(*dict.fromkeys(cited_for[key])):
                 return self._read(key)
-        for key, answer in zip(keys, map_parallel(read, keys, FIX_WORKERS)):
+        reading = progress.Step(self.log, lambda done: f"reachability: {done} of {len(keys)} diffs read")
+        for key, answer in zip(keys, map_parallel(reading.counting(read), keys, FIX_WORKERS)):
             self.diffs[key] = answer
 
     def fix(self, advisory: dict, searched: bool = True) -> Fix:
@@ -1135,9 +1206,18 @@ def annotate(delivery: Delivery | None, table: dict, items: list[dict],
     without_target = dict.fromkeys(NO_TARGET, 0)
     evidence: dict[str, int] = {}
     conditional = incomplete = unread = partly = apart = without_all = 0
-    for key, ref in pairs:
-        item = named.get(ref) or {}
-        found = _judge(delivery, item, advisories.get(key, {}), classes_of, reader)
+
+    @functools.cache
+    def classes(ref: str) -> tuple[dict[str, set[str]], set[str]]:
+        held = classes_of(named[ref]) or {}
+        return held, set().union(*held.values())
+
+    judged = [_question(delivery, named.get(ref) or {}, advisories.get(key, {}), functools.partial(classes, ref), reader)
+              for key, ref in pairs]
+    classes.cache_clear()
+    _search_for([question for question in judged if isinstance(question, _Question)], delivery, log)
+    for (key, ref), question in zip(pairs, judged):
+        found = question.answer() if isinstance(question, _Question) else question
         table[key]["affects"][ref]["reachability"] = found
         counts[found["finding"]] += 1
         unread += bool((found.get("fix") or {}).get("not_read"))
@@ -1207,7 +1287,126 @@ def why_not(code: str, no_target_because: str | None = None) -> str:
     return f"{text}: {NO_TARGET[no_target_because]}" if code == "no_target" and no_target_because in NO_TARGET else text
 
 
-def _judge(delivery: Delivery | None, item: dict, advisory: dict, classes_of, reader) -> dict:
+@dataclass
+class _Question:
+    """A component's finding whose targets are to be searched for, and what each application gave as an answer."""
+    targets: list[str]
+    from_text: set[str]                                  # those of them the advisory names
+    searched: list[tuple[Program, list[str], list[str]]]     # an application, the component's units there, their targets
+    skipped: list[tuple[Program, str]]                       # one that is not searched, and why
+    base: dict                                           # what the answer says besides
+    fix: Fix
+    ways: list[tuple] = field(default_factory=list)      # every target reached, in every application, as ranked
+    # the best of them, and the best that would take an object created outside the analysis: as ranked, with what the
+    # answer tells of it
+    best: tuple[tuple, dict] | None = None
+    assumed: tuple[tuple, dict] | None = None
+    same_name: bool = False                              # of the best one's target (see _is_same_name)
+
+    def _ranked(self, program: Program, own: list[str], target: str, found) -> tuple:
+        # The strongest evidence first; at that, a class the advisory names before one the fix merely touched;
+        # then the fewest steps inferred from names (or assumed), then the fewest steps.
+        cost, grade = found[target][0], _grade(found[target][0])
+        if self._is_same_name(program, own, target, found):
+            grade = max(grade, 1)
+        return grade, target not in self.from_text, cost, program.label, target
+
+    @staticmethod
+    def _is_same_name(program: Program, own: list[str], target: str, found) -> bool:
+        """Whether a target is an entry point only as the application's class of the same name: whether that copy or
+        the component's is loaded is not known."""
+        return found[target][1] is None and any(k not in own for k, _ in program.copies[target])
+
+    def look(self, program: Program, own: list[str], targets: list[str]):
+        ways = [self._ranked(program, own, target, program.best) for target in targets if target in program.best]
+        self.ways += ways
+        if ways and (self.best is None or min(ways) < self.best[0]):
+            way = min(ways)
+            target = way[-1]
+            chain = program.chain(target, own)
+            self.best = way, {"entry": _entry(program, target, chain), "application": program.label, "chain": chain}
+            self.same_name = self._is_same_name(program, own, target, program.best)
+
+    def assume(self, program: Program, own: list[str], targets: list[str]):
+        ways = [self._ranked(program, own, target, program.assumed) for target in targets if target in program.assumed]
+        if ways and (self.assumed is None or min(ways) < self.assumed[0]):
+            way = min(ways)
+            target = way[-1]
+            chain = program.chain(target, own, assumed=True)
+            self.assumed = way, {"target": dotted(target),
+                                 "assumes": [[dotted(c) for c in each] for each in program.assumptions(target)],
+                                 "entry": _entry(program, target, chain, assumed=True),
+                                 "application": program.label, "chain": chain}
+
+    def answer(self) -> dict:
+        base = dict(self.base)
+        if len(self.searched) + len(self.skipped) > 1:
+            reached_in = {label for *_, label, _ in self.ways}
+            base["applications"] = {"with_path": sorted(reached_in),
+                                    "without_path": sorted({p.label for p, _, _ in self.searched} - reached_in)}
+            if self.skipped:
+                base["applications"]["not_searched"] = [{"application": p.label, "reason_code": why}
+                                                        for p, why in self.skipped]
+        if self.best is None:
+            out = {"finding": "no_path_found", **base,
+                   "targets": _listed(self.targets, self.assumed and self.assumed[0][-1]),
+                   "serializable_targets": sorted({dotted(t) for p, _, mine in self.searched for t in mine
+                                                   if p.serializable(t)})[:LISTED],
+                   "searched": {"applications": len(self.searched),
+                                "entry_classes": sum(len(p.entries) for p, _, _ in self.searched),
+                                "classes_reached": sum(p.reached for p, _, _ in self.searched),
+                                "classes": sum(p.classes_count() for p, _, _ in self.searched)}}
+            if self.fix.not_read:
+                out["fix_incomplete"] = (f"{len(self.fix.not_read)} of the {len(self.fix.read) + len(self.fix.not_read)} "
+                                         f"fix commits or pull requests cited could not be read: classes only they "
+                                         f"changed are not among the targets")
+            if self.assumed:
+                out["if_created"] = self.assumed[1]
+            return {**out, "judged": JUDGED}
+        (grade, *_, target), told = self.best
+        if self.same_name:
+            base["same_name"] = ("the application holds a class of the target's name, and is searched from it; which "
+                                 "copy is loaded is not known")
+        # Ranked as the path is chosen, the evidence before the steps: the chosen target's is the path's.
+        strongest: dict[str, tuple] = {}
+        for each_grade, _, each_cost, _, each in self.ways:
+            strongest[each] = min(strongest.get(each, (each_grade, each_cost)), (each_grade, each_cost))
+        reached = sorted(strongest.items(), key=lambda found: (found[1], found[0]))
+        return {"finding": "potential_path", "evidence": EVIDENCE[grade], **base,
+                "targets": _listed(self.targets, target), "target": dotted(target),
+                "reached": [{"class": dotted(name), "evidence": EVIDENCE[each_grade]}
+                            for name, (each_grade, _) in reached[:LISTED]],
+                "reached_total": len(reached),
+                "reached_digest": hashlib.sha256(json.dumps([[name, each_grade] for name, (each_grade, _) in sorted(reached)])
+                                                 .encode()).hexdigest(),
+                **told, "judged": JUDGED}
+
+
+def _search_for(questions: list[_Question], delivery: Delivery | None, log: Callable[[str], None]):
+    """Asks each application everything there is to ask of it before the next one, whose ways then take the memory of
+    its own."""
+    programs = delivery.programs if delivery else []
+    searching = progress.Step(log, lambda done: f"reachability: {done} of {len(programs)} applications searched")
+    for program in programs:
+        asked = [(question, own, targets) for question in questions
+                 for searched, own, targets in question.searched if searched is program]
+        if not asked:
+            continue
+        program.search()
+        for question, own, targets in asked:
+            question.look(program, own, targets)
+        # Of use only where no application has a path; one that is still to be searched may.
+        if left := [each for each in asked if each[0].best is None]:
+            program.search_assuming()
+            for question, own, targets in left:
+                question.assume(program, own, targets)
+        program.forget_ways()
+        searching.one_more()
+
+
+def _question(delivery: Delivery | None, item: dict, advisory: dict, classes, reader) -> _Question | dict:
+    """What to search the applications for, or the answer when there is nothing to search them for. ``classes``: tells
+    the component's classes, by the unit they are in and all of them."""
     def not_analysed(code, **extra):
         return {"finding": "not_analysed", "reason_code": code, "reason": why_not(code, extra.get("no_target_because")), **extra,
                 "judged": JUDGED_NOTHING}
@@ -1215,14 +1414,13 @@ def _judge(delivery: Delivery | None, item: dict, advisory: dict, classes_of, re
         return not_analysed("not_java")
     if delivery is None:
         return not_analysed("turned_off")
-    held = classes_of(item) or {}
+    held, every = classes()
     holding = [p for p in delivery.programs if any(k in p.units for k in held)]
     if not delivery.has_entries():
         # Then the fix's commits are not fetched either: they could change nothing.
         return not_analysed(idle_reason(holding or delivery.programs))
     if not held:
         return not_analysed("classes_unknown")
-    every = set().union(*held.values())
     fix = reader.fix(advisory, searched=any(p.entries for p in holding)) if reader else Fix()
     from_fix = match_classes(fix.classes, every)
     # The classes the advisory names are targets beside the fix's: a fix often changes a class other than the
@@ -1288,72 +1486,7 @@ def _judge(delivery: Delivery | None, item: dict, advisory: dict, classes_of, re
     # Fewer than all when a target's copy is shadowed, or held only where there is no entry point.
     base = {"targets_total": len(targets), "targets_searched": len({t for _, _, mine in searched for t in mine}),
             "targets_from": sources, **notes}
-
-    def ranked(program, own, target, found):
-        # The strongest evidence first; at that, a class the advisory names before one the fix merely touched;
-        # then the fewest steps inferred from names (or assumed), then the fewest steps.
-        cost, grade = found[target][0], _grade(found[target][0])
-        if found[target][1] is None and any(k not in own for k, _ in program.copies[target]):
-            # An entry point only as the application's class of the same name: whether that copy or the
-            # component's is loaded is not known.
-            grade = max(grade, 1)
-        return (grade, target not in from_text, cost, program.label, target), program, own
-
-    paths = []
-    for program, own, mine in searched:
-        program.search()
-        paths += [ranked(program, own, t, program.best) for t in mine if t in program.best]
-    if len(searched) + len(skipped) > 1:
-        reached_in = {p.label for _, p, _ in paths}
-        base["applications"] = {"with_path": sorted(reached_in),
-                                "without_path": sorted({p.label for p, _, _ in searched} - reached_in)}
-        if skipped:
-            base["applications"]["not_searched"] = [{"application": p.label, "reason_code": why}
-                                                    for p, why in skipped]
-    if not paths:
-        assumed = []
-        for program, own, mine in searched:
-            program.search_assuming()
-            assumed += [ranked(program, own, t, program.assumed) for t in mine if t in program.assumed]
-        chosen = min(assumed, key=lambda found: found[0]) if assumed else None
-        out = {"finding": "no_path_found", **base, "targets": _listed(targets, chosen and chosen[0][-1]),
-               "serializable_targets": sorted({dotted(t) for p, _, mine in searched for t in mine
-                                               if p.serializable(t)})[:LISTED],
-               "searched": {"applications": len(searched),
-                            "entry_classes": sum(len(p.entries) for p, _, _ in searched),
-                            "classes_reached": sum(len(p.best) for p, _, _ in searched),
-                            "classes": sum(p.classes_count() for p, _, _ in searched)}}
-        if fix.not_read:
-            out["fix_incomplete"] = (f"{len(fix.not_read)} of the {len(fix.read) + len(fix.not_read)} fix commits or "
-                                     f"pull requests cited could not be read: classes only they changed are not "
-                                     f"among the targets")
-        if chosen:
-            (*_, target), program, own = chosen
-            chain = program.chain(target, own, assumed=True)
-            out["if_created"] = {"target": dotted(target),
-                                 "assumes": [[dotted(c) for c in each] for each in program.assumptions(target)],
-                                 "entry": _entry(program, target, chain, assumed=True),
-                                 "application": program.label, "chain": chain}
-        return {**out, "judged": JUDGED}
-    (grade, _, cost, _, target), program, own = min(paths, key=lambda found: found[0])
-    chain = program.chain(target, own)
-    if program.best[target][1] is None and any(k not in own for k, _ in program.copies[target]):
-        base["same_name"] = ("the application holds a class of the target's name, and is searched from it; which "
-                             "copy is loaded is not known")
-    # Ranked as the path is chosen, the evidence before the steps: the chosen target's is the path's.
-    strongest: dict[str, tuple] = {}
-    for (each_grade, _, each_cost, _, each), _, _ in paths:
-        strongest[each] = min(strongest.get(each, (each_grade, each_cost)), (each_grade, each_cost))
-    reached = sorted(strongest.items(), key=lambda found: (found[1], found[0]))
-    return {"finding": "potential_path", "evidence": EVIDENCE[grade], **base,
-            "targets": _listed(targets, target), "target": dotted(target),
-            "reached": [{"class": dotted(name), "evidence": EVIDENCE[each_grade]}
-                        for name, (each_grade, _) in reached[:LISTED]],
-            "reached_total": len(reached),
-            "reached_digest": hashlib.sha256(json.dumps([[name, each_grade] for name, (each_grade, _) in sorted(reached)])
-                                             .encode()).hexdigest(),
-            "entry": _entry(program, target, chain),
-            "application": program.label, "chain": chain, "judged": JUDGED}
+    return _Question(targets, from_text, searched, skipped, base, fix)
 
 
 def _entry(program: Program, target: str, chain: list[dict], assumed: bool = False) -> dict:

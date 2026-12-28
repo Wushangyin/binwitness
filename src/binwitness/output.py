@@ -13,7 +13,7 @@ from pathlib import Path
 
 from binwitness import __version__, coverage, dependencies, outgoing, products, reachability, registries, uncovered, upgrades, vulns
 from binwitness.licenses import is_spdx_expression, spdx_id
-from binwitness.nvd import LEFT_OUT
+from binwitness.nvd import LEFT_OUT, NOT_TOLD
 from binwitness.scan import CONFIDENCE, HASH_INDEX_MISSING, OFFLINE_UNKNOWN, dev_only, known_by_a_trace, scopes_of, trace_only
 from binwitness.plan import HOST, advice_text, crossing, crossing_text, families_of, family_text, name_of, only_if, other_ways, plan, step_text, target_text, upgrade_text
 from binwitness.tree import brought_in
@@ -637,17 +637,24 @@ CANDIDATE_COLUMNS = ["id", "severity", "cvss score", "cvss vector", "cvss source
                      "same flaw as finding", "names only another language", "named classes in this jar",
                      "named classes not in this jar", "classes the fix changed", "of them in this jar",
                      "none of the fix's classes in this jar", "module not determined by the record", "fix commits",
-                     "cwe", "description", "url", "data as of", "corroborated"]
+                     "cwe", "description", "url", "data as of", "corroborated", "other module's own classes not read",
+                     "versions in OSV's advisory for the package", "versions in the CNA's record"]
 REACHED_BY = {"learned": "learned link", "relocated": "link learned for relocated coordinates",
               "named": "named in the record", "advisory": "named in the vendor's advisory",
               "cna_package": "package named in the CNA's record", "cna_cpe": "CPE in the CNA's record",
               "cna_learned": "learned link (product in the CNA's record)",
               "advisory_direct": "module named in the vendor's advisory, with its versions",
-              "sibling": "learned link, for a CVE OSV attributes to another module of the project"}
+              "sibling": "a CVE OSV attributes to another module of the project",
+              "ranges_differ": "learned link; NVD's versions hold this one, and those of OSV's advisory for the package do not"}
+UNPLACED_SHOWN = 3
 VERSIONS_FROM = {"nvd": "NVD", "cna": "CNA's record", "advisory": "vendor's advisory",
                  "osv": "OSV's advisory for the other module"}
 SIBLING_EVIDENCE = {"fixed_classes": "holds classes the fix changed", "named_classes": "holds classes the record names",
                     "listing": "holds at least half of its classes", "modules_named": "the record names this module",
+                    "another_build": "another build of this very module",
+                    "fixed_classes_only": "holds classes the fix changed; that module's own were not read, to compare them",
+                    "fixed_classes_not_in_sibling": "holds classes the fix changed, while that module's own jar holds none of them",
+                    # Until 1.18.
                     "main_module": "the record does not say which module; this is the project's main one"}
 
 
@@ -655,11 +662,18 @@ def _reached_text(pair: dict) -> str:
     if pair.get("basis") == "relocated":
         return f"link learned for {pair['learned_for']}, relocated by {pair['relocated_by']}"
     if pair.get("basis") == "sibling":
-        kin = ", ".join(pair["attributed_to"])
-        return (f"learned link; OSV attributes the CVE to {kin}, "
-                + ("whose code this jar bundles: it " if pair["sibling"] == "aggregate" else
-                   "which publishes no jar at this version: ")
-                + SIBLING_EVIDENCE.get(pair["sibling_evidence"], pair["sibling_evidence"]))
+        said, how = f"OSV attributes the CVE to {', '.join(pair['attributed_to'])}, ", pair["sibling_evidence"]
+        if pair["cpe"]:
+            said = "learned link; " + said
+        if how in ("fixed_classes", "named_classes", "listing"):
+            said += "whose code this jar bundles: it " if pair["sibling"] == "aggregate" else "which publishes no jar at this version: "
+        elif how == "main_module":
+            said += "which publishes no jar at this version: "
+        elif how in ("fixed_classes_only", "fixed_classes_not_in_sibling"):
+            said += "and this jar "
+        elif how == "modules_named":
+            said += "and "
+        return said + SIBLING_EVIDENCE.get(how, how)
     return REACHED_BY.get(pair.get("basis", "learned"), "")
 
 
@@ -698,7 +712,9 @@ def candidates_csv(result: dict, path: Path):
                              "yes" if a.get("sibling_evidence") == "main_module" else "",
                              " ".join(f["url"] for f in c.get("fix_commits") or []),
                              " ".join(c["cwe"]), c["description"], c["url"], dates,
-                             (a.get("corroborated_by") or "").replace("_", " ")])
+                             (a.get("corroborated_by") or "").replace("_", " "),
+                             "yes" if a.get("sibling_evidence") == "fixed_classes_only" else "", a.get("osv_versions", ""),
+                             a.get("cna_versions", "")])
         rows.sort(key=lambda r: (SEVERITIES.index(r[1]), r[0], r[9]))
         writer.writerows(rows)
 
@@ -797,6 +813,7 @@ def render_summary(result: dict) -> str:
                             "and version) with one target each" if together else "") + coverage.without_a_target(result))
         lines += _step_lines(result)
         lines += _candidate_lines(s.get("candidates"))
+        lines += _unplaced_lines(result)
         lines += _product_lines(result)
     if not options.get("licenses", True):
         lines.append("licenses     not looked up (--no-licenses)")
@@ -808,6 +825,7 @@ def render_summary(result: dict) -> str:
         lines.append("INCOMPLETE   " + "; ".join(gap.text for gap in failed)
                      + f" (see warnings{', and in binwitness.json ' + ', '.join(fields) if fields else ''})")
         lines += [f"             {_with_one(what, names)}" for _, what, names in registries.told_apart(result, registries.NOT_CHECKED)]
+        lines += [f"             {command}"] if (command := coverage.to_install(result)) else []
     lines += [f"not asked    {_with_one(gap.what, [gap.example])}{f' and {gap.count - 1} more' if gap.count > 1 else ''}"
               f"{f'; {gap.follows}' if gap.follows else ''} (names_not_asked in binwitness.json)" for gap in coverage.not_asked(result)]
     lines += [f"own          {_with_one(what, names)} (kept_back in binwitness.json)" for _, what, names in registries.told_apart(result, registries.OWN)]
@@ -827,6 +845,7 @@ def render_summary(result: dict) -> str:
     if packed := uncovered.packed_alone(result):
         lines.append(f"NOT KNOWN    {uncovered.counted(len(packed), 'packed script')} whose contents are not known: {uncovered.one_of(packed)} "
                      "(see packed_scripts in binwitness.json)")
+    lines += [f"OUT OF SCOPE {_with_one(gap.what, [gap.example])} (Trivy and Syft read them)" for gap in coverage.others(result) if gap.name == "images"]
     unknown_offline = sum(1 for u in result["unidentified"] if u["reason"] == OFFLINE_UNKNOWN)
     if unknown_offline and options.get("lookup") != "online" \
             and "maven-hashes" not in (result.get("data_sources") or {}).get("local", {}):
@@ -905,6 +924,25 @@ def _step_lines(result: dict) -> list[str]:
         [f"             and {more} more" ] if more > 0 else [])
 
 
+def _unplaced_lines(result: dict) -> list[str]:
+    """The advisories about a delivered library's project that nothing places on one of its modules, the first few by name."""
+    counts = ((result.get("summary") or {}).get("candidates") or {}).get("unplaced_advisories")
+    if not counts or not counts["listed"] + counts["not_listed"]:
+        return []
+    named = [f"{' and '.join(p['name'] for p in row['packages'][:2])}: " + ", ".join(
+        a["id"] + (" (known to be exploited)" if a["kev_date_added"] else "") for a in row["advisories"][:UNPLACED_SHOWN])
+        + (f" and {more} more" if (more := len(row["advisories"]) - UNPLACED_SHOWN) > 0 else "")
+        for row in result["unplaced_advisories"][:UNPLACED_SHOWN]]
+    more = counts["rows"] - len(named)
+    rest = f"{counts['not_listed']} other{'' if counts['not_listed'] == 1 else 's'} only counted, each with the reason (unplaced_advisories_not_listed there)"
+    if not named:
+        return [f"not placed   no advisory to look at; {counts['not_listed']} on other modules of what was delivered only counted, each with "
+                "the reason (unplaced_advisories_not_listed in binwitness.json)"]
+    return [f"not placed   {counts['listed']} advisor{'y' if counts['listed'] == 1 else 'ies'} on projects that the delivery holds modules of, where "
+            f"nothing tells which module has the flaw; neither findings nor candidates: {'; '.join(named)}"
+            + (f"; and {more} more project{'' if more == 1 else 's'}" if more > 0 else "") + " (unplaced_advisories in binwitness.json); " + rest]
+
+
 def _candidate_lines(summary: dict | None) -> list[str]:
     if summary is None:  # a result from before 0.4.0
         return []
@@ -927,6 +965,10 @@ def _candidate_lines(summary: dict | None) -> list[str]:
              + (f"; NVD has given no CPE yet to {sum(summary['nvd_records_without_cpe'].values()):,} records"
                 if summary.get("nvd_records_without_cpe") else "")
              + (f" (local {dates})" if dates else "")]
+    if because := summary.get("pairs_not_told_because"):
+        number = sum(because.values())
+        lines.append(f"             of {number} more pair{'' if number == 1 else 's'} of an advisory and a component nothing was told, since the "
+                     "advisory is about another module of the project: " + "; ".join(f"{NOT_TOLD[why]} ({n})" for why, n in because.items()))
     if summary.get("pairs_corroborated"):
         lines.append(f"             {summary['corroborated']} of them corroborated on {summary['pairs_corroborated']} "
                      "component pairs: a record states the affected versions of the component's own line, and its "
@@ -945,7 +987,8 @@ def _candidate_lines(summary: dict | None) -> list[str]:
              ("the vendor's advisory names another module", flagged.get("advisory_names_another_module", 0)),
              ("none of the classes its fix changed in the jar", flagged.get("fixed_classes_not_in_jar", 0)),
              ("only on a line below those the vendor lists", flagged.get("below_listed_lines", 0)),
-             ("module not determined by the record", flagged.get("sibling_module_undetermined", 0))])
+             ("module not determined by the record", flagged.get("sibling_module_undetermined", 0)),
+             ("the classes of the module that OSV names not read, to compare them", flagged.get("sibling_not_compared", 0))])
             # Results of 0.4.3 and 0.4.4 count only the pairs the advisory reached.
             + (f"; {summary['pairs_reached_by_advisory']} pairs reached through the vendor's advisory"
                if summary.get("pairs_reached_by_advisory") and not by_basis else "")

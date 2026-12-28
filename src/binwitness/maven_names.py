@@ -143,7 +143,7 @@ class Public:
 
     def _is_listed(self, name: str) -> bool:
         if name not in self._names:
-            self._names[name] = listed().has(name) or self._db is not None and self._db.known_package(name)
+            self._names[name] = self._db is not None and self._db.known_package(name) or listed().has(name)
         return self._names[name]
 
     def _versions_of(self, name: str) -> frozenset[str]:

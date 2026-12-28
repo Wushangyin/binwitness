@@ -16,8 +16,10 @@ from __future__ import annotations
 import heapq
 import re
 import struct
+from collections.abc import Iterable, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from types import MappingProxyType
 
 MAGIC = b"\xca\xfe\xba\xbe"
 # Constant pool tags -> the bytes an entry of that tag takes after its tag. Utf8 (1) is sized by its own length.
@@ -92,6 +94,10 @@ _ANNOTATION_DEPTH = 32
 _LAMBDA_FACTORY = "java/lang/invoke/LambdaMetafactory"
 
 
+# Most classes make no lambda and load no method handle: one empty mapping for them all, which nothing adds to.
+_NONE: Mapping[str, tuple[str, ...]] = MappingProxyType({})
+
+
 class Malformed(Exception):
     pass
 
@@ -103,7 +109,7 @@ class ClassInfo:
     interfaces: tuple[str, ...]
     flags: int
     # class -> the members of it this class's instructions use: methods as "name()", fields as "name"
-    refs: dict[str, tuple[str, ...]]
+    refs: Mapping[str, tuple[str, ...]]
     names: tuple[str, ...]            # strings its code loads that may name a class or a resource
     marks: tuple[str, ...]            # why a framework calls it: ENTRY_ANNOTATIONS' values, "main"
     dynamic: bool = False             # it loads or calls classes by reflection (REFLECTION)
@@ -119,10 +125,10 @@ class ClassInfo:
     other_supers: tuple[str, ...] = ()
     # class -> the methods the lambdas and method references its code makes are made of (as refs keeps them):
     # they run when the function object made is called
-    functions: dict[str, tuple[str, ...]] = field(default_factory=dict)
+    functions: Mapping[str, tuple[str, ...]] = field(default_factory=dict)
     # class -> the methods and fields of the other method handles its code loads (ldc, a bootstrap method's
     # arguments): what calls them is not seen
-    handles: dict[str, tuple[str, ...]] = field(default_factory=dict)
+    handles: Mapping[str, tuple[str, ...]] = field(default_factory=dict)
     # holds only compile-time constant fields (static final with ConstantValue) and no methods beyond a trivial
     # initializer: javac copies such constants into callers, so no class refers to it at runtime
     constants_only: bool = False
@@ -162,12 +168,13 @@ def argument_slots(descriptor: str) -> int:
                for parameter in _PARAMETER.finditer(found.group(1)))
 
 
-def read(data: bytes) -> ClassInfo:
-    """The references of one class file; Malformed when it is not one."""
+def read(data: bytes, known: dict | None = None) -> ClassInfo:
+    """The references of one class file; Malformed when it is not one. ``known``: what the classes read with it have
+    in common, so that they hold one copy of it: most of the names in one are in many others."""
     if data[:4] != MAGIC or len(data) < 10:
         raise Malformed("not a class file")
     try:
-        return _read(data)
+        return _read(data, {} if known is None else known)
     # ValueError covers UnicodeDecodeError; RecursionError, a nesting no bound caught.
     except (struct.error, IndexError, ValueError, RecursionError) as error:
         raise Malformed(f"unreadable class file: {error.__class__.__name__}: {error}") from None
@@ -333,7 +340,7 @@ def outline(data: bytes) -> Outline:
                        flags, tuple(declared))
 
 
-def _read(data: bytes) -> ClassInfo:
+def _read(data: bytes, known: dict) -> ClassInfo:
     unpack_short = struct.Struct(">H").unpack_from
     unpack_two = struct.Struct(">HH").unpack_from
     count = unpack_short(data, 8)[0]
@@ -687,14 +694,22 @@ def _read(data: bytes) -> ClassInfo:
             instructions(start, length, parts)
         prefixes = tuple(text for text in parts if _NAME_PREFIX.fullmatch(text))
         suffixes = tuple(text for text in parts if _NAME_SUFFIX.fullmatch(text))
-    return ClassInfo(name=name, super_name=super_name, interfaces=interfaces, flags=flags,
-                     refs={owner: tuple(sorted(used)) for owner, used in refs.items()},
-                     names=tuple(text for text in strings if _is_name_like(text)), marks=tuple(sorted(marks)),
-                     dynamic=dynamic, prefixes=prefixes, suffixes=suffixes,
-                     made=tuple(sorted(made)), literals=tuple(sorted(literals)), virtual=tuple(sorted(virtual)),
-                     declared=tuple(sorted(declared)),
-                     functions={owner: tuple(sorted(used)) for owner, used in functions.items()},
-                     handles={owner: tuple(sorted(used)) for owner, used in handles.items()},
+    once = known.setdefault
+
+    def kept(texts: Iterable[str]) -> tuple[str, ...]:
+        texts = tuple(texts)
+        return tuple(map(once, texts, texts))
+
+    def members_kept(members: dict[str, set[str]]) -> dict[str, tuple[str, ...]]:
+        return {once(owner, owner): once(texts := kept(sorted(used)), texts) for owner, used in members.items()} or _NONE
+
+    return ClassInfo(name=once(name, name), super_name=super_name and once(super_name, super_name),
+                     interfaces=kept(interfaces), flags=flags, refs=members_kept(refs),
+                     names=kept(text for text in strings if _is_name_like(text)), marks=tuple(sorted(marks)),
+                     dynamic=dynamic, prefixes=kept(prefixes), suffixes=kept(suffixes),
+                     made=kept(sorted(made)), literals=kept(sorted(literals)),
+                     virtual=tuple(once(call := kept(pair), call) for pair in sorted(virtual)),
+                     declared=kept(sorted(declared)), functions=members_kept(functions), handles=members_kept(handles),
                      constants_only=constants_only)
 
 

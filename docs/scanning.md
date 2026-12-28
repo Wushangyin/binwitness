@@ -141,7 +141,8 @@ group identifies a shaded component. The jar's own coordinate stays empty.
 ### Wars, and jars that were unpacked
 
 A war, and the folder that a war or a jar was unpacked into, has no hash that a registry knows. It is listed by the
-`pom.properties` that it has, each one of them, as `declared`. One that does not state a groupId, an artifactId and a version
+`pom.properties` that it has, each one of them, as `declared`. If it has only one, whose package is not known to be public, that is
+[the application itself](candidates.md#the-application-itself---product) and no component. One that does not state a groupId, an artifactId and a version
 is named in a warning and counted as a file not read.
 
 ### Renamed jars that shade other libraries
@@ -456,6 +457,9 @@ The same goes for a program that PyInstaller packed into one file. Scan the envi
 `docker save` tarballs and OCI image layouts are read, packed as a tar or unpacked into a directory; each
 platform of a multi-platform image is examined on its own, as far as the tar holds it (`docker save` names platforms
 that it did not pack). Layers are applied in order, whiteouts included, so only files present in the final image are examined.
+
+The packages of the operating system are out of scope. An `OUT OF SCOPE` line of the summary says so, and `images` in
+`binwitness.json` lists the images. Trivy and Syft read those packages.
 
 The runtime's own jars (`rt.jar`, `tools.jar`) in a JDK/JRE installation (a directory with a `release` file beside
 `bin/java` or `lib/modules`, or one named like it) are skipped and counted. Any other jar in there is looked up, since

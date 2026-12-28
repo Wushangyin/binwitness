@@ -11,7 +11,7 @@ import re
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass
 
-from binwitness import nvd, upgrades, vulns
+from binwitness import maven_names, nvd, upgrades, vulns
 from binwitness.archive import APPLICATIONS_OWN
 from binwitness.uncovered import first_few
 from binwitness.versions import compare, prerelease
@@ -21,6 +21,7 @@ HINT = "if NVD has it as a product, --product vendor:product:version checks that
 NAMED_BY_THE_USER = "product named by the user"
 # How a component is known that is the application itself, in a form that has no hash.
 STATED_OF_ITSELF = "pom.properties of a war, or of what was unpacked"
+FIRST_PARTY = "first-party"
 # Where an application packed as one archive, or unpacked, keeps its classes and libraries.
 _INSIDE = re.compile(r"(?:!/|/)(?:BOOT|WEB)-INF/")
 # A version that is put in order as it is meant: numbers with points between them, and what follows those. In "9-4-0" and
@@ -35,13 +36,18 @@ _LISTED = re.compile(r"(?:^|/)(?:[^/]*lock[^/]*|npm-shrinkwrap\.json|requirement
 class Application:
     name: str
     version: str | None
-    known: str                      # "component", "first-party", "unidentified", or "unnamed"
+    known: str                      # "component", "first-party", "name-not-public", "unidentified", or "unnamed"
     location: str
     purl: str | None = None
 
     @property
     def label(self) -> str:
         return f"{self.name} {self.version}" if self.version else self.name
+
+
+def is_in_an_application(location: str) -> bool:
+    """Whether it lies in the BOOT-INF or the WEB-INF of one, and so is a part of that."""
+    return bool(_INSIDE.search(location))
 
 
 def _places(result: dict) -> Iterator[str]:
@@ -66,11 +72,17 @@ def applications(result: dict) -> list[Application]:
             for at in item["locations"]:
                 if own := APPLICATIONS_OWN.search(at):
                     stated[at[:own.start()]] = Application(location=at[:own.start()], **known)
-    for kind, entries in (("first-party", result["first_party"]), ("unidentified", result["unidentified"])):
+    for kind, entries in ((FIRST_PARTY, result["first_party"]), ("unidentified", result["unidentified"])):
         for jar in entries:
-            version = (jar.get("coordinate") or "").rpartition(":")[2] if kind == "first-party" else None
+            version = (jar.get("coordinate") or "").rpartition(":")[2] if kind == FIRST_PARTY else None
             jars.update((at, Application(jar["filename"], None if version and version in jar["filename"] else version or None, kind, at))
                         for at in jar["locations"])
+    for one in result.get("applications") or ():
+        for at in one["locations"]:
+            top = at[:own.start()] if (own := APPLICATIONS_OWN.search(at)) else at
+            # The user knows a jar that they named as their own by its file.
+            if top not in jars or one["why_no_component"] != FIRST_PARTY:
+                stated[top] = Application(one["name"], one["version"], one["why_no_component"], top)
     tops = {at[:inside.start()] for at in _places(result) if (inside := _INSIDE.search(at))}
     tops |= stated.keys()
     if len(result["inputs"]) == 1 and result["inputs"][0]["name"] in jars:
@@ -79,7 +91,7 @@ def applications(result: dict) -> list[Application]:
     tops = {top for top in tops if not any(top.startswith((f"{other}!/", f"{other}/")) for other in tops)}
     found = [stated.get(top) or jars.get(top) or Application(posixpath.basename(top) or top, None, "unnamed", top)
              for top in sorted(tops)]
-    found += [jar for at, jar in sorted(jars.items()) if jar.known == "first-party" and at not in tops
+    found += [jar for at, jar in sorted(jars.items()) if jar.known == FIRST_PARTY and at not in tops
               and not any(at.startswith((f"{top}!/", f"{top}/")) for top in tops)]
     return list({(one.label, one.known, one.purl): one for one in reversed(found)}.values())[::-1]
 
@@ -125,7 +137,8 @@ def _of_its_package(one: Application, items: dict[str, dict]) -> str:
         found = len(item["vulnerabilities"])
         return "the advisories of its package were checked, " + (
             f"{found} appl{'ies' if found == 1 else 'y'} to this version" if found else "none applies to this version")
-    return {"first-party": "it is first-party, so advisories of a package were not looked up",
+    return {FIRST_PARTY: "it is first-party, so advisories of a package were not looked up",
+            maven_names.NAME: "the name of its package is on no public list, so there are no advisories of that to look up",
             "unidentified": "it could not be identified, so advisories of a package were not looked up"}.get(
         one.known, "it does not say what package it is, so advisories of one were not looked up")
 

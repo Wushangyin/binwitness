@@ -16,10 +16,11 @@ from pathlib import Path
 
 import pytest
 
-from binwitness import localdb, maven
+from binwitness import localdb, maven, report
 from binwitness.cli import main
 from binwitness.localdb import Fetcher, LocalDb, SyncError, expand
 from binwitness.jar import own_stem
+from binwitness.mcp_server import Config, Service
 from binwitness.net import Net
 from binwitness.output import render_summary
 from binwitness.scan import OFFLINE_UNKNOWN, Options, scan
@@ -993,6 +994,55 @@ def test_central_additions_extend_the_base(tmp_path):
     assert next(s for s in reopened.status() if s["name"] == "maven-hashes")["bytes"] > (tmp_path / "db" / "maven-hashes.db").stat().st_size
 
 
+def _searches(db) -> list:
+    return [[db.maven_groups(a) for a in ("base", "both", "late", "nothing")],
+            [db.maven_versions(g, a) for g, a in (("g", "both"), ("h", "both"), ("g", "late"), ("x", "late"))],
+            [db.maven_released(g, v) for g, v in (("g", "1"), ("g", "9"), ("h", "3"), ("h", "1"))],
+            sorted(db.maven_artifacts()), [db.coordinates_for_sha1(digit * 40) for digit in "123456789"]]
+
+
+def test_a_copy_without_the_indexes_on_names_is_searched_all_the_same_and_gets_them_at_the_next_sync(tmp_path):
+    layer = java_db_layer(tmp_path, [("g", "base", "1", "1" * 40), ("g", "both", "1", "2" * 40)])
+    chunks = {5: HeadOnly(index_chunk(BASE - timedelta(days=20))),
+              6: index_chunk(BASE + timedelta(days=2), published("g", "both", "9", "3" * 40), published("g", "both", "10", "4" * 40),
+                             published("h", "both", "3", "5" * 40), published("g", "both", "1", "2" * 40),
+                             published("g", "late", "2", "6" * 40), published("g", "both", "2", "7" * 40))}
+    db = LocalDb(tmp_path / "db")
+    db.sync(["maven-hashes"], fetcher=fetcher(ScriptedTransport(ghcr_routes(layer, chunks=chunks))), log=lambda m: None)
+    expected = _searches(db)
+    # As the file has them: a version is not sorted here, and one is said once.
+    assert expected[1] == [["1", "9", "10", "2"], ["3"], ["2"], []]
+    assert expected[0] == [["g"], ["g", "h"], ["g"], []] and expected[2] == [True, True, True, False]
+    assert db._unindexed is None    # it has the indexes: no copy with some is made in memory
+    db.close()
+
+    recent = tmp_path / "db/maven-hashes-recent.sqlite"
+
+    def indexes() -> set[str]:
+        with closing(sqlite3.connect(recent)) as file:
+            return {name for (name,) in file.execute("SELECT name FROM sqlite_master WHERE type = 'index' AND sql IS NOT NULL")}
+    whole = indexes()
+    assert {"hashes_artifact", "hashes_release"} <= whole
+    with closing(sqlite3.connect(recent)) as file:
+        file.execute("DROP INDEX hashes_artifact")
+        file.execute("DROP INDEX hashes_release")
+        file.commit()
+    before = recent.read_bytes()
+    old = LocalDb.open(tmp_path / "db")
+    for _ in range(localdb.SEARCHES_UNINDEXED):
+        assert _searches(old) == expected
+    assert old._unindexed is None
+    old.close()
+    assert recent.read_bytes() == before and not {"hashes_artifact", "hashes_release"} & indexes()
+
+    # Nothing new on Central: they are made all the same.
+    checked_long_ago(old)
+    quiet = ScriptedTransport({**central_routes({}, listed=[6, 5]), "": never})
+    synced = LocalDb(tmp_path / "db")
+    assert synced.sync(["maven-hashes"], fetcher=fetcher(quiet), log=lambda m: None)["maven-hashes"].endswith("no new additions on Central")
+    assert indexes() == whole and _searches(synced) == expected
+
+
 def test_a_copy_without_the_file_of_the_additions_says_so_and_gets_them_again(tmp_path):
     layer = java_db_layer(tmp_path, [("g", "base", "1", "1" * 40)])
     chunks = {5: HeadOnly(index_chunk(BASE - timedelta(days=20))),
@@ -1184,6 +1234,46 @@ def test_local_lookup_needs_no_network(tmp_path, bundle):
     # The index is installed: the jar it lacks is not blamed on a missing dataset.
     assert not [w for w in result["warnings"] if "db sync maven-hashes" in w]
     assert "db sync maven-hashes" not in render_summary(result)
+
+
+@pytest.mark.parametrize("missing", [["osv-maven"], ["kev"], ["maven-hashes"], ["osv-maven", "maven-hashes"], []], ids=" ".join)
+def test_what_a_dataset_would_have_answered_is_said_with_the_command_that_installs_it(tmp_path, missing):
+    db = installed(tmp_path, [("org.example", "lib", "1.0", hashlib.sha1(PUBLISHED).hexdigest())])
+    db.remove(missing)
+    db = LocalDb.open(tmp_path / "db")
+    (tmp_path / "lib-1.0.jar").write_bytes(PUBLISHED)
+
+    def scanned(**options):
+        net = Net(cache_dir=tmp_path / "cache", offline=True, transport=ScriptedTransport({"": never}))
+        return scan([tmp_path / "lib-1.0.jar"], net, Options(**options), log=lambda m: None, db=db)
+    result = scanned()
+    assert result["components"] and result["summary"].get("datasets_to_install", []) == missing
+    command = f"binwitness db sync {' '.join(missing)} installs data that this scan did not have"
+    assert (f"\n             {command}\n" in render_summary(result)) is bool(missing)
+    (tmp_path / "out").mkdir()
+    (tmp_path / "out" / "binwitness.json").write_text(json.dumps(result), "utf-8")
+    service = Service(Config(results=tmp_path / "results", lookup="local"), net=Net(cache_dir=tmp_path / "c", offline=True))
+    assert service.overview(service.open_result(str(tmp_path / "out"))["scan_id"])["coverage"].get("to_install") == (command if missing else None)
+    page = report.write(result, tmp_path, tmp_path).read_text("utf-8")
+    assert [name for name in ("osv-maven", "kev", "maven-hashes") if f"; binwitness db sync {name} installs data that this scan did not have." in page] == sorted(
+        missing, key="osv-maven kev maven-hashes".index)
+    # A scan that is to ask the services alone reads none of them.
+    assert "datasets_to_install" not in scanned(lookup="online")["summary"]
+    if missing != ["maven-hashes"]:
+        assert not {"osv-maven", "kev"}.intersection(scanned(vulnerabilities=False)["summary"].get("datasets_to_install", []))
+
+
+def test_a_dataset_is_named_only_for_an_ecosystem_that_is_there_and_if_there_is_no_network(tmp_path):
+    db = LocalDb.open(tmp_path / "db")
+    (tmp_path / "in").mkdir()
+    (tmp_path / "in" / "requirements.txt").write_text("flask==1.0\n", "utf-8")
+    offline = Net(cache_dir=tmp_path / "cache", offline=True, transport=ScriptedTransport({"": never}))
+    result = scan([tmp_path / "in"], offline, Options(lookup="local"), log=lambda m: None, db=db)
+    assert db is None and result["summary"]["datasets_to_install"] == ["osv-pypi"]
+    # A service that is down is no reason to install anything.
+    down = Net(cache_dir=tmp_path / "cache", transport=ScriptedTransport({"": 503}), sleep=lambda s: None)
+    result = scan([tmp_path / "in"], down, Options(lookup="auto"), log=lambda m: None, db=db)
+    assert result["summary"]["incomplete"]["vulnerabilities_not_checked"] == 1 and "datasets_to_install" not in result["summary"]
 
 
 def test_an_offline_scan_without_the_hash_index_says_how_to_identify_jars_locally(tmp_path, bundle):

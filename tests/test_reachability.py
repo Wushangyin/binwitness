@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from binwitness import classfile, fixes, output, reachability
+from binwitness import classfile, fixes, output, progress, reachability
 from binwitness.localdb import LocalDb
 from binwitness.net import Net
 from binwitness.reachability import Delivery, Entry, FixReader, Program, Unit, annotate, match_classes
@@ -62,6 +62,17 @@ def test_calls_through_dispatch_and_the_methods_a_class_declares_are_told_apart(
     assert info.refs["org/lib/Api"] == ("decode()",) and info.refs["org/lib/Base"] == ("handle()",)
     assert "decode()V" in info.declared and "<init>()V" not in info.declared and "run()V" not in info.declared
     assert not classfile.read(make_class("org/lib/Shape", abstract=True)).concrete
+
+
+def test_classes_read_together_have_their_strings_once_and_say_the_same():
+    one = make_class("com/acme/App", calls=(("org/lib/Util", "go"),), strings=("org.lib.Named",), declares=("run",))
+    two = make_class("com/acme/Other", calls=(("org/lib/Util", "go"),), strings=("org.lib.Named",), declares=("run",))
+    known = {}
+    first, second = classfile.read(one, known), classfile.read(two, known)
+    assert (first, second) == (classfile.read(one), classfile.read(two))
+    [owner], [again] = first.refs, second.refs
+    assert owner is again and first.refs[owner] is second.refs[again]
+    assert first.names[0] is second.names[0]
 
 
 def test_a_class_literal_past_index_255_is_read_from_ldc_w():
@@ -226,6 +237,72 @@ def test_a_subtype_is_reached_through_the_code_that_creates_it_and_otherwise_onl
     assert chain[-1]["how"].startswith("calls Codec.decode through dispatch, which this subtype overrides")
     assert "org/lib/QuietCodec" not in graph.assumed and "org/lib/AbstractCodec" not in graph.assumed
     assert graph.assumed["org/lib/SafeCodec"][0][0] == 0
+
+
+def test_what_a_call_through_dispatch_may_run_is_looked_for_in_every_jar_that_has_it():
+    """Of a type that was not delivered nothing is known: a call of it leads nowhere."""
+    app = unit("app", [make_class("com/acme/App", interface_calls=(("org/lib/Codec", "decode"), ("org/gone/Api", "decode")))])
+    jars = [unit(f"{name}.jar", [make_class(f"org/lib/{name}", interfaces=("org/lib/Codec",), declares=("decode",))]) for name in ("One", "Two", "Three", "Four")]
+    graph = program(app, unit("api.jar", [make_class("org/lib/Codec", interface=True)]), *jars,
+                    unit("other.jar", [make_class("org/lib/Other", interfaces=("org/gone/Api",), declares=("decode",))]))
+    graph.search_assuming()
+    assert sorted(graph.assumed.keys() - graph.best.keys()) == ["org/lib/Four", "org/lib/One", "org/lib/Three", "org/lib/Two"]
+
+
+def test_what_a_deserializer_could_make_run_is_serializable_and_can_be_made():
+    lib = unit("lib.jar", [make_class("org/lib/State", interfaces=("java/io/Serializable",)), make_class("org/lib/Below", "org/lib/State"),
+                           make_class("org/lib/Shape", interfaces=("java/io/Serializable",), abstract=True), make_class("org/lib/Round", "org/lib/Shape"),
+                           make_class("org/lib/Idea", interfaces=("java/io/Serializable",), abstract=True), make_class("org/lib/Plain")])
+    graph = program(unit("app", [make_class("com/acme/App")]), lib)
+    assert [name for name in sorted(lib.classes) if graph.serializable(name)] == [f"org/lib/{name}" for name in ("Below", "Round", "Shape", "State")]
+
+
+def test_the_classes_reached_that_use_reflection_are_known_when_the_ways_are_let_go_of():
+    app = unit("app", [make_class("com/acme/App", calls=(("org/lib/Loader", "load"),))])
+    graph = program(app, unit("lib.jar", [make_class("org/lib/Loader", calls=(("java/lang/Class", "forName"),)),
+                                          make_class("org/lib/Unused", calls=(("java/lang/Class", "forName"),))]))
+    graph.search()
+    graph.forget_ways()
+    assert (graph.reached, graph.reflective) == (2, ["org/lib/Loader"])
+
+
+@pytest.mark.parametrize("order", [1, -1])
+def test_of_the_ways_with_a_class_assumed_the_nearest_of_all_applications_is_told(order):
+    codec = {"interface_calls": (("org/lib/Codec", "decode"),)}
+    lib = unit("lib.jar", [make_class("org/lib/Codec", interface=True), make_class("org/lib/FlawedCodec", interfaces=("org/lib/Codec",), declares=("decode",))])
+    wars = [Program({"loose:a": located("a.war", {"a.war!/App.class": make_class("com/acme/App", calls=(("com/acme/Next", "run"),)),
+                                                  "a.war!/Next.class": make_class("com/acme/Next", **codec)}), "lib": lib},
+                    {"loose:a": {"com/acme/App"}}, scope="a.war", web=True),
+            Program({"loose:b": located("b.war", {"b.war!/App.class": make_class("com/acme/App", **codec)}), "lib": lib}, {"loose:b": None}, scope="b.war", web=True)]
+    found, _ = annotated(Delivery(wars[::order]), {"text": "A flaw in FlawedCodec."}, held=("org/lib/Codec", "org/lib/FlawedCodec"), unit_key="lib")
+    assert found["finding"] == "no_path_found" and found["searched"]["applications"] == 2
+    assert (found["if_created"]["application"], len(found["if_created"]["chain"])) == ("b.war", 2)
+
+
+def test_a_longer_way_that_assumes_less_is_the_better_one():
+    app = unit("app", [make_class("com/acme/App", calls=(("org/lib/A", "run"),), interface_calls=(("org/lib/Task", "run"),))])
+    lib = unit("lib.jar", [make_class("org/lib/A", calls=(("org/lib/B", "run"),)), make_class("org/lib/B", calls=(("org/lib/C", "run"),)),
+                           make_class("org/lib/C", interface_calls=(("org/lib/Codec", "decode"),)),
+                           make_class("org/lib/Task", interface=True), make_class("org/lib/Codec", interface=True),
+                           make_class("org/lib/Job", interfaces=("org/lib/Task",), declares=("run",), interface_calls=(("org/lib/Codec", "decode"),)),
+                           make_class("org/lib/FlawedCodec", interfaces=("org/lib/Codec",), declares=("decode",))])
+    graph = program(app, lib)
+    graph.search_assuming()
+    assert [step["class"].rsplit(".", 1)[1] for step in graph.chain("org/lib/FlawedCodec", assumed=True)] == ["App", "A", "B", "C", "FlawedCodec"]
+    assert graph.assumptions("org/lib/FlawedCodec") == [["org/lib/FlawedCodec"]] and graph.assumptions("org/lib/Job") == [["org/lib/Job"]]
+
+
+def test_behind_a_class_assumed_a_longer_way_beats_a_shorter_one_with_another_assumed():
+    app = unit("app", [make_class("com/acme/App", interface_calls=(("org/lib/Task", "run"),))])
+    lib = unit("lib.jar", [make_class("org/lib/Task", interface=True), make_class("org/lib/Codec", interface=True),
+                           make_class("org/lib/Job", interfaces=("org/lib/Task",), declares=("run",), calls=(("org/lib/A", "run"),),
+                                      interface_calls=(("org/lib/Codec", "decode"),)),
+                           make_class("org/lib/A", calls=(("org/lib/B", "run"),)), make_class("org/lib/B", calls=(("org/lib/FlawedCodec", "decode"),)),
+                           make_class("org/lib/FlawedCodec", interfaces=("org/lib/Codec",), declares=("decode",))])
+    graph = program(app, lib)
+    graph.search_assuming()
+    assert [step["class"].rsplit(".", 1)[1] for step in graph.chain("org/lib/FlawedCodec", assumed=True)] == ["App", "Job", "A", "B", "FlawedCodec"]
+    assert graph.assumptions("org/lib/FlawedCodec") == [["org/lib/Job"]]
 
 
 def test_a_class_loaded_by_its_name_is_reached_as_an_inference_from_a_name():
@@ -445,6 +522,130 @@ def test_each_application_is_searched_on_its_own():
     shop_alone = Program({"loose:a": calling}, {"loose:a": None}, scope="a.war", web=True)
     found, _ = annotated(Delivery([shop_alone, only_admin]), {"text": "A flaw in FlawedParser."}, unit_key="lib")
     assert found["finding"] == "no_path_found" and found["searched"]["applications"] == 1
+
+
+def _shared_libraries():
+    """Two jars that hold a class each has, and what calls and extends what in them."""
+    return {
+        "one": unit("one.jar", [make_class("org/lib/Facade", calls=(("org/lib/Codec", "make"),),
+                                           interface_calls=(("org/lib/Codec", "decode"),)),
+                                make_class("org/lib/Codec", interface=True),
+                                make_class("org/lib/PlainCodec", interfaces=("org/lib/Codec",), declares=("decode",)),
+                                make_class("org/lib/Twice", calls=(("org/lib/PlainCodec", "run"),))],
+                    {"META-INF/services/org.lib.Codec": "org.lib.PlainCodec\n"}),
+        "two": unit("two.jar", [make_class("org/lib/Twice"),
+                                make_class("org/lib/FlawedCodec", interfaces=("org/lib/Codec",), declares=("decode",),
+                                           calls=(("org/lib/Twice", "run"),))])}
+
+
+def _wars():
+    calling = make_class("com/acme/App", calls=(("org/lib/Facade", "parse"),))
+    return {"a.war": {"com/acme/App": calling},
+            # This one has its own copy of a class of the libraries, which extends nothing.
+            "b.war": {"com/acme/App": calling, "org/lib/FlawedCodec": make_class("org/lib/FlawedCodec")},
+            "c.war": {"com/acme/App": calling, "org/lib/Twice": make_class("org/lib/Twice", interfaces=("org/lib/Codec",))}}
+
+
+def _war(name, classes, libraries, **more):
+    own = located(name, {f"{name}!/WEB-INF/classes/{each}.class": data for each, data in classes.items()})
+    return Program({f"loose:{name}": own, **libraries}, {f"loose:{name}": None}, scope=name, web=True, **more)
+
+
+def _graph(graph):
+    graph.search_assuming()
+    return {"copies": {name: [key for key, _ in held] for name, held in graph.copies.items()},
+            "subtypes": {name: list(names) for name, names in graph.subtypes.items() if names},
+            "shadowed": graph.shadowed, "services": graph.services, "entries": graph.entries,
+            "chains": {name: graph.chain(name) for name in sorted(graph.best)},
+            "assumed": {name: graph.chain(name, assumed=True) for name in sorted(graph.assumed)}}
+
+
+def test_applications_that_share_their_jars_have_the_graphs_they_have_alone():
+    alone = {name: _graph(_war(name, classes, _shared_libraries())) for name, classes in _wars().items()}
+    assert alone["a.war"]["subtypes"]["org/lib/Codec"] == ["org/lib/PlainCodec", "org/lib/FlawedCodec"]
+    assert alone["b.war"]["subtypes"]["org/lib/Codec"] == ["org/lib/PlainCodec"]
+    assert alone["c.war"]["subtypes"]["org/lib/Codec"] == ["org/lib/PlainCodec", "org/lib/FlawedCodec", "org/lib/Twice"]
+    assert [len(alone[name]["assumed"]["org/lib/FlawedCodec"]) for name in alone] == [3, 1, 3]
+    for order in (list(alone), list(alone)[::-1]):
+        libraries, parts = _shared_libraries(), {}
+        graphs = {name: _war(name, _wars()[name], libraries, parts=parts) for name in order}
+        assert {name: _graph(graphs[name]) for name in order} == alone
+        # What the jars hold is there once, whichever application asks.
+        assert set(parts) == {"one", "two", *(f"loose:{name}" for name in order)}
+        assert graphs["a.war"].copies["org/lib/Facade"] is graphs["b.war"].copies["org/lib/Facade"]
+
+
+def test_the_steps_of_a_class_are_put_into_words_once_for_all_the_ways_that_go_through_it(monkeypatch):
+    names = [f"org/lib/Flawed{number}" for number in range(40)]
+    # Of two ways of naming a class the first is told, as a search takes that.
+    app = make_class("com/acme/App", calls=[(name, "run") for name in names], interfaces=(names[0],))
+    graph = program(unit("app", [app]), unit("lib.jar", [make_class(name) for name in names]))
+    told, edges = [], Program.edges
+    monkeypatch.setattr(Program, "edges", lambda self, name, *how, **more: told.append(name) or edges(self, name, *how, **more))
+    graph.search_assuming()
+    told.clear()
+    ways = {name: graph.chain(name) for name in names}
+    assert told == ["com/acme/App"] and all([step.get("how") for step in way] == [None, "calls run"] for way in ways.values())
+    # What is kept of a large delivery has a bound.
+    for number in range(3 * reachability.STEPS_TOLD_MAX):
+        graph._steps_told(names[number % len(names)])
+    assert len(graph._told) == reachability.STEPS_TOLD_MAX
+
+
+def test_an_application_whose_ways_were_let_go_of_finds_them_again():
+    graph = _war("a.war", _wars()["a.war"], _shared_libraries())
+    before = _graph(graph)
+    reached = graph.reached
+    graph.forget_ways()
+    assert not graph.best and not graph.assumed and not graph._told and graph.searched and graph.reached == reached == len(before["chains"])
+    assert _graph(graph) == before
+
+
+def test_a_better_way_found_later_goes_on_from_the_classes_reached_without_assuming_anything():
+    # Codec.decode is called by a class three steps from the entry and by one a single step from it, which comes later in
+    # the alphabet: the way with a class assumed is the shorter one.
+    lib = unit("lib.jar", [make_class("org/lib/A1", calls=(("org/lib/A2", "run"),)),
+                           make_class("org/lib/A2", interface_calls=(("org/lib/Codec", "decode"),)),
+                           make_class("org/lib/Z1", interface_calls=(("org/lib/Codec", "decode"),)),
+                           make_class("org/lib/Codec", interface=True),
+                           make_class("org/lib/FlawedCodec", interfaces=("org/lib/Codec",), declares=("decode",),
+                                      calls=(("org/lib/Behind", "run"),)),
+                           make_class("org/lib/Behind")])
+    app = unit("app", [make_class("com/acme/App", calls=(("org/lib/A1", "run"), ("org/lib/Z1", "run")))])
+    graph = program(app, lib)
+    graph.search_assuming()
+    assert [step["class"] for step in graph.chain("org/lib/Behind", assumed=True)] == [
+        "com.acme.App", "org.lib.Z1", "org.lib.FlawedCodec", "org.lib.Behind"]
+    assert graph.assumptions("org/lib/Behind") == [["org/lib/FlawedCodec"]]
+    assert "org/lib/Behind" not in graph.best
+
+
+def test_an_application_is_let_go_of_before_the_next_is_searched(monkeypatch):
+    libraries, parts = _shared_libraries(), {}
+    graphs = [_war(name, classes, libraries, parts=parts) for name, classes in _wars().items()]
+    held = []
+    search = Program.search
+
+    def searching(self):
+        held.append([bool(each.best) for each in graphs if each is not self])
+        search(self)
+    monkeypatch.setattr(Program, "search", searching)
+    found, _ = annotated(Delivery(graphs), {"text": "A flaw in FlawedCodec."}, held=("org/lib/FlawedCodec",), unit_key="two")
+    assert len(held) >= len(graphs) and not any(map(any, held))
+    assert found["finding"] == "no_path_found" and found["if_created"]["application"] == "a.war"
+    # The second has a class of that name of its own: there was nothing to search it for.
+    assert not any(graph.best for graph in graphs) and [graph.reached > 0 for graph in graphs] == [True, False, True]
+
+
+def test_a_long_search_says_how_far_it_has_come(tmp_path, monkeypatch):
+    monkeypatch.setattr(progress, "SAID_EVERY", 0.0)
+    libraries, said = _shared_libraries(), []
+    reader = FixReader(Net(cache_dir=tmp_path, transport=ScriptedTransport({"/commit/": DIFF}), sleep=lambda s: None), log=said.append)
+    annotated(library_graph(), {"references": [COMMIT], "text": "A flaw."}, reader=reader)
+    annotated(Delivery([_war(name, classes, libraries) for name, classes in _wars().items()]), {"text": "A flaw in FlawedCodec."},
+              held=("org/lib/FlawedCodec",), unit_key="two", log=said.append)
+    assert [line for line in said if line.endswith((" read", " searched"))] == ["reachability: 1 of 1 diffs read", *(
+        f"reachability: {done} of 3 applications searched" for done in (1, 2))]     # one has a class of that name of its own
 
 
 def test_the_reached_target_s_evidence_is_the_path_s():
@@ -2172,7 +2373,8 @@ def test_reflective_name_parts_find_only_one_runtime_segment_among_thousands():
     graph.search()
     assert set(graph.best) == {"app/Wire", *factories}
     for target in factories:
-        cost, _, grade, how, _ = graph.best[target]
+        cost, _, grade, _, _ = graph.best[target]
+        how = graph.chain(target)[-1]["how"]
         assert (cost, grade) == ((0, 1, 1), 1)
         assert f'"{PREFIX}"' in how and f'"{SUFFIX}"' in how and "run time" in how and "by name" in how
 

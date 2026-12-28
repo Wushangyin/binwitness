@@ -702,7 +702,7 @@ def test_overview_preserves_candidate_summary_fields(tmp_path, result_dir):
     result = json.loads(path.read_text("utf-8"))
     counts = {"checked": True, "total": 1, "components": {"with_link": 1, "without_link": 0, "not_checked": 0}}
     details = {"corroborated": 1, "pairs_corroborated": 1, "pairs_corroborated_by": {"fixed_classes": 1},
-               "pairs_by_basis": {"learned": 1}, "records_from_cna": 0, "fix_commits": {"found": 1}}
+               "pairs_by_basis": {"learned": 1}, "records_from_cna": 0, "records_from_osv": 1, "fix_commits": {"found": 1}}
     result["summary"]["candidates"] = {**counts, **details}
     path.write_text(json.dumps(result), "utf-8")
     assert service(tmp_path).open_result(str(result_dir))["candidates"] == {**counts, **details}

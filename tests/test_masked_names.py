@@ -15,12 +15,14 @@ import tarfile
 import pytest
 
 from binwitness import basis, codesearch, codestore, masking
+from binwitness.localdb import LocalDb
 from binwitness.mcp_server import Config, Refused, Service, _scrub_unidentified_reason
 from binwitness.net import Net
 from binwitness.output import write_all
 from binwitness.places import public_sources
 from binwitness.scan import Options, scan
 from helpers import ScriptedTransport, make_class, make_image, make_jar, make_zip
+from test_localdb import fetcher, osv_zip
 
 MARK = "zqx"
 # The packages that a project or lock file states: no scan can tell a private one from one of a registry, and docs/mcp.md says so.
@@ -297,6 +299,13 @@ def with_candidate(out, result):
     result["summary"]["candidates"] = {
         "checked": True, "total": 1, "pairs": len(of_maven),
         "components": {"with_link": len(of_maven), "without_link": 0, "not_checked": 0}}
+    # An advisory on another module of the project of them all, by a fork's parent POM.
+    result["unplaced_advisories"] = [{
+        "packages": [{"name": "org.vulnlib:vulnlib-parent", "jar": "pom"}],
+        "advisories": [{"id": "CVE-2097-1001", "severity": "HIGH", "kev_date_added": None, "packages": ["org.vulnlib:vulnlib-parent"],
+                        "versions": "before 2.0", "delivered_versions": sorted({component["version"] for component in of_maven})}],
+        "components": [{"purl": component["purl"], "name": component["name"], "version": component["version"], "same_project": True,
+                        "parents": ["com.zqxgroup:zqxparent:1.0-zqxver", "org.vulnlib:vulnlib-parent:1.0.0"]} for component in of_maven]}]
     # A mirror that was asked, and an error with a name in it.
     result["data_sources"]["online"] = {**(result["data_sources"].get("online") or {}), "zqxmirror.example": {"from": "2026-01-01", "to": "2026-01-01"}}
     result["reachability"].setdefault("unreadable_resource_examples", []).append(
@@ -401,10 +410,21 @@ def marked(value, path=""):
                 yield path, word
 
 
+# As in a real scan, where the name of what was delivered is on no list, and so is no component.
+JUDGED = pytest.mark.judged("org.vulnlib:vulnlib", "org.mergedlib:mergedlib")
+
+
+def advisories_here(tmp_path):
+    db = LocalDb(tmp_path / "db")
+    advisory = {"id": "GHSA-other", "affected": [{"package": {"ecosystem": "Maven", "name": "org.other:other"}, "versions": ["1.0"]}]}
+    db.sync(["osv-maven"], fetcher=fetcher(ScriptedTransport({"/Maven/all.zip": osv_zip(advisory)})), log=lambda _: None)
+    return LocalDb.open(tmp_path / "db")
+
+
 @pytest.mark.parametrize("shape, online, with_store", [
-    ("zip", True, True), ("folder", False, True), ("image", False, True), ("tar", True, True), ("folder", True, False),
-    ("tar", False, False)])
-def test_no_name_of_the_application_is_in_any_answer(shape, online, with_store, tmp_path, monkeypatch):
+    ("zip", True, True), pytest.param("folder", False, True, marks=JUDGED), ("image", False, True), ("tar", True, True), ("folder", True, False),
+    pytest.param("tar", False, False, marks=JUDGED)])
+def test_no_name_of_the_application_is_in_any_answer(shape, online, with_store, tmp_path, monkeypatch, request):
     monkeypatch.setenv("GITHUB_TOKEN", "test-token")
     place = tmp_path / "zqxclient"
     place.mkdir()
@@ -412,11 +432,15 @@ def test_no_name_of_the_application_is_in_any_answer(shape, online, with_store, 
     empty = place / "zqxempty"
     empty.mkdir()
     (empty / "zqxnote.txt").write_text("nothing to identify", "utf-8")
-    out, result = scanned(place, [source, empty], online)
+    # With advisories to look the application up in, it turns out to be no component of itself.
+    is_judged = request.node.get_closest_marker("judged") is not None
+    out, result = scanned(place, [source, empty], online, **({"db": advisories_here(tmp_path)} if is_judged else {}))
     assert len(result["warnings"]) >= 25
     for key in ("first_party", "unidentified", "components", "not_covered", "not_read", "missing_dependencies", "outside_registry",
                 "packed_scripts", "unpinned_requirements", "from_a_folder", "inputs", "kept_back"):
         assert MARK in json.dumps(result[key], ensure_ascii=False).lower(), key
+    assert [one["name"] for one in result["applications"]] == (
+        ["com.zqxgroup:zqxloose", "com.zqxgroup:zqxwarart"] if is_judged else [])
     report = place / "zqxreport.csv"
     report.write_text(report_of_another_scanner(result), "utf-8")
     with_candidate(out, result)
@@ -442,6 +466,10 @@ def test_no_name_of_the_application_is_in_any_answer(shape, online, with_store, 
         kept = codestore.CodeStore.open(out)
         starts = [key for key in kept.resources if "zqxtoken" in kept.read_resource_text(key)]
         assert len(starts) == START_FILES and len({answer["resource"] for answer in read}) == len(kept.resources)
+    # The versions of the delivery that an advisory is of are called what they are called in the coordinates beside them.
+    [row] = [row for tool, answer in given if tool == "list_candidates" for row in answer.get("unplaced_advisories") or ()][:1]
+    [advisory] = row["advisories"]
+    assert advisory["delivered_versions"] == sorted({component["component"].rpartition("@")[2] for component in row["components"]})
     # Offline, nothing says that the library is a published one.
     library_names = ("pkg:maven/org.vulnlib/vulnlib@1.0.0", "org.vulnlib:vulnlib", "WEB-INF/lib/vulnlib-1.0.0.jar", " > lodash@4.17.4") if online else ()
     parents = [parent for component in result["components"] for file in component["files"] for parent in (file.get("dependencies") or {}).get("also_from", ())]
@@ -451,6 +479,13 @@ def test_no_name_of_the_application_is_in_any_answer(shape, online, with_store, 
                                  "zqxgitdep2@1.0.0", "zqxgitpackage@2.0", "zqxours-web@4.0", "zqxgitpoetry@5.0"}, ways
     for name in ("pkg:npm/lodash@4.17.4", "/package-lock.json", "/pom.xml", "WEB-INF/lib/", *library_names):
         assert name in said, name
+
+
+def test_the_name_of_what_was_delivered_is_masked_in_any_text():
+    masker = codestore.masker_without_store({"components": [], "first_party": [], "unidentified": [], "inputs": [{"name": "zqx.war"}], "warnings": [],
+                                             "applications": [{"purl": "pkg:maven/com.zqxgroup/zqxtill@3.1", "name": "com.zqxgroup:zqxtill", "version": "3.1",
+                                                               "why_no_component": "name-not-public", "locations": ["zqx.war!/META-INF/pom.properties"]}]})
+    assert MARK not in masker.scrub_text("read from com.zqxgroup:zqxtill and pkg:maven/com.zqxgroup/zqxtill@3.1")
 
 
 def test_no_name_is_in_what_is_said_of_reviews_that_cite_the_projects_files(tmp_path):
@@ -616,7 +651,7 @@ def test_the_reasons_that_a_warning_counts_by_are_our_own_words():
     from binwitness import nvd
     # What is counted is in the table.
     source = Path(nvd.__file__).read_text("utf-8")
-    counted = set(re.findall(r'"([a-z]+(?:_[a-z]+)+)"', "\n".join(re.findall(r"left_out\[[^\]]*\]|outcome = .*\n.*", source))))
+    counted = set(re.findall(r'"([a-z]+(?:_[a-z]+)+)"', "\n".join(re.findall(r"left_out\[[^\]]*\]|leave_out\(.*|outcome = .*\n.*", source))))
     assert "sibling_not_told" in counted and counted <= nvd.LEFT_OUT.keys()
     warning = nvd.siblings_left_out({"pairs_left_out": dict.fromkeys(nvd.LEFT_OUT, 3)}, offline=True)
     for start, shown in (("", ""), ("acme.zip!/portal/sibling_portal.war: ", "J1.zip!/<folder1>/J2.war: ")):

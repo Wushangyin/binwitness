@@ -56,6 +56,8 @@ licenses     permissive 34
 
 全部信息：组件及其证据、位置、文件哈希、与发布件的比对、同一文件的其他坐标、许可证、漏洞及每个受影响组件的[可达性](reachability.md)、升级建议；自有文件和未识别文件；警告；各数据源及获取时间。`identity` 是一个随机值，用来区分写进同一目录的前后两次扫描；`script_files` 是认出组件的那些脚本各自的 SHA-256。
 
+`applications` 列出交付的应用本身，只列自己的坐标[不算组件](candidates.md#应用本身--product)的：`purl`、`name`、`version`、`locations`，原因写在 `why_no_component`：`first-party` 是你用选项指明的，`name-not-public` 是公开名单里没有这个包，也没有它的发现。
+
 ### `sbom.cdx.json`
 
 CycloneDX 1.5 SBOM，含漏洞、识别证据、出现位置和[依赖关系图](#依赖关系图)。
@@ -118,7 +120,7 @@ SPDX 2.3 SBOM，包与 CycloneDX 相同：每个输入、每个文件各一个�
 
 1. 不知道的，[分四类](#不知道的分四类)：失败的和关掉的查询，应用自身的情况（有没有用 `--product` 查过它自己的产品公告），没能查询的脚本，名称或版本不明的文件，依赖不在结果里的项目，以及扫描的警告。
 2. 要改什么：`upgrades.csv` 里的各步，顺序相同，写明每一步能消除什么、还剩什么及原因，[为什么不用公告写的较低修复版本](upgrades.md#为什么不是较低的版本)（`Not lower`），以及还有哪些别的做法。只因另一步的目标才需要做的步骤，缩进在那一步下面。后面是没能核对任何版本的组件，以及已接受的风险。同一条漏洞涉及几个组件时，会在几步里各消除一次，所以各步的数字相加可能多于漏洞总数。
-3. 各条漏洞：涉及哪些组件、在哪里、组件是怎样认出来的、哪个版本修复，以及路径搜索的结果。可能与某个组件有关、没有人确认过的记录另列一张表：最严重的 20 条，并写明还有多少条，其余在 `candidates.csv`。它们不算进漏洞数。
+3. 各条漏洞：涉及哪些组件、在哪里、组件是怎样认出来的、哪个版本修复，以及路径搜索的结果。可能与某个组件有关、没有人确认过的记录另列一张表：最严重的 20 条，并写明还有多少条，其余在 `candidates.csv`。[无法归属到模块的公告](candidates.md#无法归属到模块的公告)再列一张表。两张表都不算进漏洞数。
 4. 全部组件及许可证，各数据源及日期，所用选项，以及扫描向服务询问了什么。
 
 文件和名称的长列表只列前 20 项，同一个组件的位置只列前 3 处，并写明还有多少项、完整的在 `binwitness.json` 的哪个字段。漏洞、步骤和组件不会截断。
@@ -144,7 +146,7 @@ SPDX 2.3 SBOM，包与 CycloneDX 相同：每个输入、每个文件各一个�
 | `INCOMPLETE, and a gate exits with 4 instead of 0` | 该查组件名称或漏洞而没查成，有文件读不出来，或有名称没有发送：可能有漏洞不在结果里 | 没有要计入的时，状态码是 4 |
 | `INCOMPLETE, with no effect on a gate` | 没查成的是别的：许可证、升级目标、依赖关系、与发布件的比对 | 不影响；KEV 目录取不到、又用了 `--fail-on-kev` 时是 4 |
 | `NOT KNOWN` | 查过，但判断不出来：没有任何来源认识的 jar、哪个已发布的包里都没有的脚本、打包脚本、没有元数据的 Python 包、只有名称没有版本的包、某个 jar 依赖什么 | 不影响 |
-| `OUT OF SCOPE` | binwitness 不查，或被要求不查：没有构建的项目和不读取的生态，项目要用而交付物里没有的包，不是来自注册表的包，当成自有的包，[公开名单里没有的 Maven 名称](network.md#不确定是否公开的-maven-名称)，以及用 `--no-vulns`、`--no-upgrades` 关掉的查询 | 不影响 |
+| `OUT OF SCOPE` | binwitness 不查，或被要求不查：没有构建的项目和不读取的生态，项目要用而交付物里没有的包，不是来自注册表的包，当成自有的包，[公开名单里没有的 Maven 名称](network.md#不确定是否公开的-maven-名称)，用 `--no-vulns`、`--no-upgrades` 关掉的查询，以及容器镜像里操作系统的软件包 | 不影响 |
 
 每一项给出一个或几个例子，并写明完整清单在 `binwitness.json` 的哪个字段。不同类的数目不能相加，同一个文件可能两类都算。
 
@@ -155,6 +157,8 @@ SPDX 2.3 SBOM，包与 CycloneDX 相同：每个输入、每个文件各一个�
 ### 各行的含义
 
 查询失败时（服务宕机，或 `--offline` 时缓存里没有），有文件读不出来时，或有包因[名字可能不公开](network.md#来自自有包仓库的包)而没有查询时，摘要中会有一行 `INCOMPLETE` 说明哪些没查，`binwitness.json` 的 `summary.incomplete` 给出计数，没查漏洞的组件标有 `vulnerabilities_checked: false`。这些组件漏洞为零的意思是「没查」，不是「没有」。SBOM 和表格也会按上文所述的方式写明。
+
+离线扫描没查成、或名称没有发送时，如果装上某个[本地数据集](datasets.md)就能查，下一行会写出命令：`binwitness db sync osv-pypi installs data that this scan did not have`。门禁的日志和 `report.html` 里也有，`summary.datasets_to_install` 列出这些数据集。
 
 `not asked` 一行统计[没有发送的 Maven 名称和版本](network.md#不确定是否公开的-maven-名称)，因为公开名单里没有它们。扫描仍算查全，不影响退出状态码。没有查询漏洞的组件同样标有 `vulnerabilities_checked: false`，原因写在 `vulnerabilities_not_asked`。`names_not_asked` 列出这些名称，`summary.names_not_asked` 有个数和名单的日期（`public_as_of`）。
 

@@ -253,6 +253,8 @@ class Walker:
     # ``lists`` is given it: to unpack all layers for that once more takes as long as the first time.
     images: dict[tuple[str, ...], tuple[dict[str, int], dict[str, str], set[str]]] = field(default_factory=dict)
     resource_max: int = CODE_MAX_SIZE
+    # The images that were gone through, each by its location.
+    read_images: list[str] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
     # Where something is that could not be opened or read whole: what it holds is not in the result.
     not_read: list[str] = field(default_factory=list)
@@ -1069,6 +1071,7 @@ class Walker:
         held = self.images.get((location, *layers)) or self._in_the_end(open_layer, layers, location)
         if held is None:
             return
+        self.read_images.append(location)
         final, links, folders = held
         homes, told = _java_homes(final), _told_packages(final)
         named_by_links: dict[str, list[str]] = {}

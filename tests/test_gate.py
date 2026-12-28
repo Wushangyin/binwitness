@@ -301,7 +301,10 @@ def test_25_no_list_of_what_is_exploited(judge):
     old, new = scan(findings=[found(severity="LOW")]), scan(findings=[found(severity="LOW")], incomplete={"kev_catalog_unavailable": True})
     status, said, outcome = judge(old, new, *WITH_KEV)
     assert status == 4 and open_questions(outcome) == ["no-exploit-data"]
-    assert "the new scan could not look up what is known to be exploited" in said
+    assert "the new scan could not look up what is known to be exploited" in said and "db sync" not in said
+    new["summary"]["datasets_to_install"] = ["osv-npm", "kev"]
+    said = judge(old, new, *WITH_KEV)[1]
+    assert "exploited (CISA KEV) (binwitness db sync kev installs data that this scan did not have)" in said
     assert judge(old, new)[0] == 0      # it was not asked for
     new["vulnerabilities"]["CVE-2026-2000"] = scan(findings=[found("CVE-2026-2000")])["vulnerabilities"]["CVE-2026-2000"]
     assert judge(old, new, *WITH_KEV)[0] == 3

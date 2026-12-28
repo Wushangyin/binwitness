@@ -84,14 +84,15 @@ published has no public advisory. That is not to say that it has no vulnerabilit
 
 There is one exception, with a `--maven-mirror` that serves no directory pages. Whether a file name with something after the version
 is public cannot be found out there, so a jar with such a name that its SHA-1 does not identify is not asked about. Its `published`
-is `unchecked`: the scan is `INCOMPLETE`, and a gate ends with 4. Nor is the jar taken for the application's own code, so that the
-paths which start in it are missing from the [reachability analysis](reachability.md).
+is `unchecked`: the scan is `INCOMPLETE`, and a gate ends with 4. For the [reachability analysis](reachability.md) such a jar counts as
+the application's own code, as it does where Maven Central shows that nobody published it.
 
 A name can be public all the same. It may have been published after the date of the list, or never as a jar, only as a war or a zip; of
 the latter an unchanged file is known by its SHA-1, and a changed one is not. `binwitness db sync maven-hashes osv-maven` brings the
 names up to date.
 
-With `--lookup local` nobody is asked anything, and the list is not used. Only what an earlier online scan held back is left out
+With `--lookup local` nobody is asked anything. The list then only tells whether what was delivered is itself
+[a public package](candidates.md#the-application-itself---product). Only what an earlier online scan held back is left out
 again, if its answers are in the cache, so that the result is the same as that of the online scan.
 
 Versions 0.1.0 to 1.18.0 sent the coordinates of your own modules as well, unless `--first-party-group` named them. If you have to

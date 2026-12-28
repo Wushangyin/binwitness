@@ -7,6 +7,8 @@ platform's own list of its classes (Java 8 to 21).
 """
 from __future__ import annotations
 
+import functools
+
 # The parts of the keys, in small letters and without hyphens and underscores.
 KEY_WORDS = frozenset("""
 abandonedconnectiontimeout abandonedusagetracking abandonwhenpercentagefull abstract accept acceptcharset acceptcount
@@ -1283,7 +1285,7 @@ sun: applet audio awt beans corba datatransfer dc font instrument invoke io java
  misc net nio org print reflect rmi security swing text tools tracing usagetracker util
 """
 
-# By package; a line that begins with a space goes on with the package before it.
+# By package; a line that begins with a space goes on with the package before it. See java_classes().
 JAVA_CLASSES = """
 com/sun/jndi/cosnaming: CNCtxFactory
 com/sun/jndi/dns: DnsContextFactory
@@ -1789,3 +1791,21 @@ org/xml/sax/helpers: AttributeListImpl AttributesImpl DefaultHandler LocatorImpl
 sun/jdbc/odbc: JdbcOdbcDriver
 sun/misc: BASE64Decoder BASE64Encoder Unsafe
 """
+
+
+# What the names begin with of the packages that only a JDK has, those of Java SE 21 without the ones that libraries have as well
+# (javax.annotation, javax.xml.ws). Not every class of them is above.
+JAVA_SE_PACKAGES = ("java.", "jdk.", "javax.accessibility.", "javax.activity.", "javax.imageio.", "javax.print.", "javax.smartcardio.",
+                    "javax.sound.", "javax.swing.", "org.ietf.jgss.")
+
+
+@functools.cache
+def java_classes() -> frozenset[str]:
+    """The classes of the Java platform (java/lang/String), but for those of its rarer packages."""
+    classes, package = set(), ""
+    for word in JAVA_CLASSES.split():
+        if word.endswith(":"):
+            package = word[:-1]
+        else:
+            classes.add(f"{package}/{word}")
+    return frozenset(classes)

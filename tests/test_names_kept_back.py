@@ -15,6 +15,7 @@ import pytest
 
 from binwitness import carried, comparison, coverage, gate, maven, maven_names, outgoing, report
 from binwitness import net as net_module
+from binwitness import scan as scanning
 from binwitness.crosscheck import crosscheck
 from binwitness.localdb import LocalDb
 from binwitness.mcp_server import Config, Service
@@ -67,6 +68,7 @@ OWN = {
     "META-INF/maven/com.private/shop-web/pom.properties": properties("com.private", "shop-web", "3.1"),
     "META-INF/maven/com.private/shop-web/pom.xml": pom("com.private", "shop-web", "3.1", ("com.private", "secret-api", "1.0"), parent=("com.private", "hidden-parent", "9")),
 }
+LIBRARIES = {at: data for at, data in OWN.items() if at.startswith("WEB-INF/")}     # without what the war says of itself
 THEIRS = {"WEB-INF/lib/core-1.0.jar": CORE, "WEB-INF/lib/codec-1.0.jar": CODEC}
 
 FLAW = {**advisory("GHSA-codec", "org.example:codec"), "summary": "Flaw in codec", "database_specific": {"severity": "HIGH"}}
@@ -298,17 +300,19 @@ def test_the_record_of_the_requests_has_those_that_were_not_sent(tmp_path):
     assert (entry["not_sent"], entry["attempts"], entry["status"]) == ("name-not-public", 0, None)
 
 
-def test_a_local_scan_has_nothing_to_keep_back_and_does_not_read_the_list(tmp_path, monkeypatch):
+def test_a_local_scan_has_nothing_to_keep_back_and_judges_only_the_name_of_what_was_delivered(tmp_path, monkeypatch):
     def never(*_, **__):
         raise AssertionError("not needed")
+    judged = []
     db = installed(tmp_path, [("org.example", "core", "1.0", hashlib.sha1(CORE).hexdigest())], [FLAW])
     for name in ("listed", "Listed"):
         monkeypatch.setattr(maven_names, name, never)
-    monkeypatch.setattr(maven_names.Public, "why_not", never)
+    monkeypatch.setattr(maven_names.Public, "why_not", lambda self, name: judged.append(name))
     net = Net(cache_dir=tmp_path / "cache", offline=True, transport=never)
     result, _ = run(tmp_path, {**THEIRS, **OWN}, db=db, net=net, lookup="local")
     assert "names_not_asked" not in result and "names_not_asked" not in result["summary"] and "not_sent" not in result["summary"]["requests"]
     assert "GHSA-codec" in result["vulnerabilities"] and "not_asked" not in json.dumps(result)
+    assert set(judged) == {"com.private:shop-web"}
 
 
 # ---- what lies in a file that is published ----
@@ -395,14 +399,120 @@ def test_offline_the_cache_of_an_earlier_version_gives_what_it_gave(tmp_path, mo
     with monkeypatch.context() as patch:
         patch.setattr(maven_names.Public, "why_not", lambda self, *_, **__: None)
         patch.setattr(maven_names.Public, "has_version", lambda self, *_: True)
-        before, _ = run(tmp_path, {**THEIRS, **OWN}, class_search=True)
+        before, _ = run(tmp_path, {**THEIRS, **LIBRARIES}, class_search=True)
 
     def never():
         raise AssertionError("not needed")
     monkeypatch.setattr(maven_names, "listed", never)
     again = Net(cache_dir=tmp_path / "run" / "cache", offline=True, transport=ScriptedTransport({}))
-    after, _ = run(tmp_path, {**THEIRS, **OWN}, net=again, class_search=True)
+    after, _ = run(tmp_path, {**THEIRS, **LIBRARIES}, net=again, class_search=True)
     assert "names_not_asked" not in after and results_of(after) == results_of(before)
+
+
+# ---- the application itself ----
+
+WEB = {"META-INF/maven/org.example/web/pom.properties": properties("org.example", "web", "1.0")}
+OF_WEB = {**advisory("GHSA-web", "org.example:web"), "summary": "Flaw in web", "database_specific": {"severity": "HIGH"}}
+
+
+def flawed_web(method, url, body):
+    return {"results": [{"vulns": [{"id": "GHSA-web", "modified": "2026-01-01T00:00:00Z"}]} if query["package"]["name"] in ("org.example:web", "com.private:shop-web")
+                        else {} for query in json.loads(body)["queries"]]}
+
+
+def flawed_web_by_name(method, url, body):
+    return {"vulns": [OF_WEB]} if json.loads(body)["package"]["name"] == "org.example:web" else {}
+
+
+# The version is on no list, so that OSV is asked by the name alone.
+WITH_A_FLAW = {**SERVICES, "querybatch": flawed_web, "/v1/query": flawed_web_by_name, "/vulns/GHSA-web": OF_WEB,
+               f"{CENTRAL}/org/example/web/maven-metadata.xml": versions("1.0")}
+
+
+def as_it_is_delivered(shape, statement, libraries):
+    if shape == "war":
+        return wide({**libraries, **statement})
+    return {"shop.jar": make_zip({"org/springframework/boot/loader/Launcher.class": b"\xca\xfe", "BOOT-INF/classes/org/example/Web.class": b"\xca\xfe web",
+                                  **statement, **{at.replace("WEB-INF", "BOOT-INF"): data for at, data in libraries.items()}})}
+
+
+@pytest.mark.judged("org.example:core", "org.example:codec")
+@pytest.mark.parametrize("shape", ["war", "jar"])
+def test_an_application_whose_name_a_published_pom_turns_out_to_have_is_looked_up(tmp_path, monkeypatch, shape):
+    """The parent of core names org.example:web, which is read after the jars were identified."""
+    def scanned_with(libraries, name, services=WITH_A_FLAW):
+        monkeypatch.setattr("test_names_kept_back.wide", lambda files: files)
+        return run(tmp_path, as_it_is_delivered(shape, WEB, libraries), services=services, name=name)[0]
+    monkeypatch.setattr("test_names_kept_back.wide", wide)
+    result = scanned_with({"WEB-INF/lib/core-1.0.jar": CORE}, "with")
+    assert named(result, "org.example:web")["vulnerabilities"] == ["GHSA-web"] and result["applications"] == []
+    # Then that there is no advisory of it says something, and it stays a component, with its license.
+    result = scanned_with({"WEB-INF/lib/core-1.0.jar": CORE}, "sound", {f"{CENTRAL}/org/example/web/maven-metadata.xml": versions("1.0"), **SERVICES})
+    assert named(result, "org.example:web")["vulnerabilities"] == [] and result["applications"] == []
+    assert named(result, "org.example:web")["license"]["expressions"] == ["MIT"] and "licenses_not_looked_up" not in result["summary"]["incomplete"]
+    # With nothing that names it, it is on no public list.
+    result = scanned_with({"WEB-INF/lib/codec-1.0.jar": CODEC}, "without")
+    assert [item["name"] for item in result["components"]] == ["org.example:codec"] and result["vulnerabilities"] == {}
+    assert [one["name"] for one in result["applications"]] == ["org.example:web"]
+
+
+@pytest.mark.judged(*PUBLIC)
+def test_offline_a_cached_advisory_of_the_application_and_those_of_the_others_stay(tmp_path, monkeypatch):
+    services = {**WITH_A_FLAW, "querybatch": lambda method, url, body: {"results": [
+        {"vulns": [{"id": found, "modified": "2026-01-01T00:00:00Z"}]} if (found := {"com.private:shop-web": "GHSA-web", "org.example:codec": "GHSA-codec"}.get(
+            query["package"]["name"])) else {} for query in json.loads(body)["queries"]]}}
+    with monkeypatch.context() as patch:
+        patch.setattr(maven_names.Public, "why_not", lambda self, *_, **__: None)
+        patch.setattr(maven_names.Public, "has_version", lambda self, *_: True)
+        before, _ = run(tmp_path, {**THEIRS, **OWN}, services=services)
+    after, _ = run(tmp_path, {**THEIRS, **OWN}, net=Net(cache_dir=tmp_path / "run" / "cache", offline=True, transport=ScriptedTransport({})))
+    assert before["vulnerabilities"].keys() == {"GHSA-web", "GHSA-codec"} and after["vulnerabilities"] == before["vulnerabilities"]
+    assert named(after, "com.private:shop-web")["vulnerabilities"] == ["GHSA-web"] and after["applications"] == []
+
+
+@pytest.mark.judged(*PUBLIC)
+def test_an_application_that_could_not_be_looked_up_is_told_as_one_and_no_gate_passes(tmp_path):
+    result, _ = run(tmp_path, OWN | {}, net=Net(cache_dir=tmp_path / "empty", offline=True, transport=ScriptedTransport({})))
+    assert named(result, "com.private:shop-web")["vulnerabilities_checked"] is False and result["applications"] == []
+    # With the advisories here, nothing of it is left to look up.
+    result, _ = run(tmp_path, OWN | {}, db=installed(tmp_path, [], [FLAW]), lookup="local",
+                    net=Net(cache_dir=tmp_path / "empty", offline=True, transport=ScriptedTransport({})))
+    assert [one["name"] for one in result["applications"]] == ["com.private:shop-web"] and coverage.unchecked(result) == 0
+    assert "com.private:shop-web" not in [item["name"] for item in result["components"]]
+
+
+@pytest.mark.judged("org.example:codec")
+def test_an_application_that_is_a_library_of_another_one_stays_a_component(tmp_path, monkeypatch):
+    delivered = as_it_is_delivered("war", WEB, {"WEB-INF/lib/codec-1.0.jar": CODEC})
+    monkeypatch.setattr("test_names_kept_back.wide", lambda files: files)
+    result, _ = run(tmp_path, {**delivered, "other.war": make_zip({"WEB-INF/web.xml": "<web-app/>", "WEB-INF/lib/web-1.0.jar": built("org.example", "web", "1.0")})})
+    assert [at.partition("!/")[2] for at in sorted(named(result, "org.example:web")["locations"])] == [
+        "other.war!/WEB-INF/lib/web-1.0.jar", "shop.war!/META-INF/maven/org.example/web/pom.properties"] and result["applications"] == []
+
+
+@pytest.mark.judged("org.example:codec")
+def test_a_jar_that_a_repository_has_is_a_component_though_no_public_list_has_its_name(tmp_path, monkeypatch):
+    [(name, jar)] = as_it_is_delivered("jar", WEB, {"WEB-INF/lib/codec-1.0.jar": CODEC}).items()
+    monkeypatch.setattr("test_names_kept_back.wide", lambda files: files)
+    of_ones_own = {f"{NEXUS}/org/example/web/1.0/web-1.0.jar.sha1": hashlib.sha1(jar).hexdigest().encode(), **SERVICES}
+    result, _ = run(tmp_path, {"web-1.0.jar": jar}, services=of_ones_own, maven_repos=(NEXUS,), name="there")
+    assert named(result, "org.example:web")["confidence"] == "exact" and result["applications"] == []
+    result, _ = run(tmp_path, {"web-1.0.jar": jar}, maven_repos=(NEXUS,), name="missing")
+    assert [one["name"] for one in result["applications"]] == ["org.example:web"]
+
+
+@pytest.mark.judged("org.example:codec")
+def test_what_is_merged_into_the_application_is_in_its_file(tmp_path, monkeypatch):
+    """The label of a component is of no use where there is no such component."""
+    monkeypatch.setattr("test_names_kept_back.wide", lambda files: files)
+    whole = make_zip({"BOOT-INF/classes/com/private/all/Main.class": b"\xca\xfe all", **{
+        f"META-INF/maven/{group}/{artifact}/{file}": text for group, artifact, version in (("com.private", "all", "2.0"), ("org.example", "codec", "1.0"))
+        for file, text in (("pom.properties", properties(group, artifact, version)), ("pom.xml", pom(group, artifact, version, ("org.example", "codec", "1.0"))))}})
+    result, _ = run(tmp_path, {"all-2.0.jar": whole})
+    assert [(item["name"], item["contained_in"]) for item in result["components"]] == [("org.example:codec", ["all-2.0.jar"])]
+    [jar] = result["first_party"]
+    assert (jar["coordinate"], jar["dependencies"]["declared"]) == ("com.private:all:2.0", ["org.example:codec"])
+    assert jar["depends_on"] == ["pkg:maven/org.example/codec@1.0"]
 
 
 # ---- a version that nobody published ----
@@ -540,6 +650,48 @@ def test_a_classifier_is_sent_only_where_the_folder_of_the_version_has_it(tmp_pa
     result, transport = run(tmp_path, {**THEIRS, **OWN}, services={k: v for k, v in SERVICES.items() if k != listing}, name="none")
     changed = next(file for file in named(result, "org.example:core")["files"] if "clientx" in file["filename"])
     assert changed["published"] == "unchecked" and "not_asked" not in changed and leaks(transport) == []
+
+
+@pytest.mark.judged(*PUBLIC)
+def test_of_the_names_of_one_file_the_one_that_can_be_judged_is_asked_by_whichever_is_read_first(tmp_path):
+    """A mirror without pages of its folders cannot tell whether a classifier was published, and does not need to for a name without one."""
+    transport = ScriptedTransport({"core/maven-metadata.xml": versions("1.0", "1.1"), "/": (503, b"")})
+    net = Net(cache_dir=tmp_path / "cache", transport=transport, sleep=lambda seconds: None, mirrors={maven.CENTRAL: NEXUS})
+    plain, changed, other = "core-1.0.jar", "core-1.0-clientx.jar", "core-1.0-acme7.jar"
+    coordinate = ("org.example", "core", "1.0")
+    with outgoing.recorded(outgoing.Record()):
+        assert maven.named_for_all(net, coordinate, changed, [other, plain]) == plain == maven.named_for_all(net, coordinate, plain, [changed, other])
+        assert maven.named_for_all(net, coordinate, changed, [other]) == changed
+
+
+@pytest.mark.judged(*PUBLIC)
+@pytest.mark.parametrize("from_mirror", [False, True])
+def test_a_changed_jar_whose_file_name_may_be_nobodys_is_searched_for_entry_points(tmp_path, monkeypatch, from_mirror):
+    """A mirror that lists no files says of no classifier that it is public. What starts in such a jar starts in the delivery all the same."""
+    delivered = []
+    monkeypatch.setattr(scanning, "_delivery", lambda *of, make=scanning._delivery: delivered.append(make(*of)) or delivered[-1])
+    listing = f"{CENTRAL}/org/example/core/1.0/"
+    services = {route.replace(CENTRAL, NEXUS if from_mirror else CENTRAL): answer for route, answer in SERVICES.items() if not (from_mirror and route == listing)}
+    transport = ScriptedTransport(services)
+    net = Net(cache_dir=tmp_path / "cache", transport=transport, sleep=lambda seconds: None, mirrors={maven.CENTRAL: NEXUS} if from_mirror else {})
+    result, _ = run(tmp_path, {**THEIRS, **OWN}, services=transport, net=net)
+    changed = next(file for file in named(result, "org.example:core")["files"] if "clientx" in file["filename"])
+    assert (changed["published"], result["summary"]["incomplete"].get("jar_files_not_compared", 0)) == (("unchecked", 1) if from_mirror else ("not-on-central", 0))
+    own = delivered[0].programs[0].applications
+    assert changed["sha1"] in own and not {hashlib.sha1(jar).hexdigest() for jar in (CORE, CODEC)} & set(own) and leaks(transport, NEXUS) == []
+
+
+@pytest.mark.judged(*PUBLIC)
+def test_a_library_that_could_not_be_compared_is_not_taken_for_the_deliverers_own(tmp_path, monkeypatch):
+    """Its name says that it is a published file, and that a server is down says nothing against that."""
+    delivered = []
+    monkeypatch.setattr(scanning, "_delivery", lambda *of, make=scanning._delivery: delivered.append(make(*of)) or delivered[-1])
+    down = {f"{CENTRAL}/org/example/core/1.0/core-1.0.jar": (503, b"")}
+    files = {**OWN, "WEB-INF/lib/core-1.0.jar": built("org.example", "core", "1.0", code="C")}
+    del files["WEB-INF/lib/core-1.0-clientx.jar"]
+    result, _ = run(tmp_path, files, services={**down, **{route: answer for route, answer in SERVICES.items() if route not in down}})
+    file, = named(result, "org.example:core")["files"]
+    assert file["published"] == "unchecked" and file["sha1"] not in delivered[0].programs[0].applications
 
 
 @pytest.mark.judged(*PUBLIC)
@@ -916,18 +1068,19 @@ def test_what_was_not_asked_about_is_told_apart_from_what_could_not_be_looked_up
     entries = {entry["name"]: entry for entry in scanned["names_not_asked"]}
     assert {name: entry["why"] for name, entry in entries.items()} == {
         "com.private:billing": maven_names.NAME, "com.private:merged-one": maven_names.NAME, "org.example:internal-tool": maven_names.NAME,
-        "com.private:shop-web": maven_names.NAME, "org.example:codec": maven_names.VERSION, "org.example:core": maven_names.CLASSIFIER,
-        }
+        "org.example:codec": maven_names.VERSION, "org.example:core": maven_names.CLASSIFIER}
+    # It is no library of the application's, so nobody would be asked about it.
+    assert [(one["name"], one["why_no_component"]) for one in scanned["applications"]] == [("com.private:shop-web", maven_names.NAME)]
     assert entries["com.private:billing"]["versions"] == ["3.1"]
     # No option is needed for them to stay here.
     assert scanned["names_not_published"] == []
     counts = scanned["summary"]["names_not_asked"]
-    assert (counts["names"], counts["public_as_of"]) == (4, "2026-12-19")
+    assert (counts["names"], counts["public_as_of"]) == (3, "2026-12-19")
     assert coverage.unchecked(scanned) == 0 and coverage.without_a_license(scanned) == ""
     assert "not known for" not in coverage.without_a_target({**scanned, "components": [billing]})
     gap, = (gap for gap in coverage.gaps(scanned) if gap.field == "names_not_asked")
     by_name, = (gap for gap in coverage.others(scanned) if gap.field == "names_not_asked")
-    assert (gap.count, gap.example, by_name.count) == (4, "com.private:billing", 2)
+    assert (gap.count, gap.example, by_name.count) == (3, "com.private:billing", 2)
 
 
 @pytest.mark.judged(*PUBLIC)
@@ -1006,7 +1159,7 @@ def test_an_assistant_is_told_what_was_not_asked_about(tmp_path, scanned, monkey
     transport = ScriptedTransport({"api.github.com": [], **SERVICES})
     service = Service(Config(results=tmp_path / "results", roots=(tmp_path,)), net=Net(cache_dir=tmp_path / "served", transport=transport, sleep=lambda seconds: None))
     opened = service.open_result(str(out))
-    assert [entry["count"] for entry in opened["coverage"]["not_asked"]] == [4, 2]
+    assert [entry["count"] for entry in opened["coverage"]["not_asked"]] == [3, 2]
     billing = service.get_component(opened["scan_id"], "pkg:maven/com.private/billing@3.1")
     assert "on no public list" in billing["component"]["findings_note"] and billing["coverage"]["not_asked"]
     row, = (row for row in service.list_components(opened["scan_id"])["components"] if "billing" in row["purl"])

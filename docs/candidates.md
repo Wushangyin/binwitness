@@ -58,7 +58,8 @@ A record is left out when:
 
 - NVD rejected it;
 - an advisory in any installed OSV dataset attributes the CVE to a package (withdrawn advisories included; for
-  another module of the component's project, see [below](#cves-attributed-to-another-module));
+  another module of the component's project, see [below](#cves-attributed-to-another-module), and for other
+  versions of the package [further below](#versions-that-nvd-includes-and-osv-does-not));
 - the scan already reports it, under its own id or an alias;
 - its CPE is for another language runtime (`target_sw` such as `node.js` on a Maven package).
 
@@ -69,66 +70,154 @@ version, an unconditional match takes priority, then one with an explicit start.
 ## CVEs attributed to another module
 
 OSV often attributes a CVE to another coordinate of the project only: the release as a whole, a POM or a
-distribution without a jar (`org.apache.tomcat:tomcat`), or the module the flaw is in, while the delivery
-holds a jar that bundles it (the classes of `tomcat-catalina` inside `tomcat-embed-core`).
+distribution without a jar (`org.apache.tomcat:tomcat`), the name a module had before or got later
+(`spring-cloud-gateway-server-webflux`), or the module the flaw is in, while the delivery holds a jar that
+bundles it (the classes of `tomcat-catalina` inside `tomcat-embed-core`).
 
-Such a CVE reaches a Maven component of the same project (groupIds alike in their first three parts) through
-the CPE linked with the component, or through a CPE in the CNA's record while NVD has not analysed it, when
-the OSV advisory for that coordinate lists the component's version. It does not when OSV attributes it to a
-build of the component's own module: that is OSV's judgement on it.
+Such a CVE is looked at for a Maven component when the OSV advisory for that coordinate covers the
+component's version, and
+
+- the CPE linked with the component leads to it, or a CPE in the CNA's record while NVD has not analysed it
+  (groupIds alike in their first three parts), and OSV lists the version itself, not only a range around it, or
+- the coordinate has the component's groupId. A module that was renamed, or split from another, has none of
+  the CVEs that a CPE is learned from.
+
+The component's own module is left out of this where OSV has judged it: when the advisory lists another build
+of it (`bcprov-jdk18on` for `bcprov-jdk15on`), that build's versions decide.
+
+A name that a project gave up long ago is often listed from the first version on and without an end
+(`io.netty:netty`), which covers every later version too. It is not counted for a version where the range of
+another module in the advisories ends on the same major line, at that version or before (`netty-codec` at
+4.1.68), unless the version itself is listed.
 
 Whether the coordinate publishes a jar at that version is read from the hash index and, for a version the
 index lacks (it records one coordinate per file, so a version republished elsewhere has no file under its
-own), from the `<packaging>` of that version's POM; in a `local` scan, from the cache only.
+own), from the `<packaging>` of that version's POM; in a `local` scan, from the cache only. That there never
+was such a version is concluded only from an index that is not older than the version.
 
-### The module has a jar (`sibling: aggregate`)
+### What makes it a candidate
 
-The pair is made only when the component's jar holds that module's own classes: those of them the CVE's fix
-changed, else those the record names, else at least half of them. The module's classes are read from its jar
-in the delivery or the file listing of its published jar (read with range requests).
+One of these, which `sibling_evidence` tells:
+
+| `sibling_evidence` | What places the flaw in the component |
+|---|---|
+| `fixed_classes` | its jar holds classes that the fix changed, and that are the other module's own where that has a jar |
+| `named_classes` | the same of the classes that the record names |
+| `listing` | its jar holds at least half of the other module's classes; where neither of the above tells |
+| `another_build` | the advisory is about another build of the component's own module |
+| `modules_named` | the record or the vendor's advisory names the component's module |
+| `fixed_classes_not_in_sibling` | its jar holds classes that the fix changed and the packages of all the others, and the other module's jar holds none of them |
+| `fixed_classes_only` | its jar holds classes that the fix changed and the packages of all the others, and the list of the other module's classes could not be read to compare them. The weakest; flagged `sibling_not_compared` |
+
+The other module's classes are read from its jar in the delivery or the file listing of its published jar
+(read with range requests). Where they were not compared, or the other module has none of the classes of the fix,
+the pair is not made when something speaks against it: the vendor says that the version is not affected, the
+record or the vendor names a module that is neither the component's nor the advisory's, a finding places the CVE
+on another module of the delivery, or OSV attributes it to a module with a jar as well (`tomcat` with
+`tomcat-embed-core`).
+
+The vendor also names a module with the Maven coordinates that its CVE record gives (`packageName`), if the
+versions beside them hold the component's. CVE-2026-23903 is on `shiro-spring` in OSV and on `shiro-web` in the
+record of Apache. That does not count where the classes of the fix are known and the component's jar has none of
+them: CVE-2025-33042 is on `org.apache.avro:avro` in the record, and what was fixed is in `avro-compiler`.
 
 A class the record names that the module does not have says nothing: netty-codec holds the base class a flaw
-of netty-codec-mqtt goes through.
+of netty-codec-mqtt goes through. When the classes it names are the module's and the jar holds none of them,
+classes of the fix the jar shares with the module say nothing either. A name that is not known to be a class of the
+project does not count against a jar that holds all the fix changed: records name the classes an exploit uses, too.
 
-When the classes it names are the module's and the jar holds none of them, classes of the fix the jar shares
-with the module say nothing either: one commit of a release can fix a dozen flaws.
+Where the other module has no such classes, or they could not be read, each commit of the fix is looked at by
+itself:
 
-### The coordinate has no jar (`sibling: umbrella`)
+- One that other CVEs cite as well does not count, as one commit of a release can fix a dozen flaws.
+- One that changed no class of the jar says nothing. It may be for another line of versions.
+- Of one that did, the jar must have the packages of all the classes. The fix of CVE-2021-21295, a flaw in HTTP/2,
+  changed the decoder of HTTP/1 as well, which `netty-codec-http` 4.0 has; it has no package of HTTP/2.
 
-The CVE goes to one module of the project at that version, the first of these:
-
-1. the one the record or the vendor's advisory names;
-2. one that holds the classes the fix changed, or, holding none of them, the classes the record names (the
-   commits cited may fix one parser of several the record names);
-3. the project's main module, the one OSV attributes the most CVEs to.
-
-That last is flagged: module not determined by the record (`sibling_module_undetermined`). It is not chosen
-when the classes the fix changed, or the classes the record names (a Java source file it names,
-`UserController.java`, counts), are known to be missing from its jar: the flaw is then in a module the
-delivery does not hold (`sibling_classes_not_in_jar`).
+For a coordinate without a jar that a CPE leads to, a class of the fix in the jar is enough.
 
 Commits of another line of the project, whose packages the jar has none of (Netty 3's `org.jboss.netty` for
 `io.netty`), say nothing.
 
-None of this applies when OSV attributes the CVE to a module with a jar as well (`tomcat` with
-`tomcat-embed-core`), or a finding of the scan puts it on a module of the project at that version (an online
-lookup may know an attribution the local copy lacks): that module places the flaw.
-
 ### What such a pair records
 
-Such pairs have `basis` `sibling`, the coordinates OSV attributes the CVE to (`attributed_to`), the kind
-(`sibling`), what decided (`sibling_evidence`: `fixed_classes`, `named_classes`, `listing`, `modules_named` or
-`main_module`), and OSV's versions for that coordinate (`versions_from` `osv`).
+Such pairs have `basis` `sibling`, the coordinates OSV attributes the CVE to (`attributed_to`), whether one
+of them has a jar (`sibling`: `aggregate`, `umbrella` for one without a jar, `unknown`), `sibling_evidence`,
+and OSV's versions for that coordinate (`versions_from` `osv`).
 
-The pairs not made are counted in the summary's `pairs_left_out` and in a warning:
+The pairs that a CPE leads to and that were not made are counted in the summary's `pairs_left_out` and in a
+warning:
 
 - `sibling_classes_not_in_jar`: the jar holds none of that module's code
 - `sibling_not_read`: its POM or listing could not be read; offline, the warning says how many an online scan
   can tell
 - `sibling_not_told`: nothing tells, as no POM is published or the component's own entries are unknown
+- `sibling_module_undetermined`: nothing tells which module of the project the CVE is in
 - `sibling_on_another_module`: the CVE is placed on another module
 
-`siblings_not_read` counts the POMs and listings not read.
+`siblings_not_read` counts the POMs and listings not read, and `pairs_not_told_because` says why nothing could
+be told of a pair: `offline`, `name_not_sent`, `unreadable`, `failed`, `not_published` or `jar_not_opened`. The
+summary gives their number beside the candidates. A pair is one advisory and one component.
+
+## Advisories that nothing places
+
+Of some advisories on the project nothing tells which module has the flaw. CVE-2022-22947, known to be
+exploited, is one: OSV attributes it to `org.springframework.cloud:spring-cloud-gateway`, a POM without a jar,
+and the delivery holds `spring-cloud-gateway-server` 2.2.9. No module is guessed. The advisory is told of apart,
+neither as a finding nor as a candidate: it is in no count of vulnerabilities or candidates, and no gate sees
+it.
+
+```
+not placed   2 advisories on projects that the delivery holds modules of, where nothing tells which module has the flaw; neither findings nor candidates: org.springframework.cloud:spring-cloud-gateway: CVE-2022-22947 (known to be exploited), CVE-2021-22051 (unplaced_advisories in binwitness.json); 8 others only counted, each with the reason (unplaced_advisories_not_listed there)
+```
+
+`unplaced_advisories` in `binwitness.json` has a row for each coordinate that advisories are on (coordinates
+that share a CVE are one row): what is known of its jar, the CVEs with OSV's versions, the modules delivered of
+the same groupId, and whether these are of the same project. That is told by the parent POMs, where a parent with
+a version of its own, which stands above unrelated projects, does not count; a build that
+states no parents, such as Gradle's, leaves it open, and those rows come after the certain ones. In both
+groups those with a CVE that is known to be exploited come first. [`report`](output.md#reporthtml) has them in the
+section on candidates, and the MCP server's `list_candidates` gives them.
+
+A groupId can hold the modules of many projects, whose advisories cover each other's versions by chance. The
+rest is therefore only counted, each advisory in `unplaced_advisories_not_listed` with the first `reason` that
+applies:
+
+| `reason` | Meaning |
+|---|---|
+| `told_already` | the CVE is a finding or a candidate in this result |
+| `version_not_affected` | its record or the vendor's advisory says that the version is not affected, or it covers the version only under a name given up long before, where the range of another module ends by then |
+| `module_delivered` | the module it is about was delivered, in a version that it does not cover |
+| `names_another_module` | its record or the vendor's advisory names another module |
+| `fixed_classes_not_delivered` | the classes that its fix changed, or that its record names, are not in the jars delivered |
+| `range_from_the_first_version` | it covers the version only by a range that names no line of versions |
+| `jar_not_delivered` | the module it is about has a jar of this version, which was not delivered |
+| `no_jar_of_this_version` | the module it is about has jars, and none of this version |
+| `another_project` | by their parent POMs, by the versions published of each, or by another module delivered, it is about another project of the groupId |
+
+A CVE that is known to be exploited is no exception to these.
+
+## Versions that NVD includes and OSV does not
+
+Where OSV attributes a CVE to the component's own package, OSV's versions decide, as they are right more often
+than NVD's. Where NVD's range holds the component's version and OSV's does not, the pair is a candidate with
+`basis` `ranges_differ` only when all of these hold:
+
+1. OSV's advisories for the package are valid, all their ranges can be read, and none covers the version;
+2. NVD's range covers it without a condition such as a platform;
+3. that range begins on the version's own major line, or the vendor's record says itself that the version is
+   affected;
+4. the vendor's record does not say that it is unaffected (a default status is not taken as saying so);
+5. OSV does not tell better where the flaw begins or ends on that major line. It does where GitHub published the
+   CVE's record as well, and
+   - OSV's range on the line begins after the version, and NVD's begins just with the line (`1.0.0`):
+     CVE-2026-39865 on `axios` is in the HTTP/2 that came with 1.13.0; or
+   - OSV's range ends on the line by that version, and NVD's begins before that end: CVE-2021-32640 on `ws` was
+     fixed in 5.2.3 as well as in 6.2.2, and NVD has the latter alone.
+
+`osv_versions` and `cna_versions` stand beside NVD's `versions`, so that the three can be compared. For
+CVE-2025-31651 on tomcat-embed-core 9.0.41, NVD and the vendor begin with 9.0.0, and OSV with 9.0.76. The pairs
+that fail a condition are counted (`osv_range_differs` in `pairs_left_out`).
 
 ## Corroborated pairs
 
@@ -164,12 +253,12 @@ same. `summary.candidates` counts them (`corroborated`, `pairs_corroborated`, `p
 ## Modules a record names
 
 The record's text is read for what it names. When it names Maven modules of the package's project, by
-coordinates (`groupId:artifactId`) or by an artifactId that carries a build (`bcpkix-fips`, `bcpkix-jdk18on`),
-the candidate is kept to those modules, in whichever build the scan has: it reaches them even where no CPE
+coordinates (`groupId:artifactId`), by an artifactId that carries a build (`bcpkix-fips`, `bcpkix-jdk18on`) or by
+the folder of a source file (`aws-android-sdk-core/src/main/java/...`), the candidate is kept to those modules, in whichever build the scan has: it reaches them even where no CPE
 could be learned for them, and leaves out the project's other modules, except a jar that holds a class the
 record names (an all-in-one jar).
 
-A build named on its own is placed by the groupIds that OSV and the jars at hand know for its module, and the
+A build or a folder named on its own is placed by the groupIds that OSV and the jars at hand know for its module, and the
 hash index when it is installed; one that cannot be placed is ignored. A module that the package's own name
 begins with still counts for it (`bc-fips`, the provider of the FIPS edition, for `bcprov`), so a near miss
 keeps a pair rather than drops it.
@@ -200,11 +289,11 @@ The record names classes (`org.example.Foo`, or a name of three or more words su
 count.
 
 When the jar holds one of them, the others are not listed: a record often names a JDK class or one of the
-application's beside the flawed one, and classes in `java.*` are never missing.
+application's beside the flawed one. Classes of the Java platform (`OutOfMemoryError`) are never missing.
 
 A two-word name counts as a class only when some jar of the scan has a class by that name, and counts as
 missing only when the record names a member of it (`HTTP2Flusher.terminated`) or the fix changed it:
-`BigInteger` is the JDK's.
+`WebFlux` is a product.
 
 A library shaded into another jar (netty-codec-mqtt inside netty-all) holds classes in the package whose
 folders include every word of its artifactId (`io/netty/handler/codec/mqtt`) and its subpackages. The deepest
@@ -271,12 +360,14 @@ all its attributed ones, the same as the first for the whole project, and on how
 learned from that give versions on both sides the versions meet. The next column lists the CVEs the link was
 learned from.
 
-Further columns say how the pair was reached (a learned link, one learned for relocated coordinates, a learned
-link for a CVE OSV attributes to another module, named in the record, named in the vendor's advisory, or one
-of the ways of the [CNAs' records](#before-nvd-the-cnas-records)) and whose versions decided it, name the CNA,
+Further columns say how the pair was reached (a learned link, one learned for relocated coordinates, a CVE OSV
+attributes to another module, a learned link where NVD's versions and OSV's differ, named in the record, named
+in the vendor's advisory, or one of the ways of the [CNAs' records](#before-nvd-the-cnas-records)) and whose
+versions decided it, name the CNA,
 the product its record names and the day it published the record, list the modules the vendor's advisory names
 and the classes the fix changed (with those the jar holds, and the commits they were read from), and give the
-flags.
+flags. The last ones say whether the other module's classes could not be read, and give OSV's and the CNA's
+versions where they differ from NVD's.
 
 ## The application itself: `--product`
 
@@ -293,6 +384,13 @@ What the application is, is told by where things lie: what holds a `BOOT-INF` or
 is all there was to scan. Nothing is said of it where it is a component with a linked CPE, nor where only libraries were
 delivered. The same sentence is in `components.csv` (`vulnerabilities as a product`), in `summary.application` of
 `binwitness.json` and in the MCP server's `overview`.
+
+The application's own coordinates are a component only if its package is [known to be public](network.md#maven-names-that-are-not-known-to-be-public):
+then there may be advisories of it, as there are of `org.apache.activemq:activemq-web-console`. The package that nobody published is
+not listed among the components, where nothing could ever be found for it. It is in
+[`applications`](output.md#binwitnessjson) of `binwitness.json`, and a jar in `first_party` too. It stays a component if it has a
+finding all the same, or if vulnerabilities could not be looked up, for that has to be told. As a library of another application
+it is a component there. If the coordinates of several packages lie in a war, nothing tells which are its own, and all are components.
 
 What NVD calls an application is never guessed from its name, as names collide. You name it:
 
@@ -389,8 +487,9 @@ A pair is given once, by the first way that reaches it: NVD's learned links, a m
 vendor's advisory names, then the four ways in the table's order.
 
 `versions_from` says whose versions decided (`nvd`, `cna` or `advisory`), and `record_from` whether NVD has
-the record with a CPE (`nvd`) or only the CNA's is there (`cna`). Every candidate gives the CNA's short name
-and the dates of its record (`cna`, `cna_published`, `cna_updated`).
+the record with a CPE (`nvd`), only the CNA's is there (`cna`), or neither, so that the CVE is known from OSV's
+advisory (`osv`). A candidate gives the CNA's short name and the dates of its record where there is one (`cna`,
+`cna_published`, `cna_updated`).
 
 ### How versions are read
 
@@ -401,7 +500,9 @@ have checked later versions. A default of `unknown` or a missing default is also
 
 **A version the default calls unaffected is one the vendor did not list, not one it found safe**: a CNA
 usually lists the release lines it supports, and older lines may have the flaw unremarked. A record that does
-not tell is not given, and the summary counts the pair as left out.
+not tell is not given, and the summary counts the pair as left out. **Nor does a record count that calls no
+version affected**: all that CVE-2023-22602 says is that Shiro is unaffected from 0 to 1.11.0, the release that
+fixed it.
 
 Git commit ranges are not read. A range typed `semver` whose versions are Maven's (Tomcat's `9.0.0.M1`) is
 compared as Maven versions, and a range that starts at a product named in words ("Apache Ant 1.9.x" up to

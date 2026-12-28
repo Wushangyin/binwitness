@@ -14,6 +14,7 @@ REDRAW = 0.2            # seconds between two drawings; the clock and the speed 
 SPEED_OVER = 5.0        # seconds the speed is taken over
 WIDEST_BAR = 30
 NARROWEST_BAR = 8
+SAID_EVERY = 30.0       # seconds without a word from a step of a scan
 
 
 class Work:
@@ -226,6 +227,33 @@ class Bar(Lines):
             filled = int(share * room)
             text = f"{parts[0]}  [{'#' * filled}{'-' * (room - filled)}]{text[len(parts[0]):]}"
         return text[:width]
+
+
+class Step:
+    """How far a step of a scan has come, for one that takes long: a line every half a minute, and none of one that is over
+    sooner. ``said``: the line, by how much is done."""
+
+    def __init__(self, log: Callable[[str], None], said: Callable[[int], str]):
+        self._log, self._said = log, said
+        self._done, self._last = 0, time.monotonic()
+        self._lock = threading.Lock()
+
+    def one_more(self):
+        with self._lock:
+            self._done += 1
+            if time.monotonic() - self._last < SAID_EVERY:
+                return
+            self._last = time.monotonic()
+            self._log(self._said(self._done))
+
+    def counting(self, function: Callable) -> Callable:
+        """``function``, with every call of it that is over counted."""
+        def counted(item):
+            try:
+                return function(item)
+            finally:
+                self.one_more()
+        return counted
 
 
 def _mb(size: int, of: int) -> str:
