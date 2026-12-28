@@ -13,7 +13,7 @@ from pathlib import Path
 
 import pytest
 
-from binwitness import cli, comparison, coverage, gate, licenses, output, reachability, report, uncovered, upgrades, vulns, wording
+from binwitness import archive, cli, comparison, coverage, gate, licenses, output, reachability, report, uncovered, upgrades, vulns, wording
 from binwitness.chinese import BY_CODE, CHINESE, TEXTS
 from binwitness.wording import CODED, ENGLISH, Language, beside, coded, said, stored, stored_list, stored_parts, without_codes
 from both_languages import ORIGINAL, Cells, differences
@@ -422,7 +422,10 @@ def test_the_requirers_of_an_earlier_result_are_names_and_not_a_quotation():
 @pytest.fixture(scope="module", params=[True, False], ids=["online", "offline"])
 def scan_of_all_kinds(request, tmp_path_factory):
     place = tmp_path_factory.mktemp("codes")
-    out, result = scanned(place, [written("zip", place)], online=request.param)
+    with pytest.MonkeyPatch.context() as patch:
+        # The machine that 1.19.0 ran on had no extractor for rar and 7z. One that has gives another reason for not reading these.
+        patch.setattr(archive.shutil, "which", lambda name: None)
+        out, result = scanned(place, [written("zip", place)], online=request.param)
     return out, result
 
 
