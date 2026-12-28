@@ -23,7 +23,7 @@ binwitness identifies is named in a warning.
 | `--public-npm NAME` | this npm package is public and is looked up wherever you have it from, such as a `.tgz` beside the project. `@acme/` means the whole scope. Repeatable |
 | `--public-pypi NAME` | the same for a Python package, by its whole name |
 | `--exclude GLOB` | skip locations, e.g. `*!/<registry/unrelated:*>` for one image of a multi-image tarball. A directory every file under which the pattern skips (`*/target/*`) is not walked at all |
-| `--class-search` | identify rebuilt jars that carry no coordinates (see [below](#rebuilt-jars-without-coordinates---class-search)). Sends one class name per such jar to Maven Central, and asks for the coordinates its name suggests |
+| `--class-search` | identify rebuilt jars that carry no coordinates (see [below](#rebuilt-jars-without-coordinates---class-search)). Sends one class name per such jar to Maven Central, and asks for the coordinates its name suggests, as far as these [are known to be public](network.md#maven-names-that-are-not-known-to-be-public) |
 | `--maven-repo URL` | another Maven repository that publishes releases Maven Central does not have: milestones, a vendor's or your company's own. Checked after Central, in the order given, for checksums, jar directories and POM licenses. Repeatable |
 | `--product VENDOR:PRODUCT:VERSION` | what the delivered application is in NVD: its records that cover this version are listed apart from the findings. Repeatable. `binwitness products TEXT` finds the name. Needs the `nvd` dataset; see [The application itself](candidates.md#the-application-itself---product) |
 | `--no-js` / `--no-licenses` / `--no-vulns` | do not look up vendored JavaScript files / licenses / vulnerabilities |
@@ -121,7 +121,8 @@ Central search.
 
 Otherwise the jar's own `META-INF/maven/**/pom.properties`, compared with the file published under those
 coordinates on Maven Central, then on the `--maven-repo` repositories: a matching published checksum makes the
-identification `exact`, matching entries make it `content`.
+identification `exact`, matching entries make it `content`. Maven Central is asked only for names and versions that [are known to be
+public](network.md#maven-names-that-are-not-known-to-be-public); a jar with others is `declared`, unless one of the `--maven-repo` repositories has it.
 
 A `.sha1` response counts only if it contains a 40-digit hexadecimal digest, including one in BSD format.
 
@@ -172,7 +173,8 @@ Applies to jars with none of the above (Gradle builds, renamed and re-zipped), w
 Candidates come from three places, tried in turn:
 
 1. a class from the jar's main package looked up on Maven Central search, narrowed to the version the manifest
-   or file name suggests;
+   or file name suggests. A version that nothing public is known to have [is not sent](network.md#maven-names-that-are-not-known-to-be-public):
+   the search is by the class alone then, and the versions are compared on your machine;
 2. the artifact names the file name and manifest suggest, under the groupIds of that package and of identified
    jars of the same family (`spring-jcl` beside `spring-core`);
 3. with `--maven-repo`, the artifacts Central search lists for the class, at the suggested version.

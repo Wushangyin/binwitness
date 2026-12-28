@@ -19,9 +19,10 @@ import urllib.parse
 import warnings
 from collections import Counter
 
-from binwitness import maven, vulns
+from binwitness import maven, maven_names, outgoing, vulns
+from binwitness.localdb import LocalDb
+from binwitness.net import Net, NetError, Withheld, map_parallel
 from binwitness.pypi import normalized
-from binwitness.net import Net, NetError, map_parallel
 from binwitness.versions import in_range
 
 GITHUB = "https://api.github.com"
@@ -200,6 +201,8 @@ def _cited_in_project(group_advisories, ecosystem: str, name: str, version: str,
     group = name.split(":")[0]
     try:
         records = group_advisories(group)
+    except Withheld:
+        return None     # no public advisory is about a project that nobody else knows of
     except NetError as error:
         return "lookup-failed", str(error)
     cited = [r for r in records if cve in (r.get("aliases") or []) + (r.get("related") or [])]
@@ -237,7 +240,26 @@ def _ghsa(net: Net, ghsa: str, token: str | None):
     return net.get_json(f"{GITHUB}/advisories/{ghsa}", headers=headers)
 
 
-def crosscheck(result: dict, other: dict[tuple[str, str, str], set[str]], net: Net, workers: int = 4) -> dict:
+def crosscheck(result: dict, other: dict[tuple[str, str, str], set[str]], net: Net, workers: int = 4, db_dir=None) -> dict:
+    """``db_dir``: where the installed datasets are, which know of more public names than come with binwitness."""
+    options, installed = result.get("options") or {}, LocalDb.open(db_dir)
+    record = outgoing.Record(outgoing.Own(*(tuple(options.get(f"first_party_{kind}") or ()) for kind in ("groups", "npm", "pypi"))),
+                             public=maven_names.Public(installed))
+    try:
+        with outgoing.recorded(record):
+            # A project is asked about by its groupId.
+            record.public.tell([(maven_names.EVERYBODY, c["name"]) for c in result["components"]
+                                if c["ecosystem"] == "maven" and record.public.why_not(c["name"]) is None])
+            record.public.settle()
+            report = _crosscheck(result, other, net, workers)
+    finally:
+        record.public.close()
+    if not_asked := sorted({named.name for question in record.held() for named in question.names or ()}):
+        report["groups_not_asked"] = not_asked
+    return report
+
+
+def _crosscheck(result: dict, other: dict[tuple[str, str, str], set[str]], net: Net, workers: int) -> dict:
     table = result["vulnerabilities"]
     ours = {}
     bundled: dict[str, list[tuple[str, str]]] = {}

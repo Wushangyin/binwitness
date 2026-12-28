@@ -67,6 +67,9 @@ A private build, a fork or a relocated copy of a library with no `pom.properties
 the same delivery also carries a copy that was identified (or `--class-search` finds it). A release that only
 another repository publishes (a milestone, a vendor's own build) needs `--maven-repo`.
 
+A public artifact that no public list has yet, or that was only ever published as a war or a zip and was changed since, is
+[not asked about](network.md#maven-names-that-are-not-known-to-be-public), so its advisories are not in the result. The summary counts such names.
+
 A few artifacts of 2005 and 2006 were published under two groupIds at once, and the hash index lists each file under
 one of them. A local scan looks for the advisories of the other groupId as well when the jar's packages are
 in it or both end in the same name (`hsqldb` and `org.hsqldb`); otherwise it does not report them.

@@ -4,6 +4,7 @@ import hashlib
 import re
 import time
 import types
+from pathlib import Path
 
 import pytest
 
@@ -822,6 +823,7 @@ def test_a_byte_of_a_service_file_that_is_not_utf_8_is_replaced_as_service_loade
 
 class Dataset:
     """A local copy of the fixes dataset (and NVD's records) with the commits given."""
+    directory = Path("none")
 
     def __init__(self, commits=(), read=None, nvd=None, fixes=None, elsewhere=(), reason=None, vendor=None):
         self.vendor = vendor or {}

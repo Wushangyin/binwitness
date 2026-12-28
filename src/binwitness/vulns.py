@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import functools
+import itertools
 import math
 import re
 from collections.abc import Iterator
@@ -17,6 +18,18 @@ OSV_ECOSYSTEM = {"maven": "Maven", "npm": "npm", "pypi": "PyPI"}
 # A record a mirror garbled still has some of its fields; the JSON of an error has none.
 RECORD = Kind("an OSV record", lambda d: isinstance(d, dict)
               and not d.keys().isdisjoint({"id", "modified", "affected", "aliases", "schema_version"}))
+
+
+def is_not_checked(component: dict) -> bool:
+    """Whether a lookup that was due came to nothing. That of a name on no public list was not due: see :func:`is_not_asked`."""
+    return component.get("vulnerabilities_checked") is False and not is_not_asked(component)
+
+
+def is_not_asked(component: dict) -> bool:
+    return bool(component.get("vulnerabilities_not_asked"))
+
+
+NOT_ASKED = "not looked up: the name is on no public list, so it was not sent"
 
 
 def record_of(vuln_id: str) -> Kind:
@@ -131,6 +144,47 @@ def query(net: Net, packages: list[tuple[str, str, str]], workers: int = 16) -> 
     return results, failures, incomplete
 
 
+def records_of(net: Net, ecosystem: str, name: str) -> list:
+    """Every OSV record that names the package, whichever versions it covers; for an answer that lists them in no list, a None."""
+    return list(itertools.chain.from_iterable(_pages_of(net, ecosystem, name)))
+
+
+def _pages_of(net: Net, ecosystem: str, name: str) -> Iterator[list]:
+    body = {"package": {"name": name, "ecosystem": OSV_ECOSYSTEM[ecosystem]}}
+    first = net.post_json(f"{OSV}/query", body, kind=FINDINGS)
+    asked = body
+    for page in itertools.chain([first], later_pages(net, body, first)):
+        listed = page.get("vulns", [])
+        if not isinstance(listed, list) or not all(isinstance(record, dict) for record in listed):
+            net.forget("POST", f"{OSV}/query", asked)
+        yield [r for r in listed if not (isinstance(r, dict) and r.get("withdrawn"))] if isinstance(listed, list) else [None]
+        asked = body | {"page_token": page.get("next_page_token")}
+
+
+def query_by_name(net: Net, packages: list[tuple[str, str, str]], workers: int = 16) -> tuple[dict, list[str], set, set]:
+    """Same answer as :func:`query`, for packages of which OSV is told the name only: which of its records are about the version
+    is found out here. With the packages that :func:`query_local` gives as well."""
+    def ask(name):
+        records = []
+        try:
+            for page in _pages_of(net, *name):
+                records += page
+        except NetError as error:
+            return records, error
+        return records, None
+
+    names = sorted({package[:2] for package in packages})
+    answers = dict(zip(names, map_parallel(ask, names, workers)))
+    results, unread = _of_these_versions(lambda name: answers[name][0], packages)
+    # One that names another package alone was listed for this one, and does not say which versions of it.
+    strange = {name for name, (records, _) in answers.items()
+               if any(isinstance(record, dict) and name[1] not in packages_of(record, name[0]) for record in records)}
+    failures = [f"OSV {name[1]} (later pages): {error}" if records else f"OSV: vulnerabilities of {name[1]} not checked: {error}"
+                for name, (records, error) in answers.items() if error]
+    return (results, failures, {package for package in packages if answers[package[:2]][1]},
+            unread | {package for package in packages if package[:2] in strange})
+
+
 def later_pages(net: Net, body: dict, page: dict) -> Iterator[dict]:
     seen = []
     while token := page.get("next_page_token"):
@@ -146,11 +200,15 @@ def later_pages(net: Net, body: dict, page: dict) -> Iterator[dict]:
 def query_local(db, packages: list[tuple[str, str, str]]) -> tuple[dict, set]:
     """Same answer as :func:`query`, from a local copy of OSV; and the packages a record of which lists the versions
     it affects in a form that cannot be read (see :func:`unreadable_records`), which were not all checked."""
+    return _of_these_versions(lambda name: db.osv_records(*name), packages)
+
+
+def _of_these_versions(records_of_name, packages: list[tuple[str, str, str]]) -> tuple[dict, set]:
     by_name: dict[tuple[str, str], list[tuple[dict, bool]]] = {}
     results, unread = {}, set()
     for ecosystem, name, version in packages:
         if (ecosystem, name) not in by_name:
-            records = db.osv_records(ecosystem, name)
+            records = records_of_name((ecosystem, name))
             unreadable = unreadable_records(records, ecosystem, name)
             by_name[(ecosystem, name)] = [(record, record in unreadable) for record in records]
         kept = []

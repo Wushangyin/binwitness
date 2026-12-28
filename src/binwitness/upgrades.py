@@ -12,7 +12,6 @@ finding the version carries counts, whatever its annotation says.
 from __future__ import annotations
 
 import functools
-import itertools
 import posixpath
 import re
 import urllib.parse
@@ -23,13 +22,12 @@ from binwitness import maven, outgoing, pypi, vulns
 from binwitness.licenses import FAMILIES, UNKNOWN
 from binwitness.localdb import OSV_DATASET
 from binwitness.maven import CENTRAL
-from binwitness.net import Kind, Net, NetError, OfflineMiss, map_parallel
+from binwitness.net import Net, NetError, NotPublic, OfflineMiss, map_parallel
 from binwitness.versions import (compare, java_build, npm_accepts, prerelease, pypi_accepts, pypi_key, variant,
                                  without_variant)
 
 NPM_REGISTRY = "https://registry.npmjs.org"
 PYPI_SIMPLE = "https://pypi.org/simple"
-VERSION_LIST = Kind("a maven-metadata.xml", lambda body: b"<metadata" in body)
 # The abbreviated document lists versions and deprecations without readmes: kilobytes instead of megabytes.
 NPM_ABBREVIATED = "application/vnd.npm.install-v1+json"
 VERDICTS = ("remove-malicious", "upgrade", "upgrade-across-major", "relocated", "partial", "no-published-fix",
@@ -796,18 +794,8 @@ def package_records(net: Net, db, ecosystem: str, name: str) -> list:
     """Every OSV record that names the package, whichever versions it covers; for an answer that is not a record, or
     lists them in no list, a None (see vulns.unread_records)."""
     if db is not None and db.has(OSV_DATASET[ecosystem]):
-        records = db.osv_records(ecosystem, name)
-    else:
-        body = {"package": {"name": name, "ecosystem": vulns.OSV_ECOSYSTEM[ecosystem]}}
-        first = net.post_json(f"{vulns.OSV}/query", body, kind=vulns.FINDINGS)
-        records, asked = [], body
-        for page in itertools.chain([first], vulns.later_pages(net, body, first)):
-            listed = page.get("vulns", [])
-            if not isinstance(listed, list) or not all(isinstance(record, dict) for record in listed):
-                net.forget("POST", f"{vulns.OSV}/query", asked)
-            records += listed if isinstance(listed, list) else [None]
-            asked = body | {"page_token": page.get("next_page_token")}
-    return [r for r in records if not (isinstance(r, dict) and r.get("withdrawn"))]
+        return [r for r in db.osv_records(ecosystem, name) if not (isinstance(r, dict) and r.get("withdrawn"))]
+    return vulns.records_of(net, ecosystem, name)
 
 
 def _releases(versions: list[str]) -> list[str]:
@@ -820,13 +808,13 @@ def _releases(versions: list[str]) -> list[str]:
 def _maven_metadata(net: Net, group: str, artifact: str, repositories: tuple[str, ...]) -> tuple[list[str], list[str]]:
     versions, answered = [], []
     for repository in (CENTRAL, *repositories):
-        body = net.get(f"{repository}/{group.replace('.', '/')}/{artifact}/maven-metadata.xml", kind=VERSION_LIST)
-        if body is None:
+        try:
+            found = maven.released(net, group, artifact, repository=repository)
+        except NotPublic:
             continue
-        answered.append(repository)
-        block = re.search(rb"<versions>(.*?)</versions>", body, re.S)
-        versions += [v.decode("utf-8", "replace").strip()
-                     for v in re.findall(rb"<version>([^<]+)</version>", block.group(1) if block else b"")]
+        if found is not None:
+            answered.append(repository)
+            versions += found
     return _releases(list(dict.fromkeys(versions))), answered
 
 
@@ -913,8 +901,12 @@ def relocation(net: Net, name: str, version: str, repositories: tuple[str, ...] 
     failure = None
     for repository in (CENTRAL, *repositories):
         try:
+            if repository == CENTRAL and maven.withheld(net, (group, artifact, version)):
+                continue
             body = net.get(f"{repository}/{group.replace('.', '/')}/{artifact}/{version}/{artifact}-{version}.pom",
                            stable=True, kind=maven.POM)
+        except NotPublic:
+            continue
         except NetError as error:
             failure = failure or error
             continue
@@ -931,6 +923,7 @@ def relocation(net: Net, name: str, version: str, repositories: tuple[str, ...] 
         moved = f"{value(b'groupId') or group}:{value(b'artifactId') or artifact}"
         if repository == CENTRAL:
             outgoing.is_told_by_a_registry("maven", moved)
+            net.is_told(CENTRAL, moved, *filter(None, [value(b"version")]))
         return (moved, f"the POM of {name} {version}") if moved != name else None
     if failure:
         raise failure
@@ -945,8 +938,12 @@ def packaging(net: Net, name: str, version: str, repositories: tuple[str, ...] =
     failure = None
     for repository in (CENTRAL, *repositories):
         try:
+            if repository == CENTRAL and maven.withheld(net, (group, artifact, version)):
+                continue
             body = net.get(f"{repository}/{group.replace('.', '/')}/{artifact}/{version}/{artifact}-{version}.pom",
                            stable=True, kind=maven.POM)
+        except NotPublic:
+            continue
         except NetError as error:
             failure = failure or error
             continue
@@ -1255,6 +1252,6 @@ def attach(net: Net, db, items: list[dict], table: dict, repositories: tuple[str
             + (f"; {len(families)} release famil{'y' if len(families) == 1 else 'ies'} to move together"
                if families else "")
             + (f"; not known for {n} of {len(items)} components" if (n := sum(
-                1 for i in items if i.get("vulnerabilities_checked") is False or (i.get("upgrade") or {}).get("verdict") == "unverified")) else "")
+                1 for i in items if vulns.is_not_checked(i) or (i.get("upgrade") or {}).get("verdict") == "unverified")) else "")
             + unopened)
     return not_checked

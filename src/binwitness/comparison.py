@@ -27,7 +27,7 @@ from binwitness.uncovered import (INSTALLED_INTO, first_few, folder_in, folders_
                                   nearest_first, packed_places, project_folder, projects_and_packages, without_metadata)
 from binwitness.upgrades import only_in_hosts
 from binwitness.versions import compare, identity, npm_accepts, pypi_accepts
-from binwitness.vulns import SEVERITIES
+from binwitness.vulns import SEVERITIES, is_not_asked
 
 STATUSES = {
     "remaining": "still found",
@@ -1196,7 +1196,9 @@ def described(result: dict) -> dict:
     return {"inputs": [i["name"] for i in result["inputs"]], "finished": result.get("finished"),
             "scanned_by": f"binwitness {result['tool']['version']}", "components": len(result["components"]),
             "vulnerabilities": len(result["vulnerabilities"]), "unidentified_jars": len(result.get("unidentified") or []),
-            "components_not_checked": coverage.unchecked(result), "incomplete": (result.get("summary") or {}).get("incomplete") or {}}
+            "components_not_checked": coverage.unchecked(result),
+            **({"components_not_asked": held_back} if (held_back := sum(map(is_not_asked, result["components"]))) else {}),
+            "incomplete": (result.get("summary") or {}).get("incomplete") or {}}
 
 
 def _notes(old: dict, new: dict, lost: dict[str, list[str]], gained: dict[str, list[str]],
@@ -1218,6 +1220,7 @@ def _notes(old: dict, new: dict, lost: dict[str, list[str]], gained: dict[str, l
         if not_checked:
             notes.append(f"the {name} scan did not check the vulnerabilities of {not_checked} "
                          f"component{'' if not_checked == 1 else 's'}")
+        notes += [f"in the {name} scan, {gap.text}" for gap in coverage.not_asked(result)]
     for only, this, that, means in (
             (lost, "new", "old", "what they ask for is not in the new result, so a component of theirs that is gone may "
                                  "still be there"),

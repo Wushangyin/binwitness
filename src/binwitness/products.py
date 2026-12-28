@@ -11,7 +11,7 @@ import re
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass
 
-from binwitness import nvd, upgrades
+from binwitness import nvd, upgrades, vulns
 from binwitness.archive import APPLICATIONS_OWN
 from binwitness.uncovered import first_few
 from binwitness.versions import compare, prerelease
@@ -118,7 +118,9 @@ def not_checked(result: dict) -> list[dict]:
 def _of_its_package(one: Application, items: dict[str, dict]) -> str:
     if one.known == "component":
         item = items[one.purl]
-        if item.get("vulnerabilities_checked") is False:
+        if vulns.is_not_asked(item):
+            return "the name of its package is on no public list, so it was not sent to ask for advisories"
+        if vulns.is_not_checked(item):
             return "the advisories of its package could not be looked up"
         found = len(item["vulnerabilities"])
         return "the advisories of its package were checked, " + (

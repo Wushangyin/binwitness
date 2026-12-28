@@ -103,7 +103,7 @@ Declarations keep explicit GPL, LGPL and AGPL `-only` and `-or-later` identifier
 exceptions. Unrecognized declarations use a `LicenseRef-` that carries the original text.
 
 What the scan did not check is in the document's `comment`, which then starts with `Not complete:`. The comment of a
-package whose vulnerabilities could not be looked up says so.
+package whose vulnerabilities were not looked up says so, and why.
 
 ### `components.csv` and `vulnerabilities.csv`
 
@@ -116,8 +116,9 @@ the family's, with its own in parentheses. `vulnerabilities as a product` is fil
 delivered, when its [vulnerabilities as a product](candidates.md#the-application-itself---product) were not checked. An
 application that is no component gets a row of its own for that, with the ecosystem `APPLICATION`. `why no license` is filled in
 where the license is unknown: `not looked up` (the lookup failed or was turned off), `looked up, none found` (neither the registry nor the
-file states one), or `not known` for a result of a version before 1.18.0, which did not keep the two apart. `license.looked_up` in
-`binwitness.json` tells the same.
+file states one), `not asked: …` ([the name or the version is on no public list](network.md#maven-names-that-are-not-known-to-be-public)), or
+`not known` for a result of a version before 1.18.0, which did not keep these apart. `license.looked_up` and `license.not_asked` in
+`binwitness.json` tell the same.
 
 The records of a [product that you named](candidates.md#the-application-itself---product) are rows of `vulnerabilities.csv` too,
 with `product named by the user` in `affects`.
@@ -213,7 +214,7 @@ does not tell by what follows from it, in the same words:
 | `INCOMPLETE, and a gate exits with 4 instead of 0` | a lookup of a component's name or of its vulnerabilities was due and came to nothing, a file could not be read, or a name was not sent: there may be vulnerabilities that the result does not have | status 4 if nothing counts |
 | `INCOMPLETE, with no effect on a gate` | the same of something else: licenses, upgrade targets, dependencies, the comparison with the published artifact | no effect; for the KEV catalog, status 4 with `--fail-on-kev` |
 | `NOT KNOWN` | it was looked at and could not be told: jars that no source identifies, scripts that no published package has, packed scripts, Python packages without metadata, names without a version, what a jar depends on | no effect |
-| `OUT OF SCOPE` | binwitness does not look at it, or was told not to: projects that were not built or are of an ecosystem it does not read, packages that a project asks for and the delivery does not have or that come from outside the registry, what was taken for your own, and what `--no-vulns` or `--no-upgrades` turned off | no effect |
+| `OUT OF SCOPE` | binwitness does not look at it, or was told not to: projects that were not built or are of an ecosystem it does not read, packages that a project asks for and the delivery does not have or that come from outside the registry, what was taken for your own, [Maven names that are on no public list](network.md#maven-names-that-are-not-known-to-be-public), and what `--no-vulns` or `--no-upgrades` turned off | no effect |
 
 A line names one or a few of each and the field of `binwitness.json` that lists them. The number of one kind cannot be added to that of
 another, as one file can be in both.
@@ -230,6 +231,11 @@ When a lookup fails (a service is down, or `--offline` finds nothing cached), a 
 up because [its name may not be public](network.md#packages-from-a-registry-of-your-own), the summary has an `INCOMPLETE` line saying what was not checked, `summary.incomplete` in `binwitness.json` counts it, and each
 component whose vulnerabilities were not looked up has `vulnerabilities_checked: false`. No vulnerabilities there means
 "not checked", not "none". The SBOMs and the tables say so as well, each in the way described above.
+
+A `not asked` line counts the [Maven names and versions that were not sent](network.md#maven-names-that-are-not-known-to-be-public) because
+no public list has them. The scan counts as complete all the same, and the exit status stays as it is. Their components have
+`vulnerabilities_checked: false` too, with the reason in `vulnerabilities_not_asked`. `names_not_asked` lists them, and
+`summary.names_not_asked` has the numbers and the date of the list (`public_as_of`).
 
 An answer that is not what was asked for is a failed lookup too, whatever its status: a proxy's login page in place of
 a version list, a record cut short. It is not kept in the cache.
@@ -328,9 +334,9 @@ Parent POMs are read as published. For a jar that is the published file, they ar
 `pom.xml` of any other jar, and of a merged library, may have been changed, and its parent may be one of your own. So the
 published POM of the same coordinate is asked for instead, and what it and its parents declare is added. Of the profiles in a
 POM, those count that are for all Java versions from one on (`[9,)`), and if there are none, those that are active by default.
-Parents are not asked for when the jar is one of your own (`--first-party-group`) or the scan has no coordinate for it. A
-parent that only a `--maven-repo` repository has told of is looked for in these repositories. Maven Central is asked for it
-only if a jar of the delivery is known to be from there whose groupId is the same, or above or below that of the parent.
+Parents are not asked for when the jar is one of your own (`--first-party-group`) or the scan has no coordinate for it. Maven Central
+is asked only for POMs whose name and version [are known to be public](network.md#maven-names-that-are-not-known-to-be-public). The
+`--maven-repo` repositories are asked for the others as well.
 
 Four things are not seen: dependencies whose artifactId is a property that no POM defines, those of a profile that depends on
 a property, a file or an operating system, those of a merged library that came without its `pom.xml`, as many Gradle builds

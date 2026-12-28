@@ -6,8 +6,9 @@ import unicodedata
 from collections.abc import Callable
 from typing import NamedTuple
 
-from binwitness import maven
+from binwitness import maven, outgoing
 from binwitness.licenses import UNKNOWN
+from binwitness.maven_names import EVERYBODY
 from binwitness.net import Net, NetError, map_parallel
 from binwitness.outgoing import in_groups
 from binwitness.scan import lacks_published_pom
@@ -92,7 +93,18 @@ def read(text: str) -> dict[str, list[str]]:
 
 def fetch(artifacts: dict[str, list[str]], net: Net, workers: int,
           counting: Callable[[Callable, int], Callable] = lambda function, total: function) -> Fetched:
-    """Puts the answers in ``net``'s cache, and reads each from there as an offline scan will."""
+    """Puts the answers in ``net``'s cache, and reads each from there as an offline scan will. Whoever gives the list has looked it
+    over: what is in it is asked for as it is."""
+    record = outgoing.Record()
+    for name in artifacts:
+        name, _, version = name.rpartition(":")
+        record.public.tell([(EVERYBODY, name), (EVERYBODY, name, version)])
+    record.public.settle()
+    with outgoing.recorded(record):
+        return _fetched(artifacts, net, workers, counting)
+
+
+def _fetched(artifacts: dict[str, list[str]], net: Net, workers: int, counting: Callable[[Callable, int], Callable]) -> Fetched:
     kept = Net(cache_dir=net.cache_dir, offline=True, mirrors=net.mirrors)
 
     def ask(cache):

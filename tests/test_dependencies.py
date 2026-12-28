@@ -610,21 +610,25 @@ def test_a_parent_is_looked_for_first_in_the_repository_that_has_the_jar(tmp_pat
     assert [url for _, url, _ in transport.calls if "/parent/" in url] == [f"{there}{published('parent')}"]
 
 
-@pytest.mark.parametrize("group, others, asked", [
-    ("corp.internal", ("org.example",), False), ("org.example", ("org.example",), True), ("org.example.build", ("org.example",), True),
-    ("org", ("org.example",), True), ("org.examples", ("org.example",), False), ("org.example", (), False)])
-def test_a_parent_that_only_another_repository_tells_of_is_not_named_to_maven_central(tmp_path, group, others, asked):
+@pytest.mark.parametrize("group, released, asked", [
+    # That others of its group are public makes no name public, nor does the name a version.
+    pytest.param("org.example", ("1.0",), False, marks=pytest.mark.judged("org.example:codec")),
+    pytest.param("org.example", ("1.0",), True, marks=pytest.mark.judged("org.example:parent")),
+    pytest.param("org.example", ("0.9",), False, marks=pytest.mark.judged("org.example:parent")),
+    pytest.param("corp.internal", ("1.0",), False, marks=pytest.mark.judged("org.example:parent"))])
+def test_a_parent_that_only_another_repository_tells_of_is_named_to_maven_central_where_it_is_public(tmp_path, group, released, asked):
     client = with_parent("client", child("client", group=group))
     there = "https://repo.example.org/m2"
     path = tmp_path / "delivery.zip"
-    path.write_bytes(make_zip({"lib/client-1.0.jar": client} | {"lib/codec-1.0.jar": CODEC for _ in others}))
+    path.write_bytes(make_zip({"lib/client-1.0.jar": client, "lib/codec-1.0.jar": CODEC}))
     table = {f"{there}/org/example/client/1.0/client-1.0.jar.sha1": sha1(client).encode(), f"{there}{published('client')}": child("client", group=group).encode(),
+             "maven2/org/example/parent/maven-metadata.xml": f"<metadata><versions>{''.join(f'<version>{one}</version>' for one in released)}</versions></metadata>".encode(),
              **known(CODEC, "org.example:codec", "1.0")}
-    transport = ScriptedTransport({**table, **QUIET, "/systems/maven/packages/": {"licenses": []}})
+    transport = ScriptedTransport({**table, **QUIET, "/systems/maven/packages/": lambda method, url, body: {"licenses": []} if "/versions/" in url else None})
     result = scan([path], Net(cache_dir=tmp_path / "cache", transport=transport, sleep=lambda s: None), Options(maven_repos=(there,), scan_js=False), log=lambda m: None)
     at = f"{group.replace('.', '/')}/parent/1.0/parent-1.0.pom"
     # For the license and for the dependencies: the repository that has the jar is asked for both.
-    assert {url.removesuffix(at) for _, url, _ in transport.calls if "/parent/" in url} == {there + "/", *["https://repo1.maven.org/maven2/"] * asked}
+    assert {url.removesuffix(at) for _, url, _ in transport.calls if url.endswith("parent-1.0.pom")} == {there + "/", *["https://repo1.maven.org/maven2/"] * asked}
     assert result["summary"]["dependencies"]["parents_not_read"] == 1
 
 

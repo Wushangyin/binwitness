@@ -234,8 +234,8 @@ access levels.
 
 No file content is uploaded. An online scan sends SHA-1 hashes of jars, SHA-256 hashes of JavaScript files
 that may be copied libraries, the names of published packages that those files are of or say they are, component
-coordinates and versions, and CVE ids; for reachability it fetches the fix commits that advisories cite. First-party jars are not looked up, nor are
-packages from a registry of your own whose names are not known to be public. A class name is sent only with
+coordinates and versions, and CVE ids; for reachability it fetches the fix commits that advisories cite. First-party jars are not looked up. Packages from a
+registry of your own and Maven coordinates are sent only if their names are known to be public. A class name is sent only with
 `--class-search`. With `--lookup local` nothing is sent. Every scan writes what it sent, and what for, into `requests.jsonl`.
 
 What the MCP server returns goes to the client connected to it, and from there possibly to a model provider.

@@ -1111,15 +1111,6 @@ def test_a_question_that_was_asked_for_one_and_then_for_another_is_told_for_both
     assert question.written()["for"] == ["lib.jar", "other.jar"]
 
 
-def test_a_group_is_public_with_one_that_is_known_above_or_below_it():
-    assert outgoing.is_public_group("com.acme")         # no scan that could keep a name to itself
-    record = outgoing.Record()
-    record.public_groups = {"org.example.build"}
-    with outgoing.recorded(record):
-        assert [group for group in ("org.example.build", "org.example", "org.example.build.tools", "org.example.builder", "com.acme")
-                if outgoing.is_public_group(group)] == ["org.example.build", "org.example", "org.example.build.tools"]
-
-
 def test_the_record_can_be_read_whatever_a_name_has_in_it(tmp_path):
     record = outgoing.Record()
     question = record.question("POST", "https://api.osv.dev/v1/query", "https://api.osv.dev/v1/query",
@@ -1278,7 +1269,7 @@ def test_a_changed_copy_of_a_published_jar_does_not_make_public_what_is_in_it(tm
 def test_where_a_pom_of_the_public_repository_says_that_an_artifact_moved_is_public(tmp_path):
     routes = {"lib-1.0.pom": pom_of("org.example", "lib", relocated_to="org.moved")}
     for repositories, there, expected in (((), "repo1.maven.org", {("maven", "org.moved:lib")}), (("https://nexus.corp.example/maven",), "nexus.corp.example", set())):
-        record = outgoing.Record()
+        record = outgoing.Record(repositories=repositories)
         net = Net(tmp_path / there, transport=ScriptedTransport({f"{there}{path}": body for path, body in (
             (("/maven2" if not repositories else "/maven") + "/org/example/lib/1.0/lib-1.0.pom", routes["lib-1.0.pom"]),)}), sleep=lambda s: None)
         with outgoing.recorded(record):
@@ -1287,7 +1278,7 @@ def test_where_a_pom_of_the_public_repository_says_that_an_artifact_moved_is_pub
 
 
 def test_what_a_repository_of_ones_own_names_is_not_public(tmp_path):
-    record = outgoing.Record()
+    record = outgoing.Record(repositories=("https://nexus.corp.example/maven",))
     net = Net(tmp_path, transport=ScriptedTransport({"nexus.corp.example": pom_of("com.corp", "lib", ("com.corp", "parent"))}), sleep=lambda s: None)
     with outgoing.recorded(record):
         maven.published_licenses(net, ("com.corp", "lib", "1.0"), "https://nexus.corp.example/maven")

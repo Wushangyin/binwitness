@@ -164,7 +164,7 @@ claude mcp add binwitness -- binwitness mcp --root /home/me/deliveries --lookup 
 
 ## 哪些信息会离开你的机器
 
-不上传任何文件内容。联网扫描会发送 jar 的 SHA-1、可能是拷入库的 JavaScript 文件的 SHA-256、这些文件所属或自称的公开包名、组件坐标和版本、CVE 编号；计算可达性时，会获取公告所引用的修复提交。自有 jar 不做查询；来自你自己的包仓库、又不确定是否公开的包名也不发送。只有开启 `--class-search` 才会发送类名。使用 `--lookup local` 时不发送任何内容。每次扫描都把发送了什么、为哪一项发送写进 `requests.jsonl`。
+不上传任何文件内容。联网扫描会发送 jar 的 SHA-1、可能是拷入库的 JavaScript 文件的 SHA-256、这些文件所属或自称的公开包名、组件坐标和版本、CVE 编号；计算可达性时，会获取公告所引用的修复提交。自有 jar 不做查询；来自你自己的包仓库的包名，以及 Maven 坐标，只有确知是公开的才发送。只有开启 `--class-search` 才会发送类名。使用 `--lookup local` 时不发送任何内容。每次扫描都把发送了什么、为哪一项发送写进 `requests.jsonl`。
 
 MCP 服务返回的内容会交给所连接的客户端，进而可能进入模型服务。完整清单和访问的每个服务，见[哪些信息会离开你的机器](https://github.com/Wushangyin/binwitness/blob/main/docs/zh-CN/network.md)。
 

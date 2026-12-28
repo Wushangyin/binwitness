@@ -62,7 +62,8 @@ The status is 4 when
 
 Nothing to check means no jar and no component at all: a single one is enough for the status to be 0. So a 0 for a delivery of which
 little was recognised does not say that it was checked. The line `nothing ... was found in what was identified; that leaves out ...`
-says what was not, and so does `not_looked_at` in `gate.json`.
+says what was not, and so does `not_looked_at` in `gate.json`. Maven names that [were not sent because no public list has
+them](network.md#maven-names-that-are-not-known-to-be-public) are among these: they do not make the status 4.
 
 ### What counts after `compare`
 

@@ -38,8 +38,7 @@ from urllib.parse import quote
 
 from binwitness import classfile, disassembly, masking, pages, places, reachability
 from binwitness.archive import (CODE_FOLDERS, CONFIG_FILES, CONFIG_FOLDERS, INSTALLED_PACKAGES, JAR_SUFFIXES, Walker, begins_as_script,
-                                 holds_settings, open_zip, printable)
-from binwitness.jar import file_digests
+                                 file_digests, holds_settings, open_zip, printable)
 
 # 1: what is merged into an application's own jar counted as public. 2: held no whole jars, no configuration files and no
 # account of what was left out. 3: no scripts and pages. 4: of a class that a unit has more than once only one copy, and the

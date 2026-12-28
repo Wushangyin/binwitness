@@ -746,6 +746,13 @@ class LocalDb:
                                (artifact,), self._recent())
         return sorted({g for (g,) in rows})
 
+    def maven_artifacts(self) -> set[tuple[str, str]]:
+        """Every (groupId, artifactId) that has a jar in the hash index."""
+        rows = self._rows("maven-hashes", "SELECT group_id, artifact_id FROM artifacts", ())
+        if self._recent():
+            rows += self._rows("maven-hashes", "SELECT DISTINCT group_id, artifact_id FROM hashes", (), self._recent())
+        return set(rows)
+
     def osv_attribution(self, cves) -> dict[str, set[tuple[str, str]]]:
         """CVE id -> the packages (ecosystem, name) any installed OSV dataset (Maven, npm) attributes it to, withdrawn
         advisories included: a withdrawal is a judgement on that package, not a lead for another."""

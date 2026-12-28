@@ -20,7 +20,7 @@ binwitness scan INPUT... -o OUTDIR [options]
 | `--public-npm 包名` | 这个 npm 包是公开的，不论从哪里取得都查询，例如项目旁边的 `.tgz`。`@acme/` 指整个 scope。可重复 |
 | `--public-pypi 包名` | 用于 Python 包，写完整的包名，其余相同 |
 | `--exclude GLOB` | 跳过某些位置，例如用 `*!/<registry/unrelated:*>` 跳过多镜像 tar 包中的某一个镜像。整个目录下的文件都会被该模式跳过时（`*/target/*`），这个目录根本不进入 |
-| `--class-search` | 识别不带坐标的重新构建 jar（见[下文](#不带坐标的重新构建-jar--class-search)）。每个这样的 jar 会向 Maven Central 发送一个类名，并查询其名称提示的坐标 |
+| `--class-search` | 识别不带坐标的重新构建 jar（见[下文](#不带坐标的重新构建-jar--class-search)）。每个这样的 jar 会向 Maven Central 发送一个类名，并查询其名称提示的坐标，坐标只查[确知是公开的](network.md#不确定是否公开的-maven-名称) |
 | `--maven-repo URL` | 另一个发布了 Maven Central 没有的版本的 Maven 仓库：里程碑仓库、厂商或贵公司自己的仓库。在中央仓之后按给出的顺序查询校验和、jar 目录和 POM 许可证。可重复 |
 | `--product 厂商:产品:版本` | 交付的应用在 NVD 里是哪个产品：覆盖该版本的记录与发现分开列出。可重复。名字用 `binwitness products 关键字` 查。需要 `nvd` 数据集，见[应用本身](candidates.md#应用本身--product) |
 | `--no-js` / `--no-licenses` / `--no-vulns` | 不查询随项目拷入的 JavaScript 文件 / 许可证 / 漏洞 |
@@ -92,7 +92,7 @@ fat jar 构建常把依赖重新压缩：删掉目录条目、改写 manifest、
 
 按 SHA-1 查本地哈希索引（已安装时）；索引中没有的，依次查 deps.dev、Maven Central 搜索。
 
-都查不到时，读 jar 自带的 `META-INF/maven/**/pom.properties`，先在 Maven Central、再在 `--maven-repo` 仓库中与该坐标下的发布件比对：发布的校验和一致判 `exact`，条目一致判 `content`。
+都查不到时，读 jar 自带的 `META-INF/maven/**/pom.properties`，先在 Maven Central、再在 `--maven-repo` 仓库中与该坐标下的发布件比对：发布的校验和一致判 `exact`，条目一致判 `content`。向 Maven Central 只查[确知是公开的](network.md#不确定是否公开的-maven-名称)名称和版本；其他的判 `declared`，除非 `--maven-repo` 仓库里有。
 
 只有 `.sha1` 回答中含有 40 位十六进制摘要时才比对，支持 BSD 格式。
 
@@ -130,7 +130,7 @@ war，以及 war 或 jar 解开后的文件夹，没有仓库能认出的哈希�
 
 候选依次来自三处：
 
-1. 取 jar 主包下的一个类到 Maven Central 搜索，并按 manifest 或文件名提示的版本缩小范围；
+1. 取 jar 主包下的一个类到 Maven Central 搜索，并按 manifest 或文件名提示的版本缩小范围。不确定有没有公开构件用过的版本[不发送](network.md#不确定是否公开的-maven-名称)，这时只按类名搜索，版本在本机比对；
 2. 文件名和 manifest 提示的构件名，配上该包名以及同族已识别 jar 的 groupId（`spring-core` 旁边的 `spring-jcl`）；
 3. 开启 `--maven-repo` 时，再取中央仓搜索为该类列出的构件，按提示的版本查。
 

@@ -76,13 +76,13 @@ SPDX 2.3 SBOM，包与 CycloneDX 相同：每个输入、每个文件各一个�
 
 保留声明中明确写出的 GPL、LGPL 和 AGPL 的 `-only`、`-or-later` 编号及可识别的 `WITH` 例外。无法识别的声明用 `LicenseRef-` 保留原文。
 
-扫描没查到的内容写在文档的 `comment` 里，以 `Not complete:` 开头。漏洞没能查询的包，它自己的 `comment` 也会写明。
+扫描没查到的内容写在文档的 `comment` 里，以 `Not complete:` 开头。没有查询漏洞的包，它自己的 `comment` 也会写明，并写出原因。
 
 ### `components.csv` 和 `vulnerabilities.csv`
 
 组件和漏洞的表格形式，UTF-8 带字节顺序标记，Excel 打开非 ASCII 路径不会乱码。
 
-`components.csv` 的最后五列是升级建议、发布族、[包由谁带入](#包由谁带入)、`vulnerabilities as a product` 和 `why no license`；发布族成员的升级建议写族的目标，自己单独升级的目标放在括号里。`vulnerabilities as a product` 只在交付的应用[没有按产品查过漏洞](candidates.md#应用本身--product)时填写；应用不是组件时，为此单独加一行，生态写 `APPLICATION`。`why no license` 在许可证未知时填写：`not looked up`（查询失败或被关闭）、`looked up, none found`（包仓库和文件里都没写），1.18.0 之前的结果没有区分这两种，写 `not known`。`binwitness.json` 的 `license.looked_up` 是同一个意思。
+`components.csv` 的最后五列是升级建议、发布族、[包由谁带入](#包由谁带入)、`vulnerabilities as a product` 和 `why no license`；发布族成员的升级建议写族的目标，自己单独升级的目标放在括号里。`vulnerabilities as a product` 只在交付的应用[没有按产品查过漏洞](candidates.md#应用本身--product)时填写；应用不是组件时，为此单独加一行，生态写 `APPLICATION`。`why no license` 在许可证未知时填写：`not looked up`（查询失败或被关闭）、`looked up, none found`（包仓库和文件里都没写），`not asked: …`（[名称或版本不确定是否公开](network.md#不确定是否公开的-maven-名称)，没有查询）；1.18.0 之前的结果没有区分这几种，写 `not known`。`binwitness.json` 的 `license.looked_up` 和 `license.not_asked` 是同一个意思。
 
 [你指定的产品](candidates.md#应用本身--product)的记录也是 `vulnerabilities.csv` 里的行，`affects` 写有 `product named by the user`。
 
@@ -144,7 +144,7 @@ SPDX 2.3 SBOM，包与 CycloneDX 相同：每个输入、每个文件各一个�
 | `INCOMPLETE, and a gate exits with 4 instead of 0` | 该查组件名称或漏洞而没查成，有文件读不出来，或有名称没有发送：可能有漏洞不在结果里 | 没有要计入的时，状态码是 4 |
 | `INCOMPLETE, with no effect on a gate` | 没查成的是别的：许可证、升级目标、依赖关系、与发布件的比对 | 不影响；KEV 目录取不到、又用了 `--fail-on-kev` 时是 4 |
 | `NOT KNOWN` | 查过，但判断不出来：没有任何来源认识的 jar、哪个已发布的包里都没有的脚本、打包脚本、没有元数据的 Python 包、只有名称没有版本的包、某个 jar 依赖什么 | 不影响 |
-| `OUT OF SCOPE` | binwitness 不查，或被要求不查：没有构建的项目和不读取的生态，项目要用而交付物里没有的包，不是来自注册表的包，当成自有的包，以及用 `--no-vulns`、`--no-upgrades` 关掉的查询 | 不影响 |
+| `OUT OF SCOPE` | binwitness 不查，或被要求不查：没有构建的项目和不读取的生态，项目要用而交付物里没有的包，不是来自注册表的包，当成自有的包，[公开名单里没有的 Maven 名称](network.md#不确定是否公开的-maven-名称)，以及用 `--no-vulns`、`--no-upgrades` 关掉的查询 | 不影响 |
 
 每一项给出一个或几个例子，并写明完整清单在 `binwitness.json` 的哪个字段。不同类的数目不能相加，同一个文件可能两类都算。
 
@@ -155,6 +155,8 @@ SPDX 2.3 SBOM，包与 CycloneDX 相同：每个输入、每个文件各一个�
 ### 各行的含义
 
 查询失败时（服务宕机，或 `--offline` 时缓存里没有），有文件读不出来时，或有包因[名字可能不公开](network.md#来自自有包仓库的包)而没有查询时，摘要中会有一行 `INCOMPLETE` 说明哪些没查，`binwitness.json` 的 `summary.incomplete` 给出计数，没查漏洞的组件标有 `vulnerabilities_checked: false`。这些组件漏洞为零的意思是「没查」，不是「没有」。SBOM 和表格也会按上文所述的方式写明。
+
+`not asked` 一行统计[没有发送的 Maven 名称和版本](network.md#不确定是否公开的-maven-名称)，因为公开名单里没有它们。扫描仍算查全，不影响退出状态码。没有查询漏洞的组件同样标有 `vulnerabilities_checked: false`，原因写在 `vulnerabilities_not_asked`。`names_not_asked` 列出这些名称，`summary.names_not_asked` 有个数和名单的日期（`public_as_of`）。
 
 答非所问的回答不论状态码是什么，都算查询失败，例如该返回版本列表却返回了代理的登录页，或记录只有半截。这样的回答不进缓存。
 
@@ -202,7 +204,7 @@ OSV 重复返回翻页令牌时，扫描保留已读到的发现，并标记查�
 
 已发布的 POM 可能在合并时改写过，去掉了现在已经装在里面的依赖。所以这类 jar 的依赖如果只能从已发布的 POM 里读，而读到的又一个都没随交付，就写作不知道。
 
-父 POM 读的是已发布的那份。jar 与已发布的文件一致时，按它的 `pom.xml` 写明的父 POM 去取。其他 jar 以及合并进来的库，`pom.xml` 可能改过，写的父 POM 也可能是你自己的，所以改为取同一坐标已发布的 POM，把它和它的父 POM 声明的依赖加进来。POM 里的 profile，只算对某个 Java 版本及以后全部版本生效的（`[9,)`）；一个都没有时，算默认启用的。自有的 jar（`--first-party-group`），以及扫描没有得出坐标的 jar，不取父 POM。只从 `--maven-repo` 仓库得知的父 POM，就在这些仓库里找；只有交付物里已有出自 Maven Central 的 jar，且其 groupId 与父 POM 的相同或互为上下级时，才向 Maven Central 查。
+父 POM 读的是已发布的那份。jar 与已发布的文件一致时，按它的 `pom.xml` 写明的父 POM 去取。其他 jar 以及合并进来的库，`pom.xml` 可能改过，写的父 POM 也可能是你自己的，所以改为取同一坐标已发布的 POM，把它和它的父 POM 声明的依赖加进来。POM 里的 profile，只算对某个 Java 版本及以后全部版本生效的（`[9,)`）；一个都没有时，算默认启用的。自有的 jar（`--first-party-group`），以及扫描没有得出坐标的 jar，不取父 POM。向 Maven Central 只取名称和版本[确知是公开的](network.md#不确定是否公开的-maven-名称) POM，其余的只向 `--maven-repo` 仓库查。
 
 有四种依赖看不到：artifactId 写成属性、而各级 POM 都没定义这个属性的；由属性、文件或操作系统决定是否启用的 profile 里的；合并进来时没带 `pom.xml` 的库的依赖（Gradle 构建的库多数如此）；没有公开发布的父 POM 里声明的。
 

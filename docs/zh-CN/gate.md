@@ -53,7 +53,7 @@ binwitness:   critical CVE-2015-3253 pkg:maven/org.codehaus.groovy/groovy-all@2.
 - 某条发现不见了，新扫描说明不了原因（`unconfirmed`），而它本来是要计入的；或者用了 `--fail-on-kev`，而旧扫描当时取不到 KEV 目录，不知道它要不要计入；
 - 新扫描被要求比旧扫描少查：多了 `--exclude` 或自有代码前缀，加了 `--no-js`，或不再用 `--class-search`。
 
-没有找到可查的内容，指的是一个 jar、一个组件都没有；只要有一个，状态码就可能是 0。所以认出得很少时，0 不代表这次交付查过了。哪些没查，看日志里 `nothing ... was found in what was identified; that leaves out ...` 那一行，或 `gate.json` 的 `not_looked_at`。
+没有找到可查的内容，指的是一个 jar、一个组件都没有；只要有一个，状态码就可能是 0。所以认出得很少时，0 不代表这次交付查过了。哪些没查，看日志里 `nothing ... was found in what was identified; that leaves out ...` 那一行，或 `gate.json` 的 `not_looked_at`。公开名单里没有、因此[没有发送的 Maven 名称](network.md#不确定是否公开的-maven-名称)也写在那里，不会使状态码变成 4。
 
 ### `compare` 之后计入哪些
 

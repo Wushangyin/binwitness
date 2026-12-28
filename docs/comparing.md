@@ -205,7 +205,8 @@ GitHub's search by CVE finds only advisories that carry the CVE id, and a projec
 lists it only as related (netty's for HTTP/2 Rapid Reset, CVE-2023-44487). For a Maven finding GitHub does not
 attribute to the component, binwitness therefore also reads the OSV advisories of every module of its groupId:
 one that affects this version and cites the CVE makes the finding `confirmed`, one for a sibling module makes
-it `same-project-other-module`.
+it `same-project-other-module`. A groupId that [is not known to be public](network.md#maven-names-that-are-not-known-to-be-public) is not sent; `groups_not_asked` in
+the report lists these.
 
 When the scan has [candidates](candidates.md), a finding of the other tool that is also a candidate of this
 scan for the same component carries the CPE in `candidate_cpe`, and the summary counts them per class. These

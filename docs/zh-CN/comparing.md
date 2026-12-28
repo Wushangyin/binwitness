@@ -108,7 +108,7 @@ binwitness crosscheck out/binwitness.json other-tool.csv -o crosscheck.json
 | `unattributed` | 上游公告没有指明任何包（GitHub 的 "unreviewed"），需要人工判断 |
 | `no-github-record` / `tool-specific-id` | 没有可供核对的公开记录 |
 
-GitHub 按 CVE 搜索只能找到带有该 CVE 编号的公告，而项目自己发的公告有时只把它列为相关（netty 针对 HTTP/2 Rapid Reset 的公告，CVE-2023-44487）。所以对 GitHub 没有归到该组件名下的 Maven 发现，binwitness 还会读取该组件 groupId 下每个模块的 OSV 公告：有一条影响当前版本并引用了该 CVE 的，判 `confirmed`；引用它的是兄弟模块的，判 `same-project-other-module`。
+GitHub 按 CVE 搜索只能找到带有该 CVE 编号的公告，而项目自己发的公告有时只把它列为相关（netty 针对 HTTP/2 Rapid Reset 的公告，CVE-2023-44487）。所以对 GitHub 没有归到该组件名下的 Maven 发现，binwitness 还会读取该组件 groupId 下每个模块的 OSV 公告：有一条影响当前版本并引用了该 CVE 的，判 `confirmed`；引用它的是兄弟模块的，判 `same-project-other-module`。[不确定是否公开的](network.md#不确定是否公开的-maven-名称) groupId 不发送，报告的 `groups_not_asked` 列出它们。
 
 扫描结果带有[候选](candidates.md)时，另一个工具的发现如果同时是本次扫描在同一组件上的候选，会在 `candidate_cpe` 中注明该 CPE，摘要按类别给出数量。这类发现通常属于 `unattributed` 和 `no-github-record`。
 

@@ -42,5 +42,8 @@ version = { attr = "binwitness.__version__" }
 [tool.setuptools.packages.find]
 where = ["src"]
 
+[tool.setuptools.package-data]
+binwitness = ["maven_names.xz"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]

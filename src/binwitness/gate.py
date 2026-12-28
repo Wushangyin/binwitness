@@ -345,7 +345,7 @@ def _not_looked_at(result: dict) -> list[str]:
         [without_metadata(folders)] if folders else []) + missing_dependencies(result) + (
         [f"what {lists} package{' of the requirements files brings' if lists == 1 else 's of the requirements files bring'} in"] if lists else []) + [
         text.partition(", not looked up")[0] for text in without_version(result)] + packed_unknown(result) + registries.told(
-        result, registries.OWN) + (
+        result, registries.OWN) + [gap.what for gap in coverage.not_asked(result)] + (
         [f"{jars} jar{'' if jars == 1 else 's'} that could not be identified"] if jars else [])
 
 

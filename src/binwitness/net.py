@@ -29,7 +29,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import NamedTuple, NoReturn
 
-from binwitness import __version__, outgoing
+from binwitness import __version__, maven_names, outgoing
 
 USER_AGENT = f"binwitness/{__version__}"
 # Hash-to-coordinate answers and published POMs never change once published; advisories do.
@@ -95,6 +95,14 @@ class Withheld(NetError):
     """The request would tell a name that is not sent out."""
 
 
+class NotPublic(Withheld):
+    """Nothing shows that what it names is public, and it would go to a public service."""
+
+
+class NotFollowed(NotPublic):
+    """A host that may be asked sent the request on to a public service."""
+
+
 class Kind(NamedTuple):
     """What a URL answers with. ``holds`` tells it, from the body or from the JSON document, from what else can come
     as a success: a proxy's sign-in page, the text of an error."""
@@ -104,6 +112,10 @@ class Kind(NamedTuple):
 
 Transport = Callable[[str, str, bytes | None, dict], tuple[int, bytes, dict]]
 
+# What stands in the cache in the place of an answer, where a request was not sent, or not sent on: a scan that has nothing
+# but the cache then leaves out the same, and asks for several packages at once just as they were asked for.
+NOT_SENT, NOT_FOLLOWED = "not sent", "not followed"
+
 
 def map_parallel(function: Callable, items: Iterable, workers: int) -> list:
     """``ThreadPoolExecutor.map`` into a list, except that an interrupt does not wait for the queue: the pool's
@@ -111,10 +123,13 @@ def map_parallel(function: Callable, items: Iterable, workers: int) -> list:
     pool = ThreadPoolExecutor(workers)
     # What is asked in the threads is asked for the same scan. A context can be entered by one thread at a time.
     context = contextvars.copy_context()
+    outgoing.several_at_once(context)
     try:
-        return list(pool.map(lambda item: context.copy().run(function, item), items))
+        results = list(pool.map(lambda item: context.copy().run(function, item), items))
     finally:
         pool.shutdown(wait=False, cancel_futures=True)
+    outgoing.all_have_ended()
+    return results
 
 
 def resolve(host: str, port: int, timeout: float = REQUEST_TIMEOUT, lookup=socket.getaddrinfo) -> list:
@@ -197,6 +212,8 @@ class _RedirectHandler(urllib.request.HTTPRedirectHandler):
         following = super().redirect_request(req, fp, code, msg, headers, newurl)
         if following and (led_to := getattr(_request, "led_to", None)):
             led_to(newurl)
+        if following and (following.type, following.host) != (req.type, req.host):
+            following.remove_header("Authorization")        # it is for the host that was asked
         return following
 
 
@@ -307,6 +324,7 @@ class Net:
         self._hosts: dict[str, _Host] = {}
         self._heard: float | None = None    # when any host last answered
         self.fetched: dict[str, list[float]] = {}  # host -> [oldest, newest] fetch time of answers used
+        self._marked: set[Path] = set()
         self.offline_misses = 0
         self.offline_missed_hosts: Counter[str] = Counter()
 
@@ -382,6 +400,37 @@ class Net:
                 return mirror + url[len(origin):]
         return url
 
+    def withholds(self, url: str, name: str, version: str | None = None, classifier: str | None = None, *,
+                  method: str = "GET", is_noted: bool = True) -> str | None:
+        """Why a public service, of which ``url`` is the address, is not told a Maven name in the scan that runs, or a version of
+        it; None where it is. What asks about several at once leaves these out. Offline nobody is told anything: only what the
+        cache says was held back is judged again."""
+        sent_to = self.route(f"{url}/")[:-1]
+        named = outgoing.Named("maven", name, version, classifier)
+        mark = self._path(NOT_SENT, f"{sent_to} {name} {version} {classifier}", None, None)
+        if self.offline and not self._is_marked(mark):
+            return None
+        record = outgoing.current() or outgoing.Record()
+        why = record.why_not(url, [named], sent_to != url)
+        if why:
+            self._mark(mark)
+        if why and is_noted:
+            record.hold(method, sent_to, [named], why)
+        return why
+
+    def is_told(self, url: str, name: str, *versions: str, classifier: str | None = None) -> None:
+        """A public service, of which ``url`` is the address, said a Maven name and versions of it: whoever has the delivery has
+        no secret in them."""
+        outgoing.is_public(self.audience(url), name, *versions, classifier=classifier)
+
+    def are_told(self, url: str, names: Iterable[str]) -> None:
+        """As :meth:`is_told`, of several names."""
+        outgoing.are_public(self.audience(url), names)
+
+    def audience(self, url: str) -> str:
+        """Whom it is no secret for what is read there. A mirror says it for itself alone."""
+        return maven_names.EVERYBODY if self.route(f"{url}/") == f"{url}/" else maven_names.THE_MIRROR
+
     # ---- core -----------------------------------------------------------------------------------------
 
     def request(self, method: str, url: str, payload=None, *, stable: bool = False,
@@ -390,12 +439,24 @@ class Net:
                 cached_only: bool = False) -> tuple[int, bytes]:
         # Routed before the cache key is made, so a mirror's answers are cached and reported as the mirror's.
         meant, url = url, self.route(url)
-        record = outgoing.current()
-        question = record.question(method, meant, url, payload, (headers or {}).get("Range")) if record else None
-        if question and question.kept_in:
-            raise Withheld(f"{question.kept_in[0]} is one of the names that are not sent out, so it was not asked for")
         body = self._body(payload)
         path = self._path(method, url, body, headers, digest[0] if digest else None)
+        not_sent, not_followed = (self._path(method, url, body, headers, why) for why in (NOT_SENT, NOT_FOLLOWED))
+        # Offline nothing is sent, and what was held back once is judged again: see withholds().
+        is_judged = not self.offline or self._is_marked(not_sent)
+        record = outgoing.current()
+        question = record.question(method, meant, url, payload, (headers or {}).get("Range"), not is_judged) if record else None
+        if question and question.not_sent:
+            self._mark(not_sent)
+        if question and question.not_sent == outgoing.UNREADABLE:
+            raise Withheld(f"{meant}: not asked, for it is not known what that would tell")
+        if question and question.not_sent:
+            raise NotPublic(f"{question.kept_in[0]} is not known to be public, so it was not asked for")
+        if question and question.kept_in:
+            raise Withheld(f"{question.kept_in[0]} is one of the names that are not sent out, so it was not asked for")
+        if not record and is_judged and outgoing.Record().why_not(meant, outgoing.names_in(meant, payload) or (), url != meant):
+            self._mark(not_sent)
+            raise NotPublic(f"{meant}: not asked, for what it names is not known to be public")
         cached = self._load(path)
         ranged = "Range" in (headers or {}) and not digest
         # What a question is posted to is there: that it is not found is a failure, and says nothing of what was asked.
@@ -415,6 +476,8 @@ class Net:
             return cached["status"], cached["body"]
         if cached_only and not self.offline:
             raise OfflineMiss(url)
+        if self.offline and self._is_marked(not_followed):
+            raise NotFollowed(f"{method} {url}: sent on to a public service, which is not told names that are not known to be public")
         if self.offline:
             with self._lock:
                 self.offline_misses += 1
@@ -424,7 +487,11 @@ class Net:
         if body is not None:
             sent["Content-Type"] = "application/json"
         sent.update(headers or {})
-        status, content = self._send(method, url, body, sent, question)
+        try:
+            status, content = self._send(method, url, body, sent, question)
+        except NotFollowed:
+            self._mark(not_followed)
+            raise
         now = time.time()
         if digest and status == 200:
             try:
@@ -501,7 +568,12 @@ class Net:
         if question:
             if not outgoing.current().goes_out(question):
                 raise NetError(f"{method} {url}: not sent, for the scan has ended")
-            _request.led_to = question.led_to.append
+            def led_to(address):
+                if not outgoing.current().follows(question, address):
+                    self._answered(host)
+                    raise NotFollowed(f"{method} {url}: sent on to {urllib.parse.urlsplit(address).hostname}, which is not told names "
+                                      "that are not known to be public")
+            _request.led_to = led_to
         try:
             status, content, response_headers = self.transport(method, url, body, headers)
         except (http.client.InvalidURL, ValueError) as error:
@@ -619,6 +691,14 @@ class Net:
             return record
         except (OSError, ValueError, OverflowError, RecursionError):
             return None
+
+    def _mark(self, path: Path) -> None:
+        if path not in self._marked and not self.offline:
+            self._marked.add(path)
+            self._store(path, {"url": "", "status": 0, "fetched": time.time(), "body": ""})
+
+    def _is_marked(self, path: Path) -> bool:
+        return self._load(path) is not None
 
     def _store(self, path: Path, record: dict):
         temporary = path.with_suffix(f".{os.getpid()}.{threading.get_ident()}.tmp")

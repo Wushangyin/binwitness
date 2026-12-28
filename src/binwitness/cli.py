@@ -10,7 +10,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from binwitness import (__version__, acceptances, basis, carried, codestore, comparison, evidence, gate, origins, products, progress,
-                        reviews)
+                        reviews, uncovered)
 from binwitness.crosscheck import CLASSES, crosscheck, load_other
 from binwitness.localdb import (DATASETS, GROUPS, HASHES_REFRESH_DAYS, STALE_DAYS, LocalDb, SyncError,
                                 default_db_dir, expand)
@@ -617,6 +617,9 @@ def _main(argv: list[str] | None) -> int:
     for name, count in s["only_theirs_by_class"].items():
         print(f"  {count:5d}  {name}: {CLASSES[name]}"
               + (f" ({among[name]} of them NVD candidates of this scan)" if among.get(name) else ""))
+    if groups := report.get("groups_not_asked"):
+        print(f"  (not asked whether an advisory is about another module of the same project: {uncovered.first_few(groups)}; "
+              f"{'it is' if len(groups) == 1 else 'they are'} on no public list, so {'it was' if len(groups) == 1 else 'they were'} not sent)")
     if s["only_theirs"] and not s["candidates_checked"]:
         print("  (NVD candidates were not looked for in this scan)")
     if not s["github_token"]:

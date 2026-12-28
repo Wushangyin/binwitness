@@ -102,6 +102,13 @@ def names(own: Stated, parents: Sequence[Stated] = ()) -> list[str]:
         if "${" not in artifact and (scope or managed.get((group, artifact, kind)) or "compile") not in _NOT_SHIPPED))
 
 
+def every_name(own: Stated) -> set[str]:
+    """``groupId:artifactId`` of all that a POM names beside its parent, for tests and versions too; without what it leaves to
+    the properties of another."""
+    listed = {f"{expand(group, own.properties)}:{expand(artifact, own.properties)}" for group, artifact, *_ in (*own.dependencies, *own.managed)}
+    return {name for name in listed if "${" not in name}
+
+
 def _listed(text: str) -> Iterator[Dependency]:
     for body in _blocks(text, "dependency"):
         body = _without(body, "exclusions")

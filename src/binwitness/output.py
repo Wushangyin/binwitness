@@ -11,7 +11,7 @@ from collections.abc import Callable, Sequence
 from datetime import datetime, timezone
 from pathlib import Path
 
-from binwitness import __version__, coverage, dependencies, outgoing, products, reachability, registries, uncovered, upgrades
+from binwitness import __version__, coverage, dependencies, outgoing, products, reachability, registries, uncovered, upgrades, vulns
 from binwitness.licenses import is_spdx_expression, spdx_id
 from binwitness.nvd import LEFT_OUT
 from binwitness.scan import CONFIDENCE, HASH_INDEX_MISSING, OFFLINE_UNKNOWN, dev_only, known_by_a_trace, scopes_of, trace_only
@@ -102,7 +102,7 @@ def cyclonedx(result: dict) -> dict:
             properties.append({"name": "binwitness:upgrade-family",
                                "value": family_text(families[c["upgrade_family"]])})
         if c.get("vulnerabilities_checked") is False:
-            properties.append({"name": "binwitness:vulnerabilities", "value": "not checked: the lookup failed"})
+            properties.append({"name": "binwitness:vulnerabilities", "value": _why_unchecked(c)})
         # One entry per file: a tampered copy and the original share coordinates but not hashes, and a
         # reviewer needs to know which of them was changed.
         for file, locations in (copies := _copies(c)):
@@ -114,6 +114,8 @@ def cyclonedx(result: dict) -> dict:
                     copy["bom-ref"] = f"{c['purl']}#{file['sha1']}"
                 copy["hashes"] = _hashes(file)
                 extra = [{"name": "binwitness:published", "value": file["published"]}]
+                if file.get("not_asked"):
+                    extra.append({"name": "binwitness:not-asked", "value": file["not_asked"]})
                 if file.get("repository"):
                     extra.append({"name": "binwitness:repository", "value": file["repository"]})
                 copy["properties"] = extra + properties
@@ -272,8 +274,7 @@ def spdx(result: dict) -> dict:
                      "licenseDeclared": _spdx_license(c.get("license"), extracted),
                      "copyrightText": "NOASSERTION",
                      "comment": "identified by " + "; ".join(e["method"] for e in c["evidence"])
-                                + ("; vulnerabilities not checked: the lookup failed"
-                                   if c.get("vulnerabilities_checked") is False else ""),
+                                + (f"; vulnerabilities {_why_unchecked(c)}" if c.get("vulnerabilities_checked") is False else ""),
                      "externalRefs": [{"referenceCategory": "PACKAGE-MANAGER", "referenceType": "purl",
                                        "referenceLocator": c["purl"]}]
                      + [{"referenceCategory": "SECURITY", "referenceType": "advisory",
@@ -430,14 +431,14 @@ def components_csv(result: dict, path: Path):
             writer.writerow([
                 c["ecosystem"], c["name"], c["version"], c["purl"], c["scope"], c["confidence"],
                 "; ".join(e["method"] for e in c["evidence"]),
-                "; ".join(sorted({f["published"] + (f" ({f['repository']})" if f.get("repository") else "")
+                "; ".join(sorted({f["published"] + (f" ({f['repository']})" if f.get("repository") else " (not asked)" if f.get("not_asked") else "")
                                   for f in c["files"]})),
                 "; ".join(dict.fromkeys(p for f in c["files"] for p in f.get("also_published_as", []))),
                 "; ".join(c["contained_in"]),
                 license_.get("family", ""), licenses_of(c),
                 # A blank, not a 0, where nothing was found because not everything was looked up.
                 *(n or "" if _unchecked(c, result) else n for n in _counts(c, table)),
-                " ".join(c["vulnerabilities"] + (["(lookup incomplete)"] if c.get("vulnerabilities_checked") is False
+                " ".join(c["vulnerabilities"] + ([f"({vulns.NOT_ASKED})"] if vulns.is_not_asked(c) else ["(lookup incomplete)"] if vulns.is_not_checked(c)
                                                  else [])),
                 len(c["locations"]), c["locations"][0], advice_text(c, families.get(c.get("upgrade_family"))),
                 family_text(families[c["upgrade_family"]]) if c.get("upgrade_family") in families else "",
@@ -456,6 +457,8 @@ def licenses_of(component: dict) -> str:
 
 def why_no_license(component: dict, result: dict) -> str:
     looked_up = (component.get("license") or {}).get("looked_up")
+    if "not_asked" in (component.get("license") or {}):
+        return "not asked: no public list has the name or the version"
     if not result["options"].get("licenses", True) or looked_up is False:
         return "not looked up"
     # The results of versions before 1.18.0 do not tell the two apart.
@@ -758,8 +761,9 @@ def render_summary(result: dict) -> str:
                      f"{j['repackaged']} repackaged with unchanged contents"
                      + (f" ({j['copies_of_identified_jars']} by the entries of another jar in the delivery)"
                         if j.get("copies_of_identified_jars") else "")
-                     + f", {j['not_on_central']} declare coordinates not published on Maven Central"
+                     + f", {j['not_on_central'] - (not_asked := s.get('names_not_asked', {}).get('jars_not_asked', 0))} declare coordinates not published on Maven Central"
                      + (" or the --maven-repo repositories" if options.get("maven_repos") else "")
+                     + (f", {not_asked} coordinates that are on no public list, so nobody was asked whether they are published" if not_asked else "")
                      + (f"; not compared: {n}" if (n := incomplete.get("jar_files_not_compared")) else ""))
     if not options.get("vulnerabilities", True):
         lines.append("vulns        not looked up (--no-vulns)")
@@ -804,6 +808,8 @@ def render_summary(result: dict) -> str:
         lines.append("INCOMPLETE   " + "; ".join(gap.text for gap in failed)
                      + f" (see warnings{', and in binwitness.json ' + ', '.join(fields) if fields else ''})")
         lines += [f"             {_with_one(what, names)}" for _, what, names in registries.told_apart(result, registries.NOT_CHECKED)]
+    lines += [f"not asked    {_with_one(gap.what, [gap.example])}{f' and {gap.count - 1} more' if gap.count > 1 else ''}"
+              f"{f'; {gap.follows}' if gap.follows else ''} (names_not_asked in binwitness.json)" for gap in coverage.not_asked(result)]
     lines += [f"own          {_with_one(what, names)} (kept_back in binwitness.json)" for _, what, names in registries.told_apart(result, registries.OWN)]
     files, folders = uncovered.projects_and_packages(result.get("not_covered") or {})
     if files:
@@ -873,9 +879,10 @@ def _sent(requests: dict | None) -> list[str]:
     names, services, questions = (f"{requests[key]} {word}{'' if requests[key] == 1 else 's'}" for key, word in (
         ("names", "name"), ("services", "service"), ("questions", "request")))
     questions += outgoing.unanswered(requests)
-    cached = f"{requests['from_cache']} answer{'' if requests['from_cache'] == 1 else 's'} from the cache"
+    cached = f"{requests['from_cache']} answer{'' if requests['from_cache'] == 1 else 's'} from the cache" + (
+        f", {kept} not sent" if (kept := requests.get("not_sent")) else "")
     return [f"sent out     {names} to {services} in {questions}; {cached} ({outgoing.FILE_NAME} has each of them)"
-            if requests["questions"] else f"sent out     nothing; {cached}" + (f" ({outgoing.FILE_NAME} has each of them)" if requests["from_cache"] else "")]
+            if requests["questions"] else f"sent out     nothing; {cached}" + (f" ({outgoing.FILE_NAME} has each of them)" if requests["from_cache"] or requests.get("not_sent") else "")]
 
 
 STEPS_SHOWN = 20
@@ -996,6 +1003,10 @@ WORST_SHOWN = 10
 def gaps(result: dict) -> list[str]:
     """What a reader of one output alone would take for "none found"."""
     return [gap.text for gap in coverage.gaps(result)]
+
+
+def _why_unchecked(component: dict) -> str:
+    return vulns.NOT_ASKED if vulns.is_not_asked(component) else "not checked: the lookup failed"
 
 
 def _unchecked(component: dict, result: dict) -> bool:

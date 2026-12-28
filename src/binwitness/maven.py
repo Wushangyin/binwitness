@@ -13,23 +13,30 @@ import re
 import struct
 import urllib.parse
 from collections import Counter
+from collections.abc import Iterable
+from contextlib import suppress
 
 from binwitness import outgoing, pom
-from binwitness.dependencies import stated
+from binwitness.dependencies import every_name, stated
 from binwitness.jar import own_stem, split_name
 from binwitness.licenses import detect, pom_licenses
-from binwitness.net import Kind, Net, NetError
+from binwitness.maven_names import CLASSIFIER, EVERYBODY, UNDECIDED, VERSION
+from binwitness.net import Kind, Net, NetError, NotPublic
 from binwitness.versions import compare
 
 DEPS_DEV = "https://api.deps.dev/v3"
-CENTRAL = "https://repo1.maven.org/maven2"
+CENTRAL = outgoing.CENTRAL
 CENTRAL_SEARCH = "https://search.maven.org/solrsearch/select"
 # The end of a jar holds its central directory: the name, CRC-32 and size of every entry. 64 KiB covers the
 # directory of a jar with several hundred entries in one request; larger ones take a second.
 TAIL = 64 * 1024
 LIST_LIMIT = 20
+# The most that the search gives at once.
+SEARCH_LIMIT = 200
 # io.netty has about 130 artifacts; a group larger than this is not one project.
 GROUP_LIMIT = 200
+# A name like "core" or "utils" is that of an artifact in hundreds of groups.
+NAMESAKES = 5
 # Rewritten whenever a jar is re-zipped, without changing any code it ships: the manifest (attributes
 # reordered, version headers dropped), the jar index, and signatures, which re-zipping invalidates. Maven's
 # build metadata (pom.xml, pom.properties) is in the same position: release builds rewrite the pom (Nacos
@@ -59,9 +66,96 @@ SEARCH_RESULTS = Kind("a list of results", lambda d: isinstance(d, dict) and isi
                       and all(isinstance(doc, dict) for doc in d["response"]["docs"]))
 DEPS_DEV_VERSION = Kind("a version of a package", lambda d: isinstance(d, dict) and ("versionKey" in d or "licenses" in d)
                         and isinstance(d.get("licenses", []), list) and all(isinstance(e, str) for e in d.get("licenses", [])))
+# To its end as well: in one cut short, a version that is public would be missing.
+VERSION_LIST = Kind("a maven-metadata.xml", lambda body: bool(re.search(rb"<metadata\b[^>]*(?:/>|>.*</metadata\s*>)", body, re.S)))
+DEPS_DEV_PACKAGE = Kind("the versions of a package", lambda d: isinstance(d, dict) and isinstance(d.get("versions"), list) and all(
+    isinstance(one, dict) and isinstance(one.get("versionKey"), dict) and isinstance(one["versionKey"].get("version"), str) for one in d["versions"]))
+_LINK = re.compile(rb"""<a\s[^>]*?\bhref\s*=\s*["']([^"'?#]+)["']""", re.I)
+FILE_LIST = Kind("a list of files", lambda body: bool(_LINK.search(body)))
 # Neither a path nor a URL: coordinates come from the files scanned, from POMs, and from lists that may have been edited.
 _PART = r"[A-Za-z0-9_][A-Za-z0-9_.+~-]*"
 COORDINATE = re.compile(rf"{_PART}(?::{_PART}){{2}}")
+
+
+def withheld(net: Net, coordinate: tuple[str, str, str], to: str = CENTRAL, classifier: str | None = None, *,
+             is_noted: bool = True) -> str | None:
+    """Why a public service, of which ``to`` is the address, is not asked about a coordinate; None where it is. Whether its version
+    was ever released is asked by its name, once that is known to be public, and which files there are of it by both of them.
+    NetError when that could not be told: it may well be one that everybody can have."""
+    name, version = ":".join(coordinate[:2]), coordinate[2]
+    find_out_version(net, coordinate, to)
+    if net.withholds(to, name, version, classifier, is_noted=False) == CLASSIFIER and any(
+            _classifier(file, coordinate) == classifier for file in _files(net, coordinate)):
+        net.is_told(CENTRAL, name, version, classifier=classifier)
+    return net.withholds(to, name, version, classifier, is_noted=is_noted)
+
+
+def named_for_all(net: Net, coordinate: tuple[str, str, str], filename: str, others: Iterable[str]) -> str:
+    """The name of a jar that Maven Central is asked by: ``filename``, unless what that has after the version is nothing that was
+    published. Then one of ``others``, what copies of it are called in the delivery, where that is."""
+    def is_withheld(name):
+        return withheld(net, coordinate, classifier=_classifier(name, coordinate), is_noted=False)
+
+    try:
+        if is_withheld(filename) != CLASSIFIER:
+            return filename
+        return next((name for name in sorted(others, key=lambda name: (bool(_classifier(name, coordinate)), name)) if not is_withheld(name)),
+                    filename)
+    except NetError:
+        return filename     # to ask by that fails the same way, and is told of
+
+
+def find_out_version(net: Net, coordinate: tuple[str, str, str], to: str = DEPS_DEV) -> None:
+    """Asks the public lists of the versions of an artifact, where that is what it takes to know whether ``to`` may be told this
+    one. NetError when one of them could not be read, and the others do not have it."""
+    group, artifact, version = coordinate
+    failure = None
+    if net.withholds(to, f"{group}:{artifact}", version, is_noted=False) not in (VERSION, UNDECIDED):
+        return
+    # Some artifacts have no list of versions on Maven Central, and some lists lack a few of them.
+    for listed in (released, _released_by_deps_dev):
+        try:
+            listed(net, group, artifact)
+            if not net.withholds(to, f"{group}:{artifact}", version, is_noted=False):
+                return
+        except NotPublic:
+            continue        # only a mirror may be asked about it
+        except NetError as error:
+            failure = failure or error
+    if failure:
+        outgoing.versions_not_read(f"{group}:{artifact}", version)
+        raise failure
+
+
+def released(net: Net, group: str, artifact: str, repository: str = CENTRAL) -> list[str] | None:
+    """The versions of an artifact that a repository lists; None where it has no list."""
+    body = net.get(f"{repository}/{group.replace('.', '/')}/{artifact}/maven-metadata.xml", kind=VERSION_LIST)
+    if body is None:
+        return None
+    block = re.search(rb"<versions>(.*?)</versions>", body, re.S)
+    versions = [v.decode("utf-8", "replace").strip() for v in re.findall(rb"<version>([^<]+)</version>", block.group(1) if block else b"")]
+    if repository == CENTRAL:
+        net.is_told(CENTRAL, f"{group}:{artifact}", *versions)
+    return versions
+
+
+def _released_by_deps_dev(net: Net, group: str, artifact: str) -> list[str] | None:
+    name = f"{group}:{artifact}"
+    found = net.get_json(f"{DEPS_DEV}/systems/maven/packages/{urllib.parse.quote(name, safe='')}", kind=DEPS_DEV_PACKAGE)
+    if found is None:
+        return None
+    versions = [one["versionKey"]["version"] for one in found["versions"]]
+    net.is_told(DEPS_DEV, name, *versions)
+    return versions
+
+
+def _files(net: Net, coordinate: tuple[str, str, str]) -> list[str]:
+    """What Maven Central has of a version, by the page that lists it: no index tells the classifiers."""
+    url = _folder(coordinate) + "/"
+    page = net.get(url, stable=True, kind=FILE_LIST)
+    if page is None:
+        raise NetError(f"{url}: there is no list of its files")
+    return [urllib.parse.unquote(link.decode("utf-8", "replace")).rstrip("/").rpartition("/")[2] for link in _LINK.findall(page)]
 
 
 def lookup_hash(net: Net, sha1: str, filename: str, db=None, declared: tuple[str, str, str] | None = None,
@@ -88,11 +182,12 @@ def lookup_hash(net: Net, sha1: str, filename: str, db=None, declared: tuple[str
     candidates, source = _deps_dev(net, sha1), "deps.dev"
     if not candidates:
         query = urllib.parse.quote(f'1:"{sha1}"')
-        docs = _search(net, query, LIST_LIMIT)
-        candidates = [(d["g"], d["a"], d["v"], None) for d in docs if d.get("g") and d.get("a") and d.get("v")]
+        candidates = [(*coordinate, None) for coordinate in _coordinates(_search(net, query, LIST_LIMIT))]
         source = "search.maven.org"
     if not candidates:
         return None
+    for group, artifact, version, _ in candidates:
+        outgoing.is_public(EVERYBODY, f"{group}:{artifact}", version)
     pick = _choose([c[:3] for c in candidates], stem, declared, package)
     return {"coordinate": pick, "source": source, "licenses": next(c[3] for c in candidates if c[:3] == pick),
             "alternatives": list(dict.fromkeys(c[:3] for c in candidates if c[:3] != pick)), "namesakes": []}
@@ -286,20 +381,43 @@ def _deps_dev(net: Net, sha1: str) -> list[tuple]:
     return hits
 
 
+def _search_url(query: str, rows: int) -> str:
+    return f"{CENTRAL_SEARCH}?q={query}&rows={rows}&wt=json"
+
+
 def _search(net: Net, query: str, rows: int) -> list[dict]:
-    answer = net.get_json(f"{CENTRAL_SEARCH}?q={query}&rows={rows}&wt=json", stable=True, kind=SEARCH_RESULTS)
-    return [] if answer is None else answer["response"]["docs"]
+    return _found(net, query, rows)[0]
+
+
+def _found(net: Net, query: str, rows: int) -> tuple[list[dict], bool]:
+    """What a search gives, and whether that is all there is."""
+    answer = net.get_json(_search_url(query, rows), stable=True, kind=SEARCH_RESULTS)
+    if answer is None:
+        return [], True
+    docs, number = answer["response"]["docs"], answer["response"].get("numFound")
+    return docs, len(docs) < rows if type(number) is not int else number <= len(docs)
+
+
+def _coordinates(docs: list[dict]) -> list[tuple[str, str, str]]:
+    return [(d["g"], d["a"], d["v"]) for d in docs if d.get("g") and d.get("a") and d.get("v")]
 
 
 def _published_url(coordinate: tuple[str, str, str], filename: str, repository: str = CENTRAL) -> str:
-    group, artifact, version = coordinate
-    stem, extension = split_name(filename)
-    stem = own_stem(stem, coordinate)
-    classifier = stem[len(f"{artifact}-{version}-"):] if stem.startswith(f"{artifact}-{version}-") else ""
+    _, artifact, version = coordinate
+    classifier, extension = _classifier(filename, coordinate), split_name(filename)[1]
     name = f"{artifact}-{version}-{classifier}{extension}" if classifier else f"{artifact}-{version}{extension}"
+    return f"{_folder(coordinate, repository)}/{_segment(name)}"
+
+
+def _folder(coordinate: tuple[str, str, str], repository: str = CENTRAL) -> str:
     # Coordinates are whatever a jar's pom.properties says: each part goes into the address as one path
     # segment, whatever it holds (a blank, "?", "#", "/"), and none of them as a step up the tree.
-    return "/".join([repository, *(_segment(part) for part in [*group.split("."), artifact, version, name])])
+    return "/".join([repository, *(_segment(part) for part in [*coordinate[0].split("."), *coordinate[1:]])])
+
+
+def _classifier(filename: str, coordinate: tuple[str, str, str]) -> str | None:
+    stem, usual = own_stem(split_name(filename)[0], coordinate), f"{coordinate[1]}-{coordinate[2]}-"
+    return stem[len(usual):] or None if stem.startswith(usual) else None
 
 
 def _segment(part: str) -> str:
@@ -310,7 +428,8 @@ def _segment(part: str) -> str:
 def published_status(net: Net, coordinate: tuple[str, str, str], filename: str, sha1: str,
                      repositories: tuple[str, ...] = ()) -> tuple[str, str | None]:
     """Compare a jar that no registry recognised with the file published under its declared coordinate:
-    (status, the repository that publishes it). ``repositories`` are consulted after Maven Central.
+    (status, the repository that publishes it). ``repositories`` are consulted after Maven Central, and without it where that is
+    not told the coordinate (:func:`withheld`, :func:`not_asked`).
 
     Only the checksum a repository serves next to the file decides. The local hash index cannot: it keeps
     one coordinate per file, mixes classifier jars in with the main one, and has stale entries
@@ -318,16 +437,32 @@ def published_status(net: Net, coordinate: tuple[str, str, str], filename: str, 
     """
     if coordinate[2].upper().endswith("SNAPSHOT"):
         return "snapshot", None
-    differing = None
+    differing = failure = None
     for repository in (CENTRAL, *repositories):
-        text = net.get(f"{_published_url(coordinate, filename, repository)}.sha1", stable=True, kind=CHECKSUM)
+        try:
+            if repository == CENTRAL and withheld(net, coordinate, classifier=_classifier(filename, coordinate)):
+                continue
+        except NetError as error:
+            failure = error     # the others may have it
+            continue
+        try:
+            text = net.get(f"{_published_url(coordinate, filename, repository)}.sha1", stable=True, kind=CHECKSUM)
+        except NotPublic:
+            continue        # it does not have the file itself
         if text is None:
             continue
         published = SHA1.search(text)
         if published.group().decode("ascii").lower() == sha1.lower():
             return "identical", repository
         differing = differing or repository
+    if failure:
+        raise failure
     return ("differs", differing) if differing else ("not-on-central", None)
+
+
+def not_asked(net: Net, coordinate: tuple[str, str, str], filename: str) -> str | None:
+    """Why :func:`published_status` left Maven Central out."""
+    return net.withholds(CENTRAL, ":".join(coordinate[:2]), coordinate[2], _classifier(filename, coordinate), is_noted=False)
 
 
 def compare_with_published(net: Net, coordinate: tuple[str, str, str], filename: str,
@@ -360,12 +495,24 @@ def published_entries(net: Net, name: str, version: str, repositories: tuple[str
     directory alone; None when no repository has one (the coordinates publish a POM or a distribution only) or its
     directory cannot be read. ``repositories`` are consulted after Maven Central."""
     group, artifact = name.split(":", 1)
+    failure = None
     for repository in (CENTRAL, *repositories):
+        try:
+            if repository == CENTRAL and withheld(net, (group, artifact, version)):
+                continue
+        except NetError as error:
+            failure = error
+            continue
         url = _published_url((group, artifact, version), f"{artifact}-{version}.jar", repository)
-        tail = net.get(url, stable=True, headers={"Range": f"bytes=-{TAIL}"}, kind=ZIP_END)
+        try:
+            tail = net.get(url, stable=True, headers={"Range": f"bytes=-{TAIL}"}, kind=ZIP_END)
+        except NotPublic:
+            continue
         if tail is not None:
             directory = _central_directory(net, url, tail)
             return None if directory is None else frozenset(directory)
+    if failure:
+        raise failure
     return None
 
 
@@ -392,24 +539,76 @@ def _relocation(removed: list[str], added: list[str]) -> dict | None:
     return {"from": source, "to": target, "entries": carried}
 
 
-def find_by_class(net: Net, class_name: str, versions: list[str]) -> list[tuple[str, str, str]]:
-    """Artifacts on Maven Central that contain this class, at one of these versions.
+def find_by_class(net: Net, class_name: str, versions: list[str], artifacts: Iterable[str] = ()) -> list[tuple[str, str, str]]:
+    """Artifacts on Maven Central that contain this class, at one of these versions. ``artifacts``: what the jar may be called.
 
     Candidates only: a jar that shades the class is listed as well, so each must still pass a content check.
     """
-    alternatives = " OR ".join(f'"{v}"' for v in versions)
-    query = urllib.parse.quote(f"fc:{class_name} AND v:({alternatives})")
-    docs = _search(net, query, LIST_LIMIT)
-    found = [(d["g"], d["a"], d["v"]) for d in docs if d.get("g") and d.get("a") and d.get("v")]
+    try:
+        found = _of_versions(net, class_name, versions)
+    except NotPublic:
+        found = _of_public_versions(net, class_name, versions, artifacts)
+    _are_told(net, found)
     # The project that owns the package is the likeliest; jars that shade it come after.
     return sorted(found, key=lambda c: not class_name.startswith(c[0] + "."))
+
+
+def _of_versions(net: Net, class_name: str, versions: list[str]) -> list[tuple[str, str, str]]:
+    alternatives = " OR ".join(f'"{version}"' for version in versions)
+    return _coordinates(_search(net, urllib.parse.quote(f"fc:{class_name} AND v:({alternatives})"), LIST_LIMIT))
+
+
+def _of_public_versions(net: Net, class_name: str, versions: list[str], artifacts: Iterable[str]) -> list[tuple[str, str, str]]:
+    """What :func:`find_by_class` gives where the versions may be ones that nobody knows of. Those are asked for that an artifact
+    is known to have been released in, of a name that the jar may have. Where that finds nothing, what is published with the class
+    is looked through here: of a class that many bundle the search takes a long time to list that, and lists the latest only."""
+    def distance(group: str, artifact: str) -> tuple:
+        # Old projects have the artifact's name for a groupId: commons-lang:commons-lang.
+        return not class_name.startswith(group + "."), group != artifact, group.rpartition(".")[2] not in class_name.split("."), group
+
+    known = _versions_released(net, versions, [
+        (group, artifact) for artifact in artifacts
+        for group in sorted(outgoing.groups(artifact), key=lambda group: distance(group, artifact))[:NAMESAKES]])
+    if known and (found := _of_versions(net, class_name, known)):
+        return found
+    docs, is_all = _found(net, urllib.parse.quote(f"fc:{class_name}"), SEARCH_LIMIT)
+    with_it = _coordinates(docs)
+    found = [coordinate for coordinate in with_it if coordinate[2] in versions]
+    _are_told(net, found)
+    if not is_all:
+        released = _versions_released(net, versions, [coordinate[:2] for coordinate in with_it if class_name.startswith(coordinate[0] + ".")])
+        if more := [version for version in versions if version not in known and (version in released or version in {one[2] for one in found})]:
+            found = [*_of_versions(net, class_name, more), *found]
+    return list(dict.fromkeys(found))[:LIST_LIMIT]
+
+
+def _are_told(net: Net, found: list[tuple[str, str, str]]) -> None:
+    for group, artifact, version in found:
+        net.is_told(CENTRAL_SEARCH, f"{group}:{artifact}", version)
+
+
+def _versions_released(net: Net, versions: list[str], artifacts: list[tuple[str, str]]) -> list[str]:
+    """Those of ``versions`` that one of the first of ``artifacts`` was released in."""
+    released = set()
+    for group, artifact in list(dict.fromkeys(artifacts))[:NAMESAKES]:
+        for version in versions:
+            if version not in released:
+                with suppress(NetError):
+                    find_out_version(net, (group, artifact, version), CENTRAL_SEARCH)
+                    if not net.withholds(CENTRAL_SEARCH, f"{group}:{artifact}", version, is_noted=False):
+                        _are_told(net, [(group, artifact, version)])
+                        released.add(version)
+    return [version for version in versions if version in released]
 
 
 def group_artifacts(net: Net, group: str) -> list[str]:
     """The artifactIds Maven Central lists under a groupId (one search result per artifact)."""
     query = urllib.parse.quote(f'g:"{group}"')
     docs = _search(net, query, GROUP_LIMIT)
-    return sorted({d["a"] for d in docs if d.get("g") == group and d.get("a")})
+    found = sorted({d["a"] for d in docs if d.get("g") == group and d.get("a")})
+    for artifact in found:
+        net.is_told(CENTRAL_SEARCH, f"{group}:{artifact}")
+    return found
 
 
 def find_artifacts_by_class(net: Net, class_name: str) -> list[tuple[str, str]]:
@@ -420,6 +619,8 @@ def find_artifacts_by_class(net: Net, class_name: str) -> list[tuple[str, str]]:
     query = urllib.parse.quote(f"fc:{class_name}")
     docs = _search(net, query, LIST_LIMIT)
     found = list(dict.fromkeys((d["g"], d["a"]) for d in docs if d.get("g") and d.get("a")))
+    for group, artifact in found:
+        net.is_told(CENTRAL_SEARCH, f"{group}:{artifact}")
     return sorted(found, key=lambda c: not class_name.startswith(c[0] + "."))
 
 
@@ -459,6 +660,8 @@ def _central_directory(net: Net, url: str, tail: bytes) -> dict[str, tuple[int, 
 
 
 def registry_licenses(net: Net, coordinate: tuple[str, str, str]) -> list[str]:
+    if withheld(net, coordinate, DEPS_DEV):
+        return []
     group, artifact, version = coordinate
     quote = urllib.parse.quote
     name = f"{group}:{artifact}"
@@ -476,17 +679,39 @@ def registry_licenses(net: Net, coordinate: tuple[str, str, str]) -> list[str]:
 
 def published_pom(net: Net, coordinate: tuple[str, str, str], repositories: tuple[str, ...] = (), first: str = CENTRAL
                   ) -> tuple[str, str] | None:
-    """The POM published for ``coordinate`` and the repository it came from: ``first``, then ``repositories``. ``first``: Maven
-    Central, or where the POM that names this one was: a name that only another repository has told is not for Maven Central
-    to hear, unless it has others of that group."""
+    """The POM published for ``coordinate`` and the repository it came from: ``first``, then ``repositories`` and Maven Central.
+    ``first``: Maven Central, or where the POM that names this one was."""
     group, artifact, version = coordinate
-    central = (CENTRAL,) if first != CENTRAL and outgoing.is_public_group(group) else ()
-    for repository in dict.fromkeys((first, *repositories, *central)):
-        body = net.get(f"{repository}/{group.replace('.', '/')}/{artifact}/{version}/{artifact}-{version}.pom",
-                       stable=True, kind=POM)
+    failure = None
+    for repository in dict.fromkeys((first, *repositories, CENTRAL)):
+        try:
+            if repository == CENTRAL and withheld(net, coordinate):
+                continue
+        except NetError as error:
+            failure = error
+            continue
+        try:
+            body = net.get(f"{repository}/{group.replace('.', '/')}/{artifact}/{version}/{artifact}-{version}.pom",
+                           stable=True, kind=POM)
+        except NotPublic:
+            continue
         if body:
-            return pom.decoded(body), repository
+            text = pom.decoded(body)
+            if repository == CENTRAL and (said := stated(text)):
+                net.are_told(CENTRAL, every_name(said))
+                if said.parent:
+                    _names_a_parent(net, said.parent, repository)
+            return text, repository
+    if failure:
+        raise failure
     return None
+
+
+def _names_a_parent(net: Net, parent: tuple[str, str, str], repository: str) -> None:
+    """The POM that names it came from ``repository``."""
+    if repository == CENTRAL:
+        outgoing.is_told_by_a_registry("maven", ":".join(parent[:2]))
+        net.is_told(CENTRAL, ":".join(parent[:2]), parent[2])
 
 
 # Above each other: more than any project has, and an end to a line that has none.
@@ -502,8 +727,6 @@ def published_poms(net: Net, coordinate: tuple[str, str, str], repositories: tup
         out.append(found)
         said = stated(found[0])
         coordinate = said and said.parent
-        if coordinate and found[1] == CENTRAL:
-            outgoing.is_told_by_a_registry("maven", ":".join(coordinate[:2]))
     return out or None
 
 
@@ -520,23 +743,28 @@ def published_licenses(net: Net, coordinate: tuple[str, str, str], repository: s
     names = detect(project.licenses)
     if names or not project.parent or depth >= 4 or not COORDINATE.fullmatch(":".join(project.parent)):
         return names
-    if found[1] == CENTRAL:
-        outgoing.is_told_by_a_registry("maven", ":".join(project.parent[:2]))
+    _names_a_parent(net, project.parent, found[1])
     return published_licenses(net, project.parent, found[1], depth + 1)
 
 
 def licenses_for(net: Net, coordinate: tuple[str, str, str], hinted: list[str] | None,
                  repositories: tuple[str, ...] = ()) -> dict | None:
     """License declaration from the registry; ``hinted`` are expressions a hash lookup already returned."""
-    expressions = [e for e in (hinted or []) if e and e.lower() != "non-standard"] or registry_licenses(
-        net, coordinate)
-    if expressions and any(detect(e) for e in expressions):
-        return {"expressions": expressions, "source": "deps.dev"}
-    names = published_licenses(net, coordinate)
-    if names:
-        return {"names": names, "source": "Maven Central POM"}
-    for repository in repositories:
-        names = published_licenses(net, coordinate, repository)
-        if names:
-            return {"names": names, "source": f"POM from {repository}"}
+    hinted = [e for e in (hinted or []) if e and e.lower() != "non-standard"]
+    # deps.dev, and then the repositories. Where the first two cannot be asked about this version, the others may have it.
+    failure = None
+    for repository in (None, CENTRAL, *repositories):
+        try:
+            said = published_licenses(net, coordinate, repository) if repository else hinted or registry_licenses(net, coordinate)
+        except NetError as error:
+            if net.withholds(CENTRAL, ":".join(coordinate[:2]), coordinate[2], is_noted=False) != UNDECIDED:
+                raise
+            failure = error
+            continue
+        if repository and said:
+            return {"names": said, "source": "Maven Central POM" if repository == CENTRAL else f"POM from {repository}"}
+        if any(map(detect, said)):
+            return {"expressions": said, "source": "deps.dev"}
+    if failure:
+        raise failure
     return None

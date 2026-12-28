@@ -807,6 +807,7 @@ class Service:
         if not findings:
             out["findings_note"] = (
                 "not looked up in this scan" if not result["options"].get("vulnerabilities", True) else
+                vulns.NOT_ASKED if vulns.is_not_asked(component) else
                 "not checked: the lookup failed or was not in the offline cache"
                 if component.get("vulnerabilities_checked") is False else
                 "OSV has no advisory for this version as of the dates in data_sources")
@@ -1040,7 +1041,7 @@ class Service:
         except (ValueError, KeyError, UnicodeDecodeError) as error:
             raise Refused(f"cannot read {other_path} as CycloneDX JSON or a component,version,vulnerability CSV: "
                           f"{error}") from None
-        report = crosscheck(result, findings, self.net, workers=min(self.config.workers, 4))
+        report = crosscheck(result, findings, self.net, workers=min(self.config.workers, 4), db_dir=self.config.db_dir)
         directory = self.results / scan_id
         directory.mkdir(parents=True, exist_ok=True)
         saved = directory / f"crosscheck-{other.stem}.json"
@@ -1060,6 +1061,10 @@ class Service:
                        + ("; without a token GitHub allows 60 lookups an hour: set GITHUB_TOKEN or run gh auth login"
                           if not s["github_token"] else "") + ")") if failed else None},
                    "report": str(saved)}
+        if groups := report.get("groups_not_asked"):
+            payload["groups_not_asked"] = {
+                "count": len(groups), **({} if masker else {"first": groups[:limit]}),
+                "meaning": "groupIds on no public list, so they were not sent to ask for the advisories of the same project"}
         if not masker:
             return payload
         places = masker.places
@@ -2373,6 +2378,8 @@ class Service:
                                    entry["status"] == registries.OWN for entry in result.get("kept_back") or []),
                                "linux_distribution_python_packages": len(result.get("distribution_packages") or []),
                                "first_party_jars": len(result["first_party"])},
+            # Lookups that were not due: what nothing shows to be public is not sent to public services.
+            **({"not_asked": not_asked} if (not_asked := self._not_asked(result)) else {}),
             # Projects whose dependencies are absent, by ecosystem: one binwitness does not read, or a project that
             # came without its build or lock file; for Python also the installed packages without their metadata.
             "not_covered": {k: len(v) for k, v in (result.get("not_covered") or {}).items()},
@@ -2391,6 +2398,10 @@ class Service:
             # The folders above it are named by whoever runs the server.
             **({} if self.config.code_access == "masked" else {"result": str(path)}),
         }
+
+    @staticmethod
+    def _not_asked(result: dict) -> list[dict]:
+        return [{"count": gap.count, "meaning": f"{gap.what}{f'; {gap.follows}' if gap.follows else ''}"} for gap in coverage.not_asked(result)]
 
     def _sources(self, result: dict) -> Any:
         """When the data is from; at ``masked`` without the host of a mirror, which is the client's."""
@@ -2414,6 +2425,8 @@ class Service:
                  "reachability_complete": reach["completeness"]["complete"],
                  "in_full": "overview has it: what was not identified or not covered, the data's dates, what the result "
                             "cannot say"}
+        if not_asked := self._not_asked(result):
+            brief["not_asked"] = not_asked
         if not result["options"].get("vulnerabilities", True):
             brief["turned_off"] = self._turned_off(result["options"])
         if any((f.get("reachability") or {}).get("finding") == "no_path_found" for f in findings or ()):
@@ -2523,6 +2536,7 @@ class Service:
                 "findings": {k: counts[k] for k in SEVERITIES if k in counts},
                 "known_exploited": any(table[k]["kev_date_added"] is not None for k in c["vulnerabilities"]),
                 "vulnerabilities_checked": c.get("vulnerabilities_checked"),
+                **({"vulnerabilities_not_asked": c["vulnerabilities_not_asked"]} if vulns.is_not_asked(c) else {}),
                 "upgrade": upgrade_text(c["upgrade"]) if c.get("upgrade") else None,
                 "upgrade_family": c.get("upgrade_family"),
                 "published": sorted({f["published"] for f in c["files"]}),

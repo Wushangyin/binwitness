@@ -8,7 +8,7 @@ from __future__ import annotations
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 
-from binwitness import registries, uncovered
+from binwitness import maven_names, registries, uncovered, vulns
 from binwitness.scan import lookup_failed
 from binwitness.uncovered import counted, shortened
 
@@ -71,7 +71,7 @@ class Gap:
 
 def unchecked(result: dict) -> int:
     """The components whose vulnerabilities could not be looked up, or not all of them. Every version's results say it of each."""
-    return sum(1 for item in result["components"] if item.get("vulnerabilities_checked") is False)
+    return sum(map(vulns.is_not_checked, result["components"]))
 
 
 def not_checked(result: dict) -> str:
@@ -88,7 +88,7 @@ def missing_from(number: int, components: int, incomplete: dict) -> list[str]:
 def without_a_target(result: dict) -> str:
     """After a number of steps or targets: what was not checked has none, nor has that whose advice could not be worked out."""
     apart = {purl for family in result.get("upgrade_families") or () if family["verdict"] == "unverified" for purl in family["members"]}
-    number = sum(1 for item in result["components"] if item.get("vulnerabilities_checked") is False or item["purl"] in apart
+    number = sum(1 for item in result["components"] if vulns.is_not_checked(item) or item["purl"] in apart
                  or (item.get("upgrade") or {}).get("verdict") == "unverified")
     return (f"; not known for {_of_components(result, number)}" if number else "") + not_opened(result)
 
@@ -104,10 +104,11 @@ def without_exploit_data(result: dict) -> bool:
 
 
 def without_a_license(result: dict) -> str:
-    """After the numbers of licenses: a name that was not sent has none looked up either, and is a gap of its own."""
+    """After the numbers of licenses. A name that was kept back has none looked up either, and is a gap of its own."""
     counts, components = _counts(result), result["components"]
     # Results of versions before 1.18.0 do not say of each whether it was looked up.
-    number = max(sum((item.get("license") or {}).get("looked_up") is False for item in components), counts.get("licenses_not_looked_up", 0))
+    number = max(sum(said.get("looked_up") is False and "not_asked" not in said for item in components if (said := item.get("license"))),
+                 counts.get("licenses_not_looked_up", 0))
     return f"; not looked up for {_of_components(result, number)}" if number else ""
 
 
@@ -149,8 +150,43 @@ def gaps(result: dict) -> list[Gap]:
         out.append(_at(scripts, NOT_KNOWN, "packed_scripts", f"{counted(len(scripts), 'packed script')} whose contents are not known"))
     out += [Gap(OUT_OF_SCOPE, "taken_for_your_own", text, len(names), what, names[0], "kept_back")
             for text, what, names in registries.told_apart(result, registries.OWN)]
+    out += [gap for gap in not_asked(result) if gap.name != BY_NAME]
     if unknown := [jar["locations"][0] for jar in result.get("unidentified") or [] if not lookup_failed(jar)]:
         out.append(_at(unknown, NOT_KNOWN, "unidentified", f"{counted(len(unknown), 'jar')} that could not be identified"))
+    return out
+
+
+BY_NAME = "versions_not_asked"
+
+
+def names_not_asked(result: dict) -> tuple[list[str], list[str]]:
+    """The packages of :func:`not_asked`: by name, and those of which only a version was not sent, with it."""
+    names, others = [], {}
+    for entry in result.get("names_not_asked") or ():
+        if entry.get("guessed"):
+            continue
+        if entry["why"] == maven_names.NAME:
+            names.append(entry["name"])
+        else:
+            others.setdefault(entry["name"], {}).update(dict.fromkeys(entry["versions"]))
+    return names, [f"{name} {', '.join(versions)}" for name, versions in others.items()]
+
+
+def not_asked(result: dict) -> list[Gap]:
+    """The Maven packages that nothing shows to be public. That they were not asked about is no lookup that failed: most of them are
+    the deliverer's own, and no public service knows those."""
+    names, others = names_not_asked(result)
+    if not names and not others:
+        return []
+    out, as_of = [], result["summary"]["names_not_asked"]["public_as_of"]
+    for name, listed, what, follows in (
+            ("names_not_asked", names, f"{counted(len(names), 'Maven package')} not asked about: not on the public list of {as_of}, so not sent",
+             "one that was published later is not on it either, and is looked up after binwitness db sync maven-hashes osv-maven"),
+            (BY_NAME, others, f"{counted(len(others), 'public Maven package')} asked about by name alone: no public list has the version, or the kind of file, "
+                     "so it was not sent", "")):
+        if listed:
+            out.append(Gap(OUT_OF_SCOPE, name, f"{what}: {uncovered.first_few(listed)}{f' ({follows})' if follows else ''}", len(listed), what,
+                           listed[0], "names_not_asked", follows))
     return out
 
 
@@ -171,7 +207,7 @@ def incomplete(result: dict) -> list[Gap]:
 
 def others(result: dict) -> list[Gap]:
     """What the lines of the scripts and jars tell of as well. A result with nothing but these has always been one whose tables have no
-    such row, which a program may go by."""
+    such row, which a program may go by. The vulnerabilities of a package that was asked about by name were all looked up."""
     out = [_at(there, NOT_KNOWN, field, f"{counted(len(there), what)} {of_them}") for field, what, of_them in (
         ("unmatched_scripts", "script", "that no published package was found to have"),
         ("unmatched_library_scripts", "script", "in published jars that no npm package was found to have, taken for the jars' own"),
@@ -179,7 +215,7 @@ def others(result: dict) -> list[Gap]:
     known = (result.get("summary") or {}).get("dependencies") or {}
     if number := known.get("not_known", 0) + (known.get("merged_libraries") or {}).get("not_known", 0):
         out.append(Gap(NOT_KNOWN, "dependencies", what := f"what {counted(number, 'jar')} depend{'s' if number == 1 else ''} on", number, what, field="components"))
-    return out
+    return out + [gap for gap in not_asked(result) if gap.name == BY_NAME]
 
 
 def after_a_look(result: dict, field: str) -> list[str]:

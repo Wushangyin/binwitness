@@ -1387,7 +1387,7 @@ def test_a_first_party_jar_keeps_its_only_shaded_library(tmp_path):
 @pytest.mark.parametrize("prefix", ["io.net", "io.net."])
 def test_first_party_groups_match_whole_segments(tmp_path, prefix, monkeypatch):
     searched = []
-    monkeypatch.setattr(maven, "find_by_class", lambda net, name, versions: searched.append(name) or [])
+    monkeypatch.setattr(maven, "find_by_class", lambda net, name, versions, artifacts: searched.append(name) or [])
     path = tmp_path / "release.zip"
     path.write_bytes(make_zip({
         "renamed.jar": make_jar("io.net", "app", "1"),

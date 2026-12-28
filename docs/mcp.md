@@ -73,7 +73,8 @@ Claude Desktop, Cursor and other clients configured with an `mcpServers` JSON fi
 ## What every answer states
 
 Every answer about a result starts with `coverage`: whether every lookup succeeded, what was not identified,
-not covered or not checked, which lookups were off, the data sources and their dates, the binwitness version that scanned and
+not covered or not checked, which Maven names were [not asked about because no public list has them](network.md#maven-names-that-are-not-known-to-be-public)
+(`not_asked`: how many, not which), which lookups were off, the data sources and their dates, the binwitness version that scanned and
 the one serving.
 
 `get_component`, `get_vulnerability` and `get_candidate`, which an assistant calls once per item, give it in brief:

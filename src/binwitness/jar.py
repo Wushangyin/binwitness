@@ -1,7 +1,6 @@
 """Facts a jar states about itself: Maven coordinates, embedded components, manifest and license texts."""
 from __future__ import annotations
 
-import hashlib
 import lzma
 import posixpath
 import re
@@ -12,7 +11,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from binwitness import traces
-from binwitness.archive import listed_once, open_zip
+from binwitness.archive import file_digests, listed_once, open_zip
 from binwitness import pom
 from binwitness.dependencies import OWN_POM, Stated, is_of, names as names_needed, shipped, stated as stated_in
 from binwitness.licenses import detect, manifest_value, pom_licenses
@@ -80,22 +79,6 @@ def split_name(filename: str) -> tuple[str, str]:
     """``caffeine-api.hpi`` -> (``caffeine-api``, ``.hpi``); names without a known extension keep their dots."""
     match = ARTIFACT_EXTENSION.search(filename)
     return (filename[:match.start()], match.group(0).lower()) if match else (filename, ".jar")
-
-
-def file_digests(source: bytes | Path) -> tuple[str, str, int]:
-    """SHA-1, SHA-256 and size, reading a file in chunks."""
-    sha1, sha256 = hashlib.sha1(), hashlib.sha256()
-    if isinstance(source, bytes):
-        sha1.update(source)
-        sha256.update(source)
-        return sha1.hexdigest(), sha256.hexdigest(), len(source)
-    size = 0
-    with open(source, "rb") as handle:
-        while chunk := handle.read(1024 * 1024):
-            sha1.update(chunk)
-            sha256.update(chunk)
-            size += len(chunk)
-    return sha1.hexdigest(), sha256.hexdigest(), size
 
 
 def jar_facts(filename: str, source: bytes | Path, digests: tuple[str, str, int] | None = None,

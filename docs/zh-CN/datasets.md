@@ -34,7 +34,7 @@ binwitness db remove osv-npm
 |---|---|
 | `auto`（默认） | 先查已安装的数据集；其余内容以及数据集不覆盖的内容联网查询。没有数据集时等同于 `online` |
 | `local` | 完全不联网：先查已安装的数据集，再查响应缓存。等同于 `--offline` |
-| `online` | 忽略已安装的数据集。配合 `--offline` 时，用缓存原样重放之前的一次联网扫描 |
+| `online` | 忽略已安装的数据集，只用来判断[哪些 Maven 名称是公开的](network.md#不确定是否公开的-maven-名称)。配合 `--offline` 时，用缓存原样重放之前的一次联网扫描 |
 
 ### 仍然需要联网的查询
 
@@ -47,6 +47,8 @@ binwitness db remove osv-npm
 装了哈希索引时，索引中有的 jar 只由 jar 本身和索引定名，不查 deps.dev，也不看缓存，所以 `local` 扫描不论缓存里有什么，同一个 jar 的组件名都相同，`auto` 与 `local` 定名一致。
 
 索引中没有的 jar 依次查 deps.dev（列出同一文件的全部坐标，但不收分类器 jar，如 `json-lib-2.4-jdk15.jar`）和 Maven Central 搜索。
+
+`maven-hashes` 和 `osv-maven` 里的名称都是公开的，所以每次同步之后，联网查询时[可以发送的名称](network.md#不确定是否公开的-maven-名称)会增加。`--lookup online` 时也为此读取这两个数据集。
 
 索引里只有重新发布的副本、jar 本身又没有能被索引印证的指向原件的线索时，`local` 与 `online` 两种扫描得出的组件名仍可能不同：`online` 扫描识别 jar 时不读索引，而 deps.dev 会列出其他坐标。
 

@@ -12,6 +12,7 @@ import bisect
 import bz2
 import contextlib
 import gzip
+import hashlib
 import io
 import json
 import lzma
@@ -257,6 +258,8 @@ class Walker:
     not_read: list[str] = field(default_factory=list)
     # Those of them that hold other files, and what may be among these: "archive", or "python-archive" with no Java code.
     not_opened: dict[str, str] = field(default_factory=dict)
+    # The SHA-1 of the archives outside any jar that state their own coordinates, as a war does.
+    applications: dict[str, str] = field(default_factory=dict)
     skipped_runtime_jars: int = 0
     skipped_caches: list[str] = field(default_factory=list)
     not_covered: dict[str, list[str]] = field(default_factory=dict)
@@ -645,7 +648,12 @@ class Walker:
                     yield Item(kind, location, source)
                     yield from self._zip(source, location, depth + 1, inside_jar=True)
                 elif kind == "zip":
-                    yield from self._zip(source, location, depth + 1)
+                    states_itself = False
+                    for item in self._zip(source, location, depth + 1):
+                        states_itself |= item.kind == "java-coordinates" and bool(APPLICATIONS_OWN.fullmatch(item.location, len(location)))
+                        yield item
+                    if states_itself:
+                        self.applications[location] = file_digests(source)[0]
                 elif kind == "tar":
                     yield from self._tar(source, location, depth + 1)
                 elif kind == "asar":
@@ -1557,6 +1565,22 @@ def _asar_list(archive: BinaryIO, size: int) -> tuple[int, dict]:
     if not isinstance(tree, dict) or not isinstance(tree.get("files"), dict):
         raise _Unsupported("it has no list of files")
     return before, tree["files"]
+
+
+def file_digests(source: bytes | Path) -> tuple[str, str, int]:
+    """SHA-1, SHA-256 and size, reading a file in chunks."""
+    sha1, sha256 = hashlib.sha1(), hashlib.sha256()
+    if isinstance(source, bytes):
+        sha1.update(source)
+        sha256.update(source)
+        return sha1.hexdigest(), sha256.hexdigest(), len(source)
+    size = 0
+    with open(source, "rb") as handle:
+        while chunk := handle.read(1024 * 1024):
+            sha1.update(chunk)
+            sha256.update(chunk)
+            size += len(chunk)
+    return sha1.hexdigest(), sha256.hexdigest(), size
 
 
 def _holds_classes(source: bytes | Path) -> bool:

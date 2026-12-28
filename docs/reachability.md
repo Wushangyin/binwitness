@@ -127,7 +127,8 @@ servlet, web service, RPC service, `main` method, application class):
   and paths from it are missed: install it, or name your own with `--first-party-group`. What is merged into
   such a jar is the application's as well if that dataset lists no version of it and no vulnerability of it is
   known. A library that only another repository than Maven Central publishes (Confluent's, say) is taken for the
-  application's own by all of this, online too unless `--maven-repo` names the repository, so paths can start in it
+  application's own by all of this, online too unless `--maven-repo` names the repository, so paths can start in it. So is one that was
+  [not asked about](network.md#maven-names-that-are-not-known-to-be-public) because no public list has its name or version
 
 Others are entry points by inference, as a step inferred from a name is:
 

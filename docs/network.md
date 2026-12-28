@@ -5,7 +5,8 @@
 binwitness sends the following to public services:
 
 - SHA-1 hashes of jars, and SHA-256 hashes of JavaScript files that may be copied libraries (the project's own
-  plain sources and build configuration are not looked up)
+  plain sources and build configuration are not looked up); the SHA-1 of a war only if nothing else tells whether the name that it
+  states is public
 - for such a file, the name of the package that the hash index has it from, and that of the library that it is by its opening
   comment, its file name, its folder or the repository address in it, if binwitness's own list of published packages has that name
   (libraries on cdnjs and in WebJars, packages with an advisory, and the most requested ones on jsDelivr) or the index named it in
@@ -14,7 +15,8 @@ binwitness sends the following to public services:
 - component coordinates and versions, those of the packages that lie in the delivery as archives (npm's `.tgz`, wheels and
   Python source packages) and those that a jar or war states itself included. Your own are left out with
   `--first-party-npm`, `--first-party-pypi` and `--first-party-group`, and so are [packages from a registry of your
-  own](#packages-from-a-registry-of-your-own), or from a file beside the project, that are not known to be public
+  own](#packages-from-a-registry-of-your-own), or from a file beside the project, that are not known to be public. Of Maven, only
+  names and versions that [are shown to be public](#maven-names-that-are-not-known-to-be-public) are sent
 - CVE identifiers
 - for upgrade advice, the names of vulnerable packages: to OSV for all of their advisories, and to Maven
   Central, the `--maven-repo` repositories, the npm registry or PyPI for their published versions
@@ -26,20 +28,74 @@ binwitness sends the following to public services:
   cite, to read which classes each fix changed, unless the local `fixes` dataset holds them as this version
   reads them. These are public URLs taken from the advisories; nothing of the delivery's code is sent.
   `--no-reachability` turns it off
-- with `--class-search` only: one fully qualified class name for each jar that nothing else identified, and
-  the coordinates its file name and manifest suggest. Classes under `--first-party-group` prefixes are never
-  sent. An unidentified jar may be private code, so its class name can reveal a package name. Leave the option
+- with `--class-search` only: one fully qualified class name for each jar that nothing else identified, together with the version that
+  its file name or manifest suggests if something public is known to have that version, and those of the coordinates suggested there
+  that are known to be public. Classes under `--first-party-group`
+  prefixes are never sent. An unidentified jar may be private code, so its class name can reveal a package name. Leave the option
   off when that matters.
 
 It never uploads file contents. First-party jars are not looked up.
 
 With `--maven-mirror`, requests for Maven Central files go to the mirror instead, so its operator sees which
-coordinates you checked. The operators of `--maven-repo` repositories see the coordinates asked of them in the
-same way. A parent POM that only such a repository has told of is asked for there, and not at Maven Central, unless a jar of
-the delivery is known to be from Maven Central [whose groupId goes with it](output.md#dependency-graph).
+coordinates you checked. What is not sent to Maven Central is not sent to the mirror either. A name that only a POM from the
+mirror told of is asked for at the mirror, and nowhere else.
+
+The operators of `--maven-repo` repositories see the coordinates asked of them, those that are not known to be public included. If
+such a repository sends a request on to a public service, binwitness goes there only with what it may send to that service
+itself. `redirected_to` in [`requests.jsonl`](#what-a-scan-has-sent-requestsjsonl) has the address in either case. A user and a
+password for one host are not sent on to another.
 
 With `--lookup local` nothing is sent at all. `binwitness db sync` only downloads public datasets and sends
 nothing about your files.
+
+## Maven names that are not known to be public
+
+Jars and POMs state coordinates, those of modules that nobody published included. binwitness sends a `groupId:artifactId` to a public
+service only if one of these shows that it is public:
+
+- The list that binwitness carries has it: every artifact that Maven Central has a jar of, and every one that OSV has an advisory
+  for. The list is as old as the release of binwitness. The summary gives its date.
+- The [`maven-hashes` or the `osv-maven` dataset](datasets.md) has it, if it is installed.
+- A public service gave it in this scan, when it was asked for the SHA-1 of a file.
+- A POM from Maven Central names it, or the `pom.xml` in a jar or war whose SHA-1 is publicly known, or in a jar that lies in one.
+
+That others publish under the same groupId is not enough. What you name with `--first-party-group` is never sent, whatever else has
+the name.
+
+The version is sent if a public service gave it for the SHA-1 of a file, if such a POM states it for the artifact itself or its
+parent (not for a dependency), if `maven-hashes` has it, or if Maven Central or deps.dev lists it. These two are asked for their
+list by the name alone. If none has the version, as with `1.2.0-acme3` of a public library, OSV is asked by the name alone too, and
+which advisories affect the version is decided on your machine. It is the same if a list could not be read; the scan then has a
+warning. A file name with something after the version (`lib-1.0-acme.jar`) is sent only if Maven Central's page for that version
+lists it.
+
+What is not sent is not looked up, and the result says so:
+
+- The summary has a line `not asked`, with the number, an example and the date of the list. `report.html`, `compare`, the log of a
+  gate and the MCP server have the same.
+- `names_not_asked` in `binwitness.json` lists the names with the reason: `name-not-public`, `version-not-public` or
+  `classifier-not-public`. A component that OSV was not asked about has `vulnerabilities_checked: false` and the reason in
+  `vulnerabilities_not_asked`. The tables and the SBOMs say `not asked` for it.
+- The jar is given as `not-on-central`, with the reason in `not_asked`. Its license is what the jar itself says, its dependencies are
+  what its own `pom.xml` says. Without the name there is no upgrade advice either.
+
+It does not make the scan `INCOMPLETE`, and a [gate](gate.md#exit-status) does not end with 4 for it: a module that nobody
+published has no public advisory. That is not to say that it has no vulnerabilities.
+
+There is one exception, with a `--maven-mirror` that serves no directory pages. Whether a file name with something after the version
+is public cannot be found out there, so a jar with such a name that its SHA-1 does not identify is not asked about. Its `published`
+is `unchecked`: the scan is `INCOMPLETE`, and a gate ends with 4. Nor is the jar taken for the application's own code, so that the
+paths which start in it are missing from the [reachability analysis](reachability.md).
+
+A name can be public all the same. It may have been published after the date of the list, or never as a jar, only as a war or a zip; of
+the latter an unchanged file is known by its SHA-1, and a changed one is not. `binwitness db sync maven-hashes osv-maven` brings the
+names up to date.
+
+With `--lookup local` nobody is asked anything, and the list is not used. Only what an earlier online scan held back is left out
+again, if its answers are in the cache, so that the result is the same as that of the online scan.
+
+Versions 0.1.0 to 1.18.0 sent the coordinates of your own modules as well, unless `--first-party-group` named them. If you have to
+use one of these versions, scan with `--lookup local`.
 
 ## Packages from a registry of your own
 
@@ -85,8 +141,8 @@ them with `--first-party-npm` or `--first-party-pypi`:
 - A registry that only settings name, such as `.npmrc`, `pip.conf` or a table in `pyproject.toml`. They are not read for it.
 
 If no registry has a name that was asked about, the end of the summary lists it, with the option that
-keeps it here the next time. A name that a published file has told of, such as the POM of a library, is not listed: it is not yours. `names_not_published` in `binwitness.json` has all of them, and `kept_back` the packages that were
-not sent.
+keeps it here the next time. A name that a published file has told of, such as the POM of a library, is not listed: it is not yours.
+`names_not_published` in `binwitness.json` has all of them, and `kept_back` the packages that were not sent. Maven names that were not sent are in [`names_not_asked`](#maven-names-that-are-not-known-to-be-public).
 
 ### Hosts that count as public
 
@@ -104,7 +160,8 @@ not sent.
 
 ## What a scan has sent (`requests.jsonl`)
 
-Every scan writes `requests.jsonl` into its output directory: one line for each request, in JSON. The last line of the summary
+Every scan writes `requests.jsonl` into its output directory: one line for each request, in JSON, and after them one for each name that
+a service was not told. The last line of the summary
 counts them (`sent out`), and `summary.requests` has the numbers. Of requests without a usable answer it says how many there are: whether
 the service got them is not known.
 
@@ -117,12 +174,14 @@ the service got them is not known.
 | `answer` | `network`, or `cache` if an earlier scan had asked and nothing was sent now; `none` if there was no answer, or none that could be used, such as an error of the service or of a proxy |
 | `status`, `attempts` | the HTTP status, and how often it was sent |
 | `redirected_to` | where the service sent the request on to |
+| `not_followed` | why binwitness did not go to the last of these addresses |
+| `not_sent` | why the service was not asked: [the Maven name, its version or what the file name has after it](#maven-names-that-are-not-known-to-be-public) is not known to be public, `versions-not-read` if the lists that would tell this of the version could not be read, or `not-known-what-it-tells`. `attempts` is 0, and `url` has the service alone |
 
 A scan that is broken off leaves `requests.unfinished.jsonl` instead, beside the result of the scan before it.
 
 Of an address with a user and a password these are left out. The file names what is in the delivery, so treat it like the
 result. What other commands send is not in it: `crosscheck` sends the CVE and GHSA numbers of the other tool's findings, and the
-groupId of a Java component that GitHub's advisories do not settle.
+groupId of a Java component that GitHub's advisories do not settle, if that groupId is known to be public.
 
 ## The MCP server
 
@@ -161,7 +220,8 @@ there is no list. The others are printed and left out: private ones, and a few p
 you can add a line. Your own components are not mentioned, and there are no file names, paths, hashes or findings in it. You
 can delete lines before the list leaves the machine.
 
-`cache fetch` asks deps.dev and Maven Central for these artifacts, and Maven Central for the parents that their POMs name.
+`cache fetch` asks deps.dev and Maven Central for these artifacts, and Maven Central for the parents that their POMs name. The list is
+sent as it is, whether or not a name in it is known to be public.
 An artifact that lacks only the POM is not sent to deps.dev. A list with anything else in it is refused, and nothing is sent
 then. Each answer is read back from the directory. When a lookup failed, the command says so and exits with status 1; run
 again, it asks for what is missing.

@@ -37,7 +37,7 @@ Groups: `vulns` (the three OSV datasets and `kev`), `java` (`osv-maven`, `kev`, 
 |---|---|
 | `auto` (default) | installed datasets first; online services for the rest and for what the datasets do not cover. Without datasets, this is the same as `online` |
 | `local` | no network at all: installed datasets, then the response cache. Same as `--offline` |
-| `online` | ignore installed datasets. With `--offline`, replays an earlier online scan from the cache exactly |
+| `online` | ignore installed datasets, except to tell [which Maven names are public](network.md#maven-names-that-are-not-known-to-be-public). With `--offline`, replays an earlier online scan from the cache exactly |
 
 ### What still needs the network
 
@@ -58,6 +58,9 @@ or the cache, so a `local` scan names a jar the same way whatever the cache hold
 
 A jar the index does not list is looked up on deps.dev, which lists every coordinate of a file but leaves out
 classifier jars (`json-lib-2.4-jdk15.jar`), then on Maven Central search.
+
+The names in `maven-hashes` and `osv-maven` are public ones, so what an online lookup [may send](network.md#maven-names-that-are-not-known-to-be-public) grows with each sync of them.
+They are read for this with `--lookup online` too.
 
 Where the index lists only a republication and the jar carries no clue to the original that the index bears
 out, a `local` and an `online` scan can still differ in a component's name: an `online` scan does not read the

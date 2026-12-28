@@ -40,6 +40,7 @@ NOT_PUBLISHED = {
     "not-on-central": "gives itself coordinates that are not published: whether it is what it says was not confirmed",
     "unchecked": "was not compared with the published artifact",
 }
+NOT_ASKED = "gives itself coordinates that are on no public list, so nobody was asked whether they are published"
 _STYLE = """
 :root { color-scheme: light; }
 * { box-sizing: border-box; }
@@ -189,9 +190,9 @@ class _Report:
         self.options, self.summary = result["options"], result.get("summary") or {}
         self.components = {item["purl"]: item for item in result["components"]}
         self.looked_up = self.options.get("vulnerabilities", True)
-        self.unchecked = sum(1 for item in self.components.values() if item.get("vulnerabilities_checked") is False)
         # No lookup came to anything, so that no number of what was found says something.
-        self.nothing_known = bool(self.components) and self.unchecked == len(self.components) and not result["vulnerabilities"]
+        self.nothing_known = bool(self.components) and not result["vulnerabilities"] and all(
+            item.get("vulnerabilities_checked") is False for item in self.components.values())
         self.steps, self.without_advice = plan(result)
         scopes, by_a_trace = scopes_of(result), known_by_a_trace(result)
         self.development = {key for key, finding in result["vulnerabilities"].items() if dev_only(finding, scopes)}
@@ -356,7 +357,7 @@ class _Report:
             "jars_not_looked_up": [jar["locations"][0] for jar in result.get("unidentified") or () if lookup_failed(jar)],
             "files_not_read": result.get("not_read"),
             "lockfiles_not_read": result.get("not_read"),
-            "vulnerabilities_not_checked": [name_of(purl) for purl, item in self.components.items() if item.get("vulnerabilities_checked") is False],
+            "vulnerabilities_not_checked": [name_of(purl) for purl, item in self.components.items() if vulns.is_not_checked(item)],
             "names_not_sent": sorted({entry["package"] for entry in result.get("kept_back") or [] if entry["status"] == registries.NOT_CHECKED}),
             "scripts_not_looked_up": result.get("scripts_not_looked_up"),
         }
@@ -402,6 +403,9 @@ class _Report:
                 yield (coverage.OUT_OF_SCOPE, f"{_count(len(names), 'package')} from {hosts or 'a folder of the project'} "
                        f"{'was' if len(names) == 1 else 'were'} taken for the deliverer's own and not looked up: "
                        f"{'nothing from there is known as public' if hosts else 'no public list has the name'}.", _names(names, "kept_back"))
+        for gap in coverage.not_asked(result):
+            names, others = coverage.names_not_asked(result)
+            yield gap.kind, f"{gap.what}{f'; {gap.follows}' if gap.follows else ''}.", _names(names if gap.follows else others, gap.field)
         if first_party := result.get("first_party"):
             yield (coverage.OUT_OF_SCOPE, f"{_count(len(first_party), 'jar')} {'was' if len(first_party) == 1 else 'were'} taken for the deliverer's own code, "
                    "for which there are no public advisories.", _places_in([one["locations"][0] for one in first_party], "first_party"))
@@ -442,6 +446,8 @@ class _Report:
             yield (coverage.NOT_KNOWN, f"{_count(number, 'jar')} could not be identified, so no vulnerability of {'it' if number == 1 else 'them'} "
                    "was looked up. Libraries that are recognised inside of one are components of their own. They are in the table below.", None)
         for gap in coverage.others(result):
+            if gap.name == coverage.BY_NAME:
+                continue
             names = [] if gap.field == "components" else coverage.after_a_look(result, gap.field)
             yield gap.kind, f"{gap.what[0].upper()}{gap.what[1:]}.", _places_in(names, gap.field) if names else None
         if at := uncovered.packed_alone(result):
@@ -457,8 +463,8 @@ class _Report:
         rows, changed = [], defaultdict(list)
         for item in self.components.values():
             for file in item.get("files") or ():
-                changed[file.get("published")].append(file["locations"][0])
-        for kind, what in NOT_PUBLISHED.items():
+                changed["not-asked" if file.get("not_asked") else file.get("published")].append(file["locations"][0])
+        for kind, what in {**NOT_PUBLISHED, "not-asked": NOT_ASKED}.items():
             if there := changed.get(kind):
                 rows.append((f"{_count(len(there), 'jar')}: each {what}.", _places_in(sorted(there), "components")))
         if traced := [name_of(purl) for purl, item in self.components.items() if item.get("confidence") == "trace"]:
@@ -700,7 +706,8 @@ class _Report:
                 return "not looked up"
             number = f"{len(item['vulnerabilities']):,}"
             if item.get("vulnerabilities_checked") is False:
-                return f"{number} known, not all looked up" if item["vulnerabilities"] else "not looked up"
+                why = "not asked" if vulns.is_not_asked(item) else "not looked up"
+                return f"{number} known, not all looked up" if item["vulnerabilities"] else why
             return number
 
         by_ecosystem: dict[str, list[dict]] = defaultdict(list)
@@ -728,12 +735,13 @@ class _Report:
         asked = self.summary.get("requests")
         if asked is None:
             return None
+        held = f", and the {asked['not_sent']:,} that were held back, with the reason" if asked.get("not_sent") else ""
         if not asked["questions"]:
-            return _element("p", "The scan sent nothing to services on the network.")
+            return _element("p", "The scan sent nothing to services on the network", *(["; ", _code(outgoing.FILE_NAME), " has each request", held] if held else []), ".")
         unanswered = outgoing.unanswered(asked)
         return _element("p", f"The scan sent {_count(asked['names'], 'name')} to {_count(asked['services'], 'service')} on the network"
                              + (f" in {_count(asked['questions'], 'request')}{unanswered}" if unanswered else "") + "; ",
-                        _code(outgoing.FILE_NAME), " has each request.")
+                        _code(outgoing.FILE_NAME), " has each request", held, ".")
 
 
 # ---- from and to a directory -------------------------------------------------------------------------
