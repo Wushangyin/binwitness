@@ -38,6 +38,7 @@ from binwitness.plan import families_of, family_text, plan, rank, upgrade_text
 from binwitness.scan import dev_only, known_by_a_trace, scopes_of, trace_only
 from binwitness.tree import brought_in
 from binwitness.vulns import SEVERITIES
+from binwitness.wording import without_codes
 
 # In the order of what leaves the machine: nothing, what the local datasets lack, everything.
 LOOKUPS = ("local", "auto", "online")
@@ -2394,6 +2395,7 @@ class Service:
         if not (isinstance(result, dict) and (result.get("tool") or {}).get("name") == "binwitness"
                 and "components" in result):
             raise Refused(f"{path} is not a binwitness result")
+        result = without_codes(result)
         with self._lock:
             held = self._loaded.get(path)
             if held and held[0] == stamp:

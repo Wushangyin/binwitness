@@ -534,6 +534,8 @@ def _own_words() -> dict[str, list[str]]:
                 read(", ".join(constant))       # as a refusal lists what it takes
 
     for module in pkgutil.iter_modules(binwitness.__path__, "binwitness."):
+        if module.name == "binwitness.chinese":     # of the report alone, which no name is hidden in
+            continue
         read(module.module_finder.find_spec(module.name).loader.get_code(module.name))
     index: dict[str, list[str]] = {}
     for part in sorted(said, key=len, reverse=True):

@@ -8,7 +8,8 @@ from typing import NamedTuple
 
 from binwitness.origins import ARCHIVE, FOLDER, REGISTRY, REPOSITORY, host_of
 from binwitness.pypi import normalized
-from binwitness.uncovered import first_few
+from binwitness.uncovered import first_few, packages_of
+from binwitness.wording import said
 
 # Public registries and the open mirrors of them, those included that only old lock files name. docs/network.md has the list too.
 PUBLIC_HOSTS = frozenset("""
@@ -140,13 +141,16 @@ def told_apart(result: dict, status: str) -> list[tuple[str, str, list[str]]]:
     for entry in result.get("kept_back") or []:
         if entry["status"] == status:
             by_hosts.setdefault((entry["ecosystem"], tuple(entry["hosts"])), set()).add(entry["package"])
-    because = "taken for your own, for nothing from there is known as public" if status == OWN else "their names are on no public list, so they were not sent"
-    beside = "a folder of the project" if status == OWN else "a file or a folder beside the project"
     out = []
     for (ecosystem, hosts), names in sorted(by_hosts.items()):
-        text = (f"{len(names)} {_LABEL[ecosystem]} package{'' if len(names) == 1 else 's'} from {', '.join(hosts) or beside} "
-                f"not looked up ({because if hosts or status != OWN else 'taken for your own, for no public list has the name'})")
-        out.append((f"{text}: {first_few(sorted(names))}", text, sorted(names)))
+        if status == OWN:
+            because = said("taken for your own, for nothing from there is known as public" if hosts else
+                           "taken for your own, for no public list has the name")
+        else:
+            because = said("their names are on no public list, so they were not sent")
+        text = said("{packages} from {hosts} not looked up ({because})", packages=packages_of(_LABEL[ecosystem], len(names)), because=because,
+                    hosts=hosts or said("a folder of the project" if status == OWN else "a file or a folder beside the project"))
+        out.append((said("{what}: {names}", what=text, names=first_few(sorted(names))), text, sorted(names)))
     return out
 
 

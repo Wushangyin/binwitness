@@ -55,6 +55,7 @@ except ImportError:  # Windows
 from binwitness import cna, fixes, nvd, progress
 from binwitness.net import RETRY_STATUSES, USER_AGENT, default_cache_dir, map_parallel, open_url
 from binwitness.vulns import KEV, KEV_CATALOG, OSV_ECOSYSTEM
+from binwitness.wording import beside, coded
 
 OSV_BUCKET = "https://osv-vulnerabilities.storage.googleapis.com"
 GHCR = "https://ghcr.io"
@@ -739,9 +740,9 @@ class LocalDb:
     def cve_index_missing(self, name: str | None) -> str | None:
         """Why candidates cannot be looked for with this OSV dataset, if they cannot."""
         if not name or not self.has(name):
-            return f"the local {name or 'OSV'} dataset is not installed (binwitness db sync {name or 'vulns'})"
+            return coded("dataset-not-installed", "the local {name} dataset is not installed (binwitness db sync {what})", name=name or "OSV", what=name or "vulns")
         if not self._rows(name, CVE_INDEX_MADE, ()):
-            return f"the local {name} dataset predates the CVE index candidates need (binwitness db sync {name})"
+            return coded("dataset-without-index", "the local {name} dataset predates the CVE index candidates need (binwitness db sync {name})", name=name)
         return None
 
     def osv_cves(self, ecosystem: str, name: str) -> set[str]:
@@ -1014,8 +1015,8 @@ class LocalDb:
         now = time.time() if now is None else now
         old, said = {}, []
         if "maven-hashes" in self.used and self._held("maven-hashes") != self.state["maven-hashes"]:
-            said.append(f"the local maven-hashes dataset lacks its file {RECENT_FILE}: jars published after "
-                        f"{(self.data_as_of('maven-hashes') or '?')[:10]} are not in it; run `binwitness db sync maven-hashes`")
+            said.append(coded("recent-hashes-missing", "the local maven-hashes dataset lacks its file {file}: jars published after {date} are not in it; "
+                              "run `binwitness db sync maven-hashes`", file=RECENT_FILE, date=(self.data_as_of("maven-hashes") or "?")[:10]))
         for name in sorted(self.used):
             days = (now - datetime.fromisoformat(self.state[name]["synced"]).timestamp()) / 86400
             if days > STALE_DAYS:
@@ -1024,11 +1025,11 @@ class LocalDb:
             return said
         # One line whatever the number of datasets: a scan uses seven of them, synced together.
         if len(set(old.values())) == 1:
-            which = ("datasets " if len(old) > 1 else "dataset ") + ", ".join(old)
-            return said + [f"local {which} {'were' if len(old) > 1 else 'was'} last synced {next(iter(old.values()))} "
-                    f"days ago; run `binwitness db sync`"]
-        return said + ["local datasets were last synced " + ", ".join(f"{name} {days}" for name, days in old.items())
-                + " days ago; run `binwitness db sync`"]
+            return said + [coded("stale-datasets", (
+                "local dataset {names} was last synced {days} days ago; run `binwitness db sync`",
+                "local datasets {names} were last synced {days} days ago; run `binwitness db sync`"), n=len(old), names=list(old), days=next(iter(old.values())))]
+        return said + [coded("stale-datasets-each", "local datasets were last synced {ages} days ago; run `binwitness db sync`",
+                             ages=[f"{name} {days}" for name, days in old.items()])]
 
     def close(self):
         with self._lock:

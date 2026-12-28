@@ -49,7 +49,7 @@ def key_of(ecosystem: str, name: str, version: str) -> Component:
     return ecosystem, pypi.normalized(name) if ecosystem == "pypi" else name, version
 
 
-def _component(purl: str) -> Component:
+def component_of(purl: str) -> Component:
     """Raises ValueError with what is wrong."""
     shape = _PURL.fullmatch(purl)
     if not shape:
@@ -132,7 +132,7 @@ def _read(start: int, fields: dict[str, tuple[int, str]], problems: list[tuple[i
             problems.append((number, f"has {value!r} for a vulnerability, which is not one id (CVE-2026-12345, GHSA-xxxx-xxxx-xxxx)"))
         elif name == "component":
             try:
-                named = _component(value)
+                named = component_of(value)
             except ValueError as error:
                 problems.append((number, f"{value!r} {error}"))
         elif name == "until":

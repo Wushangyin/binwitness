@@ -12,11 +12,12 @@ from datetime import date, datetime, timezone
 from pathlib import Path
 
 from binwitness import __version__, coverage, registries, remedies
-from binwitness.acceptances import Acceptance, Component, Invalid, contradiction, key_of
+from binwitness.acceptances import Acceptance, Component, Invalid, component_of, contradiction, key_of
 from binwitness.comparison import LEAVE_OUT, REASONS, _is_among, _Scan, described, ids_of
 from binwitness.scan import STATED_OF_ITSELF
 from binwitness.uncovered import first_few, missing_dependencies, packed_unknown, projects_and_packages, without_metadata, without_version
 from binwitness.vulns import SEVERITIES
+from binwitness.wording import beside, said, stored
 
 FILE_NAME = "gate.json"
 COUNTS, CANNOT_TELL, PASSES = 3, 4, 0
@@ -156,33 +157,32 @@ def _match(pairs: list[_Pair], accepted: Iterable[Acceptance], on: date, no_expl
     told, entries_of, contradictions = [], {}, []
     for entry in accepted:
         name, state, void = entry.vulnerability.upper(), "void", []
+
+        def why(code: str, pairs: Iterable[_Pair] = ()) -> tuple[str, str]:
+            return code, _why(code, entry.vulnerability, [pair.finding["id"] for pair in pairs], entry.until, entry.named[2])
         here = [pair for pair in by_component[entry.named] if name in pair.ids]
         if len(here) > 1:
-            ids = " and ".join(sorted(pair.finding["id"] for pair in here))
-            void = [("ambiguous", f"{entry.vulnerability} is {ids} in this component: name the CVE, in an entry for each that is accepted")]
+            void = [why("ambiguous", here)]
         elif here:
             pair = here[0]
             first = entries_of.setdefault(id(pair), entry)
             if first.terms != entry.terms:
                 contradictions.append(f"line {entry.line}: {contradiction(first, entry)} (both are {pair.finding['id']})")
             if on > entry.until:
-                void.append(("expired", f"it was accepted until {entry.until}"))
+                void.append(why("expired"))
             if not entry.known_exploited and pair.exploited is not None:
-                void.append(("known-exploited", "it is known to be exploited, and the entry does not say `known-exploited: yes`"))
+                void.append(why("known-exploited"))
             elif not entry.known_exploited and no_exploit_data:
-                void.append(("no-exploit-data", "the entry does not say `known-exploited: yes`, and whether it is known to be exploited "
-                                                "could not be looked up"))
+                void.append(why("no-exploit-data"))
             if not void:
                 pair.accepted, state = entry, "holds"
         elif here := [pair for pair in by_component[entry.named] if name in {alias.upper() for alias in pair.finding.get("aliases", ())}]:
-            ids = " and ".join(sorted(pair.finding["id"] for pair in here))
-            void = [("another-id", f"{entry.vulnerability} is told as {ids}: name that")]
+            void = [why("another-id", here)]
         elif here := [pair for pair in by_package[entry.named[:2]] if name in pair.ids]:
-            void = [("other-version", f"what was accepted is version {entry.named[2]}")]
+            void = [why("other-version")]
         else:
             state = "unused"
-            void = [("finding-not-found", "this scan has no such finding in that component") if entry.named in delivered
-                    else ("component-not-found", "this scan has no such component")]
+            void = [why("finding-not-found" if entry.named in delivered else "component-not-found")]
         if state == "void":
             for pair in here:
                 pair.void += [(entry, code, text) for code, text in void]
@@ -193,6 +193,30 @@ def _match(pairs: list[_Pair], accepted: Iterable[Acceptance], on: date, no_expl
     if contradictions:
         raise Invalid(contradictions)
     return told
+
+
+# Why an acceptance does not hold, or is not used.
+WHY_NOT = {
+    "ambiguous": "{vulnerability} is {ids} in this component: name the CVE, in an entry for each that is accepted",
+    "expired": "it was accepted until {until}",
+    "known-exploited": "it is known to be exploited, and the entry does not say `known-exploited: yes`",
+    "no-exploit-data": "the entry does not say `known-exploited: yes`, and whether it is known to be exploited could not be looked up",
+    "another-id": "{vulnerability} is told as {ids}: name that",
+    "other-version": "what was accepted is version {version}",
+    "finding-not-found": "this scan has no such finding in that component",
+    "component-not-found": "this scan has no such component",
+}
+
+
+def _why(code: str, vulnerability: str, ids: Iterable[str], until, version: str) -> str:
+    return said(WHY_NOT[code], vulnerability=vulnerability, ids=beside(sorted(ids), " and "), until=str(until), version=version)
+
+
+def why_not(entry: dict) -> list[str]:
+    """Of an acceptance in gate.json that does not hold, or was not used."""
+    ids = [found["id"] for found in entry["findings"]]
+    return [stored(why, "text", [_why(why["code"], entry["vulnerability"], ids, entry["until"], component_of(entry["component"])[2])]
+                   if why["code"] in WHY_NOT else ()) for why in entry["why"]]
 
 
 def _terms(entry: Acceptance) -> dict:

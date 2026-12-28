@@ -17,11 +17,12 @@ from collections.abc import Callable, Iterable, Mapping
 from typing import NamedTuple
 
 from binwitness import banners, traces
-from binwitness.net import Kind, Net, NetError, OfflineMiss
+from binwitness.net import Kind, Net, NetError, OfflineMiss, cited
 from binwitness.npm_names import NPM_NAMES
 from binwitness.outgoing import keeps
 from binwitness.upgrades import NPM_ABBREVIATED, NPM_REGISTRY
 from binwitness.versions import compare, prerelease
+from binwitness.wording import beside, coded
 
 JSDELIVR = "https://data.jsdelivr.com/v1"
 HASH_HIT = Kind("a file's package", lambda d: isinstance(d, dict) and isinstance(d.get("type"), str)
@@ -222,8 +223,9 @@ _ANYBODYS = {*ASSET_DIRS, *SOURCE_DIRS, *FOREIGN_DIRS, *CARRIED_DIRS, *_PACKED, 
              "css", "helper", "helpers", "index", "js", "main", "module", "modules", "shared", "theme", "themes", "util",
              "utils", "web", "www"}
 MAX_RELEASES_TRIED = 40
-_IDENTICAL = "byte-identical to a file of the npm release (jsDelivr)"
-_IDENTICAL_BUT_FOR_LINE_ENDS = "identical to a file of the npm release but for its line ends (jsDelivr)"
+_IDENTICAL = coded("npm-identical", "byte-identical to a file of the npm release (jsDelivr)")
+_IDENTICAL_BUT_FOR_LINE_ENDS = coded("npm-identical-but-line-ends", "identical to a file of the npm release but for its line ends (jsDelivr)")
+_OF_A_LOCKFILE = coded("version-of-a-lockfile", "the version is the one a lockfile or package.json declares")
 
 
 def ask_the_index(releases: Releases, script: Script) -> list[dict]:
@@ -398,9 +400,10 @@ class _Search:
             says = next((each for each in self.said if each.name), self.said[0]) if self.said else None
             return {"name": None, "same_as": same_as, "says": says and {"name": says.name, "version": says.version}}
         if found and self.failed and not isinstance(self.failed, OfflineMiss):
-            found["not_checked"] = str(self.failed)
+            found["not_checked"] = cited(self.failed)
         if found and found.get("confidence") == "exact" and (other := self._also_called(found["name"])):
-            found["method"] += f"; npm also has a package called {other}, and nothing at the place says {found['name']}"
+            found["method"] = beside([found["method"], coded(
+                "npm-also-has", "npm also has a package called {other}, and nothing at the place says {name}", other=other, name=found["name"])])
         return found
 
     def _also_called(self, name: str) -> str | None:
@@ -501,8 +504,8 @@ class _Search:
             if any(hit["name"] == name or _is_one_library(hit["name"], name) for hit in hits):
                 return None
             if not version and (own := {v: held for v in sorted(self._stated(name), key=_npm_order) if (held := self._held(name, v))}):
-                exact, method = _exact(name, *list(own.items())[-1]), "the version is the one a lockfile or package.json declares"
-                return {**exact, "versions": list(own), "method": f"{exact['method']}; {method}"}
+                exact = _exact(name, *list(own.items())[-1])
+                return {**exact, "versions": list(own), "method": beside([exact["method"], _OF_A_LOCKFILE])}
             versions = [version] if version else [v for said in self.said for v in banners.versions(said.version)]
             if found := self._released((name, version) for version in dict.fromkeys(versions)):
                 return found
@@ -557,8 +560,9 @@ class _Search:
         """The library that a script says it is a part of, whether npm has its version or not."""
         try:
             for version in banners.versions(said.version)[:1]:
-                why = "the file differs from the release" if version in self._versions(library) else _NOT_ON_NPM
-                return {**_declared_as(library, version), "method": f"{_SAYS}, which names a part of it; {why}"}
+                return {**_declared_as(library, version), "method": beside([
+                    coded("banner-of-a-part", "the library and its version are from the banner comment, which names a part of it"),
+                    _DIFFERS if version in self._versions(library) else _NOT_ON_NPM])}
         except NetError as error:
             self.failed = error
         return None
@@ -568,8 +572,8 @@ class _Search:
         package with the file has a copy all the same."""
         for version in banners.versions(said)[:1]:
             return {"name": library, "version": version, "file": "", "confidence": "declared",
-                    "method": f"{_SAYS}; {'the file differs from the release' if version in self._versions(library) else _NOT_ON_NPM}; "
-                              f"{hit['name']}@{hit['version']} has the same file ({hit.get('file', '')})"}
+                    "method": beside([_SAYS, _DIFFERS if version in self._versions(library) else _NOT_ON_NPM, coded(
+                        "has-the-same-file", "{package} has the same file ({file})", package=f"{hit['name']}@{hit['version']}", file=hit.get("file", ""))])}
         return None
 
     def _pin(self, hit: dict) -> dict:
@@ -614,7 +618,8 @@ class _Search:
                         return _declared_as(name, version)
                     # Of a release that npm never had there is nothing to compare with, and the code says the same.
                     if (name, version) in self.script.traces and (there := self._versions(name)) and version not in there:
-                        return {**_declared_as(name, version), "method": f"{_SAYS}; {_NOT_ON_NPM}; the number in the code is the same"}
+                        return {**_declared_as(name, version), "method": beside([
+                            _SAYS, _NOT_ON_NPM, coded("same-number-in-the-code", "the number in the code is the same")])}
         looks = self.script.looks
         for name, version in _banners(self.script.head[:HEAD_SIZE])[:1]:
             # Without an opening comment it is one further down, which is of something in the script as often as of the script.
@@ -623,17 +628,19 @@ class _Search:
                 return _declared_as(name, version)
             # A script that was put together of several has it in it either way, whatever the script is called.
             if (looks.bundled or is_its_own and len(looks.libraries) > 1) and self._exists(name, version):
-                return {**_declared_as(name, version), "method": f"{_SAYS}; the script holds more than that library"}
+                return {**_declared_as(name, version), "method": beside([
+                    _SAYS, coded("holds-more", "the script holds more than that library")])}
         return None
 
 
-_SAYS = "the library and its version are from the banner comment"
-_NOT_ON_NPM = "npm has no such version"
+_SAYS = coded("banner", "the library and its version are from the banner comment")
+_NOT_ON_NPM = coded("not-on-npm", "npm has no such version")
+_DIFFERS = coded("differs-from-the-release", "the file differs from the release")
 
 
 def _declared_as(name: str, version: str) -> dict:
     return {"name": name, "version": version, "file": "", "confidence": "declared",
-            "method": f"{_SAYS}; the file differs from the one of that name in the release"}
+            "method": beside([_SAYS, coded("differs-from-its-name", "the file differs from the one of that name in the release")])}
 
 
 def _exact(name: str, version: str, held: tuple[str, bool]) -> dict:
@@ -660,28 +667,29 @@ def pin(releases: Releases, hit: dict, script: Script, stated: Iterable[str]) ->
     """A version for a file-hash hit. Returns either name/version or, when releases next to the hit hold the
     same file, ``version`` None with ``same_file_in``."""
     name, version, file = hit["name"], hit["version"], hit.get("file", "")
-    index = "jsDelivr file-hash index" + (", which has it with other line ends" if hit.get("line_ends") else "")
+    index = coded("npm-index-but-line-ends", "jsDelivr file-hash index, which has it with other line ends") if hit.get("line_ends") else coded(
+        "npm-index", "jsDelivr file-hash index")
     own = [v for v in sorted(stated, key=_npm_order) if releases.held(name, v, script)]
     if own:
         return {"name": name, "versions": own, "file": file, "confidence": "exact",
-                "method": f"{index}; the version is the one a lockfile or package.json declares"}
+                "method": beside([index, _OF_A_LOCKFILE])}
     published = releases.versions(name)
     if version not in published:
         return {"name": name, "version": None, "file": file, "same_file_in": [version],
-                "reason": "the npm registry does not list the release the hash index names"}
+                "reason": coded("release-not-listed", "the npm registry does not list the release the hash index names")}
     pool = [v for v in published if v == version or prerelease("npm", version) or not prerelease("npm", v)]
     at = pool.index(version)
-    beside = pool[max(at - 1, 0):at + 2]
-    same = [v for v in beside if v == version or releases.held(name, v, script)]
+    neighbours = pool[max(at - 1, 0):at + 2]
+    same = [v for v in neighbours if v == version or releases.held(name, v, script)]
     if len(same) > 1:
         return {"name": name, "version": None, "file": file, "same_file_in": same,
-                "reason": "releases next to each other hold this exact file"}
-    if any((name, v) in releases.too_large_to_list for v in beside if v != version) and not any(
+                "reason": coded("neighbours-have-it", "releases next to each other hold this exact file")}
+    if any((name, v) in releases.too_large_to_list for v in neighbours if v != version) and not any(
             version in banners.versions(said.version) for said in banners.said(script.head)):
         return {"name": name, "version": None, "file": file, "same_file_in": same,
-                "reason": "a release next to it may hold this exact file: it is too large for its files to be listed"}
+                "reason": coded("neighbour-too-large", "a release next to it may hold this exact file: it is too large for its files to be listed")}
     return {"name": name, "version": version, "file": file, "confidence": "exact",
-            "method": f"{index}; the neighbouring releases hold a different file"}
+            "method": beside([index, coded("neighbours-differ", "the neighbouring releases hold a different file")])}
 
 
 def is_project_s_own(releases: Releases, hit: dict, project: tuple[str, str] | None, filename: str, head: bytes) -> bool:

@@ -26,8 +26,10 @@ from binwitness.net import NetError, OfflineMiss, Unreadable, Withheld, map_para
 from binwitness.public_names import JAVA_SE_PACKAGES, java_classes
 from binwitness.versions import compare
 from binwitness.vulns import SEVERITIES
+from binwitness.wording import beside, coded, said
 
 # Why a pair of a component and a candidate is not made, by the word that stands for it in a result.
+ALL_VERSIONS = "all versions"
 LEFT_OUT = {"names_another_module": "the record names another module",
             "package_name_narrows": "the CNA's package name leaves the build out",
             "versions_not_told": "the CNA's record does not tell whether the version is affected",
@@ -205,8 +207,17 @@ class Match:
                   f"> {self.start_excluding}" if self.start_excluding else "",
                   f"<= {self.end_including}" if self.end_including else "",
                   f"< {self.end_excluding}" if self.end_excluding else ""]
-        text = ", ".join(b for b in bounds if b) or "all versions"
+        text = ", ".join(b for b in bounds if b) or ALL_VERSIONS
         return text + (f" ({self.target})" if self.target not in ("*", "-", "") else "")
+
+
+def range_text(description: str) -> str:
+    """What :meth:`Match.describe` gave, which has words in it where it has no version."""
+    if description == ALL_VERSIONS:
+        return said(ALL_VERSIONS)
+    if description.startswith(f"{ALL_VERSIONS} (") and description.endswith(")"):
+        return said("{what} ({told})", what=said(ALL_VERSIONS), told=description[len(ALL_VERSIONS) + 2:-1])
+    return description
 
 
 def matches(cve: dict) -> list[Match]:
@@ -790,7 +801,7 @@ def _files_of(name: str, index: dict[str, list[str]]) -> set[str]:
     return set(index.get(name.lower(), ()))
 
 
-NOT_LOOKED_FOR = "candidates are looked for in Java and npm packages, not in Python ones"
+NOT_LOOKED_FOR = coded("not-in-python", "candidates are looked for in Java and npm packages, not in Python ones")
 
 
 # ---- candidates -----------------------------------------------------------------------------------------
@@ -1700,7 +1711,7 @@ def attach(db, items: list[dict], vulnerabilities: dict, kev_dates: dict, datase
     pairs = [a for c in table.values() for a in c["affects"].values()]
     summary = {
         "checked": linked + without > 0, "not_checked": None if linked + without else
-        "; ".join(not_checked) or "no components",
+        beside(not_checked) if not_checked else coded("no-components", "no components"),
         "total": len(table),
         "pairs": len(pairs),
         "by_severity": {s: sum(1 for c in table.values() if c["severity"] == s) for s in SEVERITIES},
@@ -1787,9 +1798,11 @@ def siblings_left_out(summary: dict, offline: bool) -> str | None:
     if not left:
         return None
     unread = left.get("sibling_not_read", 0)
-    return (f"candidates: {sum(left.values())} pairs for CVEs OSV attributes to another module of the project left "
-            "out (" + ", ".join(f"{k} {n}" for k, n in left.items()) + ")"
-            + (f"; an online scan can tell {unread} of them" if unread and offline else ""))
+    values = {"n": sum(left.values()), "why": [f"{k} {n}" for k, n in left.items()]}
+    if unread and offline:
+        return coded("siblings-left-out-offline", "candidates: {n} pairs for CVEs OSV attributes to another module of the project left out ({why}); an online scan "
+                     "can tell {unread} of them", unread=unread, **values)
+    return coded("siblings-left-out", "candidates: {n} pairs for CVEs OSV attributes to another module of the project left out ({why})", **values)
 
 
 def _fix_counts(table: dict) -> dict:

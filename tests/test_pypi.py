@@ -366,7 +366,8 @@ def test_a_scan_finds_the_vulnerabilities_of_python_packages(tmp_path):
     component, = result["components"]
     assert (component["purl"], component["ecosystem"], component["scope"]) == (
         "pkg:pypi/django@3.2.1", "pypi", "unknown")
-    assert component["evidence"] == [{"method": "pinned in requirements.txt", "confidence": "declared"}]
+    assert component["evidence"] == [{"method": "pinned in requirements.txt", "confidence": "declared",
+                                      "method_coded": {"code": "pinned-in", "values": {"file": "requirements.txt"}}}]
     assert component["vulnerabilities"] == ["PYSEC-1"] and component["vulnerabilities_checked"]
     assert result["vulnerabilities"]["PYSEC-1"]["affects"]["pkg:pypi/django@3.2.1"]["fixed"] == ["3.2.2"]
     assert result["unpinned_requirements"] == [{"file": "app/requirements.txt", "requirements": ["requests>=2"]}]

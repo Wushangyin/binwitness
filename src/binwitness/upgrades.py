@@ -19,12 +19,14 @@ from collections.abc import Callable, Collection, Iterable, Sequence
 from dataclasses import dataclass, field, replace
 
 from binwitness import maven, outgoing, progress, pypi, vulns
-from binwitness.licenses import FAMILIES, UNKNOWN
+from binwitness.licenses import FAMILIES, UNKNOWN, family_word
 from binwitness.localdb import OSV_DATASET
 from binwitness.maven import CENTRAL
-from binwitness.net import Net, NetError, NotPublic, OfflineMiss, map_parallel
+from binwitness.net import Net, NetError, NotPublic, OfflineMiss, map_parallel, told
+from binwitness.uncovered import first_few
 from binwitness.versions import (compare, java_build, npm_accepts, prerelease, pypi_accepts, pypi_key, variant,
                                  without_variant)
+from binwitness.wording import and_more, beside, coded, said, stored
 
 NPM_REGISTRY = "https://registry.npmjs.org"
 PYPI_SIMPLE = "https://pypi.org/simple"
@@ -32,6 +34,7 @@ PYPI_SIMPLE = "https://pypi.org/simple"
 NPM_ABBREVIATED = "application/vnd.npm.install-v1+json"
 VERDICTS = ("remove-malicious", "upgrade", "upgrade-across-major", "relocated", "partial", "no-published-fix",
             "unverified")
+VERDICT_NAMES = {verdict: verdict for verdict in VERDICTS}
 VERDICT_TEXT = {
     "remove-malicious": "malicious package: remove it; no version of it is an upgrade",
     "upgrade": "a later release on the same line is outside every advisory of this package",
@@ -101,6 +104,14 @@ BELOW_ONE = ("only a later 0.y line leaves out more advisories, and below 1.0 a 
 BELOW_ONE_CAVEATS = {
     "compatibility-not-assessed": "the target is on a later 0.y line, and below 1.0 a new minor release may change the API: such changes, "
                                   "renamed packages and a newer minimum runtime are not assessed"}
+# By what a caveat's own code has at its end where it is said in another way than the most are.
+CAVEAT_TEXTS = {"": CAVEATS, "/python": PYTHON_CAVEATS, "/below-one": BELOW_ONE_CAVEATS}
+# What is a sentence itself in a caveat, or has words in it.
+_SENTENCES_IN_CAVEATS = frozenset(("requirers", "how", "together", "reason", "changes", "moved_by"))
+_THE_PROJECT, _RESOLUTIONS, _OVERRIDES = (
+    coded("the-project-itself", "the project itself"), coded("resolutions-of-the-project", "the project's resolutions"),
+    coded("overrides-of-the-project", "the project's overrides"))
+_OF_THE_PROJECT = {str(one): one for one in (_THE_PROJECT, _RESOLUTIONS, _OVERRIDES)}
 PYTHON_UPDATES = {"uv.lock": "uv lock --upgrade-package {package}", "poetry.lock": "poetry update {package}",
                   "pdm.lock": "pdm update {package}", "pipfile.lock": "pipenv update {package}"}
 
@@ -114,8 +125,47 @@ class Listing:
     error: str | None = None
 
 
-def caveat(code: str, texts: dict[str, str] = CAVEATS, /, **values) -> dict:
-    return {"code": code, "text": texts[code].format(**values), **values}
+def caveat(code: str, kind: str = "", /, **values) -> dict:
+    return {"code": code, "text": coded(code + kind, CAVEAT_TEXTS[kind][code], **values), **values}
+
+
+def caveat_text(entry: dict, together: dict | None = None) -> str:
+    """What a caveat of a result says, which the results of versions before 1.20.0 have in English alone, beside its code. ``together``:
+    of a family, the best version that all of its artifacts share."""
+    values = {name: stored(entry, name) if name in _SENTENCES_IN_CAVEATS and isinstance(value, str) else value for name, value in entry.items()}
+    for name, whole in (("requirers", _requirers_told), ("together", lambda _: _best_of_all(together))):
+        if name in values and str(known := whole(str(values[name]))) == str(values[name]):
+            values[name] = stored(entry, name, [known])
+    if isinstance(entry.get("changes"), list):
+        values["changes"] = _changes_text(entry["changes"])
+    likely = []
+    for kind, texts in CAVEAT_TEXTS.items():
+        try:
+            likely.append(coded(entry["code"] + kind, texts[entry["code"]], **values))
+        except KeyError:        # none of this kind, or one of a version that wrote less, or other things, beside it
+            continue
+    if entry["text"] not in likely and sum(entry["code"] in texts for texts in CAVEAT_TEXTS.values()) > 1:
+        likely = []         # which kind it is, npm's or Python's, its text alone could say
+    return stored(entry, "text", likely)
+
+
+def _requirers_told(text: str) -> str:
+    """Those of a caveat that has them in English alone: names, but for what the project itself wants, and for how many more there are."""
+    more = re.search(r"(?<=\)) and (\d+) more$", text)
+    held = []
+    for one in (text[:more.start()] if more else text).removesuffix(")").split("), "):
+        by, _, wanted = one.partition(" (")
+        wanted, _, when = wanted.partition(" when ")
+        held.append(_requirer(_OF_THE_PROJECT.get(by, by), wanted, when or None))
+    return and_more(held, int(more[1])) if more else beside(held, ", ")
+
+
+def _best_of_all(together: dict | None) -> str:
+    if not together or not together["target"]:
+        return coded("none-for-all-members", "No version that all of them share is better than the one in use")
+    return coded("best-of-all-members", ("The best version that all of them share is {target}, with {n} finding left",
+                                         "The best version that all of them share is {target}, with {n} findings left"),
+                 target=together["target"], n=len(together["remaining"]) + len(together["introduced"]))
 
 
 def line_of(ecosystem: str, version: str):
@@ -145,11 +195,11 @@ def _stays_below_one(ecosystem: str, version: str, target: str) -> bool:
 
 
 def meaning_of(verdict: str, ecosystem: str, version: str, target: str | None) -> str:
-    return BELOW_ONE if verdict == "upgrade-across-major" and _stays_below_one(ecosystem, version, target) else VERDICT_TEXT[verdict]
+    return said(BELOW_ONE if verdict == "upgrade-across-major" and _stays_below_one(ecosystem, version, target) else VERDICT_TEXT[verdict])
 
 
 def _not_assessed(ecosystem: str, version: str, target: str | None) -> dict:
-    return caveat("compatibility-not-assessed", BELOW_ONE_CAVEATS if _stays_below_one(ecosystem, version, target) else CAVEATS)
+    return caveat("compatibility-not-assessed", "/below-one" if _stays_below_one(ecosystem, version, target) else "")
 
 
 def is_published(ecosystem: str, fixed: str, versions: list[str]) -> bool:
@@ -237,11 +287,12 @@ def elsewhere_text(elsewhere: list[dict], most: int | None = None) -> str:
     """org.dom4j:dom4j (CVE-2020-10683: 2.0.3, 2.1.3); those of which the advisories say the same, together."""
     alike: dict[str, list[str]] = {}
     for one in elsewhere:
-        said = "; ".join(f"{key}: {', '.join(fixed)}" for key, fixed in one["fixed"].items())
-        alike.setdefault(said, []).append(one["package"])
+        versions = beside(coded("of-each", "{name}: {what}", name=key, what=beside(fixed, ", ")) for key, fixed in one["fixed"].items())
+        alike.setdefault(versions, []).append(one["package"])
     shown = list(alike.items())[:most]
     more = len(elsewhere) - sum(len(packages) for _, packages in shown)
-    return "; ".join([*(f"{', '.join(packages)} ({said})" for said, packages in shown), *([f"and {more} more"] if more else [])])
+    return beside([*(coded("in-brackets", "{names} ({what})", names=beside(packages, ", "), what=versions) for versions, packages in shown),
+                   *([coded("and-more", "and {n} more", n=more)] if more else [])])
 
 
 def _best(choices, hits, severity_of) -> tuple[str, tuple] | None:
@@ -274,10 +325,11 @@ def choose(ecosystem: str, version: str, pool: list[str], hits, severity_of) -> 
 def _not_in_index(missing: list[str], as_of: str) -> str:
     """Why a local list without ``missing`` does not make them unpublished: the index stops at its build date and holds
     jars only, and from it alone "never published" and "published since" look the same."""
-    many = len(missing) > 1
-    return (f"the fixed version{'s' if many else ''} named by the advisories ({', '.join(missing)}) "
-            f"{'are' if many else 'is'} not in the local hash index (as of {as_of}); an online lookup can tell whether "
-            f"{'they are' if many else 'it is'} published")
+    return coded("not-in-the-index", (
+        "the fixed version named by the advisories ({versions}) is not in the local hash index (as of {as_of}); an online lookup can tell whether "
+        "it is published",
+        "the fixed versions named by the advisories ({versions}) are not in the local hash index (as of {as_of}); an online lookup can tell whether "
+        "they are published"), n=len(missing), versions=beside(missing, ", "), as_of=as_of)
 
 
 def _same_flavor(ecosystem: str, own_variant: str | None, candidate: str) -> bool:
@@ -345,7 +397,7 @@ def by_the_index(block: dict) -> bool:
 def _note_line(block: dict, passed_over: frozenset) -> None:
     left = [key for key in block["remaining"] if key in passed_over]
     if left:
-        block["caveats"].append(caveat("line-not-named", ids=", ".join(left),
+        block["caveats"].append(caveat("line-not-named", ids=beside(left, ", "),
                                        line=".".join(re.findall(r"\d+", block["target"])[:2]), target=block["target"]))
 
 
@@ -357,7 +409,7 @@ def _note_flavor(block: dict, ecosystem: str, own_variant: str | None, pool: lis
         alternatives = [v for v in pool if v != target and without_variant(v) == without_variant(target)
                         and variant(ecosystem, v) and hits(v) == hits(target)]
         block["alternatives"] = alternatives
-        block["caveats"].append(caveat("flavor-choice", variants=", ".join([target, *alternatives])))
+        block["caveats"].append(caveat("flavor-choice", variants=beside([target, *alternatives], ", ")))
     else:
         block["caveats"].append(caveat("flavor-dropped", variant=own_variant))
 
@@ -374,7 +426,7 @@ def advise(ecosystem: str, name: str, version: str, records: list[dict], listing
     ordered = functools.partial(sorted, key=lambda k: (vulns.SEVERITIES.index(severity_of.get(k, "UNKNOWN")), k))
     fixed = package.fixed(ordered(current), version)
     block = {"verdict": None, "target": None, "clears": [], "remaining": ordered(current), "introduced": [],
-             "caveats": [caveat("range-unreadable", ids=", ".join(ordered(unread)))] if unread else []}
+             "caveats": [caveat("range-unreadable", ids=beside(ordered(unread), ", "))] if unread else []}
 
     if any(k.startswith("MAL-") or _is_malicious(reported.get(k, {}), purl)
            or any(r["id"].startswith("MAL-") for r in by_key.get(k, [])) for k in current):
@@ -383,8 +435,8 @@ def advise(ecosystem: str, name: str, version: str, records: list[dict], listing
         return block | {"verdict": "unverified", "reason": listing.error, "osv_fixed": fixed}
     if current and current == unread:
         return block | {"verdict": "unverified", "caveats": [],
-                        "reason": "none of the package's OSV records reads as covering this version, although "
-                                  f"OSV reports {', '.join(ordered(unread))} for it"}
+                        "reason": coded("ranges-not-read", "none of the package's OSV records reads as covering this version, although OSV reports {ids} for it",
+                                        ids=beside(ordered(unread), ", "))}
     block["versions_source"] = listing.source
 
     newer = _in_order(ecosystem, {v for v in listing.versions if compare(ecosystem, v, version) > 0} - listing.deprecated)
@@ -501,15 +553,16 @@ LOWER_SHOWN = 5
 def lower_reason(why: dict, listed: Callable[[list[str]], str]) -> str:
     """still has CVE-2026-1, CVE-2026-2 and 5 more"""
     if why.get("ids"):
-        return f"{LOWER[why['code']]} {listed(why['ids'])}"
-    return LOWER[why["code"]] + (f" (of {listed(why['components'])})" if why.get("components") else "")
+        return said("{reason} {ids}", reason=said(LOWER[why["code"]]), ids=listed(why["ids"]))
+    reason = said(LOWER[why["code"]])
+    return said("{reason} (of {names})", reason=reason, names=listed(why["components"])) if why.get("components") else reason
 
 
 def lower_texts(found: Sequence[dict], listed: Callable[[list[str]], str]) -> list[str]:
     """Those nearest to the target, which have the fewest findings; binwitness.json has the others."""
     more = len(found) - LOWER_SHOWN
-    return [f"{one['version']}: {'; '.join(lower_reason(why, listed) for why in one['why'])}" for one in found[-LOWER_SHOWN:]] + (
-        [f"and {more} more, lower than these (lower_fixed_versions in binwitness.json)"] if more > 0 else [])
+    return [said("{what}: {outcome}", what=one["version"], outcome=beside(lower_reason(why, listed) for why in one["why"])) for one in found[-LOWER_SHOWN:]] + (
+        [said("and {n} more, lower than these (lower_fixed_versions in binwitness.json)", n=more)] if more > 0 else [])
 
 
 def _lower(code: str, **values) -> dict:
@@ -607,13 +660,14 @@ def family_advice(ecosystem: str, group: str, version: str, members: list[Member
     missing = [purl for purl, _, listing in members if not listing.versions]
     if missing:
         return block | {"verdict": "unverified",
-                        "reason": "no version list for " + ", ".join(missing)}
+                        "reason": coded("no-version-list", "no version list for {packages}", packages=beside(missing, ", "))}
     unread = frozenset().union(*(package.unread for _, package, _ in members))
     if unread and current == unread:
-        return block | {"verdict": "unverified", "reason": "none of the members' OSV records reads as covering this "
-                        f"version, although OSV reports {', '.join(ordered(unread))} for it"}
+        return block | {"verdict": "unverified", "reason": coded(
+            "ranges-of-a-family-not-read", "none of the members' OSV records reads as covering this version, although OSV reports {ids} for it",
+            ids=beside(ordered(unread), ", "))}
     if unread:
-        block["caveats"].append(caveat("range-unreadable", ids=", ".join(ordered(unread))))
+        block["caveats"].append(caveat("range-unreadable", ids=beside(ordered(unread), ", ")))
     order = _ascending(ecosystem)
     lists = [set(listing.versions) - listing.deprecated for _, _, listing in members]
     common = set.intersection(*lists)
@@ -645,7 +699,7 @@ def family_advice(ecosystem: str, group: str, version: str, members: list[Member
         latest = max(last.values(), key=order)
         ended = sorted(purl for purl, v in last.items() if compare(ecosystem, v, latest) < 0)
         if ended:
-            block["caveats"].append(caveat("family-ends", members=", ".join(ended), latest=latest))
+            block["caveats"].append(caveat("family-ends", members=beside(ended, ", "), latest=latest))
     as_of = next((listing.source.get("as_of") for _, _, listing in members if listing.source.get("as_of")), None)
     if as_of:
         missing = list(dict.fromkeys(
@@ -693,13 +747,9 @@ def apart(ecosystem: str, together: dict, members: list[Member], own: dict[str, 
     if not left:
         return together
     best["left_behind"] = [{"component": purl, "last_version": last[purl]} for purl in left]
-    still = len(together["remaining"]) + len(together["introduced"])
     if together["target"]:
         best["with_all_members"] = {k: together[k] for k in ("target", "clears", "remaining", "introduced", "worst_severity_left", "unrated_left")}
-    best["caveats"].append(caveat("without-some-members", members=", ".join(left), target=best["target"], together=(
-        f"The best version that all of them share is {together['target']}, with "
-        f"{still} finding{'' if still == 1 else 's'} left" if together["target"]
-        else "No version that all of them share is better than the one in use")))
+    best["caveats"].append(caveat("without-some-members", members=beside(left, ", "), target=best["target"], together=_best_of_all(together)))
     return best
 
 
@@ -726,7 +776,7 @@ def context_caveats(item: dict, table: dict, named: dict[str, dict] | None = Non
     embedded = only_in_hosts(item)
     for code, hosts in zip(("embedded-in-host", "merged-into-a-build"), hosts_of(item, named or {})):
         if hosts:
-            out.append(caveat(code, hosts=", ".join(hosts)))
+            out.append(caveat(code, hosts=beside(hosts, ", ")))
     if any(f["published"] == "differs" for f in item["files"]):
         out.append(caveat("modified-jar"))
     # What a lock file or an installed package names is what was fetched from the registry under that name.
@@ -739,7 +789,7 @@ def context_caveats(item: dict, table: dict, named: dict[str, dict] | None = Non
     vias = sorted({table[k]["affects"][item["purl"]]["via"] for k in item["vulnerabilities"]
                    if table[k]["affects"].get(item["purl"], {}).get("via")})
     if vias:
-        out.append(caveat("via-alias", via=", ".join(vias)))
+        out.append(caveat("via-alias", via=beside(vias, ", ")))
     return out
 
 
@@ -750,29 +800,33 @@ def note_ranges(item: dict, from_locks: bool):
     required_by = [r for entry in item["introduced_by"] for r in entry["required_by"]]
     hosts = sorted({r["bundled_in"] for r in required_by if "bundled_in" in r})
     if hosts and item.get("upgrade"):
-        item["upgrade"]["caveats"].append(caveat("embedded-in-host", hosts=", ".join(hosts)))
+        item["upgrade"]["caveats"].append(caveat("embedded-in-host", hosts=beside(hosts, ", ")))
     target = (item.get("upgrade") or {}).get("target")
     # No range decides about a copy that came in another package's archive.
     requirers = {(r["package"], r["range"], r.get("when")) for r in required_by if "bundled_in" not in r}
     # What the project sets a package to counts in the place of what the others declare.
-    overrides = {(f"the project's {'resolutions' if entry['lockfile'].lower().endswith('yarn.lock') else 'overrides'}",
-                  value, None) for entry in item["introduced_by"] for value in entry.get("overrides", ())}
+    overrides = {(_RESOLUTIONS if entry["lockfile"].lower().endswith("yarn.lock") else _OVERRIDES, value, None) for entry in item["introduced_by"] for value in entry.get("overrides", ())}
     if not target or not requirers | overrides:
         return
-    accepts, texts = (pypi_accepts, PYTHON_CAVEATS) if python else (npm_accepts, CAVEATS)
+    accepts, kind = (pypi_accepts, "/python") if python else (npm_accepts, "")
     accepted = {need: accepts(need[1], target) for need in requirers | overrides}
     refused = {need for need, taken in accepted.items() if taken is False}
-    held = sorted(f"{by or 'the project itself'} ({wanted}{f' when {when}' if when else ''})"
-                  for by, wanted, when in refused & overrides or refused)
+    held = sorted(_requirer(by or _THE_PROJECT, wanted, when) for by, wanted, when in refused & overrides or refused)
     if held:
-        shown = ", ".join(held[:3]) + (f" and {len(held) - 3} more" if len(held) > 3 else "")
-        item["upgrade"]["caveats"].append(caveat("held-by-range", texts, target=target, requirers=shown))
+        shown = first_few(held)
+        item["upgrade"]["caveats"].append(caveat("held-by-range", kind, target=target, requirers=shown))
     elif from_locks and not hosts and all(accepted.values()) \
             and all(entry["required_by"] for entry in item["introduced_by"]):
         if not python:
             item["upgrade"]["caveats"].append(caveat("within-ranges", target=target, package=item["name"]))
         elif how := _python_updates(item):
-            item["upgrade"]["caveats"].append(caveat("within-ranges", texts, target=target, package=item["name"], how=how))
+            item["upgrade"]["caveats"].append(caveat("within-ranges", kind, target=target, package=item["name"], how=how))
+
+
+def _requirer(by: str, wanted: str, when: str | None) -> str:
+    if when:
+        return coded("requires-when", "{by} ({range} when {when})", by=by, range=wanted, when=when)
+    return coded("requires", "{by} ({range})", by=by, range=wanted)
 
 
 def _python_updates(item: dict) -> str | None:
@@ -786,8 +840,8 @@ def _python_updates(item: dict) -> str | None:
         if entry.get("requirements_unknown") or (entry["direct"] is None and file and not pinned):
             return None
         command = PYTHON_UPDATES.get(file.lower(), "pip install --upgrade {package}")
-        ways.append(f"change the version in {file}" if pinned else command.format(package=item["name"]))
-    return ", ".join(dict.fromkeys(ways))
+        ways.append(coded("change-it-in", "change the version in {file}", file=file) if pinned else command.format(package=item["name"]))
+    return beside(dict.fromkeys(ways), ", ")
 
 
 def alias_findings(item: dict, table: dict) -> list[dict]:
@@ -834,14 +888,14 @@ def _pypi_versions(net: Net, name: str) -> Listing:
         document = net.get_json(f"{PYPI_SIMPLE}/{urllib.parse.quote(name, safe='')}/",
                                 headers={"Accept": "application/vnd.pypi.simple.v1+json"})
     except OfflineMiss:
-        return Listing(None, error="PyPI's version list is not in the cache (offline)")
+        return Listing(None, error=coded("pypi-list-not-in-the-cache", "PyPI's version list is not in the cache (offline)"))
     except NetError as error:
-        return Listing(None, error=f"PyPI: {error}")
+        return Listing(None, error=coded("pypi-failed", "PyPI: {error}", error=told(error)))
     if document is None:
-        return Listing(None, error="not on PyPI")
+        return Listing(None, error=coded("not-on-pypi", "not on PyPI"))
     versions, files = (document.get(k) if isinstance(document, dict) else None for k in ("versions", "files"))
     if not isinstance(versions, list) or not isinstance(files, list):
-        return Listing(None, error="PyPI: the answer is not a version list")
+        return Listing(None, error=coded("pypi-no-list", "PyPI: the answer is not a version list"))
     kept: dict[tuple | str, bool] = {}
     for file in files:
         filename = file.get("filename") if isinstance(file, dict) else None
@@ -864,14 +918,14 @@ def published_versions(net: Net, db, ecosystem: str, name: str, repositories: tu
             document = net.get_json(f"{NPM_REGISTRY}/{urllib.parse.quote(name, safe='@')}",
                                     headers={"Accept": NPM_ABBREVIATED})
         except OfflineMiss:
-            return Listing(None, error="the npm registry's version list is not in the cache (offline)")
+            return Listing(None, error=coded("npm-list-not-in-the-cache", "the npm registry's version list is not in the cache (offline)"))
         except NetError as error:
-            return Listing(None, error=f"npm registry: {error}")
+            return Listing(None, error=coded("npm-failed", "npm registry: {error}", error=told(error)))
         if document is None:
-            return Listing(None, error="not in the npm registry")
+            return Listing(None, error=coded("not-in-npm", "not in the npm registry"))
         entries = document.get("versions") if isinstance(document, dict) else None
         if not isinstance(entries, dict) or not all(isinstance(meta, dict) for meta in entries.values()):
-            return Listing(None, error="npm registry: the answer is not a version list")
+            return Listing(None, error=coded("npm-no-list", "npm registry: the answer is not a version list"))
         return Listing(list(entries), frozenset(v for v, meta in entries.items() if meta.get("deprecated")),
                        {"source": "npm registry"})
     if ecosystem == "pypi":
@@ -889,12 +943,11 @@ def published_versions(net: Net, db, ecosystem: str, name: str, repositories: tu
     except NetError as error:
         if local and local.versions:
             return local
-        reason = ("not in the cache (offline)" if isinstance(error, OfflineMiss) else str(error))
-        return Listing(None, error=f"maven-metadata.xml: {reason}")
+        return Listing(None, error=coded("maven-metadata-failed", "maven-metadata.xml: {reason}", reason=told(error)))
     if not versions:
         if local and local.versions:
             return local
-        return Listing(None, error="no repository publishes a version list (maven-metadata.xml) for it")
+        return Listing(None, error=coded("no-maven-metadata", "no repository publishes a version list (maven-metadata.xml) for it"))
     merged = list(dict.fromkeys(versions + (local.versions if local and local.versions else [])))
     return Listing(merged, source={"source": "maven-metadata.xml", "repositories": answered})
 
@@ -933,7 +986,7 @@ def relocation(net: Net, name: str, version: str, repositories: tuple[str, ...] 
         if repository == CENTRAL:
             outgoing.is_told_by_a_registry("maven", moved)
             net.is_told(CENTRAL, moved, *filter(None, [value(b"version")]))
-        return (moved, f"the POM of {name} {version}") if moved != name else None
+        return (moved, coded("the-pom-of", "the POM of {name} {version}", name=name, version=version)) if moved != name else None
     if failure:
         raise failure
     return None
@@ -948,7 +1001,7 @@ def packaging(net: Net, name: str, version: str, repositories: tuple[str, ...] =
     for repository in (CENTRAL, *repositories):
         try:
             if repository == CENTRAL and maven.withheld(net, (group, artifact, version)):
-                raise NotPublic(f"{name} {version} is not known to be public, so it was not asked for")
+                raise NotPublic(coded("not-known-to-be-public", "{name} is not known to be public, so it was not asked for", name=f"{name} {version}"))
             body = net.get(f"{repository}/{group.replace('.', '/')}/{artifact}/{version}/{artifact}-{version}.pom",
                            stable=True, kind=maven.POM)
         except NetError as error:
@@ -1009,19 +1062,25 @@ def note_license_changes(items: list[dict], families: list[dict], license_of, wo
              "in_use": f"{item['name']} {item['version']}" if name != item["name"] else item["version"],
              "in_use_declared": _declared_text(before), "in_use_family": before["family"]})
     for block, changes in changed.values():
-        alike: dict[tuple, list[str]] = {}
-        for change in changes:
-            alike.setdefault(tuple(v for k, v in change.items() if k != "package"), []).append(change["package"])
-        text = "; ".join(f"{', '.join(packages)} {target} {declared} ({family}) against {in_use} {in_use_declared} "
-                         f"({in_use_family})"
-                         for (target, declared, family, in_use, in_use_declared, in_use_family), packages
-                         in alike.items())
-        block["caveats"].append({**caveat("license-changes", changes=text), "changes": changes})
+        block["caveats"].append({**caveat("license-changes", changes=_changes_text(changes)), "changes": changes})
+
+
+_OF_A_LICENSE_CHANGE = ("target", "declared", "family", "in_use", "in_use_declared", "in_use_family")
+
+
+def _changes_text(changes: list[dict]) -> str:
+    alike: dict[tuple, list[str]] = {}
+    for change in changes:
+        alike.setdefault(tuple(change[name] for name in _OF_A_LICENSE_CHANGE), []).append(change["package"])
+    return beside(coded("license-of-each", "{packages} {target} {declared} ({family}) against {in_use} {in_use_declared} ({in_use_family})",
+                        packages=beside(packages, ", "), target=target, declared=declared, family=family_word(family), in_use=in_use,
+                        in_use_declared=in_use_declared, in_use_family=family_word(in_use_family))
+                  for (target, declared, family, in_use, in_use_declared, in_use_family), packages in alike.items())
 
 
 def _declared_text(found: dict) -> str:
     """Several declarations are alternatives, as the family is read."""
-    return " or ".join(found.get("expressions") or found.get("names") or [])
+    return beside(found.get("expressions") or found.get("names") or [], " or ")
 
 
 def _own(item: dict, table: dict) -> dict:
@@ -1125,12 +1184,11 @@ def attach(net: Net, db, items: list[dict], table: dict, repositories: tuple[str
         try:
             records = package_records(net, db, ecosystem, name)
         except NetError as error:
-            reason = "not in the cache (offline)" if isinstance(error, OfflineMiss) else str(error)
-            return None, Listing(None, error=f"OSV advisories of the package: {reason}")
+            return None, Listing(None, error=coded("advisories-not-read", "OSV advisories of the package: {reason}", reason=told(error)))
         # Advice that left one out could name a version the advisory affects as clear of it.
         unread = vulns.unread_records(records, ecosystem, name)
         if unread:
-            return None, Listing(None, error=f"OSV advisories of the package: {unread}")
+            return None, Listing(None, error=coded("advisories-not-read", "OSV advisories of the package: {reason}", reason=unread))
         records = [vulns.cleaned(r) for r in records]
         used = {used} if used else in_use[package]
         floor = min(used, key=functools.cmp_to_key(functools.partial(compare, ecosystem)))
@@ -1173,16 +1231,16 @@ def attach(net: Net, db, items: list[dict], table: dict, repositories: tuple[str
             # removal.
             block = {"verdict": "remove-malicious", "target": None, "clears": [], "remaining": list(own),
                      "introduced": [], "caveats": [caveat("advisories-unread", reason=listing.error)]}
-            warnings.append(f"upgrade advice for {item['purl']}: {listing.error}")
+            warnings.append(coded("no-upgrade-advice", "upgrade advice for {purl}: {reason}", purl=item["purl"], reason=listing.error))
         elif records is None:
             block = {"verdict": "unverified", "target": None, "clears": [], "remaining": list(own), "introduced": [],
                      "caveats": [], "reason": listing.error}
         elif not own:
             block = {"verdict": "unverified", "target": None, "clears": [], "remaining": [], "introduced": [],
-                     "caveats": [], "reason": "every finding comes from another coordinate of the same file"}
+                     "caveats": [], "reason": coded("only-of-another-coordinate", "every finding comes from another coordinate of the same file")}
         if block["verdict"] == "unverified" and own:
             not_checked += 1
-            warnings.append(f"upgrade advice for {item['purl']}: {block.get('reason')}")
+            warnings.append(coded("no-upgrade-advice", "upgrade advice for {purl}: {reason}", purl=item["purl"], reason=block["reason"]))
         if aliases:
             block["via_alias"] = aliases
         block["caveats"] = context_caveats(item, table, named) + block["caveats"]
@@ -1198,20 +1256,20 @@ def attach(net: Net, db, items: list[dict], table: dict, repositories: tuple[str
         try:
             found = relocated_to(net, item["name"], repositories)
         except NetError as error:
-            return "not in the cache (offline)" if isinstance(error, OfflineMiss) else str(error)
+            return told(error)
         return (found, gather(("maven", found[0]), item["version"])) if found else None
 
     for item, found in zip(stuck, map_parallel(moved, stuck, max(workers, 4))):
         if isinstance(found, str):
             item["upgrade"]["caveats"].append(
-                caveat("relocation-unchecked", reason=f"could not determine whether the artifact moved: {found}"))
+                caveat("relocation-unchecked", reason=coded("whether-it-moved", "could not determine whether the artifact moved: {reason}", reason=found)))
             continue
         if not found:
             continue
         (new_name, moved_by), (records, listing) = found
         if records is None or listing.versions is None:
             item["upgrade"]["caveats"].append(
-                caveat("relocation-unchecked", reason=f"{new_name}, where it moved: {listing.error}"))
+                caveat("relocation-unchecked", reason=coded("where-it-moved", "{name}, where it moved: {reason}", name=new_name, reason=listing.error)))
             continue
         old = _Advisories("maven", item["name"], item["version"], gathered[("maven", item["name"])][0],
                           _own(item, table))

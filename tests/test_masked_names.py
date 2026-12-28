@@ -813,8 +813,15 @@ def test_what_else_a_text_says_stays(text, shown):
     "lodash@4.17.4", "lodash", "org.apache.shiro:shiro-core", "repo1.maven.org", "pkg:npm/lodash@4.17.4", "pkg:npm/%40babel/core@7.0.0",
     "pkg:maven/org.apache.shiro/shiro-core@1.2.4"])
 def test_a_warning_shows_a_public_name(said):
-    assert learned({"components": [*COMPONENTS, BABEL]}).places.sentence(f"could not read {said}, as it is not there") == \
-        f"could not read {said}, as it is not there"
+    assert learned({"components": [*COMPONENTS, BABEL]}).places.sentence(f"could not read {said}, as it is not readable") == \
+        f"could not read {said}, as it is not readable"
+
+
+def test_a_name_that_is_a_word_of_a_sentence_is_shown_in_no_other_place():
+    """A layer "that is not there" is what binwitness says; "there" alone can be a package."""
+    places = learned({"components": COMPONENTS}).places
+    assert places.sentence("image.tar: names 2 layers that are not there").endswith("names 2 layers that are not there")
+    assert places.sentence("could not read there") == "could not read <name>"
 
 
 @pytest.mark.parametrize("said", ["acme@4.17.4", "acme", "org.apache.shiro:acme", "repo.acme.example", "pkg:npm/acme@4.17.4",

@@ -63,7 +63,7 @@ binwitness:   critical CVE-2015-3253 pkg:maven/org.codehaus.groovy/groovy-all@2.
 | `remaining`，比旧扫描时严重 | 现在达到该等级就计入 |
 | `remaining`，旧扫描之后才已知被利用 | 用了 `--fail-on-kev` 时计入 |
 | `remaining`，不再只是开发依赖才有 | 用了 `--fail-on-ignore-dev` 时计入（上次因此没有计入） |
-| `remaining`，对它的接受[不再有效](#已接受的风险) | 计入 |
+| `remaining`，对它的接受[无效](#已接受的风险) | 计入 |
 | `remaining`，恶意包 | 计入 |
 | 其他 `remaining` | 不计入，用一行写明有几条 |
 | `fixed` | 不计入 |
@@ -111,7 +111,7 @@ known-exploited: yes
 
 缺字段、字段为空、字段名不认识或格式不对时，命令在扫描开始之前就以状态码 2 退出，并点名每一处。两条记录对同一条发现写得不一致时也一样。
 
-以下情况一条记录不再有效，那条发现重新计入：
+以下情况一条记录无效，那条发现照常计入：
 
 - 过了最后一天；
 - 组件换了版本，仍受影响；

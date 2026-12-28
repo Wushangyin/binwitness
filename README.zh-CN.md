@@ -139,10 +139,10 @@ binwitness compare first/ second/ -o comparison
 ## 可以转交的报告
 
 ```
-binwitness report out
+binwitness report out --language zh-CN
 ```
 
-用扫描结果生成 `out/report.html`：单独一页，可以在浏览器里看或打印，没有脚本，也不加载任何内容。先写没查到的，再写要改什么，最后是每条漏洞及其依据。见 [`report.html`](https://github.com/Wushangyin/binwitness/blob/main/docs/zh-CN/output.md#reporthtml)。
+用扫描结果生成中文的 `out/report.html`（不加 `--language` 时是英文的）：单独一页，可以在浏览器里看或打印，没有脚本，也不加载任何内容。先写没查到的，再写要改什么，最后是每条漏洞及其依据。见 [`report.html`](https://github.com/Wushangyin/binwitness/blob/main/docs/zh-CN/output.md#reporthtml)。
 
 ## 核对其他扫描工具的结果
 

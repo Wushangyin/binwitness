@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import re
 
+from binwitness.wording import coded
+
 # (name, pattern). Declarations may list several (dual licensing), so all hits are kept; a LICENSE text only
 # yields the first hit, because its title comes first and the body often mentions others (LGPL cites GPL).
 PATTERNS = [
@@ -67,10 +69,15 @@ _SPDX_ALIAS = {"EDL-1.0": "BSD-3-Clause", "EDL": "BSD-3-Clause"}
 
 FAMILIES = ("source-available", "strong-copyleft", "copyleft-with-exception", "weak-copyleft", "permissive")
 UNKNOWN = "unknown"
+FAMILY_WORDS = {family: family for family in (*FAMILIES, UNKNOWN)}
 _RANK_PREFIX = {"SSPL": 1, "BUSL": 0, "Elastic": 0, "AGPL": 1, "GPL": 1, "LGPL": 3, "EPL": 3, "MPL": 3,
                 "CDDL": 3, "CC-BY-SA": 3, "Artistic": 3, "OFL": 3}
 _PERMISSIVE = ("Apache", "EDL", "MIT", "0BSD", "BSD", "Bouncy Castle", "Public Domain", "Unlicense", "ISC", "Zlib",
                "BSL-1.0", "Python-2.0", "BlueOak-1.0.0", "CC-BY", "CC0-1.0", "WTFPL", "Mulan PSL", "MulanPSL")
+
+
+def family_word(family: str) -> str:
+    return coded(f"license/{family}", FAMILY_WORDS[family])
 
 
 def detect(text: str, first_only: bool = False) -> list[str]:

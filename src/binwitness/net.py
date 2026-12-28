@@ -30,6 +30,7 @@ from pathlib import Path
 from typing import NamedTuple, NoReturn
 
 from binwitness import __version__, maven_names, outgoing
+from binwitness.wording import Said, coded
 
 USER_AGENT = f"binwitness/{__version__}"
 # Hash-to-coordinate answers and published POMs never change once published; advisories do.
@@ -101,6 +102,21 @@ class NotPublic(Withheld):
 
 class Unreadable(NetError):
     """An answer came, and what it should hold cannot be read from it."""
+
+
+def told(error: Exception) -> str:
+    """Why there is no answer, as a part of a sentence: in the words of whatever failed where none are our own."""
+    if isinstance(error, OfflineMiss):
+        return coded("not-in-the-cache", "not in the cache (offline)")
+    return cited(error)
+
+
+def cited(error: Exception) -> str:
+    """What an error says of itself, as a part of a sentence."""
+    own = error.args[0] if error.args else None
+    if isinstance(own, Said):
+        return own
+    return coded("no-answer-in-the-cache", "{address}", address=str(error)) if isinstance(error, OfflineMiss) else coded("diagnostic", "{text}", text=str(error))
 
 
 class NotFollowed(NotPublic):
@@ -453,14 +469,14 @@ class Net:
         if question and question.not_sent:
             self._mark(not_sent)
         if question and question.not_sent == outgoing.UNREADABLE:
-            raise Withheld(f"{meant}: not asked, for it is not known what that would tell")
+            raise Withheld(coded("not-known-what-it-tells", "{url}: not asked, for it is not known what that would tell", url=meant))
         if question and question.not_sent:
-            raise NotPublic(f"{question.kept_in[0]} is not known to be public, so it was not asked for")
+            raise NotPublic(coded("not-known-to-be-public", "{name} is not known to be public, so it was not asked for", name=question.kept_in[0]))
         if question and question.kept_in:
-            raise Withheld(f"{question.kept_in[0]} is one of the names that are not sent out, so it was not asked for")
+            raise Withheld(coded("one-of-the-names-kept", "{name} is one of the names that are not sent out, so it was not asked for", name=question.kept_in[0]))
         if not record and is_judged and outgoing.Record().why_not(meant, outgoing.names_in(meant, payload) or (), url != meant):
             self._mark(not_sent)
-            raise NotPublic(f"{meant}: not asked, for what it names is not known to be public")
+            raise NotPublic(coded("it-names-what-is-not-public", "{url}: not asked, for what it names is not known to be public", url=meant))
         cached = self._load(path)
         ranged = "Range" in (headers or {}) and not digest
         # What a question is posted to is there: that it is not found is a failure, and says nothing of what was asked.
@@ -481,7 +497,8 @@ class Net:
         if cached_only and not self.offline:
             raise OfflineMiss(url)
         if self.offline and self._is_marked(not_followed):
-            raise NotFollowed(f"{method} {url}: sent on to a public service, which is not told names that are not known to be public")
+            raise NotFollowed(coded("sent-on-to-a-public-service", "{asked}: sent on to a public service, which is not told names that are not known to be public",
+                                    asked=f"{method} {url}"))
         if self.offline:
             with self._lock:
                 self.offline_misses += 1
@@ -575,8 +592,8 @@ class Net:
             def led_to(address):
                 if not outgoing.current().follows(question, address):
                     self._answered(host)
-                    raise NotFollowed(f"{method} {url}: sent on to {urllib.parse.urlsplit(address).hostname}, which is not told names "
-                                      "that are not known to be public")
+                    raise NotFollowed(coded("sent-on-to-a-host", "{asked}: sent on to {host}, which is not told names that are not known to be public",
+                                            asked=f"{method} {url}", host=urllib.parse.urlsplit(address).hostname))
             _request.led_to = led_to
         try:
             status, content, response_headers = self.transport(method, url, body, headers)
@@ -610,7 +627,7 @@ class Net:
                         host.asking = threading.Event()
                         return True
                     if not host.is_waited_for(self._heard):
-                        raise NetError(f"{what}: {host.name} does not answer ({host.why})")
+                        raise NetError(coded("host-does-not-answer", "{asked}: {host} does not answer ({why})", asked=what, host=host.name, why=str(host.why)))
             if asking:
                 asking.wait()
             else:

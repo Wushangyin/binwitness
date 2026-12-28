@@ -28,17 +28,18 @@ from binwitness.jar import (JarFacts, coordinates, entries, filename_match, jar_
                            representative_class, split_name, version_hints)
 from binwitness.licenses import FAMILIES, UNKNOWN, expression_family, family
 from binwitness.localdb import CANDIDATE_DATASETS, DATASETS, OSV_DATASET, LocalDb
-from binwitness.net import Net, NetError, OfflineMiss, map_parallel
+from binwitness.net import Net, NetError, OfflineMiss, cited, map_parallel
 from binwitness.npm import NpmPackage, names_in, pnpm_projects
 from binwitness.npm import parse as parse_npm
 from binwitness.outgoing import in_groups
 from binwitness.products import STATED_OF_ITSELF
 from binwitness.versions import identity
+from binwitness.wording import add_codes, coded, first_few
 # The local index lacks some public jars (it keeps one coordinate per file, and Google's repository is not
 # Central), so absence from it does not mean that no registry has the file.
-OFFLINE_UNKNOWN = "not in the local datasets or the cache; an online scan can tell whether a registry has it"
-HASH_INDEX_MISSING = ("the Maven Central hash index is not installed; `binwitness db sync maven-hashes` installs it, "
-                      "and an offline scan then identifies the published ones")
+OFFLINE_UNKNOWN = coded("not-in-the-datasets", "not in the local datasets or the cache; an online scan can tell whether a registry has it")
+HASH_INDEX_MISSING = coded("hash-index-missing", "the Maven Central hash index is not installed; `binwitness db sync maven-hashes` installs it, "
+                           "and an offline scan then identifies the published ones")
 
 # From a file's hash, from what is in it, from what a file says, and from a version number that a library left in what it was
 # merged into (see traces).
@@ -666,7 +667,7 @@ class _PythonFiles:
         self.read.add(location)
         found = pypi.parse(name, data)
         if found.problem:
-            self._problems.append(f"{location}: {found.problem}")
+            self._problems.append(coded("at", "{where}: {what}", where=location, what=found.problem))
             (self.locks_not_read if kind == "python-lock" else self.installed_not_read).add(location)
         if kind == "python-package":
             self._installed.setdefault(folder, []).extend((package, location) for package in found.packages if not (
@@ -750,22 +751,25 @@ class _PythonFiles:
             for info in [at if at.lower().endswith(".egg-info") else posixpath.dirname(at)]))
         warnings = self._problems
         if self.unpinned:
-            count = sum(len(entry["requirements"]) for entry in self.unpinned)
-            one = count == 1
-            warnings.append(f"{count} requirement{' states' if one else 's state'} no exact version "
-                            f"({_first_few([entry['file'] for entry in self.unpinned])}): which one is installed is not "
-                            f"known from {'it' if one else 'them'}, so {'it is' if one else 'they are'} looked up only if "
-                            f"another file of the project states the version{'' if one else 's'}")
-        missing = sorted({f"{at} takes in {wanted}" for at, wanted in self._includes if wanted not in self.read})
+            warnings.append(coded("no-exact-version", (
+                "{n} requirement states no exact version ({files}): which one is installed is not known from it, so it is looked up only if "
+                "another file of the project states the version",
+                "{n} requirements state no exact version ({files}): which one is installed is not known from them, so they are looked up only if "
+                "another file of the project states the versions"),
+                n=sum(len(entry["requirements"]) for entry in self.unpinned), files=first_few([entry["file"] for entry in self.unpinned])))
+        missing = sorted({coded("takes-in", "{at} takes in {wanted}", at=at, wanted=wanted) for at, wanted in self._includes if wanted not in self.read})
         if missing:
             self.locks_not_read |= {at for at, wanted in self._includes if wanted not in self.read}
-            warnings.append("requirements files not read, because they are not in the inputs, are no lists of requirements, or are "
-                            f"too many or too large: {_first_few(missing)}")
+            warnings.append(coded("requirements-files-not-read", "requirements files not read, because they are not in the inputs, are no lists of "
+                                  "requirements, or are too many or too large: {files}", files=first_few(missing)))
         if self.distribution:
             self.distribution.sort(key=lambda entry: entry["location"])
-            warnings.append(f"{len(self.distribution)} Python package{'' if len(self.distribution) == 1 else 's'} of the Linux "
-                            f"distribution not reported ({_first_few([entry['location'] for entry in self.distribution])}): it patches them without "
-                            "changing the version advisories go by, so its own security tracker is what covers them")
+            warnings.append(coded("of-the-distribution", (
+                "{n} Python package of the Linux distribution not reported ({places}): it patches them without changing the version advisories go by, "
+                "so its own security tracker is what covers them",
+                "{n} Python packages of the Linux distribution not reported ({places}): it patches them without changing the version advisories go by, "
+                "so its own security tracker is what covers them"),
+                n=len(self.distribution), places=first_few([entry["location"] for entry in self.distribution])))
         return warnings
 
     def _read_what_is_taken_in(self, read_at: Callable[[Collection[str]], Iterator[tuple[str, bytes]]]) -> None:
@@ -929,10 +933,6 @@ class _PythonFiles:
             package.version = first[package.name, identity("pypi", package.version)][1]
 
 
-def _first_few(names: list[str], few: int = 3) -> str:
-    return ", ".join(names[:few]) + (f" and {len(names) - few} more" if len(names) > few else "")
-
-
 def lookup_failed(unidentified: dict) -> bool:
     """Whether nobody could be asked about a jar without a name, rather than nobody knowing it."""
     reason = unidentified.get("reason") or ""
@@ -975,16 +975,16 @@ def _left_out(ecosystem: str, left_out: list[tuple[str, str | None, str]],
     stated = [{"ecosystem": ecosystem, "package": name, "locations": sorted(elsewhere[name])} for name in sorted(elsewhere)]
     if not found:
         return [], stated, []
-    one, kind = len(found) == 1, {"npm": "npm", "pypi": "Python"}[ecosystem]
     names = [f"{entry['package']} {entry['version'] or ''}".strip() for entry in found]
-    return found, stated, [
-        f"{len(names)} {kind} package{' does' if one else 's do'} not come from the registry but from a repository, "
-        f"or from an archive whose version is not stated ({_first_few(names, 20)}; in "
-        f"{_first_few(sorted({at for *_, at in left}))}): advisories cannot be matched to "
-        f"{'it, so it is' if one else 'them, so they are'} not in this result"]
+    return found, stated, [coded("not-from-the-registry", (
+        "{n} {kind} package does not come from the registry but from a repository, or from an archive whose version is not stated ({names}; in {files}): "
+        "advisories cannot be matched to it, so it is not in this result",
+        "{n} {kind} packages do not come from the registry but from a repository, or from an archive whose version is not stated ({names}; in {files}): "
+        "advisories cannot be matched to them, so they are not in this result"),
+        n=len(names), kind={"npm": "npm", "pypi": "Python"}[ecosystem], names=first_few(names, 20), files=first_few(sorted({at for *_, at in left})))]
 
 
-_NOTHING = "no jar, npm or Python lockfile, installed npm or Python package or JavaScript file that binwitness reads"
+_NOTHING = coded("nothing-it-reads", "no jar, npm or Python lockfile, installed npm or Python package or JavaScript file that binwitness reads")
 
 
 def _input_labels(inputs: list[Path]) -> list[str]:
@@ -1117,7 +1117,8 @@ def _scan(inputs: list[Path], net: Net, options: Options, record: outgoing.Recor
                         facts = jar_facts(filename, item.source, digests, code)
                         known[sha1] = _Jar(facts, code=code)
                         if facts.damaged:
-                            damaged.append(f"{item.location}: unreadable entries: {'; '.join(facts.damaged[:3])}")
+                            damaged.append(coded("unreadable-entries", "{where}: unreadable entries: {entries}", where=item.location,
+                                                 entries="; ".join(facts.damaged[:3])))
                             not_read.append(item.location)
                     jar = known[sha1]
                     if jar.filenames and filename not in jar.filenames:
@@ -1141,9 +1142,9 @@ def _scan(inputs: list[Path], net: Net, options: Options, record: outgoing.Recor
                     problem = stated.problem
                     # A lockfile of a project without dependencies is a few hundred bytes.
                     if item.kind == "lockfile" and not packages and not stated.left_out and len(data) > 2048:
-                        problem = problem or "no packages could be read from this lockfile"
+                        problem = problem or coded("no-packages-read", "no packages could be read from this lockfile")
                     if problem:
-                        damaged.append(f"{item.location}: {problem}")
+                        damaged.append(coded("at", "{where}: {what}", where=item.location, what=problem))
                     if problem and item.kind == "lockfile":
                         lockfiles_not_read += 1
                         npm_projects.not_read.add(item.location)
@@ -1167,7 +1168,7 @@ def _scan(inputs: list[Path], net: Net, options: Options, record: outgoing.Recor
                     top = item.location[:APPLICATIONS_OWN.search(item.location).start()]
                     java_applications.setdefault(top, {}).setdefault(stated := coordinates(item.read()), []).append(item.location)
                     if stated is None:
-                        damaged.append(f"{item.location}: states no groupId, artifactId and version")
+                        damaged.append(coded("no-coordinates", "{where}: states no groupId, artifactId and version", where=item.location))
                         not_read.append(item.location)
                 elif item.kind.startswith("python-"):
                     is_read |= python.take(item.kind, item.location, item.read())
@@ -1261,7 +1262,7 @@ def _scan(inputs: list[Path], net: Net, options: Options, record: outgoing.Recor
 
     def answered(facts: JarFacts, question, error: NetError | None = None) -> None:
         if error and not isinstance(error, OfflineMiss):
-            unanswered.setdefault(facts.sha1, {})[question] = str(error)
+            unanswered.setdefault(facts.sha1, {})[question] = cited(error)
         else:
             unanswered.get(facts.sha1, {}).pop(question, None)
 
@@ -1285,17 +1286,18 @@ def _scan(inputs: list[Path], net: Net, options: Options, record: outgoing.Recor
         except OfflineMiss:
             return None, OFFLINE_UNKNOWN
         except NetError as error:
-            return None, str(error)
+            return None, cited(error)
         if hit:
-            method = f"file SHA-1 matches the published artifact ({hit['source']})"
             if hit.get("named_by") == "packages":
-                method = (f"file SHA-1 matches {':'.join(hit['alternatives'][0])} in the Maven Central index "
-                          f"(local copy), a one-off republication; the groupId is the one the jar's packages are "
-                          f"in, which published earlier versions and has no file under this one")
+                method = coded("sha1-of-a-republication-by-packages", "file SHA-1 matches {other} in the Maven Central index (local copy), a one-off "
+                               "republication; the groupId is the one the jar's packages are in, which published earlier versions and has no file under "
+                               "this one", other=":".join(hit["alternatives"][0]))
             elif hit.get("named_by"):
-                method = (f"file SHA-1 matches {':'.join(hit['alternatives'][0])} in the Maven Central index "
-                          f"(local copy), which republishes it; the index records one coordinate per file, so "
-                          f"the coordinates come from the jar's {hit['named_by']}")
+                method = coded("sha1-of-a-republication", "file SHA-1 matches {other} in the Maven Central index (local copy), which republishes it; the "
+                               "index records one coordinate per file, so the coordinates come from the jar's {named_by}",
+                               other=":".join(hit["alternatives"][0]), named_by=hit["named_by"])
+            else:
+                method = origins.same_sha1(hit["source"])
             # A registry knows the file as another project's than its pom.properties say: they came with a library
             # shaded into it (guice carries cglib's), or it is that library, built again by somebody else.
             names = [hit["coordinate"], *hit["alternatives"]]
@@ -1321,13 +1323,13 @@ def _scan(inputs: list[Path], net: Net, options: Options, record: outgoing.Recor
                 # checksum a repository publishes for the declared coordinates proves the file just as well.
                 return {"coordinate": facts.coordinate, "confidence": "exact", "published": "identical",
                         "repository": repository, "licenses": None,
-                        "method": f"file SHA-1 equals the checksum {_where(repository)} publishes for the jar's "
-                                  f"own declared coordinates"}
+                        "method": coded("checksum-of-its-coordinates", "file SHA-1 equals the checksum {where} publishes for the jar's own declared "
+                                        "coordinates", where=_where(repository))}
             if published == "repackaged":
                 return {"coordinate": facts.coordinate, "confidence": "content", "published": "repackaged",
                         "comparison": comparison, "repository": repository, "licenses": None,
-                        "method": f"the jar's own pom.properties; every entry but {maven.PACKAGING_TEXT} has the "
-                                  f"CRC-32 and size of the artifact {_where(repository)} publishes"}
+                        "method": coded("entries-of-its-coordinates", "the jar's own pom.properties; every entry but the manifest, index, signatures "
+                                        "and Maven build metadata has the CRC-32 and size of the artifact {where} publishes", where=_where(repository))}
             counts = (comparison or {}).get("counts", {})
             foreign = comparison and comparison["unchanged"] < counts["changed"] + counts["removed"]
             # The declared artifact is all there, but the jar holds more of its own: a host that bundles the
@@ -1339,7 +1341,7 @@ def _scan(inputs: list[Path], net: Net, options: Options, record: outgoing.Recor
             relocated = (foreign or hosting) and moved >= RELOCATED_SHARE * max(counts["removed"], counts["added"])
             if facts.named_by_file or not (foreign or hosting) or relocated:
                 why = maven.not_asked(net, facts.coordinate, filename) if published in ("not-on-central", "unchecked") else None
-                return {"coordinate": facts.coordinate, "method": "the jar's own META-INF/maven pom.properties",
+                return {"coordinate": facts.coordinate, "method": coded("its-own-properties", "the jar's own META-INF/maven pom.properties"),
                         "confidence": "declared", "published": published, "comparison": comparison,
                         "repository": repository, "licenses": None, "lookup_failure": failure,
                         "not_asked": why if published == "not-on-central" else None,
@@ -1360,12 +1362,13 @@ def _scan(inputs: list[Path], net: Net, options: Options, record: outgoing.Recor
         published, comparison, repository = check_published(facts, coordinate, published_name(facts, coordinate))
         if published not in ("identical", "repackaged"):
             return None
-        how = (f"file SHA-1 equals the checksum {_where(repository)} publishes" if published == "identical"
-               else f"every entry but {maven.PACKAGING_TEXT} has the CRC-32 and size of what "
-                    f"{_where(repository)} publishes")
+        where = _where(repository)
         return {"coordinate": coordinate, "confidence": "exact" if published == "identical" else "content",
                 "published": published, "comparison": comparison, "repository": repository,
-                "method": f"{how} for the artifact {found_by}"}
+                "method": coded("checksum-of-an-artifact", "file SHA-1 equals the checksum {where} publishes for the artifact {found_by}",
+                                where=where, found_by=found_by) if published == "identical" else
+                coded("entries-of-an-artifact", "every entry but the manifest, index, signatures and Maven build metadata has the CRC-32 and size of "
+                      "what {where} publishes for the artifact {found_by}", where=where, found_by=found_by)}
 
     def first_match(facts: JarFacts, candidates, found_by: str):
         """The candidate coordinate whose published artifact this jar is, or holds the entries of.
@@ -1394,7 +1397,7 @@ def _scan(inputs: list[Path], net: Net, options: Options, record: outgoing.Recor
         hint = " ".join(facts.manifest.values())
         # The manifest only orders the checks; a candidate counts only if its published entries match.
         candidates = sorted((c for c in facts.embedded if not first_party_group(c[0])), key=lambda c: c[1] not in hint)[:CONTENT_CANDIDATES]
-        return first_match(facts, candidates, "named by one of the jar's pom.properties")
+        return first_match(facts, candidates, coded("named-by-a-properties-file", "named by one of the jar's pom.properties"))
 
     def check_published(facts: JarFacts, coordinate, filename):
         """(status, entry comparison, repository that publishes the artifact)."""
@@ -1433,17 +1436,19 @@ def _scan(inputs: list[Path], net: Net, options: Options, record: outgoing.Recor
             return first_match(facts, fresh, found_by) if fresh else None
 
         stages = [
-            (lambda: maven.find_by_class(net, class_name, versions, name_hints(facts)), f"Maven Central lists for class {class_name}"),
+            (lambda: maven.find_by_class(net, class_name, versions, name_hints(facts)),
+             coded("listed-for-a-class", "Maven Central lists for class {class_name}", class_name=class_name)),
             # Central's class index misses releases (spring-context 6.2.0-RC1 lists only a Camel wrapper), and
             # its search service throttles. The jar's own name and its siblings' groupIds need neither.
-            (lambda: guessed_coordinates(facts, class_name, versions), "named by the jar's file name or manifest"),
+            (lambda: guessed_coordinates(facts, class_name, versions), coded("named-by-the-jar", "named by the jar's file name or manifest")),
         ]
         if options.maven_repos:
             # A release published only on another repository (a milestone): Central's index knows the
             # artifact from its other releases, and the jar's version hints name the release to fetch.
             stages.append((lambda: [(g, a, v) for g, a in maven.find_artifacts_by_class(net, class_name)[:3]
                                     for v in versions[:3]],
-                           f"Maven Central lists for class {class_name} in other releases"))
+                           coded("listed-for-a-class-in-other-releases", "Maven Central lists for class {class_name} in other releases",
+                                 class_name=class_name)))
         for candidates, found_by in stages:
             try:
                 named = candidates()
@@ -1553,9 +1558,8 @@ def _scan(inputs: list[Path], net: Net, options: Options, record: outgoing.Recor
                     "namesakes": source.get("namesakes"),
                     "demoted": verdict["coordinate"] if unchecked else verdict.get("demoted"), "copy_of": original,
                     "repository": source.get("repository"),
-                    "method": f"every entry but {maven.PACKAGING_TEXT} has the CRC-32 and size of "
-                              f"{jars[original].facts.filename} in the same delivery, identified as the "
-                              f"published artifact"}
+                    "method": coded("entries-of-a-copy", "every entry but the manifest, index, signatures and Maven build metadata has the CRC-32 and "
+                                    "size of {file} in the same delivery, identified as the published artifact", file=jars[original].facts.filename)}
                 matched += 1
         return matched
 
@@ -1568,7 +1572,8 @@ def _scan(inputs: list[Path], net: Net, options: Options, record: outgoing.Recor
     note_public_files()
     for application, answer in zip(walker.applications, map_parallel(is_published, list(walker.applications), options.workers)):
         if isinstance(answer, NetError):
-            warnings.append(f"{application}: could not be looked up by its SHA-1, which would tell whether it is published: {answer}")
+            warnings.append(coded("application-not-looked-up", "{where}: could not be looked up by its SHA-1, which would tell whether it is published: "
+                                  "{why}", where=application, why=cited(answer)))
         elif answer:
             published_applications.append(application)
     note_public_files()
@@ -1779,17 +1784,17 @@ def _scan(inputs: list[Path], net: Net, options: Options, record: outgoing.Recor
             if verdict["confidence"] == "declared" and is_the_delivery(jar) and is_private(coordinate):
                 maybe_delivered.setdefault(parent_label, []).append((jar.locations, file))
         else:
-            reason = ("not a readable zip archive (truncated, damaged or not a jar at all)" if not facts.readable
+            reason = (coded("not-a-zip", "not a readable zip archive (truncated, damaged or not a jar at all)") if not facts.readable
                       else verdict["lookup_failure"] if verdict.get("lookup_failure") == OFFLINE_UNKNOWN
-                      else "registry lookup failed: " + verdict["lookup_failure"] if verdict.get("lookup_failure")
-                      else "no registry has this file; its entries are those of jars identified as different "
-                           "components, listed in same_content_as" if verdict.get("same_content_as")
-                      else "no registry has this file; its only pom.properties belongs to a library shaded "
-                           "into it" if demoted
-                      else "no registry has this file, and it holds no code, only a manifest and license or "
-                           "notice files (an empty starter)" if facts.listing is not None
-                                                                and _own_entries(facts) is None
-                      else "no registry has this file and the jar declares no Maven coordinates")
+                      else coded("registry-lookup-failed", "registry lookup failed: {why}", why=verdict["lookup_failure"]) if verdict.get("lookup_failure")
+                      else coded("unknown-file-like-several", "no registry has this file; its entries are those of jars identified as different "
+                                 "components, listed in same_content_as") if verdict.get("same_content_as")
+                      else coded("unknown-file-with-a-library", "no registry has this file; its only pom.properties belongs to a library shaded "
+                                 "into it") if demoted
+                      else coded("unknown-file-without-code", "no registry has this file, and it holds no code, only a manifest and license or "
+                                 "notice files (an empty starter)") if facts.listing is not None
+                                                                       and _own_entries(facts) is None
+                      else coded("unknown-file", "no registry has this file and the jar declares no Maven coordinates"))
             unidentified.append({"kind": "jar", "filename": facts.filename, "sha1": sha1, "sha256": facts.sha256,
                                  "size": facts.size, "manifest": facts.manifest, "reason": reason,
                                  "hint": _manifest_hint(facts),
@@ -1808,14 +1813,14 @@ def _scan(inputs: list[Path], net: Net, options: Options, record: outgoing.Recor
                 merged_licenses.setdefault(purl("maven", f"{group}:{artifact}", version), set()).update(said)
             for location in jar.locations:
                 components.add("maven", f"{group}:{artifact}", version, location=location, scope="runtime",
-                               method="pom.properties of a library shaded into another jar",
+                               method=coded("properties-of-a-shaded-library", "pom.properties of a library shaded into another jar"),
                                confidence="declared", contained_in=parent_label, host_sha1=sha1)
         for group, artifact, version in facts.merged:
             if first_party_group(group):
                 continue
             for location in jar.locations:
                 components.add("maven", f"{group}:{artifact}", version, location=location, scope="runtime",
-                               method="module list of an all-in-one artifact (io.netty.versions.properties)",
+                               method=coded("module-list", "module list of an all-in-one artifact (io.netty.versions.properties)"),
                                confidence="declared", contained_in=parent_label, host_sha1=sha1)
         for group, artifact, version, other in facts.twice:
             # Of what is the delivery's own nothing is told: it is not in the result.
@@ -1836,14 +1841,18 @@ def _scan(inputs: list[Path], net: Net, options: Options, record: outgoing.Recor
                 continue
             for location in jar.locations:
                 components.add("maven", f"{group}:{artifact}", version, location=location, scope="runtime",
-                               method=f"version number that the library left in {entry}, merged into another jar",
+                               method=coded("trace-in-a-jar", "version number that the library left in {entry}, merged into another jar", entry=entry),
                                confidence="trace", contained_in=parent_label, host_sha1=sha1)
     if merged_twice:
-        listed = [f"{entry['package']} {entry['version']} beside {', '.join(entry['other_versions'])}" for entry in merged_twice.values()]
+        listed = [coded("beside-another-version", "{package} beside {others}", package=f"{entry['package']} {entry['version']}",
+                        others=entry["other_versions"]) for entry in merged_twice.values()]
         holders = list(dict.fromkeys(at for entry in merged_twice.values() for at in entry["locations"]))
-        warnings.append(f"{len(listed)} librar{'y was' if len(listed) == 1 else 'ies were'} merged into a jar in more than one version "
-                        f"({uncovered.first_few(listed)}; in {uncovered.first_few(holders)}): the one whose files are last in the jar, which "
-                        "Java loads, is in this result, and the other is not looked up, though classes that only it has are still there")
+        warnings.append(coded("merged-twice", (
+            "{n} library was merged into a jar in more than one version ({names}; in {places}): the one whose files are last in the jar, which "
+            "Java loads, is in this result, and the other is not looked up, though classes that only it has are still there",
+            "{n} libraries were merged into a jar in more than one version ({names}; in {places}): the one whose files are last in the jar, which "
+            "Java loads, is in this result, and the other is not looked up, though classes that only it has are still there"),
+            n=len(listed), names=first_few(listed), places=first_few(holders)))
     alone = uncovered.thin_jars(((jar.locations, jar.facts.coordinate, jar.facts.embedded + jar.facts.hidden + jar.facts.merged,
                                   jar.facts.asks if sha1 in own_jars else None) for sha1, jar in jars.items()), java_builds, first_party_group)
     if alone:
@@ -1853,7 +1862,7 @@ def _scan(inputs: list[Path], net: Net, options: Options, record: outgoing.Recor
     for package, location in npm_sightings:
         if is_left_out("npm", package.name):
             continue
-        components.add("npm", package.name, package.version, method=f"listed in {package.source}",
+        components.add("npm", package.name, package.version, method=origins.listed_in(package.source),
                        confidence="declared", location=location, scope=package.scope,
                        license_={"expressions": [package.license], "source": package.source}
                        if package.license else None)
@@ -1915,7 +1924,7 @@ def _scan(inputs: list[Path], net: Net, options: Options, record: outgoing.Recor
                         packed_scripts |= dict.fromkeys(locations, digest)
                     # A lookup an offline scan did not make is counted in the offline warning, as a jar's is.
                     if not isinstance(hit, OfflineMiss):
-                        warnings.append(f"script lookup failed: {hit}")
+                        warnings.append(coded("script-lookup-failed", "script lookup failed: {why}", why=cited(hit)))
                     continue
                 known = hit if hit and hit["name"] else None
                 if known:
@@ -1926,9 +1935,8 @@ def _scan(inputs: list[Path], net: Net, options: Options, record: outgoing.Recor
                 if locations and staticjs.may_hold_others(locations, entry["script"].looks, known):
                     packed_scripts |= dict.fromkeys(locations, digest)
                 if hit and hit.get("not_checked"):
-                    warnings.append(f"script lookup failed, so {hit['name']} may be another package's name for "
-                                    f"{uncovered.first_few(locations + of_libraries)}: "
-                                    f"{hit['not_checked']}")
+                    warnings.append(coded("script-name-not-sure", "script lookup failed, so {name} may be another package's name for {files}: {why}",
+                                          name=hit["name"], files=first_few(locations + of_libraries), why=hit["not_checked"]))
                 if not known:
                     unmatched_in_libraries += of_libraries
                     (bundled_scripts if staticjs.is_bundle(locations, entry["script"].looks) else unmatched_scripts).extend(locations)
@@ -1989,7 +1997,7 @@ def _scan(inputs: list[Path], net: Net, options: Options, record: outgoing.Recor
                 # The library itself, which is known by better means.
                 if _plain(named) != _plain(name):
                     components.add("npm", name, version, location=location, scope=scope, contained_in=holder,
-                                   method="version number that the library left in a script that holds it", confidence="trace")
+                                   method=coded("trace-in-a-script", "version number that the library left in a script that holds it"), confidence="trace")
     items = list(components.items.values())
     # What is asked next names a version, most of it of many packages at once.
     def find_out_version(coordinate):
@@ -2003,8 +2011,8 @@ def _scan(inputs: list[Path], net: Net, options: Options, record: outgoing.Recor
     if failures := [error for error in map_parallel(find_out_version, sorted(
             (*name.split(":", 1), version) for ecosystem, name, version in _packages(items, also_published, namesakes)
             if ecosystem == "maven" and not record.keeps(ecosystem, name)), options.workers) if error]:
-        warnings.append(f"the public lists of the versions of {len(failures)} package(s) could not be read: public services are not told "
-                        f"which version is in use, and OSV was asked by the name alone ({failures[0]})")
+        warnings.append(coded("version-lists-not-read", "the public lists of the versions of {n} package(s) could not be read: public services are not told "
+                              "which version is in use, and OSV was asked by the name alone ({why})", n=len(failures), why=cited(failures[0])))
     licenses_not_looked_up = 0
 
     def attach_licenses(of_items: list[dict]) -> int:
@@ -2132,25 +2140,30 @@ def _scan(inputs: list[Path], net: Net, options: Options, record: outgoing.Recor
         {_python_key(item["name"], item["version"]) for item in items
          if item["ecosystem"] == "pypi" and not record.keeps("pypi", item["name"])}, python_requirements) if options.vulnerabilities else 0
     if failed := [error for error in required.values() if isinstance(error, NetError) and not isinstance(error, OfflineMiss)]:
-        warnings.append(f"what {len(failed)} Python package{' requires' if len(failed) == 1 else 's require'} could not be read from PyPI, so what "
-                        f"brings in the vulnerable ones, and what the requirements files leave out, may be incomplete: {failed[0]}")
+        warnings.append(coded("python-requirements-not-read", (
+            "what {n} Python package requires could not be read from PyPI, so what brings in the vulnerable ones, and what the requirements files leave "
+            "out, may be incomplete: {why}",
+            "what {n} Python packages require could not be read from PyPI, so what brings in the vulnerable ones, and what the requirements files leave "
+            "out, may be incomplete: {why}"), n=len(failed), why=cited(failed[0])))
     missing_dependencies = {ecosystem: {at: dict(sorted(files[at].items())) for at in uncovered.nearest_first(files)}
                             for ecosystem, files in (("Python", python.missing), ("npm", npm_missing)) if files}
     # First, for what is missing altogether says more of the result than what one file had wrong with it.
     warnings[:0] = uncovered.warnings(not_covered) + [
         uncovered.missing_warning(ecosystem, files) for ecosystem, files in missing_dependencies.items()]
     if not (jars or npm_sightings or npm_left_out or scripts or python.read):
-        but = " but what a war, or one that was unpacked, states of itself" if java_applications else ""
-        warnings.append(f"nothing to identify{but}: the inputs hold {_NOTHING}")
+        warnings.append(coded("nothing-but-what-a-war-states", "nothing to identify but what a war, or one that was unpacked, states of itself: the inputs "
+                              "hold {nothing}", nothing=_NOTHING) if java_applications else
+                        coded("nothing-to-identify", "nothing to identify: the inputs hold {nothing}", nothing=_NOTHING))
     elif nothing_in:
-        warnings.append(f"nothing to identify in one of the inputs ({nothing_in[0]}): it holds {_NOTHING}" if len(nothing_in) == 1 else
-                        f"nothing to identify in {len(nothing_in)} of the inputs ({uncovered.first_few(nothing_in)}): they hold {_NOTHING}")
+        warnings.append(coded("nothing-in-some-inputs", (
+            "nothing to identify in one of the inputs ({names}): it holds {nothing}", "nothing to identify in {n} of the inputs ({names}): they hold {nothing}"),
+            n=len(nothing_in), names=first_few(nothing_in), nothing=_NOTHING))
 
     lookup = options.lookup or ("online" if db is None else "local" if net.offline else "auto")
     unknown_offline = sum(1 for u in unidentified if u["reason"] == OFFLINE_UNKNOWN)
     if unknown_offline and lookup != "online" and not (db and db.has("maven-hashes")):
-        warnings.append(f"{unknown_offline} jar{'' if unknown_offline == 1 else 's'} not identified offline: "
-                        + HASH_INDEX_MISSING)
+        warnings.append(coded("jars-not-identified-offline", ("{n} jar not identified offline: {why}", "{n} jars not identified offline: {why}"),
+                              n=unknown_offline, why=HASH_INDEX_MISSING))
     of_scripts = {at for item in items if item["ecosystem"] == "npm" for at in item["locations"]}
     items.sort(key=lambda c: (c["ecosystem"], c["name"], c["version"]))
     for item in items:
@@ -2229,9 +2242,9 @@ def _scan(inputs: list[Path], net: Net, options: Options, record: outgoing.Recor
         "unplaced_advisories": unplaced_advisories["listed"],
         "unplaced_advisories_not_listed": unplaced_advisories["not_listed"],
         "upgrade_families": families,
-        "warnings": warnings + ([f"offline: {net.offline_misses} lookups were not in the cache ("
-                                 + ", ".join(f"{host} {n}" for host, n in net.offline_missed_hosts.most_common())
-                                 + ")"] if net.offline_misses else []) + (db.stale() if db else [])
+        "warnings": warnings + ([coded("lookups-not-in-the-cache", "offline: {n} lookups were not in the cache ({hosts})", n=net.offline_misses,
+                                       hosts=[f"{host} {n}" for host, n in net.offline_missed_hosts.most_common()])]
+                                if net.offline_misses else []) + (db.stale() if db else [])
                     + (store.stale() if store is not None and store is not db else []),
     }
     if options.keep_code:
@@ -2305,8 +2318,8 @@ def _scan(inputs: list[Path], net: Net, options: Options, record: outgoing.Recor
             "public_as_of": record.public.as_of(), "names": sum(entry["why"] == maven_names.NAME for entry in names_not_asked),
             "vulnerabilities_not_asked": sum(map(vulns.is_not_asked, items)),
             "jars_not_asked": sum("not_asked" in file for item in items for file in item["files"])}
-    result["warnings"] += [f"a request was not sent, for binwitness cannot tell which names are in it, and what it was for is missing here: {question.url}"
-                           for question in record.held() if question.not_sent == outgoing.UNREADABLE]
+    result["warnings"] += [coded("request-not-sent", "a request was not sent, for binwitness cannot tell which names are in it, and what it was for is "
+                                 "missing here: {address}", address=question.url) for question in record.held() if question.not_sent == outgoing.UNREADABLE]
     result["summary"]["requests"] = record.summary()
     if named_products:
         result["summary"]["products"] = products.summarize(result["products"])
@@ -2315,6 +2328,7 @@ def _scan(inputs: list[Path], net: Net, options: Options, record: outgoing.Recor
     if reach_summary is not None:
         result["summary"]["reachability"] = reach_summary
     net.tell_if_nobody_answered()
+    add_codes(result)
     final = printable(result)
     if options.keep_code and code_dir is not None:
         store_delivery = delivery
@@ -2343,10 +2357,10 @@ def _delivered_itself(items: list[dict], maybe_delivered: dict[str, list[tuple[l
 
 def _candidates_unavailable(options: Options, store) -> str | None:
     if not options.vulnerabilities:
-        return "the vulnerability lookup was turned off (--no-vulns)"
+        return coded("no-vulnerabilities-asked-for", "the vulnerability lookup was turned off (--no-vulns)")
     if store is None or not store.has("nvd"):
-        return ("candidates come from the local nvd dataset and the OSV dataset of each ecosystem, and the nvd "
-                "dataset is not installed (binwitness db sync nvd vulns)")
+        return coded("candidates-need-nvd", "candidates come from the local nvd dataset and the OSV dataset of each ecosystem, and the nvd "
+                     "dataset is not installed (binwitness db sync nvd vulns)")
     return None
 
 
@@ -2668,7 +2682,7 @@ def _manifest_hint(facts: JarFacts) -> str | None:
     return " ".join(x for x in (name, version) if x) or None
 
 
-_CARRIED = " (binwitness cache wanted lists the public Maven artifacts among them, to look up on a machine that does)"
+_CARRIED = coded("cache-wanted", "binwitness cache wanted lists the public Maven artifacts among them, to look up on a machine that does")
 
 
 def _attach_licenses(net, items, jar_hints, workers, warnings, log, repositories=(), merged_licenses=MappingProxyType({})) -> int:
@@ -2703,7 +2717,7 @@ def _attach_licenses(net, items, jar_hints, workers, warnings, log, repositories
         except NetError as error:
             if found := stated(item):
                 return found
-            warnings.append(f"license lookup failed for {item['purl']}: {error}")
+            warnings.append(coded("license-lookup-failed", "license lookup failed for {purl}: {why}", purl=item["purl"], why=cited(error)))
             failed.append(item["purl"])
             return None
 
@@ -2712,9 +2726,12 @@ def _attach_licenses(net, items, jar_hints, workers, warnings, log, repositories
     found_all = map_parallel(looking_up.counting(resolve), items, workers)
     # One line for all of them: one per component would bury the other warnings.
     if unresolved:
-        warnings.append(f"license unknown for {len(unresolved)} component{'' if len(unresolved) == 1 else 's'}: "
-                        "the registry's answer is not in the cache, and this scan does not go online"
-                        + (_CARRIED if any(gone.startswith("pkg:maven/") for gone in unresolved) else ""))
+        warnings.append(coded("licenses-unknown-carried", (
+            "license unknown for {n} component: the registry's answer is not in the cache, and this scan does not go online ({carried})",
+            "license unknown for {n} components: the registry's answer is not in the cache, and this scan does not go online ({carried})"),
+            n=len(unresolved), carried=_CARRIED) if any(gone.startswith("pkg:maven/") for gone in unresolved) else coded("licenses-unknown", (
+                "license unknown for {n} component: the registry's answer is not in the cache, and this scan does not go online",
+                "license unknown for {n} components: the registry's answer is not in the cache, and this scan does not go online"), n=len(unresolved)))
     without_an_answer = {*unresolved, *failed, *not_asked, *not_public}
     for item, found in zip(items, found_all):
         item["license"] = _classified(found) if found else {
@@ -2840,18 +2857,31 @@ def _same_parent(stated: tuple[str, str, str], published: tuple[str, str, str]) 
 
 def _told_of_unread(unread: dict[str, list[tuple[_Needy, NetError]]], warnings: list[str]) -> int:
     count = 0
-    for kind, (what, reason) in {
-            "file": ("dependencies not known for {} jar{}", "the published POM"),
-            "parent": ("the dependencies that only a parent POM declares are not known for {} jar{} or merged librar{}", "a published POM")}.items():
+    for kind in ("file", "parent"):
         failed = [(one, error) for one, error in unread[kind] if not isinstance(error, OfflineMiss)]
         offline = len(unread[kind]) - len(failed)
-        said = lambda number: what.format(number, "" if number == 1 else "s", "y" if number == 1 else "ies")
         if failed:
             one, error = failed[0]
-            warnings.append(f"{said(len(failed))}: {reason} could not be read ({':'.join(one.coordinate)}: {error})")
+            values = {"n": len(failed), "coordinate": ":".join(one.coordinate), "why": cited(error)}
+            warnings.append(coded("dependencies-not-read", (
+                "dependencies not known for {n} jar: the published POM could not be read ({coordinate}: {why})",
+                "dependencies not known for {n} jars: the published POM could not be read ({coordinate}: {why})"), **values) if kind == "file" else
+                coded("parents-not-read", (
+                    "the dependencies that only a parent POM declares are not known for {n} jar or merged library: a published POM could not be read "
+                    "({coordinate}: {why})",
+                    "the dependencies that only a parent POM declares are not known for {n} jars or merged libraries: a published POM could not be read "
+                    "({coordinate}: {why})"), **values))
         if offline:
-            warnings.append(f"{said(offline)}{' without a pom.xml of their own' if kind == 'file' else ''}: {reason} is not in the cache, "
-                            "and this scan does not go online" + _CARRIED)
+            warnings.append(coded("dependencies-not-in-the-cache", (
+                "dependencies not known for {n} jar without a pom.xml of their own: the published POM is not in the cache, and this scan does not go "
+                "online ({carried})",
+                "dependencies not known for {n} jars without a pom.xml of their own: the published POM is not in the cache, and this scan does not go "
+                "online ({carried})"), n=offline, carried=_CARRIED) if kind == "file" else
+                coded("parents-not-in-the-cache", (
+                    "the dependencies that only a parent POM declares are not known for {n} jar or merged library: a published POM is not in the cache, "
+                    "and this scan does not go online ({carried})",
+                    "the dependencies that only a parent POM declares are not known for {n} jars or merged libraries: a published POM is not in the "
+                    "cache, and this scan does not go online ({carried})"), n=offline, carried=_CARRIED))
         # Offline there is no more to be had, and what the library's own POM declares is known.
         count += len(failed) + (offline if kind == "file" else 0)
     return count
@@ -2920,16 +2950,16 @@ def _attach_vulnerabilities(net, db, items, also_published, workers, warnings, l
     warnings += failures
     if unread:
         # Its versions not read, a record cannot be read as not affecting the version in use.
-        warnings.append(f"OSV: records whose affected versions cannot be read for {len(unread)} package(s), whose "
-                        f"vulnerabilities are not all checked")
+        warnings.append(coded("osv-versions-not-read", "OSV: records whose affected versions cannot be read for {n} package(s), whose vulnerabilities are "
+                              "not all checked", n=len(unread)))
         incomplete = incomplete | unread
     unnamed = {package for package, records in found.items()
                if any(not isinstance(r, dict) or not isinstance(r.get("id"), str) for r in records)}
     if unnamed:
         # Only the local copy of OSV can hold one (a fetched record is given the id it was fetched by): what it says
         # cannot be put as a finding, so the package was not checked, rather than found clean.
-        warnings.append(f"OSV: records without an id for {len(unnamed)} package(s), whose vulnerabilities are not "
-                        f"all shown")
+        warnings.append(coded("osv-records-without-an-id", "OSV: records without an id for {n} package(s), whose vulnerabilities are not all shown",
+                              n=len(unnamed)))
         incomplete = incomplete | unnamed
     found = {package: [vulns.cleaned(r) for r in records if isinstance(r, dict) and isinstance(r.get("id"), str)]
              for package, records in found.items()}
@@ -2989,10 +3019,10 @@ def _attach_vulnerabilities(net, db, items, also_published, workers, warnings, l
             with outgoing.about(*sorted(table)):
                 kev_dates = db.kev() if db is not None and db.has("kev") else vulns.kev(net)
             if not kev_dates:
-                raise NetError("it has no entries")
+                raise NetError(coded("no-entries", "it has no entries"))
         except NetError as error:
             kev_available = False
-            warnings.append(f"CISA KEV catalog unavailable: {error}")
+            warnings.append(coded("kev-unavailable", "CISA KEV catalog unavailable: {why}", why=cited(error)))
     for key, entry in table.items():
         cves = [key, *entry["aliases"]]
         entry["kev_date_added"] = next((kev_dates[c] for c in cves if c in kev_dates), None)

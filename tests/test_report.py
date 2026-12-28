@@ -1,5 +1,6 @@
 """report.html: that it says what binwitness.json has, that nothing in a delivery gets to be markup, and that it needs nothing else."""
 import base64
+import csv
 import hashlib
 import json
 import re
@@ -10,9 +11,11 @@ from urllib.parse import quote
 
 import pytest
 
-from binwitness import cli, gate, report, upgrades
+from binwitness import cli, gate, output, report, upgrades
+from binwitness.chinese import CHINESE
 from binwitness.coverage import INCOMPLETE, TITLES, UNCHECKED
 from binwitness.plan import HOST, plan
+from binwitness.wording import ENGLISH
 import test_comparison
 from test_masked_names import scanned, with_candidate, written
 from test_upgrade import advisory
@@ -389,6 +392,46 @@ def test_that_no_version_could_be_checked_is_not_said_to_be_nothing_to_change(tm
     assert nothing.figures["Changes to make"] == "0 steps" and "Section 1 says where nobody looked" in nothing.under("2. ")
 
 
+def test_why_no_version_was_checked_is_only_announced_where_it_is_said(tmp_path):
+    held = whole(delivery(tmp_path, [flaw("CVE-5", "unlisted", "9.1"), flaw("CVE-6", "other", "2.0")], {},
+                          [lib("unlisted", "CVE-5", version="9.0"), lib("other", "CVE-6")]))
+    entries = plan(held)[1]
+    page = page_of(held)
+    assert len(entries) == 2 and "For these no version was checked; each says why." in page.under("Without advice")
+    assert all(f"Why {entry['reason']}" in " ".join(page.under(f"org.example:{name}").split()) for entry, name in zip(entries, ("unlisted 9.0", "other 1.0")))
+    # A result that was changed, or is of a version that had none.
+    held["components"][1]["upgrade"]["reason"] = ""
+    without = page_of(held).under("Without advice")
+    assert "For these no version was checked." in without and "each says why" not in without
+
+
+@pytest.mark.parametrize("is_published", [True, False])
+@pytest.mark.parametrize("fixed, told, in_chinese", [
+    ({"CVE-1": ["2.0"]}, "CVE-1: 2.0", "CVE-1：2.0"),
+    ({"CVE-1": ["1.4.2", "2.0"]}, "CVE-1: 1.4.2, 2.0", "CVE-1：1.4.2、2.0"),
+    ({"CVE-1": ["2.0"], "CVE-2": ["1.4.2", "3.1"]}, "CVE-1: 2.0; CVE-2: 1.4.2, 3.1", "CVE-1：2.0；CVE-2：1.4.2、3.1"),
+    ({"CVE-1": [], "CVE-2": ["3.1"]}, "CVE-2: 3.1", "CVE-2：3.1"),
+    ({"CVE-1": []}, None, None), ({}, None, None)], ids=["one", "two-versions", "two-advisories", "one-without", "none", "nothing"])
+def test_which_version_each_advisory_names_as_fixed_is_said_wherever_none_could_be_chosen(tmp_path, fixed, told, in_chinese, is_published):
+    records = [flaw(ident, "one", next(iter(versions), None)) for ident, versions in fixed.items()] or [flaw("CVE-1", "one")]
+    held = whole(delivery(tmp_path, records, {"one": ["1.0"]} if is_published else {}, [lib("one", *(record["id"] for record in records))]))
+    [block] = [item["upgrade"] for item in held["components"]]
+    assert block["osv_fixed"] == {ident: versions[:1] for ident, versions in fixed.items() if versions}
+    block["osv_fixed"] = fixed          # as an advisory does that has a range for each line
+    output.upgrades_csv(held, tmp_path / "upgrades.csv")
+    with (tmp_path / "upgrades.csv").open(encoding="utf-8-sig", newline="") as sheet:
+        notes = [row["notes"] for row in csv.DictReader(sheet)]
+    pages = [Page(report._Report(json.loads(json.dumps(held)), 0, None, language).page()) for language in (ENGLISH, CHINESE)]
+    english, chinese = (" ".join(page.text.split()) for page in pages)
+    assert ("name as fixed" in english or "as the advisories say" in english) == (told is not None)
+    if told:
+        assert notes == [f"the advisories name as fixed: {told}"]
+        assert (f"the advisories name as fixed: {told}" if is_published else f"{told}, as the advisories say") in english.replace(" ,", ",")
+        assert in_chinese in chinese.replace(" ", "")
+    else:
+        assert notes == [""] and "修复版本：" not in chinese
+
+
 # --- what is beside the result --------------------------------------------------------------------------------
 
 LIB = "npm:lib@1.0.0"
@@ -471,13 +514,14 @@ def test_a_file_of_the_gate_that_is_broken_is_left_out(beside, text):
 
 @pytest.mark.parametrize("upgrades", [True, False])
 def test_an_acceptance_that_does_not_hold_says_why_and_is_not_beside_the_vulnerability(beside, upgrades):
-    entry = {**decided(beside.result)["acceptances"][0], "state": "void", "why": [{"code": "expired", "text": "it ended on 2026-01-01"}]}
+    entry = {**decided(beside.result)["acceptances"][0], "state": "void", "until": "2026-01-01",
+             "why": [{"code": "expired", "text": "it was accepted until 2026-01-01"}]}
     # What was accepted is shown whether or not there is a change to name.
     beside.result["options"]["upgrades"] = upgrades
     (beside.folder / "gate.json").write_text(json.dumps(decided(beside.result, acceptances=[entry], exit_status=gate.COUNTS, counted=[{}])), "utf-8")
     page = beside.page()
     assert page.figures["Gate"].startswith("failed on") and "Accepted" not in page.under(CVE)
-    assert [CVE, "lib 1.0.0", "Security <team>", "never given input", "does not hold: it ended on 2026-01-01"] in [row for _, row in page.rows]
+    assert [CVE, "lib 1.0.0", "Security <team>", "never given input", "does not hold: it was accepted until 2026-01-01"] in [row for _, row in page.rows]
 
 
 def review(**more):

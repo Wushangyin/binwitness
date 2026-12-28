@@ -34,6 +34,7 @@ from pathlib import Path
 from typing import BinaryIO
 
 from binwitness import pypi
+from binwitness.wording import coded, first_few
 
 # Zip-based packages that a library or plugin is published as (Jenkins plugins, Android and NiFi archives,
 # Karaf features): each is identified as a whole, as a jar is, and the jars inside it as well.
@@ -92,7 +93,7 @@ _NOT_OPENED_MAGIC = (b"!<arch>\ndebian-binary", b"\xed\xab\xee\xdb", b"MSCF\0\0\
 _INSTALLER = re.compile(rb"[\x00\x02\x04\x06\x08\x0a\x0c\x0e]\0\0\0\xef\xbe\xad\xdeNullsoftInst"
                         rb"|rDlPtS(?:0[2-7]\x87eVx|\xcd\xe6\xd7\x7b\x0b\x2a)"
                         rb"|7z\xbc\xaf\x27\x1c..(?P<checksum>.{4})(?P<header>.{20})", re.S)
-_PACKAGE = "a package of the system, an installer or a disk image, not opened: unpack it and scan the directory"
+_PACKAGE = coded("system-package", "a package of the system, an installer or a disk image, not opened: unpack it and scan the directory")
 # What PyInstaller leaves at the end of a program that it packed in one file, a signature behind it. The mark alone is also
 # in a program that looks for it.
 _PYINSTALLER = re.compile(rb"MEI\x0c\x0b\x0a\x0b\x0e.{16}[^\0]{0,50}py(?:thon|py)", re.S | re.I)
@@ -218,6 +219,14 @@ _ARCHIVES = {"jar", "runtime-jar", "zip", "zip-or-jar", "tar", "asar", "external
 EXTERNAL_TIMEOUT = 3600  # seconds an external extractor may take over one archive
 
 
+def _too_large(limit: int) -> str:
+    return coded("too-large", "larger than {n} bytes, skipped", n=limit)
+
+
+def _likely_bomb(size: int, compressed: int) -> str:
+    return coded("likely-bomb", "expands {times}:1 to {n} bytes, skipped as a likely decompression bomb", times=size // max(compressed, 1), n=size)
+
+
 class _Unsupported(Exception):
     pass
 
@@ -304,7 +313,7 @@ class Walker:
             listed = path.name.lower().endswith((".txt", ".in"))
             yield from self._file(label, f"requirements/given/{path.name}" if listed else path.name, _disk_entry(path), 0)
         else:
-            self._unread(label, "not found or not a regular file, skipped")
+            self._unread(label, coded("no-regular-file", "not found or not a regular file, skipped"))
 
     def told(self) -> int:
         """How much there is so far that is told of though it is no item."""
@@ -313,10 +322,13 @@ class Walker:
 
     def _unread(self, location: str, why: str, holds: str | None = "archive"):
         """``holds``: see ``not_opened``; None for a file that is no archive."""
-        self.warnings.append(f"{location}: {why}")
+        self._warn(location, why)
         self.not_read.append(location)
         if holds:
             self.not_opened.setdefault(location, holds)
+
+    def _warn(self, location: str, why: str) -> None:
+        self.warnings.append(coded("at", "{where}: {what}", where=location, what=why))
 
     # ---- containers -----------------------------------------------------------------------------------
 
@@ -332,7 +344,7 @@ class Walker:
             # os.walk passes over a directory it cannot list; what it holds would go unscanned and unsaid.
             inner = os.path.relpath(error.filename, root).replace(os.sep, "/") if error.filename else "."
             self._unread(f"{prefix}{'' if inner == '.' else inner}",
-                         f"directory cannot be read ({error.strerror or error.__class__.__name__}), not scanned")
+                         coded("directory-not-read", "directory cannot be read ({why}), not scanned", why=error.strerror or error.__class__.__name__))
 
         top = os.path.realpath(root / only)
 
@@ -369,7 +381,7 @@ class Walker:
                     continue
                 visited[identity] = relative
             if refused := _refuses_entry(here, dirs + files):
-                self._unread(f"{prefix}{relative.rstrip('/')}", f"directory cannot be entered ({refused}), not scanned")
+                self._unread(f"{prefix}{relative.rstrip('/')}", coded("directory-not-entered", "directory cannot be entered ({why}), not scanned", why=str(refused)))
                 dirs[:] = []
                 continue
             if not follow_links:
@@ -407,11 +419,11 @@ class Walker:
                     if not follow_links:
                         continue
                     if not full.exists():
-                        why = "broken symbolic link, skipped"
+                        why = coded("broken-link", "broken symbolic link, skipped")
                         if self._stands_for_a_component(rel, _target(full)):
                             self._unread(prefix + rel, why, _held_by_name(rel))
                         else:
-                            self.warnings.append(f"{prefix}{rel}: {why}")
+                            self._warn(prefix + rel, why)
                         self._not_there(prefix + rel, rel, tuple(homes))
                         continue
                 if not full.is_file():
@@ -477,7 +489,7 @@ class Walker:
             if held is None:
                 self._not_there(prefix + name, name, homes)
                 if self._stands_for_a_component(name, target):
-                    self._unread(prefix + name, f"a symbolic link to {target}, which the archive does not hold", _held_by_name(name))
+                    self._unread(prefix + name, coded("link-to-nothing", "a symbolic link to {target}, which the archive does not hold", target=target), _held_by_name(name))
                 elif kind is not None and not whole_system:
                     astray.append(name)
             elif posixpath.basename(name) in _PACKAGE_FOLDERS or _INSTALLED_PACKAGE.search(name):
@@ -494,8 +506,9 @@ class Walker:
             if self.told_of and held is not None and is_file(held) and not self._is_left_out(prefix + name, name):
                 self.told_of(prefix + name, _is_of_runtime(name, homes))
         if astray:
-            self.warnings.append(f"{prefix.removesuffix('!/')}: {len(astray)} symbolic link{'s lead' if len(astray) > 1 else ' leads'} to "
-                                 f"what it does not hold ({', '.join(astray[:3])}{f' and {len(astray) - 3} more' if astray[3:] else ''})")
+            self._warn(prefix.removesuffix("!/"), coded("links-to-nothing", (
+                "{n} symbolic link leads to what it does not hold ({names})", "{n} symbolic links lead to what it does not hold ({names})"),
+                n=len(astray), names=first_few(astray)))
 
     def _stands_for_a_component(self, link: str, target: str) -> bool:
         """Whether something that would have been read is where a link leads, going by their names."""
@@ -620,7 +633,7 @@ class Walker:
                 limit = JS_MAX_SIZE if is_script else LIST_MAX_SIZE if kind == "python-list" else MANIFEST_MAX_SIZE
                 if entry.size is not None and entry.size > limit:
                     if not is_script:
-                        self._unread(location, f"larger than {limit} bytes, skipped", None)
+                        self._unread(location, _too_large(limit), None)
                     return
                 if self._bomb(entry, location, holds=None):
                     return
@@ -630,10 +643,10 @@ class Walker:
                 yield Item(kind, location, data)
                 return
             if depth >= self.max_depth:
-                self._unread(location, f"nested deeper than {self.max_depth} archives, not opened")
+                self._unread(location, coded("nested-too-deep", "nested deeper than {n} archives, not opened", n=self.max_depth))
                 return
             if entry.path is None and entry.size is not None and entry.size > ENTRY_MAX_SIZE:
-                self._unread(location, f"larger than {ENTRY_MAX_SIZE} bytes, skipped")
+                self._unread(location, _too_large(ENTRY_MAX_SIZE))
                 return
             if self._bomb(entry, location):
                 return
@@ -666,7 +679,7 @@ class Walker:
             if kind == "sniff-resource":
                 self.skipped_resources.append((location, f"cannot be read ({error.__class__.__name__}: {error})"))
                 return
-            self._unread(location, f"cannot open ({error.__class__.__name__}: {error})", "archive" if kind in _ARCHIVES else None)
+            self._unread(location, coded("cannot-open", "cannot open ({why})", why=f"{error.__class__.__name__}: {error}"), "archive" if kind in _ARCHIVES else None)
 
     def _script_in_front(self, archive: bytes | Path, location: str) -> Iterator[Item]:
         """What an executable jar begins with starts it: Spring Boot's launcher may have the JAVA_OPTS written into it."""
@@ -801,7 +814,7 @@ class Walker:
                 return "jar"    # a resource adapter, published like a jar
             if found == "external":
                 return "external"
-            self._unread(location, "neither a RAR archive nor a resource adapter (zip), skipped")
+            self._unread(location, coded("no-rar", "neither a RAR archive nor a resource adapter (zip), skipped"))
             return None
         # Of a log or a table (access.log.zst) it is known that it holds nothing to read.
         if found is None and posixpath.splitext(posixpath.splitext(location.lower())[0])[1][1:] not in NOT_ARCHIVES:
@@ -822,7 +835,7 @@ class Walker:
                 size = handle.seek(0, os.SEEK_END)
                 handle.seek(max(size - HEAD_SIZE, 0))
                 if head.startswith(b"#!") and size >= PACKED_MIN_SIZE and b"\0" in handle.read():
-                    self._unread(location, "a script with packed data behind it (a self-extracting installer), not opened")
+                    self._unread(location, coded("self-extracting", "a script with packed data behind it (a self-extracting installer), not opened"))
                 if head.startswith(b"MZ") and not self._packed_python(handle, location):
                     handle.seek(0)
                     return "package" if _is_installer(handle) else None
@@ -832,7 +845,7 @@ class Walker:
         program.seek(max(program.seek(0, os.SEEK_END) - PACKED_MIN_SIZE, 0))
         found = _PYINSTALLER.search(program.read()) is not None
         if found:
-            self._unread(location, "a program made with PyInstaller, not opened: the Python packages in it are not in this result",
+            self._unread(location, coded("pyinstaller", "a program made with PyInstaller, not opened: the Python packages in it are not in this result"),
                          "python-archive")
         return found
 
@@ -849,8 +862,7 @@ class Walker:
         if (entry.compressed is not None and entry.size is not None and entry.size > SPOOL_SIZE
                 and entry.size > BOMB_RATIO * max(entry.compressed, 1)):
             if warn:
-                self._unread(location, f"expands {entry.size // max(entry.compressed, 1)}:1 to {entry.size} bytes, "
-                                       "skipped as a likely decompression bomb", holds)
+                self._unread(location, _likely_bomb(entry.size, entry.compressed), holds)
             return True
         return False
 
@@ -918,7 +930,7 @@ class Walker:
                         else:
                             damaged += 1
             if damaged:
-                self._unread(location, f"{damaged} of the files it lists are not whole in it: it is cut short or damaged")
+                self._unread(location, coded("listed-not-whole", "{n} of the files it lists are not whole in it: it is cut short or damaged", n=damaged))
             homes, told = _java_homes(files), _told_packages(files)
             for name, entry in files.items():
                 yield from self._file(f"{location}!/{name.removeprefix(top)}", name, entry, depth, homes, told)
@@ -931,13 +943,12 @@ class Walker:
         with open(source, "rb") if isinstance(source, Path) else io.BytesIO(source) as file, _open_tar(file, stored) as archive:
             members = archive.getmembers()
             if not _is_whole(archive):
-                self._unread(location, f"{_ENDS_EARLY}, what is before it was read")
+                self._unread(location, coded("tar-ends-early", "ends without the mark a tar ends with: it is cut short or damaged, what is before it was read"))
             named = {_clean(m.name): m for m in members}
             files = {name: m for name, m in named.items() if m.isfile() or m.islnk()}
             expanded = sum(m.size for m in files.values())
             if expanded > SPOOL_SIZE and expanded > BOMB_RATIO * max(stored, 1):
-                self._unread(location, f"expands {expanded // max(stored, 1)}:1 to {expanded} bytes, skipped as a "
-                                       "likely decompression bomb")
+                self._unread(location, _likely_bomb(expanded, stored))
                 return
 
             unreadable = set()
@@ -951,7 +962,7 @@ class Walker:
                 except (tarfile.TarError, OSError, EOFError, ValueError, RuntimeError, zlib.error,
                         lzma.LZMAError, _Unsupported) as error:
                     unreadable.add(name)
-                    self._unread(f"{location}!/{name}", f"cannot read image metadata ({error})")
+                    self._unread(f"{location}!/{name}", coded("image-metadata-not-read", "cannot read image metadata ({why})", why=str(error)))
                     return None
 
             # Older ``docker save`` output links a layer that two images share instead of storing it twice.
@@ -984,7 +995,7 @@ class Walker:
         if has("manifest.json"):
             images, broken = _docker_images(read("manifest.json"), has)
             if broken and not (has("index.json") and has("oci-layout")):
-                self._unread(location, f"the image's manifest.json {broken}")
+                self._unread(location, coded("manifest-json", "the image's manifest.json {problem}", problem=broken))
             if images:
                 if has("index.json") and has("oci-layout"):
                     # Docker writes both, and names the image of one platform alone in the manifest.json.
@@ -1004,7 +1015,7 @@ class Walker:
             index = None
         if not isinstance(index, dict):
             if has("index.json"):
-                self._unread(location, "OCI index.json cannot be read")
+                self._unread(location, coded("index-json-not-read", "OCI index.json cannot be read"))
             return images
         absent = []
 
@@ -1026,8 +1037,7 @@ class Walker:
             if path is None or not has(path):
                 absent.append(str(descriptor.get("digest")))
                 if not known:
-                    self.warnings.append(f"{location}: manifest {descriptor.get('digest')} is missing from the "
-                                         f"layout, skipped")
+                    self._warn(location, coded("manifest-missing", "manifest {digest} is missing from the layout, skipped", digest=str(descriptor.get("digest"))))
                 return
             stated = read(path)
             if stated is None:
@@ -1037,7 +1047,7 @@ class Walker:
             except ValueError:
                 document = None
             if not isinstance(document, dict):
-                self._unread(location, f"manifest {descriptor.get('digest')} cannot be read, skipped")
+                self._unread(location, coded("manifest-not-read", "manifest {digest} cannot be read, skipped", digest=str(descriptor.get("digest"))))
                 return
             if isinstance(document.get("manifests"), list):
                 for child in document["manifests"]:
@@ -1053,7 +1063,7 @@ class Walker:
             missing = [layer for layer in layers if layer is None or not has(layer)]
             if missing:
                 if not known:
-                    self._unread(location, f"<{tag}> lacks {len(missing)} of its layers, skipped")
+                    self._unread(location, coded("lacks-layers", "<{image}> lacks {n} of its layers, skipped", image=tag, n=len(missing)))
                 return
             images.append((tag, layers))
 
@@ -1133,7 +1143,8 @@ class Walker:
                             elif member.isfile() or member.islnk():
                                 added[path] = index
                     if not _is_whole(layer_tar):
-                        self._unread(location, f"a layer {_ENDS_EARLY}, what is before it was read")
+                        self._unread(location, coded(
+                            "layer-ends-early", "a layer ends without the mark a tar ends with: it is cut short or damaged, what is before it was read"))
                 # Whiteouts hide what the layers below put there, never what their own layer adds.
                 if gone or emptied or entered:
                     for path in [p for p in final if p in entered or _hidden(p, gone, emptied)]:
@@ -1144,14 +1155,14 @@ class Walker:
                 links.update(linked)
                 folders |= entered
         except (tarfile.TarError, OSError, EOFError, zlib.error, lzma.LZMAError, _Unsupported) as error:
-            self._unread(location, f"a layer cannot be read ({error}), image skipped")
+            self._unread(location, coded("layer-not-read", "a layer cannot be read ({why}), image skipped", why=str(error)))
             return None
         return final, links, folders
 
     def _external(self, source: bytes | Path, location: str, depth: int) -> Iterator[Item]:
         tool = self.unpacker or next((t for t in ("unrar", "7zz", "7z", "bsdtar") if shutil.which(t)), None)
         if tool is None:
-            self._unread(location, "no rar/7z extractor found (install unrar, 7z or bsdtar), skipped")
+            self._unread(location, coded("no-extractor", "no rar/7z extractor found (install unrar, 7z or bsdtar), skipped"))
             return
         with tempfile.TemporaryDirectory(prefix="binwitness-") as work:
             archive_path = source if isinstance(source, Path) else Path(work) / "archive.bin"
@@ -1173,10 +1184,10 @@ class Walker:
                 done = subprocess.run(command, capture_output=True, stdin=subprocess.DEVNULL,
                                       timeout=EXTERNAL_TIMEOUT)
             except subprocess.TimeoutExpired:
-                self._unread(location, f"{name} did not finish in {EXTERNAL_TIMEOUT // 60} minutes, skipped")
+                self._unread(location, coded("extractor-too-slow", "{name} did not finish in {n} minutes, skipped", name=name, n=EXTERNAL_TIMEOUT // 60))
                 return
             if done.returncode != 0:
-                self._unread(location, f"{name} failed ({done.stderr.decode(errors='replace')[:200]})")
+                self._unread(location, coded("extractor-failed", "{name} failed ({why})", name=name, why=done.stderr.decode(errors="replace")[:200]))
             yield from self._directory(out, location + "!/", depth, follow_links=False)
 
 
@@ -1593,7 +1604,6 @@ def _holds_classes(source: bytes | Path) -> bool:
                    for name, _ in listed_once(archive))
 
 
-_ENDS_EARLY = "ends without the mark a tar ends with: it is cut short or damaged"
 
 
 class _Member(tarfile.TarInfo):
@@ -1806,7 +1816,7 @@ def _docker_images(manifest: bytes | None, has: Callable[[str], bool]) -> tuple[
     try:
         entries = json.loads(manifest or b"")
     except (ValueError, RecursionError):
-        return [], "cannot be read" if has("repositories") else None
+        return [], coded("cannot-be-read", "cannot be read") if has("repositories") else None
     if not isinstance(entries, list):
         return [], None
     images = []
@@ -1820,8 +1830,7 @@ def _docker_images(manifest: bytes | None, has: Callable[[str], bool]) -> tuple[
         # A layer path leading out of the image would read a file of the scanning machine as part of it.
         missing = [layer for layer in layers if ".." in layer.replace("\\", "/").split("/") or not has(_clean(layer))]
         if missing:
-            return [], f"names {len(missing)} layer{'' if len(missing) == 1 else 's'} that " \
-                       f"{'is' if len(missing) == 1 else 'are'} not there"
+            return [], coded("names-missing-layers", ("names {n} layer that is not there", "names {n} layers that are not there"), n=len(missing))
         tags = entry.get("RepoTags") or []
         tag = tags[0] if tags else (entry.get("Config") or "image").rsplit("/", 1)[-1][:19]
         images.append((tag, [_clean(layer) for layer in layers]))

@@ -13,6 +13,7 @@ from __future__ import annotations
 import functools
 import hashlib
 import heapq
+import itertools
 import json
 import re
 import threading
@@ -23,6 +24,7 @@ from dataclasses import dataclass, field, replace
 from binwitness import classfile, fixes, nvd, progress
 from binwitness.net import Net, NetError, OfflineMiss, map_parallel
 from binwitness.outgoing import about
+from binwitness.wording import Said, Several, beside, coded, said, stored, stored_list
 
 # The grades of an edge, strongest first; a path is as strong as its weakest edge. A potential path is made of the
 # first two only.
@@ -1022,18 +1024,14 @@ class FixReader:
             out.read.append(url)
             changed |= {name for change, _, name in answer["main"] if change != "added"}
         if changed:
-            notes = [tier] if tier else []
-            if stored:
-                notes.append("read from the local fixes dataset" + (" and GitHub" if fetched else ""))
             has_pulls = any("#" in k for k in chosen)
             has_commits = any("#" not in k for k in chosen)
-            kind = ("fix commits and pull requests" if has_commits and has_pulls
-                    else "pull request" if has_pulls else "fix commits")
-            out.source = kind + (f" ({'; '.join(notes)})" if notes else "")
+            out.source = _source("commits-and-pull-requests" if has_commits and has_pulls else "pull-request" if has_pulls else "commits",
+                                 tier, "dataset" if stored and not fetched else "dataset-and-github" if stored else None)
             out.classes = sorted(changed)
         return out
 
-    def _chosen(self, advisory: dict) -> tuple[list[str], str]:
+    def _chosen(self, advisory: dict) -> tuple[list[str], Several]:
         """The commits and pull requests whose diffs give the fix, and which of the advisories' citations they are.
         In two tiers: everything marked as the patch (in the local fixes dataset or by NVD) or typed as the fix by
         an OSV record, else everything the advisories cite. In whichever tier is taken, both commits and pull
@@ -1074,33 +1072,26 @@ class FixReader:
         left_aside = tagged - {key for urls in marked.values() for key in fixes.commits_cited(urls)}
 
         def omitted(commits):
-            unused = sorted(left_aside - set(commits))
-            if not unused:
-                return ""
-            return "left out as another repository's though marked as the patch: " + ", ".join(
-                f"{repo}@{sha}" for repo, sha in unused)
+            unused = [f"{repo}@{sha}" for repo, sha in sorted(left_aside - set(commits))]
+            return [coded("fix/left-out", "left out as another repository's though marked as the patch: {commits}", commits=unused)] if unused else []
 
         explicit = {**marked, ADVISORY_TYPED: code(advisory.get("fix_references") or [])}
         cited = kept(cited, apart | unconfirmed)
         # Every explicit fix source (dataset mark, NVD tag, advisory FIX typing) is read together, commits and pull
         # requests alike; what is merely cited is read only when none gives anything, and is named so that a
         # reviewer sees targets resting on commits no one marked.
-        tiers = ((None, [u for urls in explicit.values() for u in urls]), ("cited, none marked as the fix", cited))
-        for tier, urls in tiers:
+        for by_kind in (explicit, {MERELY_CITED: cited}):
+            urls = [url for source_urls in by_kind.values() for url in source_urls]
             commits, pulls = fixes.commits_cited(urls), fixes.pulls_cited(urls)
             if commits or pulls:
-                named = tier or "; ".join(
-                    by for by, source_urls in explicit.items()
-                    if fixes.commits_cited(source_urls) or fixes.pulls_cited(source_urls))
+                named = [_cited_as(by) for by, source_urls in by_kind.items() if fixes.commits_cited(source_urls) or fixes.pulls_cited(source_urls)]
                 # A patch left out on the guess that it is another project's is named, for a reviewer to weigh.
-                if note := omitted(commits):
-                    named += "; " + note
-                return [f"{repo}@{sha}" for repo, sha in commits] + [f"{repo}#{num}" for repo, num in pulls], named
+                return [f"{repo}@{sha}" for repo, sha in commits] + [f"{repo}#{num}" for repo, num in pulls], beside([*named, *omitted(commits)])
         if self.db is not None and self.db.has("fixes"):
             listed = dict.fromkeys(key for cve in advisory.get("cves") or [] for key in self.db.vendor_fix(cve))
             if listed:
-                return list(listed), "; ".join(filter(None, (VENDOR_LISTED, omitted(()))))
-        return [], omitted(())
+                return list(listed), beside([_cited_as(VENDOR_LISTED), *omitted(())])
+        return [], beside(omitted(()))
 
     def _held(self, key: str) -> dict | None:
         """What the fixes dataset holds of a commit, usable or not."""
@@ -1143,16 +1134,47 @@ OUTDATED_FIXES = "in a form this version no longer uses: run `binwitness db sync
 
 
 def outdated_warning(count: int) -> str:
-    one = count == 1
-    return (f"{count} fix commit{' was' if one else 's were'} not read though the local fixes dataset holds "
-            f"{'it' if one else 'them'}, in a form this version no longer uses, so reachability has fewer classes to "
-            "look for; run `binwitness db sync fixes`")
+    return coded("fixes-in-an-old-form", (
+        "{n} fix commit was not read though the local fixes dataset holds it, in a form this version no longer uses, so reachability has fewer "
+        "classes to look for; run `binwitness db sync fixes`",
+        "{n} fix commits were not read though the local fixes dataset holds them, in a form this version no longer uses, so reachability has fewer "
+        "classes to look for; run `binwitness db sync fixes`"), n=count)
 
 
 DATASET_MARKED = "marked as the patch in the local fixes dataset"
 NVD_TAGGED = "tagged as the patch by NVD"
 ADVISORY_TYPED = "typed as the fix by the advisory"
 VENDOR_LISTED = "listed as the fix on the vendor's security page"
+MERELY_CITED = "cited, none marked as the fix"
+# What the classes searched for were taken from, by the code of it.
+SOURCES = {"commits": "fix commits", "pull-request": "pull request", "commits-and-pull-requests": "fix commits and pull requests"}
+CITED_AS = {"dataset-marked": DATASET_MARKED, "nvd-tagged": NVD_TAGGED, "advisory-typed": ADVISORY_TYPED, "cited": MERELY_CITED,
+            "vendor-listed": VENDOR_LISTED}
+READ_FROM = {"dataset": "read from the local fixes dataset", "dataset-and-github": "read from the local fixes dataset and GitHub"}
+_CITED_AS = {text: code for code, text in CITED_AS.items()}
+
+
+def _cited_as(told: str) -> str:
+    return coded(f"fix/{_CITED_AS[told]}", told)
+
+
+def _source(kind: str, cited_as: Several, read: str | None = None) -> str:
+    notes = [*cited_as.parts, *([coded(f"fix/{read}", READ_FROM[read])] if read else [])]
+    source = coded(f"fix/{kind}", SOURCES[kind])
+    return coded("in-brackets", "{names} ({what})", names=source, what=beside(notes)) if notes else source
+
+
+def _the_advisorys_text() -> str:
+    return coded("fix/advisory", "the advisory's text")
+
+
+@functools.cache
+def _sources_of_results() -> dict[str, str]:
+    """By the English of it, for the results of versions that wrote no code."""
+    marked = [DATASET_MARKED, NVD_TAGGED, ADVISORY_TYPED]
+    ways = [[], *(way for n in range(1, len(marked) + 1) for way in itertools.combinations(marked, n)), [MERELY_CITED], [VENDOR_LISTED]]
+    return {str(one): one for one in (_the_advisorys_text(), *(
+        _source(kind, beside(map(_cited_as, way)), read) for kind in SOURCES for way in ways for read in (None, *READ_FROM)))}
 
 
 # Git quotes a path with characters it escapes: diff --git "a/caf\303\251.txt" "b/caf\303\251.txt".
@@ -1283,8 +1305,10 @@ NOT_ANALYSED_SHORT = {"not_java": "not Java", "no_application_code": "no applica
 
 def why_not(code: str, no_target_because: str | None = None) -> str:
     """Why a pair was not analysed, in words."""
-    text = NOT_ANALYSED.get(code, code)
-    return f"{text}: {NO_TARGET[no_target_because]}" if code == "no_target" and no_target_because in NO_TARGET else text
+    if code not in NOT_ANALYSED:
+        return code
+    text = said(NOT_ANALYSED[code])
+    return said("{what}: {outcome}", what=text, outcome=said(NO_TARGET[no_target_because])) if code == "no_target" and no_target_because in NO_TARGET else text
 
 
 @dataclass
@@ -1427,7 +1451,7 @@ def _question(delivery: Delivery | None, item: dict, advisory: dict, classes, re
     # flawed one (Log4Shell's restricts JndiManager; its advisory names JndiLookup).
     from_text = set(match_classes(named_in_text(advisory.get("text", ""), every), every))
     targets = sorted(set(from_fix) | from_text)
-    sources = ([fix.source] if from_fix else []) + (["the advisory's text"] if from_text else [])
+    sources = ([fix.source] if from_fix else []) + ([_the_advisorys_text()] if from_text else [])
     fix_note = {k: v for k, v in (("read", fix.read), ("not_read", fix.not_read)) if v}
     if fix.note:
         fix_note["note"] = fix.note
@@ -1457,7 +1481,7 @@ def _question(delivery: Delivery | None, item: dict, advisory: dict, classes, re
     if constants_only:
         remaining_set = set(targets)
         sources = ([fix.source] if set(from_fix) & remaining_set else []) + (
-            ["the advisory's text"] if from_text & remaining_set else [])
+            [_the_advisorys_text()] if from_text & remaining_set else [])
     # Each application the component is part of is searched for the targets its copy there holds, unless the
     # application's classes folder holds a class of the same name, which is loaded instead.
     searched, idle, hidden, shadowed = [], [], [], set()
@@ -1540,28 +1564,28 @@ def _assumed(groups: list[list[str]]) -> str:
         names = [c.rsplit(".", 1)[-1] for c in group]
         if len(names) == 1:
             return names[0]
-        return "one of " + ", ".join(names[:3]) + (f" or {len(names) - 3} more" if len(names) > 3 else "")
-    return " and ".join(each(g) for g in groups)
+        few = beside(names[:3], ", ")
+        return said("one of {names} or {n} more", names=few, n=len(names) - 3) if len(names) > 3 else said("one of {names}", names=few)
+    return beside([each(g) for g in groups], " and ")
 
 
 def outcome(found: dict) -> str:
     """What was found where no path was, without what that does not say."""
     if found["finding"] == "not_analysed":
-        return f"not analysed: {found['reason']}"
+        why = why_not(found.get("reason_code", ""), found.get("no_target_because"))
+        return said("not analysed: {reason}", reason=stored(found, "reason", [why] if isinstance(why, Said) else ()))
     if found["finding"] == "no_path_found":
         created = found.get("if_created")
-        condition = (f"; a path if {_assumed(created['assumes'])} were created outside the analysis"
-                     if created else "")
-        incomplete = "; some fix commits could not be read" if found.get("fix_incomplete") else ""
         total, searched = found["targets_total"], found.get("targets_searched", found["targets_total"])
-        aimed = f"{searched} target class(es)" if searched == total else (
-            f"{searched} of {total} target classes (the others not searched"
-            + (": shadowed by the application's classes of the same name" if found.get("shadowed_targets") else "")
-            + ")")
+        aimed = said("{n} target class(es)", n=searched) if searched == total else said(
+            "{n} of {total} target classes (the others not searched: shadowed by the application's classes of the same name)" if found.get("shadowed_targets")
+            else "{n} of {total} target classes (the others not searched)", n=searched, total=total)
+        told = [said("no path found from {entries} entry classes to {aimed} ({sources})", entries=found["searched"]["entry_classes"], aimed=aimed,
+                     sources=beside(stored_list(found, "targets_from", _sources_of_results()), " and "))]
+        told += [said("a path if {classes} were created outside the analysis", classes=_assumed(created["assumes"]))] if created else []
+        told += [said("some fix commits could not be read")] if found.get("fix_incomplete") else []
         others = len(unsearched(found))
-        apart = f"; {others} other application(s) holding it not searched" if others else ""
-        return (f"no path found from {found['searched']['entry_classes']} entry classes to {aimed} "
-                f"({' and '.join(found['targets_from'])}){condition}{incomplete}{apart}")
+        return beside(told + ([said("{n} other application(s) holding it not searched", n=others)] if others else []))
     raise ValueError(found["finding"])
 
 

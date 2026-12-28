@@ -12,8 +12,10 @@ from dataclasses import dataclass, field
 
 from binwitness import origins
 from binwitness.licenses import detect
-from binwitness.origins import ARCHIVE, FOLDER, REGISTRY, REPOSITORY, hosts_of, not_all_listed, of_address, problem_of, text_of
+from binwitness.origins import (ARCHIVE, FOLDER, REGISTRY, REPOSITORY, hosts_of, listed_in, no_object, not_all_listed, not_json, not_listed_as,
+                                of_address, problem_of, text_of)
 from binwitness.versions import pypi_key
+from binwitness.wording import coded
 
 # Folders whose files are requirements, whatever they are called.
 REQUIREMENTS_FOLDERS = {"requirements", "requirement", "reqs"}
@@ -28,7 +30,7 @@ _OF_THE_SYSTEM = re.compile(r"(?<![a-z])(debian|ubuntu|alpine|centos|rhel|fedora
 LOCKS = {"poetry.lock", "uv.lock", "pdm.lock", "pipfile.lock", "pylock.toml"}
 # What installs from the registry on somebody's behalf; anything else under /usr/lib is the distribution's package.
 INSTALLERS = {"pip", "uv", "poetry", "pdm", "conda"}
-NO_TOML = "reading it needs Python 3.11 or later, or the tomli package"
+NO_TOML = coded("no-toml", "reading it needs Python 3.11 or later, or the tomli package")
 
 
 @dataclass
@@ -318,12 +320,12 @@ _JSON = re.compile(r'\s*(?://.*\n\s*)*\{\s*"')
 
 def _requirements(text: str, base: str) -> Found:
     if _JSON.match(text):
-        return Found(problem="holds JSON, as the lock files of Pex and Pants do, and no list of requirements")
+        return Found(problem=coded("json-of-pex", "holds JSON, as the lock files of Pex and Pants do, and no list of requirements"))
     found = Found(problem=problem_of(text))
     for line in joined_lines(text):
         line = re.sub(r"(^|\s)#.*$", "", line).strip()
         if len(line) > LINE_MAX_LENGTH:
-            found.problem = found.problem or f"has a line of more than {LINE_MAX_LENGTH} characters"
+            found.problem = found.problem or coded("long-line", "has a line of more than {n} characters", n=LINE_MAX_LENGTH)
             continue
         # A constraints file (-c) states versions of what others require: read or not, it is part of what is installed.
         if included := _INCLUDED.match(line):
@@ -350,7 +352,7 @@ def _requirements(text: str, base: str) -> Found:
             by_name = wanted.startswith("@")
             address = wanted[1:].strip() if by_name else re.sub(r"(?<!\s)\s*\[[^\[\]]*\]$", "", asked)
             origin = of_address(address)
-            package = PythonPackage(*_of_address(normalized(name) if by_name else None, address), "unknown", f"pinned in {base}",
+            package = PythonPackage(*_of_address(normalized(name) if by_name else None, address), "unknown", coded("pinned-in", "pinned in {file}", file=base),
                                     hosts=hosts_of(address))
             if by_name and origin in (FOLDER, ARCHIVE) and _BUILT_BY_CONDA.search(address):
                 # Where conda's own build of it was, on another machine.
@@ -371,7 +373,7 @@ def _requirements(text: str, base: str) -> Found:
             continue
         exact = [v for op, v in re.findall(r"(===?)\s*([^\s,]+)", re.sub(r"[<>!~]=", "", wanted)) if _VERSION.fullmatch(v)]
         if exact:
-            found.packages.append(PythonPackage(normalized(name), exact[0], "unknown", f"pinned in {base}"))
+            found.packages.append(PythonPackage(normalized(name), exact[0], "unknown", coded("pinned-in", "pinned in {file}", file=base)))
         else:
             found.unpinned.append(stated)
     return found
@@ -428,7 +430,7 @@ def _toml_lock(base: str, text: str) -> Found:
     try:
         document = toml(text)
     except (ValueError, RecursionError) as error:
-        return Found(problem=f"cannot be read as TOML ({error})")
+        return Found(problem=coded("not-toml", "cannot be read as TOML ({why})", why=str(error)))
     if document is None:
         return Found(problem=NO_TOML)
     key = "packages" if base.startswith("pylock") else "package"
@@ -436,16 +438,16 @@ def _toml_lock(base: str, text: str) -> Found:
     # Some of these files leave the list out for a project that needs nothing. One under another name is another matter.
     if not isinstance(listed, list) or key not in document and any(
             isinstance(value, list) and any(isinstance(e, dict) for e in value) for value in document.values()):
-        return Found(problem=f"does not list packages the way {'the standard' if key == 'packages' else base[:-5]} does")
+        return Found(problem=not_listed_as(coded("the-standard", "the standard") if key == "packages" else base[:-5]))
     entries = [e for e in listed if isinstance(e, dict) and isinstance(e.get("name"), str)]
     scope = _uv_scopes(entries) if base == "uv.lock" else \
         {"poetry.lock": poetry_scope, "pdm.lock": pdm_scope}.get(base, lambda entry: "unknown")
-    found = Found(problem="has an entry that names no package" if len(entries) < len(listed) else None)
+    found = Found(problem=coded("entry-without-a-name", "has an entry that names no package") if len(entries) < len(listed) else None)
     for entry in entries:
         version = entry["version"] if isinstance(entry.get("version"), str) else _archive_version(entry)
-        found.take(_origin(entry), PythonPackage(normalized(entry["name"]), version, scope(entry), f"listed in {base}", hosts=_hosts(entry)))
+        found.take(_origin(entry), PythonPackage(normalized(entry["name"]), version, scope(entry), listed_in(base), hosts=_hosts(entry)))
     if base == "poetry.lock" and entries and "metadata" not in document:
-        found.problem = found.problem or "ends before its metadata: it may have been cut short"
+        found.problem = found.problem or coded("ends-before-its-metadata", "ends before its metadata: it may have been cut short")
     # The entries are in order: what comes before the last one was left out, as pdm does with the project itself.
     listed = [normalized(entry["name"]) for entry in entries]
     found.problem = found.problem or not_all_listed((name for name in _named_for_sure(base, entries) if name > listed[-1]), listed)
@@ -586,9 +588,9 @@ def _pipfile(text: str) -> Found:
     try:
         document = json.loads(text)
     except (ValueError, RecursionError) as error:
-        return Found(problem=f"cannot be read as JSON ({error})")
+        return Found(problem=not_json(error))
     if not isinstance(document, dict):
-        return Found(problem="holds no JSON object")
+        return Found(problem=no_object())
     found = Found()
     meta = document.get("_meta")
     sources = meta.get("sources") if isinstance(meta, dict) else None
@@ -606,7 +608,7 @@ def _pipfile(text: str) -> Found:
                 origin, hosts = _origin(entry), _hosts(entry)
                 if origin == REGISTRY and not hosts:
                     hosts = hosts_of(*([indexes[entry["index"]]] if entry.get("index") in indexes else indexes.values()))
-                found.take(origin, PythonPackage(normalized(name), pinned, scope, "listed in pipfile.lock", hosts=hosts))
+                found.take(origin, PythonPackage(normalized(name), pinned, scope, listed_in("pipfile.lock"), hosts=hosts))
     kept: dict[tuple[str, str], PythonPackage] = {}
     for package in found.packages:
         # As for every sighting: shipped if one section says so, for development only if all do.
@@ -635,7 +637,7 @@ def _installed(text: str, source: str) -> Found:
             fields.setdefault(last, []).append(value.strip())
     name, version = (fields.get(k, [""])[0].strip() for k in ("name", "version"))
     if not name or not version:
-        return Found(problem="states no name and version")
+        return Found(problem=coded("no-name-and-version", "states no name and version"))
     expressions = [e for e in fields.get("license-expression", []) if e]
     names = [c.rsplit("::", 1)[1].strip() for c in fields.get("classifier", [])
              if c.startswith("License ::") and not c.endswith("OSI Approved")] or \
@@ -645,7 +647,7 @@ def _installed(text: str, source: str) -> Found:
     # The metadata of old source packages leaves out what they require.
     requires = fields.get("requires-dist", None if source == "egg-info" else [])
     # An installed copy says nothing about whether the package is for development.
-    return Found([PythonPackage(normalized(name), version, None, f"installed package ({source})",
+    return Found([PythonPackage(normalized(name), version, None, coded("installed-package", "installed package ({source})", source=source),
                                 {**stated, "source": "package METADATA"} if stated else None, requires=requires)])
 
 

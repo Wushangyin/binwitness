@@ -11,6 +11,7 @@ from pathlib import Path
 
 from binwitness import (__version__, acceptances, basis, carried, codestore, comparison, evidence, gate, origins, products, progress,
                         reviews, uncovered)
+from binwitness.chinese import CHINESE
 from binwitness.crosscheck import CLASSES, crosscheck, load_other
 from binwitness.localdb import (DATASETS, GROUPS, HASHES_REFRESH_DAYS, STALE_DAYS, LocalDb, SyncError,
                                 default_db_dir, expand)
@@ -20,6 +21,7 @@ from binwitness.output import render_summary, vulnerabilities_csv, write_all
 from binwitness.report import write as write_report
 from binwitness.scan import Options, scan
 from binwitness.vulns import SEVERITIES
+from binwitness.wording import ENGLISH
 
 DESCRIPTION = ("Evidence-backed software composition analysis for delivered binaries: jars, wars, container images "
                "and front-end builds.")
@@ -438,6 +440,8 @@ def _main(argv: list[str] | None) -> int:
                                                   "looked up, what to change, and what each vulnerability rests on")
     reported.add_argument("result", type=Path, help="binwitness.json from a scan, or its directory")
     reported.add_argument("-o", "--out", type=Path, help="write report.html to this directory (default: beside the result)")
+    reported.add_argument("--language", choices=("en", CHINESE.tag), default="en",
+                          help="what the report is written in (default: en); names, and what advisories say, stay as they are")
 
     named = commands.add_parser("products", help="find what NVD calls a product, for scan --product: the names in the local nvd "
                                                  "dataset that have a text in them, with how many CVE records each has")
@@ -556,7 +560,8 @@ def _main(argv: list[str] | None) -> int:
         if args.out:
             _output_directory(parser, args.out)
         try:
-            path = write_report(comparison.load(args.result), directory, args.out or directory)
+            path = write_report(comparison.load(args.result), directory, args.out or directory,
+                                CHINESE if args.language == CHINESE.tag else ENGLISH)
         except (ValueError, OSError) as error:
             parser.error(str(error))
         print(f"wrote {path}", file=sys.stderr)

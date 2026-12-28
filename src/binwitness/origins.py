@@ -2,9 +2,12 @@
 from __future__ import annotations
 
 import codecs
+import functools
 import re
 from collections.abc import Iterable
 from dataclasses import dataclass, field
+
+from binwitness.wording import coded, first_few
 
 REGISTRY = "registry"
 ARCHIVE = "archive"         # built as a registry's packages are, kept somewhere else
@@ -48,7 +51,7 @@ class Found:
             self.left_out.append((package.name, package.version))
             self.elsewhere.append((package.name, origin, package.hosts))
         else:
-            self.problem = self.problem or f"states no version that can be looked up for {without_credentials(package.name)}"
+            self.problem = self.problem or coded("no-version-for", "states no version that can be looked up for {name}", name=without_credentials(package.name))
 
     def drop_unwritable(self) -> None:
         """A name or version with blanks, control characters or half a surrogate pair is no package's. Nor is an address
@@ -59,7 +62,7 @@ class Found:
         packages = [package for package in self.packages if writable(package.name, package.version)]
         if len(packages) < len(self.packages):
             self.packages = packages
-            self.problem = self.problem or "has an entry whose name or version is no package's"
+            self.problem = self.problem or coded("entry-of-no-package", "has an entry whose name or version is no package's")
         self.left_out = [stated for stated in self.left_out if writable(*stated)]
         self.folders = [name for name in self.folders if writable(name, None)]
         self.elsewhere = [stated for stated in self.elsewhere if writable(stated[0], None)]
@@ -76,9 +79,9 @@ def text_of(data: bytes) -> str:
 def problem_of(text: str) -> str | None:
     """What keeps a file from being read line by line, whatever is in it."""
     if "\0" in text:
-        return "is not text in UTF-8"
+        return coded("not-utf-8", "is not text in UTF-8")
     if re.search(r"(?m)^(<{7}|>{7}|\|{7})( |$)", text):
-        return "has the marks of a merge that was not finished in it"
+        return coded("unfinished-merge", "has the marks of a merge that was not finished in it")
     return None
 
 
@@ -86,9 +89,41 @@ def not_all_listed(named: Iterable[str], listed: Iterable[str]) -> str | None:
     """What is wrong with a lock file that leads to packages it has no entries of. A copy that was broken off reads like
     a shorter one, and only this tells."""
     if left := sorted(set(named) - set(listed)):
-        few = ", ".join(map(without_credentials, left[:3])) + (f" and {len(left) - 3} more" if len(left) > 3 else "")
-        return f"names packages that it does not list ({few}): it may have been cut short"
+        return coded("not-all-listed", "names packages that it does not list ({names}): it may have been cut short",
+                     names=first_few([*map(without_credentials, left)]))
     return None
+
+
+def not_json(why: object) -> str:
+    return coded("not-json", "cannot be read as JSON ({why})", why=str(why))
+
+
+def no_object() -> str:
+    return coded("no-json-object", "holds no JSON object")
+
+
+def listed_in(file: str) -> str:
+    return coded("listed-in", "listed in {file}", file=file)
+
+
+def same_sha1(source: str) -> str:
+    return coded("sha1-matches", "file SHA-1 matches the published artifact ({source})", source=source)
+
+
+def central_index_copy() -> str:
+    return coded("central-index-copy", "Maven Central index, local copy")
+
+
+@functools.cache
+def usual_methods() -> dict[str, str]:
+    """By the English of it, how most components are known: for the results of versions before 1.20.0, which wrote no code."""
+    files = ("yarn.lock", "pnpm-lock.yaml", *(f"package-lock v{n}" for n in (1, 2, 3)), "package.json in the package's archive",
+             "node_modules package.json", "uv.lock", "poetry.lock", "pdm.lock", "pipfile.lock")
+    return {str(one): one for one in (*map(listed_in, files), *map(same_sha1, (central_index_copy(), "deps.dev", "search.maven.org")))}
+
+
+def not_listed_as(whose: str) -> str:
+    return coded("not-listed-as", "does not list packages the way {whose} does", whose=whose)
 
 
 def without_credentials(stated: str) -> str:

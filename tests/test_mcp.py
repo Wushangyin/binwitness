@@ -750,3 +750,17 @@ def test_the_lower_versions_of_a_step_are_told_in_a_few_words(tmp_path, result_d
             for one in found:
                 yield from every(one)
     assert (steps := list(every(served.upgrade_plan(scan_id)["plan"]))) and all(one == told for one in steps)
+
+
+def test_an_answer_has_the_english_of_a_scan_and_not_the_codes_beside_it(tmp_path, result_dir):
+    """The codes are for the report in other languages; here each would only be read, and paid for, along with the sentence it stands for."""
+    path = result_dir / "binwitness.json"
+    result = json.loads(path.read_text("utf-8"))
+    assert '_coded"' in path.read_text("utf-8")
+    result.update(warnings=["a warning of this test"], warnings_coded=[{"code": "of-this-test"}])
+    path.write_text(json.dumps(result), "utf-8")
+    asked = service(tmp_path)
+    scan = asked.open_result(str(path))["scan_id"]
+    each = [asked.get_component(scan, one["purl"]) for one in result["components"]] + [asked.get_vulnerability(scan, one) for one in result["vulnerabilities"]]
+    answers = json.dumps([asked.overview(scan), asked.list_components(scan), asked.list_unidentified(scan), asked.upgrade_plan(scan), each], default=str)
+    assert "a warning of this test" in answers and "_coded" not in answers and "of-this-test" not in answers

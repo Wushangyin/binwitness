@@ -24,14 +24,14 @@
 - 公告写了、但从未发布的修复版本（某个分支已停止发版，或包改名后修复登记在旧名下）列入 `fix_versions_not_published`，从不作为建议。Maven 的版本清单里有、实际只发过预览版的版本（`mssql-jdbc` 12.7.0）也不作为建议：给出建议前会向仓库核对它的 POM 是否存在。
 - 变体构建在迁移坐标后也保留原变体。Guava 的 `-jre` 构建沿用 `-jre`，驱动的 `.jre11` 构建沿用 `.jre11`，给 Hadoop 3 的 `-hadoop3` 构建沿用 `-hadoop3`。同一种构建都没有修复时，改用同一个包给更旧 Java 的、已修复的构建（`11.2.2.jre17` 升到 `11.2.4.jre11`）：新的 Java 能运行它，反过来不行。这种情况和目标版本不再带变体后缀时一样，标记 `flavor-dropped`。当前版本没有变体、而最佳目标带变体（`1.2.83_noneautotype`）时，注意事项会说明并列出其他选择。几个变体效果相同时全部列出（`33.7.2-android or 33.7.2-jre`）。
 - 同一 group、同一版本的 Maven 构件（`spring-core`、`spring-web`、`spring-webmvc` 5.3.4）是一起发布、一起升级的，因此算作一个发布族，只给一个目标：所有成员都发布过的某个版本，按全体成员的公告来选。发布族列在 `upgrade_families` 中，每个成员在 `upgrade_family` 中写明所属的族，`per_member` 给出各成员单独升级时需要的版本。有成员停止发布时，注意事项会说明。本地哈希索引里找不到同一版本线上不受任何公告影响的版本时，全体成员都改查仓库。
-- 已停止发布的成员可能拖住其他成员：Solr 各构件共有的版本只到 `solr-commons-csv` 的最后一版 3.6.2。其他成员另有版本能留下更少的发现时，就以那个版本为目标，停止发布的列入 `left_behind`，只列必须留下的。`with_all_members` 保留全体成员共有的目标。留下的成员需要替换或移除；它自己有发现时，会有自己的目标。
+- 已停止发布的成员可能拖住其他成员：Solr 各构件共有的版本只到 `solr-commons-csv` 的最后一版 3.6.2。其他成员另有版本剩下的发现更少时，就以那个版本为目标，停止发布的列入 `left_behind`，只列确实到不了该版本的。`with_all_members` 保留全体成员共有的目标。没有随之更新的成员需要替换或移除；它自己有发现时，会有自己的目标。
 - 公告没有给这个包写修复版本、却给另一个包写了时（`dom4j:dom4j` 后来以 `org.dom4j:dom4j` 继续发布，旧坐标的最后一份 POM 并没有说明），`fixed_elsewhere` 写明是哪个包、哪条发现、哪个版本。这只是线索，不评估另一个包能否替代它。
 
 ## 注意事项
 
 注意事项写明建议本身不知道的情况：
 
-- 打包在已发布构件里的组件要随宿主一起换（`embedded-in-host`）
+- 打包在已发布构件里的组件要随宿主构件一起换（`embedded-in-host`）
 - 合并进某个文件、而这个文件查不到已发布版本的组件（`merged-into-a-build`）：如果该文件是你们自己的应用，改它的构建即可，不必等别人发版
 - 被修改过的 jar 可能带有本地改动
 - 声明出来的坐标未经核实
@@ -64,21 +64,21 @@ in order     11 steps (upgrades.csv has them in full)
 恶意包排在最前，其次是有发现列入 CISA 已知被利用目录的，其余按最高严重度排列。一步对应一处改动：
 
 - 一个组件，或一个发布族（全体成员一个目标）
-- 一个已发布的构件连同打包在里面的组件：`change the host`，里面每个组件各自要到什么版本写在 `what of it`；里面没能查成的组件，它的发现仍算剩余。升了宿主，里面的组件不一定跟着更新，要拿新的宿主重新扫描
-- [被发布族留下](#目标版本的选法)的成员，紧跟在该发布族之后。它自己没有发现时，只是因为该发布族的目标才需要处理：摘要和报告把它缩进，`only if` 一列写明是因为哪一步
+- 一个已发布的构件连同打包在里面的组件：`change the host`，里面每个组件各自要到什么版本写在 `what of it`；里面没能查成的组件，它的发现仍算剩余。宿主构件升级后，里面的组件不一定跟着更新，要拿新的宿主构件重新扫描
+- [没有随发布族更新](#目标版本的选法)的成员，紧跟在该发布族之后。它自己没有发现时，只是因为该发布族的目标才需要处理：摘要和报告把它缩进，`only if` 一列写明是因为哪一步
 - 用 `--product` [指定的产品](candidates.md#应用本身--product)
 
 | 列 | 含义 |
 |---|---|
-| `step`、`action` | 次序；`remove`（移除）、`upgrade`（升级）、`replace or remove`（替换或移除）、`change the host`（更换宿主）、`ask the publisher`（NVD 没写可以升到哪里的产品，需询问厂商）、`not checked`（没查成） |
-| `what to change`、`what of it` | 组件、发布族、宿主或产品；发布族的各成员以及各自还剩什么、单独升级需要什么版本，或宿主里面有什么 |
+| `step`、`action` | 次序；`remove`（移除）、`upgrade`（升级）、`replace or remove`（替换或移除）、`change the host`（更换宿主构件）、`ask the publisher`（NVD 没写可以升到哪里的产品，需询问厂商）、`not checked`（没查成） |
+| `what to change`、`what of it` | 组件、发布族、宿主构件或产品；发布族的各成员以及各自还剩什么、单独升级需要什么版本，或宿主构件里面有什么 |
 | `version in use`、`target version`、`new coordinates` | 从哪个版本到哪个版本；构件迁移过时，最后一列写新坐标 |
 | `release lines crossed` | `5.x to 7.x, 2 major versions later`；目标就在当前版本线上时为空 |
 | `worst severity`、`known exploited (CISA KEV)`、`findings with a potential path` | 所改对象的发现中的最高严重度、是否已知被利用、有潜在路径的条数。最后一列在没有查过路径时为空，查过而没有找到时为 0 |
 | `clears`、`remain`、`brings in` | 目标版本能消除几条、还剩几条、新带来几条 |
 | `findings cleared`、`findings that remain`、`why they remain`、`findings brought in` | 各条的编号；还剩的写明原因：没写修复版本、修复版本没有发布过或不在本地哈希索引里、受影响范围读不了，或有修复的版本总体更差 |
 | `without leaving the release line` | 目标在另一条版本线上、而当前线上也有版本能改善时，写当前线上最好的版本 |
-| `with the whole family` | 有成员被留下时，写全体成员共有的最好版本 |
+| `with the whole family` | 有成员没有随之更新时，写全体成员共有的最好版本 |
 | `fixed under other coordinates` | 公告在另一个包里写明的修复版本 |
 | `merged into` | 组件合并进了哪些查不到已发布版本的文件 |
 | `brought in by` | npm 包和 Python 包[由谁要求](output.md#包由谁带入) |

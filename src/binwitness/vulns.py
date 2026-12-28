@@ -8,17 +8,25 @@ import re
 from collections.abc import Callable, Iterator
 
 from binwitness import progress
-from binwitness.net import Kind, Net, NetError, map_parallel
+from binwitness.net import Kind, Net, NetError, cited, map_parallel
 from binwitness.outgoing import about
 from binwitness.versions import compare, java_build, pypi_key, without_variant
+from binwitness.wording import coded, said
 
 OSV = "https://api.osv.dev/v1"
 KEV = "https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json"
 SEVERITIES = ("CRITICAL", "HIGH", "MEDIUM", "LOW", "UNKNOWN")
+# Where a severity is from, as severity() tells it.
+SEVERITY_SOURCES = ("malicious package", "advisory", "CVSS v3 base score", "none")
+SEVERITY_WORDS = {"CRITICAL": "critical", "HIGH": "high", "MEDIUM": "medium", "LOW": "low", "UNKNOWN": "unknown"}
 OSV_ECOSYSTEM = {"maven": "Maven", "npm": "npm", "pypi": "PyPI"}
 # A record a mirror garbled still has some of its fields; the JSON of an error has none.
 RECORD = Kind("an OSV record", lambda d: isinstance(d, dict)
               and not d.keys().isdisjoint({"id", "modified", "affected", "aliases", "schema_version"}))
+
+
+def severity_word(severity: str) -> str:
+    return said(SEVERITY_WORDS[severity]) if severity in SEVERITY_WORDS else severity.lower()
 
 
 def is_not_checked(component: dict) -> bool:
@@ -70,15 +78,15 @@ def query(net: Net, packages: list[tuple[str, str, str]], workers: int = 16,
         try:
             results = net.post_json(f"{OSV}/querybatch", {"queries": bodies}, kind=covering)["results"]
         except NetError as error:
-            failures.append(f"OSV: vulnerabilities of {len(chunk)} package{'' if len(chunk) == 1 else 's'} "
-                            f"not checked: {error}")
+            failures.append(coded("osv-not-checked", (
+                "OSV: vulnerabilities of {n} package not checked: {why}", "OSV: vulnerabilities of {n} packages not checked: {why}"), n=len(chunk), why=cited(error)))
             incomplete.update(chunk)
             continue
         unread = len(incomplete)
         for package, body, result in zip(chunk, bodies, results):
             if not FINDINGS.holds(result):
                 # OSV answers {} for a package with none: anything else is no answer, not "none found".
-                failures.append(f"OSV {package[1]}@{package[2]}: the answer for it is not a record")
+                failures.append(coded("osv-no-record", "OSV {package}: the answer for it is not a record", package=f"{package[1]}@{package[2]}"))
                 incomplete.add(package)
                 wanted[package] = []
                 continue
@@ -88,12 +96,13 @@ def query(net: Net, packages: list[tuple[str, str, str]], workers: int = 16,
                     more, more_unnamed = _listed(page)
                     hits, unnamed = hits + more, unnamed + more_unnamed
             except NetError as error:
-                failures.append(f"OSV {package[1]}@{package[2]} (later pages): {error}")
+                failures.append(coded("osv-later-pages", "OSV {package} (later pages): {why}", package=f"{package[1]}@{package[2]}", why=cited(error)))
                 incomplete.add(package)
             if unnamed:
                 # Listed, so the package has a finding, yet with no id to fetch it by.
-                failures.append(f"OSV {package[1]}@{package[2]}: {unnamed} vulnerabilit"
-                                f"{'y' if unnamed == 1 else 'ies'} listed without an id that can be read")
+                failures.append(coded("osv-without-an-id", (
+                    "OSV {package}: {n} vulnerability listed without an id that can be read",
+                    "OSV {package}: {n} vulnerabilities listed without an id that can be read"), package=f"{package[1]}@{package[2]}", n=unnamed))
                 incomplete.add(package)
             wanted[package] = hits
         if len(incomplete) > unread:
@@ -129,17 +138,17 @@ def query(net: Net, packages: list[tuple[str, str, str]], workers: int = 16,
     fetching = progress.Step(log, lambda done: f"vulnerabilities: {done} of {len(unique)} OSV records read")
     for hit, record in zip(unique, map_parallel(fetching.counting(_guard(fetch)), unique, workers)):
         if isinstance(record, Exception):
-            failures.append(f"OSV record {hit[0]}: {record}")
+            failures.append(coded("osv-record-not-read", "OSV record {id}: {why}", id=hit[0], why=cited(record)))
             missing.add(hit[0])
         elif record is None:
             # Listed for a package yet not served: the package has a finding that cannot be shown.
-            failures.append(f"OSV record {hit[0]}: listed for a package but not found")
+            failures.append(coded("osv-record-not-found", "OSV record {id}: listed for a package but not found", id=hit[0]))
             missing.add(hit[0])
         else:
             records[hit[0]] = record
             if hit in outdated:
-                failures.append(f"OSV record {hit[0]}: changed on {hit[1][:10]}, and the cache has it as of "
-                                f"{str(record.get('modified'))[:10]}, before that (offline)")
+                failures.append(coded("osv-record-outdated", "OSV record {id}: changed on {changed}, and the cache has it as of {held}, before that (offline)",
+                                      id=hit[0], changed=hit[1][:10], held=str(record.get("modified"))[:10]))
                 missing.add(hit[0])
     incomplete.update(package for package, hits in wanted.items() if any(i in missing for i, _ in hits))
     results = {package: [records[i] for i, _ in hits if i in records and not records[i].get("withdrawn")]
@@ -182,7 +191,8 @@ def query_by_name(net: Net, packages: list[tuple[str, str, str]], workers: int =
     # One that names another package alone was listed for this one, and does not say which versions of it.
     strange = {name for name, (records, _) in answers.items()
                if any(isinstance(record, dict) and name[1] not in packages_of(record, name[0]) for record in records)}
-    failures = [f"OSV {name[1]} (later pages): {error}" if records else f"OSV: vulnerabilities of {name[1]} not checked: {error}"
+    failures = [coded("osv-later-pages", "OSV {package} (later pages): {why}", package=name[1], why=cited(error)) if records else
+                coded("osv-name-not-checked", "OSV: vulnerabilities of {package} not checked: {why}", package=name[1], why=cited(error))
                 for name, (records, error) in answers.items() if error]
     return (results, failures, {package for package in packages if answers[package[:2]][1]},
             unread | {package for package in packages if package[:2] in strange})
@@ -300,9 +310,9 @@ def unread_records(records: list, ecosystem: str, name: str) -> str | None:
     """Why the records of a package cannot all be read, for advice that rests on every one of them; None when
     they can."""
     if any(not isinstance(r, dict) or not isinstance(r.get("id"), str) for r in records):
-        return "one is not a record, or has no id that can be read"
+        return coded("no-record-or-id", "one is not a record, or has no id that can be read")
     if unreadable_records(records, ecosystem, name):
-        return "one lists the versions it affects in a form that cannot be read"
+        return coded("versions-not-readable", "one lists the versions it affects in a form that cannot be read")
     return None
 
 

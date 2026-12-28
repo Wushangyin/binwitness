@@ -76,6 +76,15 @@ recognised in.
 `purl`, `name`, `version`, `locations`, and in `why_no_component` either `first-party` (you named it) or `name-not-public` (no public
 list has the package, and it has no finding).
 
+Where a scan says something in a sentence, such as a warning or a reason, a field beside it has what the sentence is made of:
+`warnings_coded` beside `warnings`, `reason_coded` beside `reason`, `method_coded` beside the `method` of a piece of evidence, and
+`not_checked_coded`, `targets_from_coded` and `text_coded` likewise. It is an object with a `code` and, in `values`, the names and
+numbers in the sentence, which can be such objects themselves; or a list of them, in the order of the sentences or of their parts.
+Where the parts are not put together as usual, by ", " between names and "; " between sentences, there is an object with the `parts`
+and what is `between` them.
+[The report in Chinese](#reporthtml) is made from these. The code says what a sentence means whatever its wording, which may change
+in any version; a later version can have more codes. Results of versions before 1.20.0 have none.
+
 ### `sbom.cdx.json`
 
 CycloneDX 1.5 SBOM with vulnerabilities, identity evidence, occurrences and the [dependency
@@ -200,7 +209,13 @@ File names, package names and the text of advisories are shown as text whatever 
 turn the order of others around, are written as their code, like `\u202e`. The page has no script, and its own policy keeps a browser from loading or
 running anything.
 
-It is in English, and its wording and layout may change in any version. For a program there is `binwitness.json`.
+It is in English, or in Chinese with `--language zh-CN`; the language of the system is not looked at. Both have the same numbers,
+names and links in the same places. In Chinese as well, names, versions, identifiers, options and what an advisory says stay as they
+are. What the scan has only in English is marked as such: the text of an error with 「原始诊断」, and a sentence of an earlier version
+that has no code with 「扫描记录原文」. No other command and no other file has a second language, so a result need not be scanned again
+for a report in the other one.
+
+The wording and the layout may change in any version. For a program there is `binwitness.json`.
 
 ### `reviews.json` and `reviews.csv`
 

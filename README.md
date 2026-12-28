@@ -198,6 +198,7 @@ CI](https://github.com/Wushangyin/binwitness/blob/main/docs/gate.md) says what c
 
 ```
 binwitness report out
+binwitness report out --language zh-CN      # in Chinese
 ```
 
 This makes `out/report.html` from a scan's result: one page for the browser or the printer, without scripts or anything to load. What

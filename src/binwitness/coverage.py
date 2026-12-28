@@ -11,7 +11,8 @@ from dataclasses import dataclass
 from binwitness import maven_names, registries, uncovered, vulns
 from binwitness.localdb import OSV_DATASET
 from binwitness.scan import lookup_failed
-from binwitness.uncovered import counted, shortened
+from binwitness.uncovered import counted, packages_of, shortened
+from binwitness.wording import said
 
 STOPS_A_GATE, INCOMPLETE_ALONE, NOT_KNOWN, OUT_OF_SCOPE = "stops-a-gate", "incomplete", "not-known", "out-of-scope"
 TITLES = {
@@ -80,25 +81,39 @@ def unchecked(result: dict) -> int:
 
 def not_checked(result: dict) -> str:
     """After a number of vulnerabilities. Nothing when all of it was looked up."""
-    return "".join(f"; {part}" for part in missing_from(unchecked(result), len(result["components"]), _counts(result)))
+    return "".join(f"; {part}" for part in missing_numbers(result))
+
+
+def missing_numbers(result: dict) -> list[str]:
+    return missing_from(unchecked(result), len(result["components"]), _counts(result))
 
 
 def missing_from(number: int, components: int, incomplete: dict) -> list[str]:
     """What a number of vulnerabilities leaves out, of a result or of what a comparison kept of it."""
-    out = [f"not checked for {number} of {counted(components, 'component')}"] if number else []
-    return out + [text.removeprefix("; ")] if (text := uncovered.not_opened(incomplete)) else out
+    out = [said("not checked for {number} of {components}", number=number, components=counted(components, "component"))] if number else []
+    return out + [text] if (text := uncovered.what_was_not_opened(incomplete)) else out
 
 
 def without_a_target(result: dict) -> str:
-    """After a number of steps or targets: what was not checked has none, nor has that whose advice could not be worked out."""
+    """After a number of steps or targets."""
+    return "".join(f"; {part}" for part in missing_targets(result))
+
+
+def missing_targets(result: dict) -> list[str]:
+    """What was not checked has none, nor has that whose advice could not be worked out."""
     apart = {purl for family in result.get("upgrade_families") or () if family["verdict"] == "unverified" for purl in family["members"]}
     number = sum(1 for item in result["components"] if vulns.is_not_checked(item) or item["purl"] in apart
                  or (item.get("upgrade") or {}).get("verdict") == "unverified")
-    return (f"; not known for {_of_components(result, number)}" if number else "") + not_opened(result)
+    out = [said("not known for {of_components}", of_components=_of_components(result, number))] if number else []
+    return out + [text] if (text := what_was_not_opened(result)) else out
 
 
 def not_opened(result: dict) -> str:
     return uncovered.not_opened(_counts(result))
+
+
+def what_was_not_opened(result: dict) -> str:
+    return uncovered.what_was_not_opened(_counts(result))
 
 
 def without_exploit_data(result: dict) -> bool:
@@ -108,12 +123,17 @@ def without_exploit_data(result: dict) -> bool:
 
 
 def without_a_license(result: dict) -> str:
-    """After the numbers of licenses. A name that was kept back has none looked up either, and is a gap of its own."""
+    """After the numbers of licenses."""
+    return f"; {missing}" if (missing := missing_licenses(result)) else ""
+
+
+def missing_licenses(result: dict) -> str:
+    """A name that was kept back has none looked up either, and is a gap of its own."""
     counts, components = _counts(result), result["components"]
     # Results of versions before 1.18.0 do not say of each whether it was looked up.
-    number = max(sum(said.get("looked_up") is False and "not_asked" not in said for item in components if (said := item.get("license"))),
+    number = max(sum(found.get("looked_up") is False and "not_asked" not in found for item in components if (found := item.get("license"))),
                  counts.get("licenses_not_looked_up", 0))
-    return f"; not looked up for {_of_components(result, number)}" if number else ""
+    return said("not looked up for {of_components}", of_components=_of_components(result, number)) if number else ""
 
 
 def _counts(result: dict) -> dict:
@@ -121,7 +141,7 @@ def _counts(result: dict) -> dict:
 
 
 def _of_components(result: dict, number: int) -> str:
-    return f"{number} of {counted(len(result['components']), 'component')}"
+    return said("{number} of {components}", number=number, components=counted(len(result["components"]), "component"))
 
 
 # ---- each of them ----
@@ -130,33 +150,35 @@ def gaps(result: dict) -> list[Gap]:
     """Lookups that failed or were not asked for, projects binwitness does not read, packages it has no version of, and jars it has no
     name for: with any of these, a table of the result ends in a row that says so."""
     out = [] if result["options"].get("vulnerabilities", True) else [
-        Gap(OUT_OF_SCOPE, "vulnerabilities_turned_off", text := "vulnerabilities not looked up (--no-vulns)", what=text, field="options")]
+        Gap(OUT_OF_SCOPE, "vulnerabilities_turned_off", text := said("vulnerabilities not looked up (--no-vulns)"), what=text, field="options")]
     out += incomplete(result)
     files, folders = uncovered.projects_and_packages(result.get("not_covered") or {})
     for ecosystem, found_at in files.items():
         out.append(Gap(OUT_OF_SCOPE, "project_files",
-                       f"{ecosystem} project files found, whose components are not in this result: {uncovered.first_few(found_at)}", len(found_at),
-                       f"what {counted(len(found_at), f'{ecosystem} project file')} ask{'s' if len(found_at) == 1 else ''} for", found_at[0], "not_covered"))
+                       said("{ecosystem} project files found, whose components are not in this result: {names}", ecosystem=ecosystem,
+                            names=uncovered.first_few(found_at)), len(found_at),
+                       said(("what {n} {ecosystem} project file asks for", "what {n} {ecosystem} project files ask for"), n=len(found_at),
+                            ecosystem=ecosystem), found_at[0], "not_covered"))
     if folders:
         names = uncovered.names_without_metadata(folders)
         out.append(Gap(NOT_KNOWN, "packages_without_metadata", uncovered.without_metadata(folders), len(names),
-                       f"{counted(len(names), 'Python package')} without metadata", names[0], "not_covered"))
+                       said("{packages} without metadata", packages=packages_of("Python", len(names))), names[0], "not_covered"))
     for (ecosystem, asks), text in zip((result.get("missing_dependencies") or {}).items(), uncovered.missing_dependencies(result)):
         if not (names := sorted({name for asked in asks.values() for name in asked})):
             continue
         follows = uncovered.not_in_it(len(names))
-        out.append(Gap(OUT_OF_SCOPE, "missing_dependencies", f"{text} ({follows})", len(names),
-                       f"{counted(len(names), f'{ecosystem} package')} asked for and not found", names[0], "missing_dependencies", follows))
+        out.append(Gap(OUT_OF_SCOPE, "missing_dependencies", said("{text} ({follows})", text=text, follows=follows), len(names),
+                       said("{packages} asked for and not found", packages=packages_of(ecosystem, len(names))), names[0], "missing_dependencies", follows))
+    told = uncovered.without_version_by_field(result)
     for field, (number, what, names) in uncovered.nameless(result).items():
-        out.append(Gap(OUT_OF_SCOPE if field == "outside_registry" else NOT_KNOWN, field, f"{number} {what}, not looked up: {uncovered.first_few(names)}",
-                       number, f"{number} {what}", names[0], field))
+        out.append(Gap(OUT_OF_SCOPE if field == "outside_registry" else NOT_KNOWN, field, told[field], number, what, names[0], field))
     if scripts := uncovered.packed_alone(result):
-        out.append(_at(scripts, NOT_KNOWN, "packed_scripts", f"{counted(len(scripts), 'packed script')} whose contents are not known"))
+        out.append(_at(scripts, NOT_KNOWN, "packed_scripts", said("{scripts} whose contents are not known", scripts=counted(len(scripts), "packed script"))))
     out += [Gap(OUT_OF_SCOPE, "taken_for_your_own", text, len(names), what, names[0], "kept_back")
             for text, what, names in registries.told_apart(result, registries.OWN)]
     out += [gap for gap in not_asked(result) if gap.name != BY_NAME]
     if unknown := [jar["locations"][0] for jar in result.get("unidentified") or [] if not lookup_failed(jar)]:
-        out.append(_at(unknown, NOT_KNOWN, "unidentified", f"{counted(len(unknown), 'jar')} that could not be identified"))
+        out.append(_at(unknown, NOT_KNOWN, "unidentified", said("{jars} that could not be identified", jars=counted(len(unknown), "jar"))))
     return out
 
 
@@ -184,12 +206,14 @@ def not_asked(result: dict) -> list[Gap]:
         return []
     out, as_of = [], result["summary"]["names_not_asked"]["public_as_of"]
     for name, listed, what, follows in (
-            ("names_not_asked", names, f"{counted(len(names), 'Maven package')} not asked about: not on the public list of {as_of}, so not sent",
-             "one that was published later is not on it either, and is looked up after binwitness db sync maven-hashes osv-maven"),
-            (BY_NAME, others, f"{counted(len(others), 'public Maven package')} asked about by name alone: no public list has the version, or the kind of file, "
-                     "so it was not sent", "")):
+            ("names_not_asked", names, said("{packages} not asked about: not on the public list of {as_of}, so not sent",
+                                            packages=counted(len(names), "Maven package"), as_of=as_of),
+             said("one that was published later is not on it either, and is looked up after binwitness db sync maven-hashes osv-maven")),
+            (BY_NAME, others, said("{packages} asked about by name alone: no public list has the version, or the kind of file, so it was not sent",
+                                   packages=counted(len(others), "public Maven package")), "")):
         if listed:
-            out.append(Gap(OUT_OF_SCOPE, name, f"{what}: {uncovered.first_few(listed)}{f' ({follows})' if follows else ''}", len(listed), what,
+            text = said("{what}: {names}", what=what, names=uncovered.first_few(listed))
+            out.append(Gap(OUT_OF_SCOPE, name, said("{text} ({follows})", text=text, follows=follows) if follows else text, len(listed), what,
                            listed[0], "names_not_asked", follows))
     return out
 
@@ -204,7 +228,8 @@ def incomplete(result: dict) -> list[Gap]:
     for name, number in (counts or {}).items():
         if not number:
             continue
-        text = INCOMPLETE.get(name, name.replace("_", " ") + ": {n}").format(n=number)
+        # A later version can have a lookup that this one does not know of.
+        text = said(INCOMPLETE[name], n=number) if name in INCOMPLETE else said("{lookup}: {n}", lookup=name.replace("_", " "), n=number)
         out.append(Gap(STOPS_A_GATE if name in UNCHECKED else INCOMPLETE_ALONE, name, text, int(number), text, field=_FIELDS.get(name, "warnings"),
                        follows=to_install(result, [name])))
     return out
@@ -214,21 +239,25 @@ def to_install(result: dict, gaps: Iterable[str] = tuple(_DATASETS)) -> str:
     """The command that installs the datasets which would have closed these gaps, and which the scan did not have."""
     of_use = {dataset for gap in gaps for dataset in _DATASETS.get(gap, ())}
     lacking = [name for name in (result.get("summary") or {}).get("datasets_to_install") or () if name in of_use]
-    return f"binwitness db sync {' '.join(lacking)} installs data that this scan did not have" if lacking else ""
+    return said("{command} installs data that this scan did not have", command=f"binwitness db sync {' '.join(lacking)}") if lacking else ""
+
+
+OF_SCRIPTS = {"unmatched_scripts": "{scripts} that no published package was found to have",
+              "unmatched_library_scripts": "{scripts} in published jars that no npm package was found to have, taken for the jars' own",
+              "bundled_scripts": "{scripts} packed from several libraries, not all of them known"}
 
 
 def others(result: dict) -> list[Gap]:
     """What the lines of the scripts and jars tell of as well. A result with nothing but these has always been one whose tables have no
     such row, which a program may go by. The vulnerabilities of a package that was asked about by name were all looked up."""
-    out = [_at(there, NOT_KNOWN, field, f"{counted(len(there), what)} {of_them}") for field, what, of_them in (
-        ("unmatched_scripts", "script", "that no published package was found to have"),
-        ("unmatched_library_scripts", "script", "in published jars that no npm package was found to have, taken for the jars' own"),
-        ("bundled_scripts", "script", "packed from several libraries, not all of them known")) if (there := after_a_look(result, field))]
+    out = [_at(there, NOT_KNOWN, field, said(text, scripts=counted(len(there), "script"))) for field, text in OF_SCRIPTS.items()
+           if (there := after_a_look(result, field))]
     known = (result.get("summary") or {}).get("dependencies") or {}
     if number := known.get("not_known", 0) + (known.get("merged_libraries") or {}).get("not_known", 0):
-        out.append(Gap(NOT_KNOWN, "dependencies", what := f"what {counted(number, 'jar')} depend{'s' if number == 1 else ''} on", number, what, field="components"))
+        what = said(("what {n} jar depends on", "what {n} jars depend on"), n=number)
+        out.append(Gap(NOT_KNOWN, "dependencies", what, number, what, field="components"))
     if images := result.get("images"):
-        out.append(_at(images, OUT_OF_SCOPE, "images", f"the packages of the operating system in {counted(len(images), 'container image')}"))
+        out.append(_at(images, OUT_OF_SCOPE, "images", said("the packages of the operating system in {images}", images=counted(len(images), "container image"))))
     return out + [gap for gap in not_asked(result) if gap.name == BY_NAME]
 
 
@@ -268,7 +297,7 @@ def remark(gap: Gap) -> str:
 
 
 def _at(found_at: Sequence[str], kind: str, field: str, what: str) -> Gap:
-    return Gap(kind, field, f"{what}: {uncovered.first_few(list(found_at))}", len(found_at), what, found_at[0], field)
+    return Gap(kind, field, said("{what}: {names}", what=what, names=uncovered.first_few(found_at)), len(found_at), what, found_at[0], field)
 
 
 def in_sections(found: Sequence[Gap], more: Iterable[str] = ()) -> str:

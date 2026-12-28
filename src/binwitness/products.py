@@ -16,11 +16,12 @@ from binwitness.archive import APPLICATIONS_OWN
 from binwitness.uncovered import first_few
 from binwitness.versions import compare, prerelease
 from binwitness.vulns import SEVERITIES
+from binwitness.wording import beside, coded, said
 
 HINT = "if NVD has it as a product, --product vendor:product:version checks that (binwitness products TEXT finds the name)"
 NAMED_BY_THE_USER = "product named by the user"
 # How a component is known that is the application itself, in a form that has no hash.
-STATED_OF_ITSELF = "pom.properties of a war, or of what was unpacked"
+STATED_OF_ITSELF = coded("stated-of-itself", "pom.properties of a war, or of what was unpacked")
 FIRST_PARTY = "first-party"
 # Where an application packed as one archive, or unpacked, keeps its classes and libraries.
 _INSIDE = re.compile(r"(?:!/|/)(?:BOOT|WEB)-INF/")
@@ -117,13 +118,13 @@ def not_checked(result: dict) -> list[dict]:
         if links.get(one.purl):
             continue
         rows.append({"application": one.label, "known_as": one.known, "purl": one.purl, "location": one.location,
-                     "text": f"{_of_its_package(one, items)}; {_as_a_product(one, items, links, candidates)}"})
+                     "text": beside([_of_its_package(one, items), _as_a_product(one, items, links, candidates)])})
     if not found and _has_a_project(result):
         products = len({cpe for held in links.values() for cpe in held})
         rows.append({"application": None, "known_as": None, "purl": None, "location": None, "text":
-                     "none of the components is known to be the application itself; NVD's records about a product were looked up only "
-                     f"for the {products} that components are linked with" if products else
-                     "none of the components is known to be the application itself; its vulnerabilities as a product were not checked"})
+                     said("none of the components is known to be the application itself; NVD's records about a product were looked up only "
+                          "for the {number} that components are linked with", number=products) if products else
+                     said("none of the components is known to be the application itself; its vulnerabilities as a product were not checked")})
     return rows
 
 
@@ -131,31 +132,37 @@ def _of_its_package(one: Application, items: dict[str, dict]) -> str:
     if one.known == "component":
         item = items[one.purl]
         if vulns.is_not_asked(item):
-            return "the name of its package is on no public list, so it was not sent to ask for advisories"
+            return said("the name of its package is on no public list, so it was not sent to ask for advisories")
         if vulns.is_not_checked(item):
-            return "the advisories of its package could not be looked up"
+            return said("the advisories of its package could not be looked up")
         found = len(item["vulnerabilities"])
-        return "the advisories of its package were checked, " + (
-            f"{found} appl{'ies' if found == 1 else 'y'} to this version" if found else "none applies to this version")
-    return {FIRST_PARTY: "it is first-party, so advisories of a package were not looked up",
-            maven_names.NAME: "the name of its package is on no public list, so there are no advisories of that to look up",
-            "unidentified": "it could not be identified, so advisories of a package were not looked up"}.get(
-        one.known, "it does not say what package it is, so advisories of one were not looked up")
+        return said(("the advisories of its package were checked, {n} applies to this version",
+                     "the advisories of its package were checked, {n} apply to this version"), n=found) if found else said(
+            "the advisories of its package were checked, none applies to this version")
+    return said(OF_NO_PACKAGE.get(one.known, OF_NO_PACKAGE["unnamed"]))
+
+
+OF_NO_PACKAGE = {
+    FIRST_PARTY: "it is first-party, so advisories of a package were not looked up",
+    maven_names.NAME: "the name of its package is on no public list, so there are no advisories of that to look up",
+    "unidentified": "it could not be identified, so advisories of a package were not looked up",
+    "unnamed": "it does not say what package it is, so advisories of one were not looked up",
+}
 
 
 def _as_a_product(one: Application, items: dict[str, dict], links: dict[str, dict], candidates: dict) -> str:
     if not candidates.get("checked"):
-        return "its vulnerabilities as a product were not checked (NVD's records were not looked at in this scan)"
-    text = "no NVD product is known for it, so its vulnerabilities as a product were not checked"
+        return said("its vulnerabilities as a product were not checked (NVD's records were not looked at in this scan)")
+    text = said("no NVD product is known for it, so its vulnerabilities as a product were not checked")
     if one.known == "component":
         item = items[one.purl]
         project = nvd.project(item["ecosystem"], item["name"])
         # Of the same release: what NVD has of the product may be on this one.
-        beside = next((other for ref, other in sorted(items.items()) if links.get(ref) and other["version"] == item["version"]
-                       and nvd.project(other["ecosystem"], other["name"]) == project), None)
-        if beside:
-            text += (f" (those of {beside['name']} {beside['version']}, of the same project, were, as "
-                     f"{', '.join(sorted(links[beside['purl']]))})")
+        sibling = next((other for ref, other in sorted(items.items()) if links.get(ref) and other["version"] == item["version"]
+                        and nvd.project(other["ecosystem"], other["name"]) == project), None)
+        if sibling:
+            return said("{text} (those of {name}, of the same project, were, as {products})", text=text, name=f"{sibling['name']} {sibling['version']}",
+                        products=beside(sorted(links[sibling["purl"]]), ", "))
     return text
 
 
@@ -165,7 +172,7 @@ def told(result: dict, shown: Callable[[str], str] = str) -> list[str]:
     by_text: dict[str, list[str]] = {}
     for row in not_checked(result):
         by_text.setdefault(row["text"], []).append(row["application"] and shown(row["application"]))
-    return [(f"{first_few(names)}: " if any(names) else "") + text for text, names in by_text.items()]
+    return [said("{what}: {outcome}", what=first_few(names), outcome=text) if any(names) else text for text, names in by_text.items()]
 
 
 # ---- the products the user names ----------------------------------------------------------------------
@@ -371,15 +378,16 @@ def _upgrade(version: str, ranges: dict[str, tuple[str, list[nvd.Match]]]) -> di
     for ident in block["remaining"]:
         covering = [match for match in ranges[ident][1] if covers(match, target or version)]
         if fixed := list(dict.fromkeys(match.end_excluding for match in covering if match.end_excluding)):
-            reason = f"NVD's range ends before {', '.join(fixed)}, and no version that it names is in fewer of them in all"
+            reason = coded("range-ends-before", "NVD's range ends before {versions}, and no version that it names is in fewer of them in all",
+                           versions=beside(fixed, ", "))
         elif last := list(dict.fromkeys(match.end_including for match in covering if match.end_including)):
-            reason = f"NVD's range ends with {', '.join(last)}, and which version has the fix is not said"
+            reason = coded("range-ends-with", "NVD's range ends with {versions}, and which version has the fix is not said", versions=beside(last, ", "))
         elif target and _begins_again(version, target, ranges[ident][1]):
-            reason = "another of NVD's ranges begins later on the same release line, and which version has the fix is not said"
+            reason = coded("range-begins-again", "another of NVD's ranges begins later on the same release line, and which version has the fix is not said")
         elif not covering:
-            reason = "NVD's ranges name nothing on the release line of the target, and do before and after it"
+            reason = coded("nothing-on-the-line", "NVD's ranges name nothing on the release line of the target, and do before and after it")
         else:
-            reason = "NVD names no version that has the fix"
+            reason = coded("no-version-with-the-fix", "NVD names no version that has the fix")
         why.setdefault(reason, []).append(ident)
     if why:
         block["why_remaining"] = [{"reason": reason, "ids": idents} for reason, idents in why.items()]

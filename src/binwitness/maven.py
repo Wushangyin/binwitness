@@ -22,7 +22,9 @@ from binwitness.jar import own_stem, split_name
 from binwitness.licenses import detect, pom_licenses
 from binwitness.maven_names import CLASSIFIER, EVERYBODY, UNDECIDED, VERSION
 from binwitness.net import Kind, Net, NetError, NotPublic, Unreadable
+from binwitness.origins import central_index_copy
 from binwitness.versions import compare
+from binwitness.wording import coded
 
 DEPS_DEV = "https://api.deps.dev/v3"
 CENTRAL = outgoing.CENTRAL
@@ -42,7 +44,7 @@ NAMESAKES = 5
 # build metadata (pom.xml, pom.properties) is in the same position: release builds rewrite the pom (Nacos
 # flattens it), and vendors strip it from the jars they rename.
 PACKAGING = re.compile(r"META-INF/(MANIFEST\.MF|INDEX\.LIST|[^/]+\.(SF|RSA|DSA|EC)|maven/.+)$", re.I)
-PACKAGING_TEXT = "the manifest, index, signatures and Maven build metadata"
+FILE_NAME = coded("file-name", "file name")
 SHA1 = re.compile(rb"\b[0-9a-fA-F]{40}\b")
 # Some checksum files name the file too ("SHA1(lib-1.0.jar)= ..."); a page may hold 40 hex digits by chance.
 CHECKSUM = Kind("a SHA-1 checksum", lambda body: bool(SHA1.search(body)) and len(body) < 1024 and b"<" not in body)
@@ -174,7 +176,7 @@ def lookup_hash(net: Net, sha1: str, filename: str, db=None, declared: tuple[str
             spelled = [c for c in indexed if own_stem(stem, c) != stem]
             own = None if spelled else _displaced(db, indexed, _without_group(db, stem), declared, package)
             pick = own[0] if own else _choose(spelled or indexed, stem, declared, package, db)
-            hit = {"coordinate": pick, "source": "Maven Central index, local copy", "licenses": None,
+            hit = {"coordinate": pick, "source": central_index_copy(), "licenses": None,
                    "alternatives": [c for c in indexed if c != pick], "namesakes": _namesakes(db, [pick, *indexed], package)}
             if own:
                 hit["named_by"] = own[1]
@@ -327,7 +329,7 @@ def _displaced(db, indexed: list, stem: str, declared, package) -> tuple[tuple[s
 
             group = min(groups, key=lambda g: (-_shared(g, namespace), not surrounds(g, artifact, version), (g, artifact) not in own,
                                                -len(db.maven_versions(g, artifact)), g))
-            return (group, artifact, version), "file name"
+            return (group, artifact, version), FILE_NAME
     return None
 
 

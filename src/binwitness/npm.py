@@ -9,7 +9,9 @@ from collections.abc import Iterator
 from dataclasses import dataclass, field
 from itertools import chain
 
-from binwitness.origins import ARCHIVE, FOLDER, REGISTRY, REPOSITORY, Found, hosts_of, not_all_listed, of_address, problem_of, text_of
+from binwitness.origins import (ARCHIVE, FOLDER, REGISTRY, REPOSITORY, Found, hosts_of, no_object, not_all_listed, not_json, not_listed_as, of_address,
+                                problem_of, text_of)
+from binwitness.wording import coded
 
 
 @dataclass
@@ -31,7 +33,7 @@ def parse(filename: str, data: bytes) -> Found:
         found = reader(text)
     except RecursionError:
         # Nested deeper than any package manager writes: not a file to read packages from.
-        return Found(problem="cannot be read as JSON (nested too deep)")
+        return Found(problem=not_json("nested too deep"))
     found.drop_unwritable()
     return found
 
@@ -86,16 +88,16 @@ def _package_lock(text: str) -> Found:
     try:
         lock = json.loads(text)
     except ValueError as error:
-        return Found(problem=f"cannot be read as JSON ({error})")
+        return Found(problem=not_json(error))
     if not isinstance(lock, dict):
-        return Found(problem="holds no JSON object")
+        return Found(problem=no_object())
     packages = lock.get("packages")
     if lock and not lock.keys() & {"name", "version", "lockfileVersion", "packages", "dependencies"}:
-        return Found(problem="does not list packages the way npm does")     # an error that was saved in its place
+        return Found(problem=not_listed_as("npm"))     # an error that was saved in its place
     # The first version leaves out the dependencies of a project without any; later ones always list the project itself.
     if not isinstance(packages if packages is not None else lock.get("dependencies", {}), dict) or (
             packages is None and "dependencies" not in lock and lock.get("lockfileVersion", 1) != 1):
-        return Found(problem="does not list packages the way npm does")
+        return Found(problem=not_listed_as("npm"))
     if isinstance(packages, dict) and packages:
         for path, entry in packages.items():
             if not path or not isinstance(entry, dict) or "node_modules/" not in path:
@@ -209,7 +211,7 @@ _NEEDS = ("dependencies:", "optionalDependencies:")
 def _yarn(text: str) -> Found:
     # yarn starts a line at its beginning for nothing but what an entry is for, however long that is.
     odd = next((line for line in _yaml_lines(text) if re.match(r"[^\s#]", line) and not line.endswith(":")), None)
-    found = Found(problem=problem_of(text) or (odd and "is not written as yarn writes it"))
+    found = Found(problem=problem_of(text) or (odd and coded("not-as-yarn-writes", "is not written as yarn writes it")))
     entries = yarn_entries(text)
     for entry in entries:
         if entry.specs != ["__metadata"] and not entry.is_patch():
@@ -259,7 +261,7 @@ def _pnpm(text: str) -> Found:
     locks = pnpm_documents(text)
     problem = problem_of(text) or next((lock.problem for lock in locks if lock.problem), None)
     if text.strip() and not re.search(r"(?m)^['\"]?lockfileVersion['\"]?:", text):
-        problem = problem or "states no lockfileVersion, as pnpm's do"
+        problem = problem or coded("no-lockfile-version", "states no lockfileVersion, as pnpm's do")
     return Found([package for lock in locks for package in _pnpm_scoped(lock)],
                  [stated for lock in locks for stated in lock.left_out], [name for lock in locks for name in lock.folders], problem,
                  elsewhere=[stated for lock in locks for stated in lock.elsewhere])
@@ -323,7 +325,7 @@ def _pnpm_document(text: str) -> PnpmLock:
                 if name:
                     packages[name] = {}
                 else:
-                    lock.problem = "lists packages in a way pnpm does not"
+                    lock.problem = coded("not-as-pnpm-lists", "lists packages in a way pnpm does not")
             elif name and indent == 4:
                 group = line.strip()
                 if held := _PNPM_HELD.match(line):
@@ -382,9 +384,9 @@ def _pnpm_document(text: str) -> PnpmLock:
         if fields.get("dev") in ("true", "false"):
             lock.flagged[key] = "dev" if fields["dev"] == "true" else "runtime"
     if (lock.roots or asked_for) and not packages:
-        lock.problem = "names dependencies and lists no packages"
+        lock.problem = coded("lists-no-packages", "names dependencies and lists no packages")
     elif major >= 9 and not packages.keys() <= {re.sub(r"\(.*$", "", key) for key in lock.snapshots}:
-        lock.problem = lock.problem or "ends before what its packages need: it may have been cut short"
+        lock.problem = lock.problem or coded("ends-too-early", "ends before what its packages need: it may have been cut short")
     else:
         lock.problem = lock.problem or not_all_listed(
             (key if key in packages else re.sub(r"\(.*$", "", key) for key in (
@@ -495,7 +497,7 @@ def _installed(text: str) -> Found:
     try:
         manifest = json.loads(text)
     except ValueError as error:
-        return Found(problem=f"cannot be read as JSON ({error})")
+        return Found(problem=not_json(error))
     if not isinstance(manifest, dict) or not isinstance(manifest.get("name"), str) or not manifest["name"] \
             or not _version(manifest.get("version")):
         return Found()

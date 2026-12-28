@@ -39,7 +39,7 @@ NVD 标为有争议的记录保留并标出。NVD 只在与另一产品（平台
 
 ## 归到另一个模块的 CVE
 
-OSV 常常只把一个 CVE 归到项目的另一个坐标下：整个发行版，即没有 jar 的 POM 或分发包（`org.apache.tomcat:tomcat`）；模块以前或后来的名字（`spring-cloud-gateway-server-webflux`）；或者缺陷所在的模块，而交付件里是把它打包在内的另一个 jar（`tomcat-embed-core` 里有 `tomcat-catalina` 的类）。
+OSV 常常只把一个 CVE 归到项目的另一个坐标下：整个发行版，即没有 jar 的 POM 或分发包（`org.apache.tomcat:tomcat`）；模块以前或后来的名字（`spring-cloud-gateway-server-webflux`）；或者缺陷所在的模块，而交付物里是把它打包在内的另一个 jar（`tomcat-embed-core` 里有 `tomcat-catalina` 的类）。
 
 OSV 对那个坐标的公告涵盖 Maven 组件的版本，并且满足下面一条时，就为该组件核对这个 CVE：
 
@@ -66,7 +66,7 @@ OSV 对组件自身的模块已有判断时以它为准：公告列的是该模�
 | `fixed_classes_not_in_sibling` | jar 里有修复改动过的类，其余改动过的类所在的包也都有，而对方模块的 jar 里一个也没有 |
 | `fixed_classes_only` | jar 里有修复改动过的类，其余改动过的类所在的包也都有，但读不到对方模块的类清单，无法比对。最弱的一种，标记为 `sibling_not_compared` |
 
-对方模块的类取自交付件里它的 jar，或用范围请求读取的已发布 jar 的文件目录。没有比对过的，或对方模块里没有任何修复改动过的类的，遇到下列反证之一就不列：厂商写明该版本不受影响；记录或厂商点名的模块既不是组件的，也不是公告的；已有发现把这个 CVE 落在交付件的另一个模块上；OSV 同时把它归给了某个有 jar 的模块（`tomcat` 之外还有 `tomcat-embed-core`）。
+对方模块的类取自交付物里它的 jar，或用范围请求读取的已发布 jar 的文件目录。没有比对过的，或对方模块里没有任何修复改动过的类的，遇到下列反证之一就不列：厂商写明该版本不受影响；记录或厂商点名的模块既不是组件的，也不是公告的；已有发现把这个 CVE 落在交付物的另一个模块上；OSV 同时把它归给了某个有 jar 的模块（`tomcat` 之外还有 `tomcat-embed-core`）。
 
 厂商在 CVE 记录里直接写出 Maven 坐标（`packageName`），且坐标旁边的版本包含组件版本的，也算厂商点名了模块。CVE-2026-23903 在 OSV 里归到 `shiro-spring`，Apache 的记录写的是 `shiro-web`。已知修复改动了哪些类、而组件的 jar 里一个也没有时不算：CVE-2025-33042 的记录写的是 `org.apache.avro:avro`，修复的代码在 `avro-compiler`。
 
@@ -98,13 +98,13 @@ CPE 能通到、但没有成对的，在摘要的 `pairs_left_out` 和一条警�
 
 ## 无法归属到模块的公告
 
-有些公告针对交付件里某个库所属的项目，却无从判断缺陷在哪个模块。已知被利用的 CVE-2022-22947 就是一例：OSV 把它归到没有 jar 的 `org.springframework.cloud:spring-cloud-gateway`，而交付件里是 `spring-cloud-gateway-server` 2.2.9。binwitness 不猜是哪个模块，而是把这类公告单独列出：既不是发现，也不是候选，不进任何漏洞数或候选数，也不影响门禁。
+有些公告针对交付物里某个库所属的项目，却无从判断缺陷在哪个模块。已知被利用的 CVE-2022-22947 就是一例：OSV 把它归到没有 jar 的 `org.springframework.cloud:spring-cloud-gateway`，而交付物里是 `spring-cloud-gateway-server` 2.2.9。binwitness 不猜是哪个模块，而是把这类公告单独列出：既不是发现，也不是候选，不进任何漏洞数或候选数，也不影响门禁。
 
 ```
 not placed   2 advisories on projects that the delivery holds modules of, where nothing tells which module has the flaw; neither findings nor candidates: org.springframework.cloud:spring-cloud-gateway: CVE-2022-22947 (known to be exploited), CVE-2021-22051 (unplaced_advisories in binwitness.json); 8 others only counted, each with the reason (unplaced_advisories_not_listed there)
 ```
 
-`binwitness.json` 的 `unplaced_advisories` 按公告所在的坐标一行（共有同一个 CVE 的坐标合为一行），写明该坐标的 jar 是什么情况、有哪些 CVE 和 OSV 给出的版本、交付件里同一 groupId 下有哪些模块，以及它们是不是同一个项目。是不是同一个项目按父 POM 判断，自身另有版本号、下面挂着互不相干项目的父 POM 不算；不写父 POM 的构建（如 Gradle）无从判断，这些行排在能确定的后面。两组里都是含已知被利用 CVE 的排在前面。[`report`](output.md#reporthtml) 把它们放在候选一节，MCP 服务的 `list_candidates` 也会给出。
+`binwitness.json` 的 `unplaced_advisories` 按公告所在的坐标一行（共有同一个 CVE 的坐标合为一行），写明该坐标的 jar 是什么情况、有哪些 CVE 和 OSV 给出的版本、交付物里同一 groupId 下有哪些模块，以及它们是不是同一个项目。是不是同一个项目按父 POM 判断，自身另有版本号、下面挂着互不相干项目的父 POM 不算；不写父 POM 的构建（如 Gradle）无从判断，这些行排在能确定的后面。两组里都是含已知被利用 CVE 的排在前面。[`report`](output.md#reporthtml) 把它们放在候选一节，MCP 服务的 `list_candidates` 也会给出。
 
 一个 groupId 下可能有许多项目，它们的公告会碰巧涵盖彼此的版本，所以其余的只计数，逐条写在 `unplaced_advisories_not_listed` 里，`reason` 取下列第一个符合的：
 
@@ -112,13 +112,13 @@ not placed   2 advisories on projects that the delivery holds modules of, where 
 |---|---|
 | `told_already` | 该 CVE 在本次结果里已是发现或候选 |
 | `version_not_affected` | 记录或厂商公告写明该版本不受影响；或只有早已停用的坐标涵盖该版本，而另一个模块的范围到该版本已经结束 |
-| `module_delivered` | 公告所指的模块就在交付件里，其版本不在公告范围内 |
+| `module_delivered` | 公告所指的模块就在交付物里，其版本不在公告范围内 |
 | `names_another_module` | 记录或厂商公告点名了别的模块 |
 | `fixed_classes_not_delivered` | 修复改动的类或记录点名的类不在交付的 jar 里 |
 | `range_from_the_first_version` | 只凭一个没写明起始版本线的范围涵盖该版本 |
-| `jar_not_delivered` | 公告所指的模块有这个版本的 jar，交付件里没有 |
+| `jar_not_delivered` | 公告所指的模块有这个版本的 jar，交付物里没有 |
 | `no_jar_of_this_version` | 公告所指的模块有 jar，但没有这个版本的 |
-| `another_project` | 按父 POM、双方各自发布过的版本，或交付件里的另一个模块判断，公告针对的是该 groupId 下的另一个项目 |
+| `another_project` | 按父 POM、双方各自发布过的版本，或交付物里的另一个模块判断，公告针对的是该 groupId 下的另一个项目 |
 
 已知被利用的 CVE 也照此处理，没有例外。
 

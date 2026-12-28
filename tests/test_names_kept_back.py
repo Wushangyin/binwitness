@@ -375,7 +375,7 @@ def test_the_names_in_what_a_published_jar_holds_are_public(tmp_path, by):
 # ---- offline, after a scan that kept names back ----
 
 def results_of(result):
-    kept = {key: value for key, value in result.items() if key not in ("identity", "started", "finished", "data_sources", "options", "warnings")}
+    kept = {key: value for key, value in result.items() if key not in ("identity", "started", "finished", "data_sources", "options", "warnings", "warnings_coded")}
     kept["summary"] = {key: value for key, value in result["summary"].items() if key not in ("requests", "offline")}
     return kept
 

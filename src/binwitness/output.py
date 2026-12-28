@@ -19,6 +19,7 @@ from binwitness.plan import HOST, advice_text, crossing, crossing_text, families
 from binwitness.tree import brought_in
 from binwitness.versions import compare
 from binwitness.vulns import SEVERITIES
+from binwitness.wording import beside, said
 
 _TECHNIQUE = {"exact": ("hash-comparison", 1.0), "content": ("hash-comparison", 0.9),
               "declared": ("manifest-analysis", 0.7), "trace": ("binary-analysis", 0.5)}
@@ -452,17 +453,17 @@ def components_csv(result: dict, path: Path):
 
 def licenses_of(component: dict) -> str:
     license_ = component.get("license") or {}
-    return "; ".join(license_.get("expressions") or license_.get("names") or [])
+    return beside(license_.get("expressions") or license_.get("names") or [])
 
 
 def why_no_license(component: dict, result: dict) -> str:
     looked_up = (component.get("license") or {}).get("looked_up")
     if "not_asked" in (component.get("license") or {}):
-        return "not asked: no public list has the name or the version"
+        return said("not asked: no public list has the name or the version")
     if not result["options"].get("licenses", True) or looked_up is False:
-        return "not looked up"
+        return said("not looked up")
     # The results of versions before 1.18.0 do not tell the two apart.
-    return "looked up, none found" if looked_up else "not known"
+    return said("looked up, none found") if looked_up else said("not known")
 
 
 def brought_in_by(component: dict) -> list[str]:
@@ -470,7 +471,7 @@ def brought_in_by(component: dict) -> list[str]:
     found = brought_in(component)
     ways = [" > ".join(path) for path in found["paths"] if len(path) > 1][:3]
     more = found["total"] - len(ways) - sum(1 for path in found["paths"] if len(path) == 1)
-    return (["the project itself"] if found["direct"] else []) + ways + ([f"{more} more"] if more > 0 else [])
+    return ([said("the project itself")] if found["direct"] else []) + ways + ([said("{n} more", n=more)] if more > 0 else [])
 
 
 def _brought_in_text(component: dict) -> str:
@@ -565,21 +566,30 @@ def what_of_it(step: dict, shown: Callable[[str], str] = str) -> list[str]:
     parts = []
     for purl in step.get("members") or ():
         one = alone.get(purl, {})
-        said = [f"{len(one[key])} {verb}: {' '.join(one[key])}" for key, verb in (("remaining", "remain"), ("introduced", "brought in"))
-                if one.get(key)] + ([f"alone it would need {one['own_target']}"] if one.get("own_target") else [])
-        parts.append(shown(purl) + (f" ({'; '.join(said)})" if said else ""))
-    return parts + [f"{shown(one['component'])} (left behind: last release {one['last_version']})" for one in step.get("left_behind") or ()]
+        told = [said("{n} remain: {ids}", n=len(one["remaining"]), ids=beside(one["remaining"], " "))] if one.get("remaining") else []
+        told += [said("{n} brought in: {ids}", n=len(one["introduced"]), ids=beside(one["introduced"], " "))] if one.get("introduced") else []
+        told += [said("alone it would need {version}", version=one["own_target"])] if one.get("own_target") else []
+        parts.append(said("{what} ({told})", what=shown(purl), told=beside(told)) if told else shown(purl))
+    return parts + [said("{name} (left behind: last release {version})", name=shown(one["component"]), version=one["last_version"])
+                    for one in step.get("left_behind") or ()]
 
 
 def step_notes(step: dict) -> list[str]:
     """What to know before a step is taken."""
     if step["action"] == HOST:
-        return [step["meaning"]] + ([f"advice for the host itself: {step['host_upgrade']}"] if step["host_upgrade"] else [])
-    notes = [*step.get("caveats", ()), *(f"{x['id']} comes from the advisory of {x['via']} (fixed: {', '.join(x['fixed']) or 'none listed'})"
-                                         for x in step.get("via_alias") or ())]
-    if step.get("osv_fixed") and not step["target"]:
-        notes.append(f"the advisories name as fixed: {', '.join(step['osv_fixed'])}")
+        return [step["meaning"]] + ([said("advice for the host itself: {advice}", advice=step["host_upgrade"])] if step["host_upgrade"] else [])
+    notes = [*step.get("caveats", ()), *(
+        said("{id} comes from the advisory of {name} (fixed: {versions})", id=x["id"], name=x["via"], versions=beside(x["fixed"], ", ")) if x["fixed"]
+        else said("{id} comes from the advisory of {name} (fixed: none listed)", id=x["id"], name=x["via"]) for x in step.get("via_alias") or ())]
+    if not step["target"] and (versions := named_as_fixed(step)):
+        notes.append(said("the advisories name as fixed: {versions}", versions=versions))
     return notes
+
+
+def named_as_fixed(entry: dict) -> str:
+    """CVE-2023-26464: 2.0; GHSA-x: 1.2, 2.1. A vulnerability with no version there is not one that is fixed."""
+    return beside(said("{what}: {outcome}", what=ident, outcome=beside(versions, ", ")) for ident, versions in (entry.get("osv_fixed") or {}).items()
+                  if versions)
 
 
 def fixed_elsewhere(step: dict) -> str:
@@ -594,7 +604,7 @@ def step_ways(step: dict) -> list[str]:
     """From which dependencies of the project's own the ways lead to what a step changes."""
     ways = step.get("brought_in_by") or {}
     more = ways.get("total", 0) - len(ways.get("paths", ())) - (1 if ways.get("direct") else 0)
-    return (["the project itself"] if ways.get("direct") else []) + list(ways.get("paths", ())) + ([f"{more} more"] if more > 0 else [])
+    return ([said("the project itself")] if ways.get("direct") else []) + list(ways.get("paths", ())) + ([said("{n} more", n=more)] if more > 0 else [])
 
 
 def _upgrade_row(step: dict, number: int | str) -> list:
@@ -614,7 +624,7 @@ def _upgrade_row(step: dict, number: int | str) -> list:
 def lower_of(step: dict) -> list[str]:
     """Why a step, or each of those inside a host, goes to a later version than one that an advisory names as fixed."""
     if bundled := step.get("bundled"):
-        return [f"{name_of(one['component'])}: {text}" for one in bundled for text in lower_of(one)]
+        return [said("{what}: {outcome}", what=name_of(one["component"]), outcome=text) for one in bundled for text in lower_of(one)]
     return upgrades.lower_texts(step.get("lower_fixed_versions") or (), uncovered.first_few)
 
 
@@ -840,7 +850,7 @@ def render_summary(result: dict) -> str:
         number = sum(len({name for asked in asks.values() for name in asked}) for asks in result["missing_dependencies"].values())
         lines.append(f"MISSING      {'; '.join(missing)} ({uncovered.not_in_it(number)}; see warnings, and missing_dependencies in binwitness.json)")
     if nameless := uncovered.nameless(result):
-        lines.append("NO VERSION   " + "; ".join(f"{number} {what}, not looked up: {uncovered.one_of(names)}" for number, what, names in nameless.values())
+        lines.append("NO VERSION   " + "; ".join(f"{what}, not looked up: {uncovered.one_of(names)}" for _, what, names in nameless.values())
                      + f" (see {', '.join(nameless)} in binwitness.json)")
     if packed := uncovered.packed_alone(result):
         lines.append(f"NOT KNOWN    {uncovered.counted(len(packed), 'packed script')} whose contents are not known: {uncovered.one_of(packed)} "

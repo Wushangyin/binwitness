@@ -630,7 +630,7 @@ def test_a_product_that_the_user_named_is_a_step_among_the_others(tmp_path):
 
 def test_what_is_said_of_a_step_never_vouches_for_a_version():
     from binwitness import plan as planning
-    for text in (planning.LEFT_BEHIND_TEXT, *PRODUCT_TEXT.values(), planning.PRODUCT_CAVEAT, planning.ITSELF_CAVEAT, planning.LATER_CAVEAT):
+    for text in (planning.LEFT_BEHIND_TEXT, *PRODUCT_TEXT.values(), planning.PRODUCT_CAVEAT, *planning.ITSELF_CAVEAT, planning.LATER_CAVEAT):
         assert not FORBIDDEN.search(text)
 
 
