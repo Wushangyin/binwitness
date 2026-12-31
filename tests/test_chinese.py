@@ -13,7 +13,7 @@ from pathlib import Path
 
 import pytest
 
-from binwitness import archive, cli, comparison, coverage, gate, licenses, output, reachability, report, uncovered, upgrades, vulns, wording
+from binwitness import archive, cli, comparison, coverage, gate, licenses, nvd, output, reachability, report, uncovered, upgrades, vulns, wording
 from binwitness.chinese import BY_CODE, CHINESE, TEXTS
 from binwitness.wording import CODED, ENGLISH, Language, beside, coded, said, stored, stored_list, stored_parts, without_codes
 from both_languages import ORIGINAL, Cells, differences
@@ -57,7 +57,7 @@ HANDED_ON = {
     # What another module said already, or what a result has.
     ("wording", "template"): [],
     **{("report", made): [] for made in ("label", "warning", "step['meaning']", "stored(jar, 'reason')", "reachability.outcome(found)")}}
-OF_TABLES = {"counted", "caveat", "caveat_text", "family_word", "_cited_as", "_source"}
+OF_TABLES = {"counted", "caveat", "caveat_text", "family_word", "_cited_as", "_source", "_left_out_as"}
 
 
 def templates_in(table):
@@ -149,6 +149,7 @@ def test_every_code_has_its_chinese_and_the_english_beside_it_is_what_is_said():
     wanted |= {(code + kind, text) for kind, texts in upgrades.CAVEAT_TEXTS.items() for code, text in texts.items()}
     wanted |= {(f"license/{family}", word) for family, word in licenses.FAMILY_WORDS.items()}
     wanted |= {(f"fix/{code}", text) for table in (reachability.CITED_AS, reachability.SOURCES, reachability.READ_FROM) for code, text in table.items()}
+    wanted |= {(reason.replace("_", "-"), text) for reason, text in nvd.LEFT_OUT.items() if reason.startswith("sibling_")}
     assert not wanted ^ {(code, english) for code, (english, _) in BY_CODE.items()}
 
 
@@ -179,14 +180,16 @@ TURNED = {
     "{n:,} packages from {hosts} were taken for the deliverer's own and not looked up: nothing from there is known as public.": "hosts n:,",
     "{n:,} record in {file}; what they conclude is not part of this report": "file n:,",
     "{n:,} records in {file}; what they conclude is not part of this report": "file n:,",
+    "and {n} more for {component}, lower than these (lower_fixed_versions in binwitness.json)": "component n",
+    "no potential path from the application was found, and {n:,} of {of:,} could not be analysed": "of:, n:,",
     "{n:,} {there}": "there n:,",
     "{n:,} {there}: {ids}": "there n:, ids",
     "{n:,} {what}": "what n:,",
     "{number} of {components}": "components number",
     "{n} of {total} target classes (the others not searched)": "total n",
     "{n} of {total} target classes (the others not searched: shadowed by the application's classes of the same name)": "total n",
-    "{outcome} on {day} ({asked}): {n:,} finding counted, {accepted:,} accepted": "day outcome asked n:, accepted:,",
-    "{outcome} on {day} ({asked}): {n:,} findings counted, {accepted:,} accepted": "day outcome asked n:, accepted:,",
+    "{outcome} on {day} ({asked}): {n:,} finding counted, {accepted:,} accepted; a vulnerability in several components is one for each": "day outcome asked n:, accepted:,",
+    "{outcome} on {day} ({asked}): {n:,} findings counted, {accepted:,} accepted; a vulnerability in several components is one for each": "day outcome asked n:, accepted:,",
     "{packages} from {hosts} not looked up ({because})": "hosts packages because",
     "{packages} without metadata in {folders}: {names}": "folders packages names",
     "{product} was looked up as a product, by the version ranges in NVD's records: {n:,} of {records:,} cover this version": "product records:, n:,",
@@ -229,7 +232,6 @@ SAID_OTHERWISE = {
     "jsDelivr file-hash index,": (0, 1),
     "manifest {digest} is": (0, 1),
     "neither a RAR": (1, 2),
-    "nothing is left": (1, 0),
     "nothing says that {target}": (3, 2),
     "only a version": (1, 0),
     "requirements files not": (5, 3),
@@ -243,6 +245,7 @@ SAID_OTHERWISE = {
     "{n} library was": (1, 2),
     "{n} of the records name this": (2, 3),
     "{n} of the records names": (2, 3),
+    "{number} without a match": (3, 2),
     "{where}: could not": (1, 2),
 }
 

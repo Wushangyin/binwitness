@@ -1191,12 +1191,23 @@ def told_by_scripts(result: dict) -> list[str]:
         if same := hint.get("same_as"):
             same_as[f"{same['package']}@{same['version']}"].append(at)
 
-    def about(by_name: dict[str, list[str]]) -> dict:
-        return {"number": len({at for there in by_name.values() for at in there}),
-                "names": first_few([f"{name} ({nearest_first(there)[0]})" for name, there in sorted(by_name.items())])}
-    return ([said("{number} without a match by what the file says it is, which npm does not confirm: {names}", **about(says))] if says else []) + (
-        [said("{number} the same as a file that a package has only among its examples, its tests or what it carries of others: {names}",
-              **about(same_as))] if same_as else [])
+    told = []
+    for by_name in (says, same_as):
+        number, names = len({at for there in by_name.values() for at in there}), first_few([
+            f"{name} ({nearest_first(there)[0]})" for name, there in sorted(by_name.items())])
+        if not number:
+            continue
+        # The names are fewer than the scripts where several say the same, which would read as a number that is wrong.
+        if number == len(by_name):
+            told.append(said("{number} without a match by what the file says it is, which npm does not confirm: {names}" if by_name is says else
+                             "{number} the same as a file that a package has only among its examples, its tests or what it carries of others: {names}",
+                             number=number, names=names))
+        else:
+            told.append(said("{number} without a match by what the file says it is, which npm does not confirm, {different} different in all: {names}"
+                             if by_name is says else
+                             "{number} the same as a file that a package has only among its examples, its tests or what it carries of others, from "
+                             "{different} versions of packages in all: {names}", number=number, different=len(by_name), names=names))
+    return told
 
 
 LONGEST_PATH = 60

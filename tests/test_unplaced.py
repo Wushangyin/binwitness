@@ -839,7 +839,7 @@ def test_what_nothing_places_is_told_of_in_every_output_and_counts_nowhere(tmp_p
                     "(unplaced_advisories in binwitness.json); 1 other only counted, each with the reason (unplaced_advisories_not_listed there)")
 
     written = report.write(result, out, out).read_text("utf-8")
-    assert "2 more CVEs are attributed to a project that the delivery holds modules of" in written
+    assert "2 CVEs are attributed to a project that, going by the groupId, the delivery may hold modules of" in written
     assert "CVE-2025-1001 (critical, known to be exploited); CVE-2025-1003 (low)" in written
     assert f"{GROUP}:gate-server 2.2.9</code> (not known whether it is of that project)" in written
 
@@ -865,7 +865,7 @@ def test_they_stand_beside_the_candidates_where_there_are_some(tmp_path, monkeyp
     assert (result["candidates"]["CVE-2025-1004"]["record_from"], found["records_from_cna"], found["records_from_osv"]) == ("osv", 0, 1)
     assert "CNAs published" not in render_summary(result)
     written = report.write(result, out, out).read_text("utf-8")
-    assert "1 CVE record " in written and "1 more CVE is attributed to a project that the delivery holds modules of" in written
+    assert "1 CVE record " in written and "1 CVE is attributed to a project that, going by the groupId, the delivery may hold modules of" in written
     assert f"{GROUP}:gate-parent</code> (not known whether it has a jar)" in written
     assert "nothing was told" not in render_summary(result)
     result["summary"]["candidates"]["pairs_not_told_because"] = {"failed": 1, "offline": 2}

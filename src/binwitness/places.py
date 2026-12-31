@@ -67,7 +67,7 @@ _KINDS = frozenset("""
 # The words of the warnings that are no part of a longer phrase of binwitness's own, and those of the errors that Python raises about
 # an archive or a file it cannot read.
 _PLAIN_WORDS = frozenset("""
-    _unsupported a accepts an and another any are as asks at be before by candidate candidates component components could do does for from if in into is
+    _unsupported a accepts an and another any are as asks at be because before by candidate candidates component components could do does for from if in into is
     it its lock looked may more no not of offline older on one only or others project projects requirement requirements s state
     states than that the them they this to up versions was were with without
     file files folder folders jar jars library libraries package packages entry entries

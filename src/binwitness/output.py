@@ -624,7 +624,7 @@ def _upgrade_row(step: dict, number: int | str) -> list:
 def lower_of(step: dict) -> list[str]:
     """Why a step, or each of those inside a host, goes to a later version than one that an advisory names as fixed."""
     if bundled := step.get("bundled"):
-        return [said("{what}: {outcome}", what=name_of(one["component"]), outcome=text) for one in bundled for text in lower_of(one)]
+        return [text for one in bundled for text in upgrades.lower_texts(one.get("lower_fixed_versions") or (), uncovered.first_few, name_of(one["component"]))]
     return upgrades.lower_texts(step.get("lower_fixed_versions") or (), uncovered.first_few)
 
 

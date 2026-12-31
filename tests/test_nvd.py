@@ -850,9 +850,9 @@ def test_the_hash_index_tells_a_module_has_a_jar_and_offline_the_rest_is_counted
     assert counted["CVE-2025-3102"] == counted["CVE-2025-3108"] == "jar_not_delivered"
     assert summary["siblings_not_read"] == 6
     assert nvd.siblings_left_out(summary, True) == ("candidates: 22 pairs for CVEs OSV attributes to another module of "
-                                                    "the project left out (sibling_not_read 22); an online scan can "
-                                                    "tell 22 of them")
-    assert nvd.siblings_left_out(summary, False).endswith("(sibling_not_read 22)")
+                                                    "the project left out (22 because the module OSV names could not "
+                                                    "be read); an online scan can tell 22 of them")
+    assert nvd.siblings_left_out(summary, False).endswith("left out (22 because the module OSV names could not be read)")
     assert nvd.siblings_left_out({"pairs_left_out": {"names_another_module": 2}}, True) is None
 
 
@@ -1641,7 +1641,7 @@ def test_siblings_reach_the_files_and_the_mcp_tools(tmp_path, delivery, world, s
     assert rows[("CVE-2025-3102", embed)]["module not determined by the record"] == ""
     text = render_summary(result)
     assert "(reached by a CVE OSV attributes to another module of the project 4), flagged for review: none" in text
-    assert ("the record names another module 2, the jar holds none of the code of the module OSV names 6, nothing tells which "
+    assert ("the record names another module 2, the jar lacks the classes concerned, or most of those of the module OSV names 6, nothing tells which "
             "module of the project the CVE is in 6, the module OSV names could not be read 3, the CVE is placed on another "
             "module of the project 3") in text
     assert ("of 3 more pairs of an advisory and a component nothing was told, since the advisory is about another module of the "

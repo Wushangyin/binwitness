@@ -20,7 +20,7 @@ matched by its CVE and package, whatever the version, and each gets one status w
 | `fixed` | the component is at another version that the finding does not affect, or is no longer delivered |
 | `remaining` | still found, at the same version or at the new one |
 | `new` | not in the old scan: a component or version that was not there, an advisory published since, or something the old scan had not checked |
-| `unconfirmed` | not found, but the new scan does not show why: its lookup failed, or the component is gone while its file (or the jar that held it) is there unidentified, a requirement or script names it without a version, a package of its name now comes from a repository, a folder or a Linux distribution instead of the registry, its lock file gave way to packed scripts, some files were not read or not looked up, its project came without its build or lock file, or the new scan was told to leave out more |
+| `unconfirmed` | not found, but the new scan does not show why: its lookup failed, or the component is gone while its file (or the jar that held it) is there, unidentified or taken for one of your own, a jar that is new could not be looked up, a requirement or script names it without a version, a package of its name now comes from a repository, a folder or a Linux distribution instead of the registry, its lock file gave way to packed scripts, some files were not read, or scripts not looked up, its project came without its build or lock file, or the new scan was told to leave out more |
 | `no-longer-reported` | the same version is still delivered: the advisories changed, not the delivery. Or the very file is, and the new scan identifies it as another component (`identified-differently`) |
 
 The numbers of findings are of vulnerabilities in a package: one that is in two packages counts twice. If a scan did not look
@@ -143,7 +143,11 @@ version, no longer tells what it has, a requirement names it without a version, 
 files where the package was. A newer version beside a file that the new scan was
 told to `--exclude`, or could not read, does not make up for it either. This is told folder by folder: that another project
 states a version now, or no longer has such a jar, does not make up for it. What could not be read counts only against
-the packages that it can hold, so that a jar that was not looked up leaves no npm package open.
+the packages that it can hold, so that a jar that was not looked up leaves no npm package open. Nor does a jar that
+could not be looked up count if the old delivery had it as well, the same byte for byte. Another build of it counts as a new
+one, under the same name too, since what was merged into it is not known. Where the jars of your own are new in every
+delivery, name them in both scans by how their file names begin (`--first-party-jar shop-`): they are not looked up then, so
+that they do not count here. `--first-party-group com.acme` does the same for those that state their Maven coordinates.
 
 When a component went but its vulnerability is still there in another package (new coordinates, for one), the
 row of the old package lists it in `same_vulnerability_in`, and the summary counts such rows.

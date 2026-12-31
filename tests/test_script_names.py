@@ -377,7 +377,13 @@ def test_what_npm_does_not_confirm_is_told_and_no_component(tmp_path):
 def test_scripts_that_say_the_same_of_themselves_are_all_counted():
     grid, unnamed = {"says": {"name": "Acme Grid", "version": "2.1.0"}}, {"says": {"name": "Acme Grid", "version": None}}
     assert uncovered.told_by_scripts({"script_hints": {"app/a.js": grid, "app/b.js": grid, "app/c.js": unnamed}}) == [
-        "2 without a match by what the file says it is, which npm does not confirm: Acme Grid 2.1.0 (app/a.js)"]
+        "2 without a match by what the file says it is, which npm does not confirm, 1 different in all: Acme Grid 2.1.0 (app/a.js)"]
+    assert uncovered.told_by_scripts({"script_hints": {"app/a.js": grid, "app/c.js": unnamed}}) == [
+        "1 without a match by what the file says it is, which npm does not confirm: Acme Grid 2.1.0 (app/a.js)"]
+    same = {"same_as": {"package": "acme-kit", "version": "1.0.0"}}
+    assert uncovered.told_by_scripts({"script_hints": {"app/a.js": same, "app/b.js": same, "app/c.js": {"same_as": {"package": "acme-ui", "version": "3.1.0"}}}}) == [
+        "3 the same as a file that a package has only among its examples, its tests or what it carries of others, from 2 versions of packages in all: "
+        "acme-kit@1.0.0 (app/a.js), acme-ui@3.1.0 (app/c.js)"]
 
 
 def test_what_a_script_says_of_itself_is_only_counted_at_masked_access(tmp_path):

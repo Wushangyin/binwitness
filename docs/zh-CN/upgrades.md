@@ -12,7 +12,7 @@
 | `relocated` | 构件已迁到新坐标（其 POM 写明），新坐标下有版本比旧坐标的任何版本都能离开更多公告：`target_package` 给出新坐标，`same_coordinates` 保留针对旧坐标的建议 |
 | `no-published-fix` | 这个坐标没有任何已发布版本能离开更多公告（log4j 1.x）：替换或移除 |
 | `remove-malicious` | 恶意包：移除，它的任何版本都不算升级。查询该包的公告失败时仍建议移除，附上 `advisories-unread` 提示。该组件计入 `summary.incomplete.upgrade_advisories_not_read`，MCP 返回 `lookups_complete: false` |
-| `unverified` | 读不到版本列表或公告（有一条不是记录，或受影响版本写成读不了的形式）；读到了的话，列出公告自己写的修复版本，未经核实 |
+| `unverified` | 没有能够核实的升级版本：例如读不到版本列表或公告（有一条不是记录，或受影响版本写成读不了的形式）；读到了的话，列出公告自己写的修复版本，未经核实 |
 
 ## 目标版本的选法
 

@@ -16,7 +16,7 @@ order to take it.
 | `relocated` | the artifact moved to new coordinates (its POM says so), and a release there leaves out more advisories than any release of the old ones: `target_package` names them, `same_coordinates` keeps the advice for the old ones |
 | `no-published-fix` | no published version of this coordinate leaves out more advisories (log4j 1.x): replace or remove it |
 | `remove-malicious` | a malicious package: remove it; no version of it is an upgrade. If the package advisory lookup fails, the advice still stands with an `advisories-unread` caveat. The component counts toward `summary.incomplete.upgrade_advisories_not_read` and MCP reports `lookups_complete: false` |
-| `unverified` | the version list or the advisories could not be read (one of them not a record, or listing the versions it affects in a form that cannot be read); the advisories' own fixed versions, where they were read, are listed, unchecked |
+| `unverified` | no upgrade could be verified: for one, the version list or the advisories could not be read (one of them not a record, or listing the versions it affects in a form that cannot be read); the advisories' own fixed versions, where they were read, are listed, unchecked |
 
 ## How the target is chosen
 

@@ -8,6 +8,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import re
 from collections import defaultdict
 from collections.abc import Iterable, Iterator, Sequence
 from pathlib import Path
@@ -31,7 +32,7 @@ KNOWN_BY = {
     "exact": "the file is a published one, byte for byte",
     "content": "every entry in the file is that of a published one",
     "declared": "the file itself, a lock file or the metadata of an installed package says so, and nothing else confirms it",
-    "trace": "nothing is left of it but a version number, in what it was merged or packed into",
+    "trace": "only version information in a file tells of it, and that file can be the library itself or what it was merged or packed into",
 }
 CONFIDENCE = {kind: kind for kind in KNOWN_BY}
 # What says nothing of a vulnerability: which files are published ones.
@@ -87,6 +88,7 @@ th { font-weight: bold; }
 .products th:nth-child(1) { width: 17%; } .products th:nth-child(2) { width: 13%; } .products th:nth-child(4) { width: 30%; }
 .components th:nth-child(1) { width: 32%; } .components th:nth-child(2) { width: 17%; } .components th:nth-child(3) { width: 11%; }
 .components th:nth-child(5) { width: 14%; }
+.option { white-space: nowrap; }
 ul { margin: 0 0 1rem; padding-left: 1.25rem; }
 li { margin: 0 0 .25rem; }
 li p { margin: 0; }
@@ -124,6 +126,8 @@ footer { margin-top: 4.5rem; padding-top: 1rem; border-top: 1px solid #000; font
 # ---- markup ------------------------------------------------------------------------------------------
 
 _ATTRIBUTES = {"kind": "class", "column": "data-column"}
+# A browser breaks a line at any hyphen of an option. A longer one could stand out of a narrow page.
+_TEXT, _OPTION = re.compile(r">[^<]+"), re.compile(r"(?<![\w-])--[a-z][a-z-]{1,22}(?![\w-])")
 
 
 def _element(name: str, *inside, **attributes: str) -> Markup:
@@ -176,6 +180,7 @@ class _Report:
         self.result, self.reviews, self.decided, self.say = result, reviews, decided, say
         self.options, self.summary = result["options"], result.get("summary") or {}
         self.components = {item["purl"]: item for item in result["components"]}
+        self.found_at = {at for item in result["components"] for at in item["locations"]}
         self.looked_up = self.options.get("vulnerabilities", True)
         # No lookup came to anything, so that no number of what was found says something.
         self.nothing_known = bool(self.components) and not result["vulnerabilities"] and all(
@@ -224,6 +229,7 @@ class _Report:
             Markup('<meta name="referrer" content="no-referrer">'), _element("title", self.say("Vulnerabilities and components: {names}", names=names)),
             Markup(f"<style>{_STYLE}</style>"))
         body = _element("body", self._opening(), self._not_known(), self._changes(), self._vulnerabilities(), self._inventory(), self._closing())
+        body = _TEXT.sub(lambda text: _OPTION.sub(r'<span class="option">\g<0></span>', text[0]), body)
         return f'<!DOCTYPE html>\n<html lang="{self.say.tag}">\n{head}\n{body}\n</html>\n'.replace("><", ">\n<")
 
     # ---- what more than one section has ----
@@ -235,9 +241,10 @@ class _Report:
         return _element("h3", self.say(template))
 
     def _listed(self, texts: Sequence[str], rest_in: str) -> list[Markup]:
+        """``rest_in``: the field of the result."""
         shown = [_code(text) for text in texts[:LISTED]]
         if len(texts) > LISTED:
-            shown.append(self.say("and {n:,} more, in {file}", n=len(texts) - LISTED, file=_code(rest_in)))
+            shown.append(self.say("and {n:,} more, under {field} in {file}", n=len(texts) - LISTED, field=_code(rest_in), file=_code("binwitness.json")))
         return shown
 
     def _places_in(self, locations: Sequence[str], rest_in: str) -> Markup:
@@ -297,6 +304,8 @@ class _Report:
             _element("p", say.joined([_code(one["name"]) for one in result["inputs"]])),
             self._paragraph("Scanned {day} {time} UTC with binwitness {version}.", day=finished[:10], time=finished[11:16],
                             version=result["tool"].get("version", "")),
+            self._paragraph("This page was written by binwitness {version}. What the scan did not record is not on it.", version=__version__)
+            if result["tool"].get("version") != __version__ else None,
             _element("table", _element("tbody", *(_element("tr", _element("th", label), _element("td", content)) for label, content in rows)),
                      kind="figures"),
             _table("inputs", [say("What was scanned"), say("Size"), _as_it_is("SHA-256")], [
@@ -309,13 +318,16 @@ class _Report:
         return self.say(KINDS[kind]) if kind in KINDS else _as_it_is(kind)
 
     def _dates(self) -> list[str]:
-        """Of the sources that say what is vulnerable, as :meth:`_closing` has them, the earliest first."""
+        """Of the sources that say what is vulnerable, the earliest first."""
+        return sorted(str(date)[:10] for held in self._sources(True) for _, date in held if date)
+
+    def _sources(self, of_vulnerabilities: bool) -> tuple[list[tuple], list[tuple]]:
+        """The local copies and the services, each with the date of its data: those that say what is vulnerable, or the others."""
         sources = self.result.get("data_sources") or {}
-        told = [held.get("data_as_of") for name, held in (sources.get("local") or {}).items() if name not in _NOT_OF_VULNERABILITIES]
         hosts = _ASKED_FOR_VULNERABILITIES | {urlsplit(mirror).hostname for origin, mirror in (self.options.get("mirrors") or {}).items()
                                               if urlsplit(origin).hostname in _ASKED_FOR_VULNERABILITIES}
-        told += [held.get("oldest") for host, held in (sources.get("online") or {}).items() if host in hosts]
-        return sorted(str(date)[:10] for date in told if date)
+        return ([(name, held.get("data_as_of")) for name, held in (sources.get("local") or {}).items() if (name not in _NOT_OF_VULNERABILITIES) is of_vulnerabilities],
+                [(host, held.get("oldest")) for host, held in (sources.get("online") or {}).items() if (host in hosts) is of_vulnerabilities])
 
     def _with_numbers(self, number: int, pairs: Iterable[tuple[str, int]]) -> Shown:
         """``pairs``: how many of them are what."""
@@ -336,8 +348,9 @@ class _Report:
         decided, switches = self.decided, self.decided["switches"]
         asked = " ".join([f"--fail-on {switches['fail_on']}"] * bool(switches["fail_on"]) + ["--fail-on-kev"] * bool(switches["fail_on_kev"])
                          + ["--fail-on-ignore-dev"] * bool(switches.get("fail_on_ignore_dev")))
-        return self.say(("{outcome} on {day} ({asked}): {n:,} finding counted, {accepted:,} accepted",
-                         "{outcome} on {day} ({asked}): {n:,} findings counted, {accepted:,} accepted"), outcome=said(GATE[decided["exit_status"]]),
+        return self.say(("{outcome} on {day} ({asked}): {n:,} finding counted, {accepted:,} accepted; a vulnerability in several components is one for each",
+                         "{outcome} on {day} ({asked}): {n:,} findings counted, {accepted:,} accepted; a vulnerability in several components is one for each"),
+                        outcome=said(GATE[decided["exit_status"]]),
                         day=decided["day"], asked=asked, n=len(decided["counted"]), accepted=len(decided["not_counted"]["accepted"]))
 
     # ---- 1 ----
@@ -345,11 +358,13 @@ class _Report:
     def _not_known(self) -> Markup:
         return _together(
             _element("h2", self.say("1. What was not looked up, and what is not known"), id="not-known"),
-            self._paragraph("Nothing in this section means that there is no vulnerability: it is where the scan did not look, or could not tell."),
+            self._paragraph("Nothing in this section means that there is no vulnerability: it is where the scan did not look, or could not tell. "
+                            "The same file can be in more than one of the lists."),
             self._not_looked_up(),
             self._title("The application itself"), self._application(),
             self._under(self._title("Components known by weaker evidence"), self._by_weaker_evidence()),
             self._under(self._title("Records that may concern these components"), self._candidates()),
+            self._under(self._title("Advisories that name a project and not the module"), self._unplaced()),
             self._under(self._title("Whether the application can reach a flaw"), self._reach()),
             self._under(self._title("Warnings of the scan"), self._warnings()))
 
@@ -394,10 +409,14 @@ class _Report:
             told, names = gap.what, details.get(gap.name)
             if gap.name == "scripts_not_looked_up" and len(names or ()) > gap.count:
                 told = said("{what}, in {n:,} places", what=told, n=len(names))
+            named = {*(names or ())} & self.found_at if gap.name == "scripts_not_looked_up" else ()
             if coverage.remark(gap):
                 told = said("{what} (a gate with --fail-on-kev exits with 4 for it)", what=told)
             listed = self._names if gap.name in ("vulnerabilities_not_checked", "names_not_sent") else self._places_in
-            yield gap.kind, self.say.sentence(beside(filter(None, [told, gap.follows]))), listed(names, gap.field) if names else None
+            yield gap.kind, self.say.joined([self.say.sentence(beside(filter(None, [told, gap.follows]))), *([self.say((
+                "The file in {n:,} of these places tells the version of a component, which is in section 4.",
+                "The files in {n:,} of these places tell the version of a component, which is in section 4."), n=len(named))] if named else [])], " "
+            ), listed(names, gap.field) if names else None
 
     def _not_in_the_result(self) -> Iterator[tuple]:
         """What names packages that the scan has no version of, or did not look for."""
@@ -494,15 +513,37 @@ class _Report:
                 "components of their own. They are in the table below.",
                 "{n:,} jars could not be identified, so no vulnerability of them was looked up. Libraries that are recognised inside of one are "
                 "components of their own. They are in the table below."), n=number), None)
-        for gap in coverage.others(result):
+        gaps, dependencies = coverage.others(result), self._without_dependencies()
+        for gap in gaps:
             if gap.name == coverage.BY_NAME:
                 continue
-            names = [] if gap.field == "components" else coverage.after_a_look(result, gap.field)
+            if gap.name == "dependencies":
+                yield gap.kind, dependencies, None
+                continue
+            names = coverage.after_a_look(result, gap.field)
             yield gap.kind, say.sentence(gap.what), self._places_in(names, gap.field) if names else None
+        if dependencies and not any(gap.name == "dependencies" for gap in gaps):
+            yield coverage.NOT_KNOWN, dependencies, None
         if at := uncovered.packed_alone(result):
             yield (coverage.NOT_KNOWN, say(("{n:,} packed script whose contents nothing in the delivery tells.",
                                             "{n:,} packed scripts whose contents nothing in the delivery tells."), n=len(at)), self._places_in(at, "packed_scripts"))
         yield from ((coverage.NOT_KNOWN, say("{text}.", text=told), None) for told in uncovered.told_by_scripts(result))
+
+    def _without_dependencies(self) -> Shown | None:
+        """How the numbers go together that the section has for this: of those with nothing known, of those with a part, and of the lookups."""
+        say, known = self.say, self.summary.get("dependencies") or {}
+        gap = next((gap for gap in coverage.others(self.result) if gap.name == "dependencies"), None)
+        partly = known.get("parents_not_read") or 0
+        told = [*([say.sentence(gap.what)] if gap else []), *([say((
+            "Of {n:,} jar or merged library, what a parent POM declares is not known.",
+            "Of {n:,} jars or merged libraries, what a parent POM declares is not known."), n=partly)] if partly else [])]
+        if len(told) > 1:
+            told.append(say("One can be in both numbers."))
+        if gap and (known.get("merged_libraries") or {}).get("not_known"):
+            told.append(say("A library merged into a jar counts as a jar."))
+        if told and (self.summary.get("incomplete") or {}).get("dependencies_not_read"):
+            told.append(say("Those above whose dependencies could not be read are among these."))
+        return say.joined(told, " ") if told else None
 
     def _unidentified(self) -> Markup | None:
         say, unknown = self.say, [jar for jar in self.result.get("unidentified") or () if not lookup_failed(jar)]
@@ -536,7 +577,7 @@ class _Report:
                        "{n:,} components could not be looked for there, since what NVD calls them is not known."), n=number) if number else _as_it_is("")
         if not found["total"]:
             return _together(_element("p", say.joined([say(
-                "Among NVD's records that no advisory ties to a package, none was found that may concern one of these."), without], " ")), self._unplaced())
+                "Among NVD's records that no advisory ties to a package, none was found that may concern one of these."), without], " ")))
         severities = self._numbers((severity_word(name), n) for name, n in found["by_severity"].items())
         return _together(
             _element("p", say.joined([say((
@@ -545,7 +586,7 @@ class _Report:
                 "{n:,} CVE records ({severities}) may concern a component, but no advisory ties them to the package, and nobody confirmed it. They are "
                 "leads for a manual check, are not counted among the vulnerabilities, and are listed in {file}."),
                 n=found["total"], severities=severities, file=_code("candidates.csv")), without], " ")),
-            self._worst_candidates(), self._unplaced())
+            self._worst_candidates())
 
     def _unplaced(self) -> Markup | None:
         """The advisories on a delivered library's project that nothing places on one of its modules."""
@@ -567,11 +608,11 @@ class _Report:
             return _bullets(name if same else say("{component} (not known whether it is of that project)", component=name) for name, same in names)
         return _together(
             self._paragraph((
-                "{n:,} more CVE is attributed to a project that the delivery holds modules of, and nothing tells which of its modules has the flaw. The "
+                "{n:,} CVE is attributed to a project that, going by the groupId, the delivery may hold modules of, and nothing tells which of its modules has the flaw. The "
                 "vendor's advisory has to be read for each. They are not counted above.",
-                "{n:,} more CVEs are attributed to a project that the delivery holds modules of, and nothing tells which of its modules has the flaw. The "
+                "{n:,} CVEs are attributed to a project that, going by the groupId, the delivery may hold modules of, and nothing tells which of its modules has the flaw. The "
                 "vendor's advisory has to be read for each. They are not counted above."), n=number),
-            _table("unplaced", [say("Named by the advisory"), _as_it_is("CVE"), say("Delivered of the same groupId")], [
+            _table("unplaced", [say("Named by the advisory"), _as_it_is("CVE"), say("Delivered, going by the groupId")], [
                 [project(row), advisories(row), delivered(row)] for row in rows[:LISTED]]),
             self._paragraph("and {n:,} more, in {file}", n=more, file=_code("binwitness.json")) if more > 0 else None)
 
@@ -654,8 +695,8 @@ class _Report:
             parts += [self._step(number, step) for number, step in enumerate(self.steps, 1)]
         if self.without_advice:
             parts += [self._title("Without advice"),
-                      self._paragraph("For these no version was checked; each says why." if all(entry["reason"] for entry in self.without_advice)
-                                      else "For these no version was checked."),
+                      self._paragraph("For these no upgrade could be verified; each says why." if all(entry["reason"] for entry in self.without_advice)
+                                      else "For these no upgrade could be verified."),
                       *(self._without_advice(entry) for entry in self.without_advice)]
         if entries := (self.decided or {}).get("acceptances"):
             parts += [_element("h3", say("Risks that were accepted")), self._acceptances(entries)]
@@ -676,7 +717,8 @@ class _Report:
         worst = [say("severity {severity}", severity=severity_word(step["worst_severity"]))] if step["worst_severity"] else []
         worst += [say("known to be exploited")] if step["known_exploited"] else []
         if step["with_potential_path"] is not None:
-            worst.append(say("{n:,} with a potential path from the application", n=step["with_potential_path"]))
+            worst.append(say("{n:,} with a potential path from the application", n=step["with_potential_path"]) if step["with_potential_path"]
+                         else self._no_path(step))
         merged = dict.fromkeys(host for one in step.get("merged_into") or () for host in one["in"])
         within = what_of_it(step, name_of)
         condition = only_if(step)
@@ -696,6 +738,22 @@ class _Report:
                    (say("Merged into"), say.joined(map(name_of, merged))),
                    (say("Brought in by"), _bullets(map(say.part, ways)) if (ways := step_ways(step)) else None),
                    (say("To be known"), _bullets(map(say.part, notes)) if (notes := step_notes(step)) else None)), kind="entry within" if condition else "entry")
+
+    def _no_path(self, step: dict) -> Shown:
+        """For a step with no path to any flaw: how many of them that says nothing of, as it was not told for each component that has it."""
+        if step["action"] == HOST:
+            # Not the bundled ones alone: those inside that no upgrade could be verified for are not among them, and their findings remain.
+            inside = [purl for purl, item in self.components.items() if step["host"] in upgrades.hosts_of(item, self.components)[0]]
+        else:
+            inside = step.get("members") or [step["component"]]
+        told: dict[str, bool] = {}
+        for ident in [*step["clears"], *step["remaining"], *(x["id"] for one in (step, *step.get("bundled", ())) for x in one.get("via_alias") or ())]:
+            affects = (self.result["vulnerabilities"].get(ident) or {}).get("affects") or {}
+            found = [affects[purl].get("reachability") or {} for purl in inside if purl in affects]
+            told[ident] = all(there.get("finding") in ("potential_path", "no_path_found") for there in found)
+        without = sum(not known for known in told.values())
+        return self.say("no potential path from the application was found, and {n:,} of {of:,} could not be analysed", n=without, of=len(told)
+                        ) if without else self.say("no potential path from the application was found")
 
     def _what_remains(self, step: dict) -> Shown:
         say, left = self.say, step["remaining"]
@@ -759,11 +817,13 @@ class _Report:
         told = [say("severity {severity}", severity=severity) if score is None else say("severity {severity} ({score})", severity=severity, score=score)]
         told += [say("a malicious package")] if finding["malicious"] else []
         if exploited is not None:
-            told.append(say("known to be exploited since {date}", date=exploited) if exploited else say("known to be exploited"))
+            told.append(say("known to be exploited (in CISA's catalog since {date})", date=exploited) if exploited else say("known to be exploited"))
         told += [say("only in development dependencies")] if key in self.development else []
         told += [say("only in components known by a trace")] if key in self.traced else []
         others = [ident for ident in dict.fromkeys(finding["aliases"]) if ident != key and ident not in (finding.get("osv_ids") or ())]
         source = finding.get("severity_source")
+        by_score = say("the rating follows the word of an advisory: by the score it would be {severity}", severity=severity_word(vulns.rating(score))
+                       ) if source == "advisory" and score is not None and vulns.rating(score) != finding["severity"] else None
         return _element(
             "section", _element("h4", say("{what}: {told}", what=key, told=say.joined(told)), id=self.anchors[key]),
             _element("p", say("{summary}", summary=_prose(finding["summary"]))) if finding.get("summary") else None,
@@ -771,7 +831,7 @@ class _Report:
                    (say("Advisory"), say.joined([_link(_as_it_is(ident), f"https://osv.dev/vulnerability/{quote(ident, safe='')}") for ident in finding.get("osv_ids") or ()])),
                    (say("Published"), _as_it_is((finding.get("published") or "")[:10])),
                    (say("Severity from"), say.joined(filter(None, (say(source, sense="of a severity") if source in SEVERITY_SOURCES else source,
-                                                                   finding.get("cvss_vector")))))),
+                                                                   finding.get("cvss_vector"), by_score))))),
             *(self._affected(key, purl, affected) for purl, affected in finding["affects"].items()), kind="entry")
 
     def _affected(self, key: str, purl: str, affected: dict) -> Markup:
@@ -863,17 +923,18 @@ class _Report:
         return _together(*parts)
 
     def _closing(self) -> Markup:
-        say, sources = self.say, self.result.get("data_sources") or {}
-        local = [said("{name} of {date}", name=name, date=str(held.get("data_as_of") or "?")[:10]) for name, held in (sources.get("local") or {}).items()]
-        # Of today or from the cache: the day tells.
-        online = [said("{name} of {date}", name=host, date=str(held.get("oldest") or "?")[:10]) for host, held in (sources.get("online") or {}).items()]
-        data = ([said("local copies {sources}", sources=beside(local, ", "))] if local else []) + (
-            [said("answers from {sources}", sources=beside(online, ", "))] if online else [])
+        def data(of_vulnerabilities: bool) -> Markup | None:
+            # Of today or from the cache: the day tells.
+            local, online = ([said("{name} of {date}", name=name, date=str(date or "?")[:10]) for name, date in held] for held in self._sources(of_vulnerabilities))
+            parts = ([said("local copies {sources}", sources=beside(local, ", "))] if local else []) + (
+                [said("answers from {sources}", sources=beside(online, ", "))] if online else [])
+            return _element("p", self.say(
+                "Data on vulnerabilities: {sources}." if of_vulnerabilities else "Other data: {sources}.", sources=beside(parts))) if parts else None
         return _element(
             "footer", self._paragraph(
                 "Written by binwitness {version} from {file}, which has all of this and more: where each component was found, the hashes of its files, and "
                 "what the advisories say of each version.", version=__version__, file=_code("binwitness.json")),
-            self._sent(), _element("p", say("Data: {sources}.", sources=beside(data))) if data else None, id="sources")
+            self._sent(), data(True), data(False), id="sources")
 
     def _sent(self) -> Markup | None:
         say, asked = self.say, self.summary.get("requests")

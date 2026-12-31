@@ -19,11 +19,11 @@ from binwitness.wording import ENGLISH
 import test_comparison
 from test_masked_names import scanned, with_candidate, written
 from test_upgrade import advisory
-from test_plan import BUILD, OUTER, delivery, flaw, lib, outer, solr
+from test_plan import BUILD, OUTER, delivery, flaw, lib, outer, purl, solr
 
 HOSTILE = "<script>alert(1)</script>\"'><img src=x onerror=alert(1)>&lt;b&gt;</style></title>--><!--=1+1"
 TAGS = {"html", "head", "meta", "title", "style", "body", "h1", "h2", "h3", "h4", "p", "table", "thead", "tbody", "tr", "th", "td", "ul", "li", "dl", "dt", "dd",
-        "a", "b", "code", "section", "footer"}
+        "a", "b", "code", "section", "footer", "span"}
 ATTRIBUTES = {"lang", "charset", "http-equiv", "content", "name", "class", "id", "href", "data-column"}
 
 
@@ -31,7 +31,7 @@ class Page(HTMLParser):
     """What a browser would make of it: each element with its attributes, and the text under each heading."""
     def __init__(self, text):
         super().__init__(convert_charrefs=True)
-        self.tags, self.open, self.others = [], [], []
+        self.tags, self.open, self.others, self.closed = [], [], [], None
         self.said = {"": []}            # by the last heading above it
         self.rows, self.heading = [], ""
         self.feed(text)
@@ -42,6 +42,7 @@ class Page(HTMLParser):
         self.tags.append((tag, dict(attrs)))
         if tag != "meta":
             self.open.append(tag)
+            self.closed = None
         if tag in ("h1", "h2", "h3", "h4"):
             self.heading = ""
         if tag == "tr":
@@ -51,6 +52,7 @@ class Page(HTMLParser):
 
     def handle_endtag(self, tag):
         assert self.open.pop() == tag
+        self.closed = tag
         if tag in ("p", "li", "dd", "dt", "td", "th"):
             self.said.setdefault(self.heading, []).append("\n")
 
@@ -59,7 +61,12 @@ class Page(HTMLParser):
             self.heading += data
             self.said.setdefault(self.heading, [])
         elif self.open and self.open[-1] != "style" and data.strip():
-            self.said.setdefault(self.heading, []).append(data)
+            said = self.said.setdefault(self.heading, [])
+            # An option is in the middle of a sentence, and nothing is to be seen around it.
+            if said and "span" in (self.open[-1], self.closed):
+                said[-1] += data
+            else:
+                said.append(data)
             if "tr" in self.open:
                 self.rows[-1][1][-1] += data
 
@@ -332,7 +339,7 @@ def test_a_long_list_says_how_many_there_are_and_where_the_rest_is():
     held["unmatched_scripts"] = [f"app/{number}.js" for number in range(25)]
     said = page_of(held).under("NOT KNOWN")
     assert "25 scripts that no published package was found to have." in said and "app/19.js" in said and "app/20.js" not in said
-    assert "and 5 more, in unmatched_scripts" in " ".join(said.split())
+    assert "and 5 more, under unmatched_scripts in binwitness.json" in " ".join(said.split())
 
 
 def test_the_products_that_the_user_named_are_told_apart_from_the_vulnerabilities(full):
@@ -384,25 +391,25 @@ def test_what_remains_beside_that_which_could_not_be_checked_is_named_too(tmp_pa
     assert "CVE-2" in said[said.index("Remains"):]
 
 
-def test_that_no_version_could_be_checked_is_not_said_to_be_nothing_to_change(tmp_path):
+def test_that_no_upgrade_could_be_verified_is_not_said_to_be_nothing_to_change(tmp_path):
     held = whole(delivery(tmp_path, [flaw("CVE-5", "unlisted", "9.1")], {}, [lib("unlisted", "CVE-5", version="9.0")]))
     page = page_of(held)
-    assert page.figures["Changes to make"] == "not known for 1 of 1 component" and "no version was checked" in page.under("Without advice")
+    assert page.figures["Changes to make"] == "not known for 1 of 1 component" and "no upgrade could be verified" in page.under("Without advice")
     nothing = page_of(whole(delivery(tmp_path, [], {}, [lib("clean")])))
     assert nothing.figures["Changes to make"] == "0 steps" and "Section 1 says where nobody looked" in nothing.under("2. ")
 
 
-def test_why_no_version_was_checked_is_only_announced_where_it_is_said(tmp_path):
+def test_why_no_upgrade_could_be_verified_is_only_announced_where_it_is_said(tmp_path):
     held = whole(delivery(tmp_path, [flaw("CVE-5", "unlisted", "9.1"), flaw("CVE-6", "other", "2.0")], {},
                           [lib("unlisted", "CVE-5", version="9.0"), lib("other", "CVE-6")]))
     entries = plan(held)[1]
     page = page_of(held)
-    assert len(entries) == 2 and "For these no version was checked; each says why." in page.under("Without advice")
+    assert len(entries) == 2 and "For these no upgrade could be verified; each says why." in page.under("Without advice")
     assert all(f"Why {entry['reason']}" in " ".join(page.under(f"org.example:{name}").split()) for entry, name in zip(entries, ("unlisted 9.0", "other 1.0")))
     # A result that was changed, or is of a version that had none.
     held["components"][1]["upgrade"]["reason"] = ""
     without = page_of(held).under("Without advice")
-    assert "For these no version was checked." in without and "each says why" not in without
+    assert "For these no upgrade could be verified." in without and "each says why" not in without
 
 
 @pytest.mark.parametrize("is_published", [True, False])
@@ -458,7 +465,7 @@ def decided(result, **more):
 def test_what_a_gate_said_of_this_scan_is_in_it(beside):
     (beside.folder / "gate.json").write_text(json.dumps(decided(beside.result)), "utf-8")
     page = beside.page()
-    assert page.figures["Gate"] == "passed on 2026-06-15 (--fail-on high --fail-on-kev): 0 findings counted, 1 accepted"
+    assert page.figures["Gate"] == "passed on 2026-06-15 (--fail-on high --fail-on-kev): 0 findings counted, 1 accepted; a vulnerability in several components is one for each"
     assert "by Security <team> until 2099-01-01: never given input" in page.under(CVE)
 
 
@@ -588,7 +595,7 @@ def test_the_scripts_that_were_not_looked_up_are_named_and_are_not_said_to_have_
     held["scripts_not_looked_up"] = [f"app/{number:02}.js" for number in range(25)]
     held["summary"]["incomplete"]["scripts_not_looked_up"] = 25
     said = page_of(held).under(TITLES["stops-a-gate"])
-    assert "25 scripts not looked up." in said and "app/19.js" in said and "app/20.js" not in said and "and 5 more, in  scripts_not_looked_up" in said
+    assert "25 scripts not looked up." in said and "app/19.js" in said and "app/20.js" not in said and "and 5 more, under scripts_not_looked_up in binwitness.json" in " ".join(said.split())
     del held["scripts_not_looked_up"]       # of a version before 1.17.0
     assert "25 scripts not looked up." in page_of(held).under(TITLES["stops-a-gate"])
 
@@ -768,3 +775,137 @@ def test_no_path_found_says_how_many_were_only_partly_searched(partly):
     assert ("only partly searched" in page_of(held).text) is (partly > 0)
     if partly:
         assert "Of those without a path, 1 was" in " ".join(page_of(held).text.split())
+
+
+def flat(text):
+    return " ".join(text.split())
+
+
+def test_a_page_of_the_result_of_another_version_says_so():
+    held = small(["npm:lib@1.0.0"])
+    assert held["tool"]["version"] != report.__version__
+    told = f"This page was written by binwitness {report.__version__}. What the scan did not record is not on it."
+    assert told in flat(page_of(held).text)
+    held["tool"]["version"] = report.__version__
+    page = flat(page_of(held).text)
+    assert "with binwitness" in page and "This page was written by" not in page
+
+
+def test_a_script_that_was_not_looked_up_and_names_its_component_is_said_to_be_in_both_lists():
+    held = small(["npm:lib@1.0.0"], incomplete={"scripts_not_looked_up": 3})
+    held["scripts_not_looked_up"] = ["app/a.js", "app/lib.js", "app/b.js"]
+    said = flat(page_of(held).under(TITLES["stops-a-gate"]))
+    assert "3 scripts not looked up." in said and "section 4" not in said
+    held["components"][0]["locations"] = ["app/lib.js"]
+    assert "3 scripts not looked up. The file in 1 of these places tells the version of a component, which is in section 4." in flat(
+        page_of(held).under(TITLES["stops-a-gate"]))
+    held["components"][0]["locations"] = ["app/lib.js", "app/b.js"]
+    assert "The files in 2 of these places tell the version of a component, which is in section 4." in flat(page_of(held).under(TITLES["stops-a-gate"]))
+
+
+PARENTS = "what a parent POM declares is not known."
+
+
+@pytest.mark.parametrize("unknown, partly, failed, told", [
+    (388, 0, 0, "What 388 jars depend on."),
+    (388, 1, 0, f"What 388 jars depend on. Of 1 jar or merged library, {PARENTS} One can be in both numbers."),
+    (388, 682, 338, f"What 388 jars depend on. Of 682 jars or merged libraries, {PARENTS} One can be in both numbers. "
+                    "Those above whose dependencies could not be read are among these."),
+    (388, 0, 338, "What 388 jars depend on. Those above whose dependencies could not be read are among these."),
+    # With a part missing alone there is something to say as well.
+    (0, 1, 0, f"Of 1 jar or merged library, {PARENTS}"),
+    (0, 0, 0, None)])
+def test_the_numbers_of_jars_whose_dependencies_are_not_known_are_told_apart(unknown, partly, failed, told):
+    held = small([LIB], incomplete={"dependencies_not_read": failed} if failed else {})
+    held["summary"]["dependencies"] = {"known": 5, "not_known": unknown, "parents_not_read": partly}
+    page = page_of(held)
+    if told is None:
+        assert PARENTS not in flat(page.text) and "depend on." not in flat(page.text)
+        return
+    said = flat(page.under("NOT KNOWN"))
+    assert told in said
+    # Nothing more is said than what there is.
+    assert ("Of" in said, "both numbers" in said, "among these" in said) == (bool(partly), bool(partly and unknown), bool(failed))
+
+
+def test_a_library_merged_into_a_jar_is_counted_as_one_whose_dependencies_are_not_known():
+    held = small([LIB])
+    counts = held["summary"]["dependencies"] = {"known": 5, "not_known": 3, "parents_not_read": 4, "merged_libraries": {"copies": 2, "not_known": 0}}
+    more = "A library merged into a jar counts as a jar."
+    assert more not in flat(page_of(held).text)
+    counts["merged_libraries"]["not_known"] = 1
+    said = flat(page_of(held).under("NOT KNOWN"))
+    assert "What 4 jars depend on. Of 4 jars or merged libraries," in said and more in said
+
+
+def test_the_dates_of_what_is_vulnerable_are_apart_from_those_of_other_data():
+    held = small([LIB])
+    held["data_sources"] = {"local": {"kev": {"data_as_of": "2026-12-23"}, "maven-hashes": {"data_as_of": "2026-01-19"}},
+                            "online": {"api.osv.dev": {"oldest": "2026-12-20"}, "registry.npmjs.org": {"oldest": "2025-11-02"}}}
+    page = page_of(held)
+    assert page.figures["Vulnerability data"].startswith("of 2026-12-20 to 2026-12-23")
+    text = flat(page.text)
+    assert "Data on vulnerabilities: local copies kev of 2026-12-23; answers from api.osv.dev of 2026-12-20." in text
+    assert "Other data: local copies maven-hashes of 2026-01-19; answers from registry.npmjs.org of 2025-11-02." in text
+    held["data_sources"]["local"].pop("maven-hashes"), held["data_sources"]["online"].pop("registry.npmjs.org")
+    assert "Other data" not in page_of(held).text
+
+
+@pytest.mark.parametrize("of, severity, score, told", [
+    ("advisory", "HIGH", 5.9, "by the score it would be medium"), ("advisory", "HIGH", 10.0, "by the score it would be critical"),
+    ("advisory", "HIGH", 7.5, None), ("advisory", "HIGH", None, None), ("cvss_v3", "HIGH", 5.9, None)])
+def test_a_word_of_an_advisory_that_its_score_does_not_give_is_said_to_be_that_of_an_advisory(of, severity, score, told):
+    page = page_of(small(["npm:lib@1.0.0"], [("CVE-1", severity, ["npm:lib@1.0.0"], {"severity_source": of, "cvss_score": score})]))
+    said = flat(page.under("CVE-1"))
+    assert "Severity from" in said and (told in said if told else "by the score" not in said)
+
+
+@pytest.mark.parametrize("one, other, second, told", [
+    ("no_path_found", "no_path_found", "no_path_found", "."), ("not_analysed", "not_analysed", "no_path_found", ", and 1 of 2 could not be analysed."),
+    # What was told for one of the components that have it says nothing of the other.
+    ("no_path_found", "not_analysed", "no_path_found", ", and 1 of 2 could not be analysed."),
+    ("not_analysed", "no_path_found", "not_analysed", ", and 2 of 2 could not be analysed."), ("potential_path", "not_analysed", "not_analysed", None)])
+def test_a_step_without_a_path_says_for_how_many_flaws_that_is_not_known(tmp_path, one, other, second, told):
+    records = [flaw("CVE-1", "one", "1.1"), flaw("CVE-2", "one", "1.1")]
+    records[0]["affected"] += flaw("CVE-1", "two", "1.1")["affected"]
+    held = delivery(tmp_path, records, {"one": ["1.0", "1.1"], "two": ["1.0", "1.1"]}, [lib("one", "CVE-1", "CVE-2"), lib("two", "CVE-1")], paths={
+        ("CVE-1", "pkg:maven/org.example/one@1.0"): one, ("CVE-1", "pkg:maven/org.example/two@1.0"): other, ("CVE-2", "pkg:maven/org.example/one@1.0"): second})
+    of = report._Report(whole({**small([]), **held, "summary": {"incomplete": {}}}), 0, None)
+    [family] = of.steps
+    said = flat(Page(of._step(1, family)).text)
+    assert "0 with" not in said
+    assert "no potential path from the application was found" + told[:-1] in said + "." if told else "1 with a potential path from the application" in said
+    assert ("could not be analysed" in said) == ("could" in (told or ""))
+
+
+@pytest.mark.parametrize("one, two, unchecked, told", [
+    ("no_path_found", "no_path_found", "no_path_found", ""), ("not_analysed", "no_path_found", "no_path_found", ", and 1 of 3 could not be analysed"),
+    # The one that no upgrade could be verified for is inside as well, and what it has remains.
+    ("no_path_found", "no_path_found", "not_analysed", ", and 2 of 3 could not be analysed"),
+    ("not_analysed", "not_analysed", "not_analysed", ", and 2 of 3 could not be analysed")])
+def test_a_host_without_a_path_says_so_of_all_that_is_inside_it(tmp_path, one, two, unchecked, told):
+    shared = flaw("CVE-1", "one", "1.1")
+    for name in ("two", "unread"):
+        shared["affected"] += flaw("CVE-1", name, "1.1")["affected"]
+    held = delivery(tmp_path, [shared, flaw("CVE-2", "one", "1.1"), flaw("CVE-3", "unread")], {"one": ["1.0", "1.1"], "two": ["1.0", "1.1"]}, [
+        lib("one", "CVE-1", "CVE-2", inside=[OUTER]), lib("two", "CVE-1", inside=[OUTER]), lib("unread", "CVE-1", "CVE-3", inside=[OUTER]), outer()],
+        paths={("CVE-1", purl("one")): one, ("CVE-2", purl("one")): "no_path_found", ("CVE-1", purl("two")): two,
+               ("CVE-1", purl("unread")): unchecked, ("CVE-3", purl("unread")): unchecked})
+    of = report._Report(whole({**small([]), **held, "summary": {"incomplete": {}}}), 0, None)
+    [step] = of.steps
+    assert (step["action"], len(step["bundled"])) == (HOST, 2)
+    assert of._no_path(step) == "no potential path from the application was found" + told
+    # What only another coordinate of the file has advisories for is among what it neither clears nor leaves.
+    step["bundled"][0]["via_alias"] = [{"id": "CVE-9"}]
+    of.result["vulnerabilities"]["CVE-9"] = {"affects": {purl("one"): {"reachability": {"finding": "not_analysed"}}}}
+    assert " of 4 could not be analysed" in of._no_path(step)
+
+
+def test_an_option_is_not_broken_over_two_lines_and_no_other_text_is_taken_for_one():
+    held = small(["npm:lib@1.0.0"], [("CVE-1", "HIGH", ["npm:lib@1.0.0"], {"summary": "a -- b, --x<script>, x--fail-on, --fail-on-kev"})],
+                 incomplete={"kev_catalog_unavailable": 1})
+    written = report._Report(held, 0, None).page()
+    assert '(a gate with <span class="option">--fail-on-kev</span> exits' in written and ".option { white-space: nowrap; }" in written
+    assert "a -- b, --x&lt;script&gt;, x--fail-on, <span" in written
+    # Nothing in the head, or inside of a tag, is touched.
+    assert "<span" not in written.split("<body>")[0] and not re.search(r"<[^<>]*<span", written)

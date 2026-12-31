@@ -1,5 +1,6 @@
 """Two scans compared: what a new delivery fixed, what it left and what it brought."""
 import csv
+import hashlib
 import json
 import posixpath
 
@@ -7,6 +8,7 @@ import pytest
 
 from binwitness import cli, comparison
 from binwitness.comparison import compare_results, render
+from binwitness.scan import OFFLINE_UNKNOWN
 
 from test_cli import npm_scan
 
@@ -155,6 +157,137 @@ def test_a_component_whose_jar_is_there_unidentified_is_not_called_removed():
     # A library inside another's jar has no file of its own.
     old["components"][0].update(files=[], locations=["app.war!/WEB-INF/lib/host-2.0.jar"])
     assert told(old, result([], unidentified=["host-2.1.jar"])) == {("CVE-2026-1", "a"): ("unconfirmed", "file-unidentified")}
+
+
+def java(document):
+    """The same result with Maven's packages for npm's."""
+    return json.loads(json.dumps(document).replace("pkg:npm/", "pkg:maven/").replace('"npm"', '"maven"'))
+
+
+def digest(name):
+    return hashlib.sha1(name.encode()).hexdigest()
+
+
+A = {"components": ["npm:a@1.0.0"], "findings": [("CVE-2026-1", "HIGH", ["npm:a@1.0.0"])]}
+REMOVED, NOT_LOOKED_UP, UNNAMED = ({("CVE-2026-1", "a"): what} for what in (
+    ("fixed", "component-removed"), ("unconfirmed", "files-not-looked-up"), ("unconfirmed", "file-unidentified")))
+
+
+def with_jars(jars, components=(), findings=()):
+    """A scan that looked up none of ``jars``: content -> its place, its places, or the fields of its entry."""
+    made = java(result(list(components), findings))
+    for content, at in jars.items():
+        more = at if isinstance(at, dict) else {"locations": [at] if isinstance(at, str) else at}
+        made["unidentified"].append({"filename": f"{content}.jar", "sha1": digest(content), "reason": OFFLINE_UNKNOWN, **more})
+    made["summary"]["incomplete"] = {"jars_not_looked_up": len(jars)} if jars else {}
+    return made
+
+
+def test_a_jar_that_was_not_looked_up_holds_back_a_removal_only_if_it_is_a_new_one():
+    own = {"own": "release/own.jar"}
+    old = with_jars(own, **A)
+    # The same file as before, byte for byte, is not where the component went; another one may be.
+    assert told(old, with_jars(own)) == told(old, with_jars({"own": "release/lib/renamed.jar"})) == REMOVED
+    assert told(old, with_jars(own | {"other": "release/other.jar"})) == NOT_LOOKED_UP
+    assert told(with_jars({}, **A), with_jars(own)) == NOT_LOOKED_UP
+    # It had a name then, by a lookup that this scan could not make.
+    named = with_jars({}, ["npm:a@1.0.0", "npm:own@1.0.0"], A["findings"])
+    named["components"][1]["files"] = [{"sha1": digest("own"), "locations": ["release/own.jar"]}]
+    assert told(named, with_jars(own)) == REMOVED
+    # Of scripts that is not known, and a jar has no npm package in it.
+    new = with_jars(own)
+    for scan in (old, new):
+        scan["summary"]["incomplete"] |= {"scripts_not_looked_up": 1}
+    assert told(old, new) == REMOVED
+    assert told(*(json.loads(json.dumps(one).replace("pkg:maven/", "pkg:npm/").replace('"maven"', '"npm"')) for one in (old, new))) == NOT_LOOKED_UP
+    # A result that has the number and not all of the files does not tell which they are.
+    short = with_jars(own)
+    short["summary"]["incomplete"]["jars_not_looked_up"] = 2
+    assert told(old, short) == NOT_LOOKED_UP
+
+
+COLLECTIONS = {"manifest": {"Implementation-Title": "Commons Collections"}}
+
+
+@pytest.mark.parametrize("before, after", [
+    # Neither the name of a file nor what it says of itself tells what is in it now.
+    ({"old": "release/shop-core-1.0.jar"}, {"new": "release/shop-core-1.1.jar"}),
+    ({"old": "release/shop-core.jar"}, {"new": "release/shop-core.jar"}),
+    ({"old": "release/worker-2.0-linux-32.jar"}, {"new": "release/worker-2.1-linux-64.jar"}),
+    ({"old": COLLECTIONS | {"locations": ["release/plugin-3.2.2.jar"]}}, {"new": COLLECTIONS | {"locations": ["release/plugin-3.2.1.jar"]}}),
+    # One file that was there twice, and two that are not the same now.
+    ({"old": ["release/shop-1.0.jar", "release/shop-2.0.jar"]}, {"new": "release/shop-1.1.jar", "more": "release/shop-2.1.jar"}),
+    ({"old": "release/shop-core-1.0.jar"}, {"old": "release/shop-core-1.0.jar", "new": "release/shop-core-1.1.jar"})])
+def test_another_build_of_a_jar_without_a_name_leaves_open_where_a_component_went(before, after):
+    assert told(with_jars(before, **A), with_jars(after)) == NOT_LOOKED_UP
+
+
+def test_a_jar_that_was_named_as_ones_own_is_known_by_its_digest_as_well():
+    own = {"filename": "own-1.0.jar", "sha1": digest("own"), "locations": ["release/own-1.0.jar"]}
+    old = with_jars({}, **A) | {"first_party": [own]}
+    assert told(old, with_jars({"own": "release/own-1.0.jar"})) == told(old, with_jars({}) | {"first_party": [own | {"sha1": digest("new")}]}) == REMOVED
+    assert told(old, with_jars({"new": "release/own-1.1.jar"})) == NOT_LOOKED_UP
+
+
+def test_a_named_jar_whose_place_an_unknown_one_takes_does_not_vouch_for_it():
+    old = with_jars({}, ["npm:a@1.0.0", "npm:shop-core@1.0"], A["findings"])
+    old["components"][1]["files"] = [{"sha1": digest("old"), "locations": ["release/shop-core-1.0.jar"]}]
+    assert told(old, with_jars({"new": "release/shop-core-1.1.jar"})) == NOT_LOOKED_UP
+
+
+@pytest.mark.parametrize("missing", ["", None, "<masked>", "0" * 39])
+@pytest.mark.parametrize("of", ["old", "old component", "new"])
+def test_a_jar_without_a_digest_leaves_open_where_a_component_went(missing, of):
+    before, after = with_jars({"own": "release/own.jar"}, **A), with_jars({"own": "release/own.jar"})
+    before["components"][0]["files"] = [{"sha1": digest("a"), "locations": ["release/a-1.0.0.jar"]}]
+    assert told(before, after) == REMOVED
+    {"old": before["unidentified"], "old component": before["components"][0]["files"], "new": after["unidentified"]}[of][0]["sha1"] = missing
+    assert told(before, after) == NOT_LOOKED_UP
+
+
+def test_a_jar_without_a_place_leaves_open_where_a_component_went():
+    before = with_jars({"old": "release/shop-core-1.0.jar"}, **A)
+    before["components"][0] |= {"files": [{"sha1": digest("a"), "locations": []}], "locations": []}
+    assert told(before, with_jars({"new": {"locations": []}})) == told(before, with_jars({"new": {}})) == NOT_LOOKED_UP
+
+
+def test_a_library_merged_into_a_jar_that_is_there_under_another_name_is_not_called_removed():
+    old = with_jars({}, **A)
+    old["components"][0].update(files=[], locations=["release/host-2.0.jar"])
+    host = {"filename": "host-2.0.jar", "sha1": digest("host"), "locations": ["release/host-2.0.jar"], "reason": "nobody knows it"}
+    renamed = host | {"filename": "tool.jar", "locations": ["release/lib/tool.jar"]}
+    for listed in ({"unidentified": [host]}, {"first_party": [host]}, {"components": [*old["components"], {
+            **old["components"][0], "purl": "pkg:maven/host@2.0", "name": "host", "version": "2.0", "files": [{"sha1": digest("host"), "locations": host["locations"]}]}]}):
+        assert told(old | listed, with_jars({}) | {"unidentified": [renamed]}) == UNNAMED
+        assert told(old | listed, with_jars({}) | {"unidentified": [renamed | {"sha1": digest("another")}]}) == REMOVED
+
+
+def test_a_file_that_is_there_as_ones_own_is_not_called_removed():
+    # The scan takes a file for one's own by any of its names, and lists all its places there.
+    old = with_jars({}, **A)
+    old["components"][0].update(files=[{"sha1": digest("a"), "locations": ["release/a-1.0.0.jar"]}], locations=["release/a-1.0.0.jar"])
+    def own(content):
+        return with_jars({}) | {"first_party": [{"filename": "own-copy.jar", "sha1": digest(content), "locations": ["release/a-1.0.0.jar", "release/own-copy.jar"]}]}
+    assert told(old, own("a")) == {("CVE-2026-1", "a"): ("unconfirmed", "not-checked")}
+    assert told(old, own("another")) == REMOVED
+
+
+@pytest.mark.parametrize("contents", [("host", "another"), ("another", "host")])
+def test_an_archive_with_two_files_of_one_name_leaves_open_which_of_them_held_a_library(contents):
+    old = with_jars({content: "release.zip!/lib/host.jar" for content in contents}, **A)
+    library = old["components"][0]
+    library.update(files=[], locations=["release.zip!/lib/host.jar"])
+    host, another = (with_jars({content: "release.zip!/worker.jar"}) for content in ("host", "another"))
+    # Results of versions before 1.17.0 do not say which jar a library was merged into.
+    assert told(old, host) == told(old, another) == UNNAMED
+    library["merged_copies"] = [{"jar": digest("host")}]
+    assert told(old, host) == UNNAMED
+    assert told(old, another) == REMOVED
+    # Nor is the other file of its name the library where it is a file itself.
+    del library["merged_copies"]
+    library["files"] = [{"sha1": digest("host"), "locations": library["locations"]}]
+    old["unidentified"] = [jar for jar in old["unidentified"] if jar["sha1"] != digest("host")]
+    assert told(old, another) == REMOVED
 
 
 def python(document):

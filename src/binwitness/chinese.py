@@ -50,6 +50,11 @@ TEXTS: dict[str | tuple[str, str], Template] = {
     "OUT OF SCOPE": "不在范围内",
     "{n} jars not looked up": "{n} 个 jar 未查询",
     "{n} scripts not looked up": "{n} 个脚本未查询",
+    "The files in {n:,} of these places tell the version of a component, which is in section 4.": "其中 {n:,} 处的文件中检测到了组件的版本信息，相关组件列在第 4 节。",
+    "Of {n:,} jars or merged libraries, what a parent POM declares is not known.": "有 {n:,} 个 jar 或被合并的库，父 POM 声明的依赖不清楚。",
+    "One can be in both numbers.": "同一个可能同时计入这两个数。",
+    "Those above whose dependencies could not be read are among these.": "上文“依赖没有读取”的 jar 也计在这里。",
+    "A library merged into a jar counts as a jar.": "合并在 jar 中的库也按一个 jar 计。",
     "{n} file(s) not read": "{n} 个文件没有读取",
     "{n} lock file(s) not read": "{n} 个锁文件没有读取",
     "{n} jars not compared with the published artifact": "{n} 个 jar 没有与已发布的构件比对",
@@ -80,6 +85,7 @@ TEXTS: dict[str | tuple[str, str], Template] = {
     "{name} (left behind: last release {version})": "{name}（没有随发布族更新：最后发布的版本是 {version}）",
     "the advisories name as fixed: {versions}": "公告写明的修复版本：{versions}",
     "{what}: {outcome}": "{what}：{outcome}",
+    "{component} to {version}: {outcome}": "{component} 升到 {version}：{outcome}",
     "{n} more": "另有 {n} 条途径",
     "{n} remain: {ids}": "还剩 {n} 条：{ids}",
     "{n} brought in: {ids}": "新带来 {n} 条：{ids}",
@@ -229,7 +235,7 @@ TEXTS: dict[str | tuple[str, str], Template] = {
     "a folder of the project": "项目内的文件夹",
     "a file or a folder beside the project": "项目旁的文件或文件夹",
     # report.py
-    "{outcome} on {day} ({asked}): {n:,} findings counted, {accepted:,} accepted":
+    "{outcome} on {day} ({asked}): {n:,} findings counted, {accepted:,} accepted; a vulnerability in several components is one for each":
         "{day} {outcome}（{asked}）：计入 {n:,} 项，已接受 {accepted:,} 项；同一发现涉及几个组件时分别计项",
     "As far as the scan can tell, what was delivered is libraries and no application of its own.":
         "就本次扫描所能判断的，交付物中只有库，没有交付方自己的应用。",
@@ -246,20 +252,23 @@ TEXTS: dict[str | tuple[str, str], Template] = {
     "step {n}": "第 {n} 步",
     "section 1": "第 1 节",
     "Scanned {day} {time} UTC with binwitness {version}.": "{day} {time}（UTC）由 binwitness {version} 扫描。",
+    "This page was written by binwitness {version}. What the scan did not record is not on it.": "本页由 binwitness {version} 生成；扫描时没有记录的内容，本页也没有。",
     "{name} {n:,}": "{name} {n:,}",
     "{n:,} ({of_each})": "{n:,}（{of_each}）",
     "{n:,}": "{n:,}",
-    "Nothing in this section means that there is no vulnerability: it is where the scan did not look, or could not tell.":
-        "本节的任何内容都不表示没有漏洞：这里列出的是本次扫描没有查看或无法判断的地方。",
+    "Nothing in this section means that there is no vulnerability: it is where the scan did not look, or could not tell. The same file can be "
+    "in more than one of the lists.":
+        "本节的任何内容都不表示没有漏洞：这里列出的是本次扫描没有查看或无法判断的地方。同一个文件可能同时出现在多个列表中。",
     "The application itself": "应用本身",
+    "Advisories that name a project and not the module": "只写明项目、没有写明模块的公告",
     "Its vulnerabilities were not looked up.": "没有查询它的漏洞。",
     "{text}, and {n:,} more state no version": "{text}，另有 {n:,} 条没有写明版本",
     "{text} ({link})": "{text}（{link}）",
     "NVD's records that no advisory ties to a package were not looked at: {reason}.": "没有查看 NVD 中未被公告归到具体包的记录：{reason}。",
     "{n:,} components could not be looked for there, since what NVD calls them is not known.": "有 {n:,} 个组件无法在其中查找，因为不清楚 NVD 如何称呼它们。",
-    "{n:,} more CVEs are attributed to a project that the delivery holds modules of, and nothing tells which of its modules has the flaw. The vendor's "
+    "{n:,} CVEs are attributed to a project that, going by the groupId, the delivery may hold modules of, and nothing tells which of its modules has the flaw. The vendor's "
     "advisory has to be read for each. They are not counted above.":
-        "另有 {n:,} 个 CVE 归到某个项目，交付物中有该项目的模块，但没有依据说明缺陷在哪个模块中。须逐条查阅厂商公告。它们未计入上面的数量。",
+        "有 {n:,} 个 CVE 归到某个项目，按 groupId 判断，交付物中可能有该项目的模块，但没有依据说明缺陷在哪个模块中。须逐条查阅厂商公告。它们未计入上面的数量。",
     "In the words of the scan. Some say more on what is above.": "以下为扫描时记录的警告，其中有些是对上文的补充。",
     "none {there}": "{there}没有剩余",
     "{n:,} {there}: {ids}": "{there}还有 {n:,} 条：{ids}",
@@ -282,6 +291,7 @@ TEXTS: dict[str | tuple[str, str], Template] = {
     "{text}; {file} has each request.": "{text}；{file} 记录了每个请求。",
     "Vulnerabilities and components: {names}": "漏洞与组件：{names}",
     "and {n:,} more, in {file}": "另有 {n:,} 个，见 {file}",
+    "and {n:,} more, under {field} in {file}": "另有 {n:,} 个，见 {field}（在 {file} 中）",
     "{n:,} {what}": "{what} {n:,}",
     "Components": "组件数",
     "Vulnerabilities": "漏洞",
@@ -308,11 +318,13 @@ TEXTS: dict[str | tuple[str, str], Template] = {
     "advisories alone; whether the application works with them was not tried.":
         "各步按处理的先后排列：先是恶意包，其次是已知被利用的，其余按严重等级。选取版本时只依据公告；应用与这些版本能否一起工作，没有试过。",
     "Without advice": "没有升级建议的组件",
-    "For these no version was checked; each says why.": "以下各项没有核对任何版本，原因分别列出。",
-    "For these no version was checked.": "以下各项没有核对任何版本。",
+    "For these no upgrade could be verified; each says why.": "以下各项没有能够核实的升级版本，原因分别列出。",
+    "For these no upgrade could be verified.": "以下各项没有能够核实的升级版本。",
     "severity {severity}": "{severity}",
     "known to be exploited": "已知被利用",
     "{n:,} with a potential path from the application": "{n:,} 条有从应用出发的潜在路径",
+    "no potential path from the application was found": "没有找到从应用出发的潜在路径",
+    "no potential path from the application was found, and {n:,} of {of:,} could not be analysed": "没有找到从应用出发的潜在路径，{of:,} 条中有 {n:,} 条无法分析",
     ("Why", "of a step"): "依据",
     "{number}. {step}": "第 {number} 步：{step}",
     "To be done {condition}.": "本步{condition}。",
@@ -334,6 +346,7 @@ TEXTS: dict[str | tuple[str, str], Template] = {
     "Matched by the version ranges in NVD's records, which are wider than the flaw at times. They are not counted above.":
         "按 NVD 记录中的版本范围匹配，这些范围有时大于缺陷的实际范围。它们未计入上面的数量。",
     "severity {severity} ({score})": "{severity}（{score}）",
+    "the rating follows the word of an advisory: by the score it would be {severity}": "等级依据公告给出的级别，按评分应为{severity}",
     "a malicious package": "恶意包",
     "only in development dependencies": "只在开发依赖中",
     "only in components known by a trace": "只在凭残留的版本号识别的组件中",
@@ -377,10 +390,10 @@ TEXTS: dict[str | tuple[str, str], Template] = {
     "Jar": "jar 文件",
     "Why": "原因",
     "What it says of itself": "自述信息",
-    "{n:,} components known by a trace alone: {what}.": "{n:,} 个组件只凭代码中残留的版本号识别：{what}。",
+    "{n:,} components known by a trace alone: {what}.": "{n:,} 个组件只凭残留的版本号识别：{what}。",
     "{component} ({jar})": "{component}（{jar}）",
     "Named by the advisory": "公告点名的坐标",
-    "Delivered of the same groupId": "交付物中同一 groupId 的组件",
+    "Delivered, going by the groupId": "交付物中按 groupId 对应的组件",
     "Severity": "等级",
     "A path is no proof that the flaw can be exploited, and no path found is no proof that it cannot: whether an attacker's input gets there, and whether "
     "privileges, configuration and environment allow it, was not judged.":
@@ -401,7 +414,7 @@ TEXTS: dict[str | tuple[str, str], Template] = {
     "Merged into": "合并进",
     "To be known": "注意事项",
     "Of the products that the user named": "使用者指定的产品",
-    "known to be exploited since {date}": "已知被利用（{date} 列入 KEV 目录）",
+    "known to be exploited (in CISA's catalog since {date})": "已知被利用（{date} 列入 KEV 目录）",
     "{summary}": "公告原文：{summary}",
     "Also known as": "别名",
     "Advisory": "安全公告",
@@ -414,7 +427,8 @@ TEXTS: dict[str | tuple[str, str], Template] = {
     "{what}: {n:,}": "{what}：{n:,}",
     "local copies {sources}": "本地副本 {sources}",
     "answers from {sources}": "来自 {sources} 的答复",
-    "Data: {sources}.": "数据：{sources}。",
+    "Data on vulnerabilities: {sources}.": "漏洞数据：{sources}。",
+    "Other data: {sources}.": "其他数据：{sources}。",
     "{n:,} names": "{n:,} 个名称",
     "{n:,} services": "{n:,} 个服务",
     "not known: the CISA KEV catalog could not be read": "不清楚：CISA KEV 目录无法读取",
@@ -454,11 +468,12 @@ TEXTS: dict[str | tuple[str, str], Template] = {
     "every entry in the file is that of a published one": "文件内的每个条目都与已发布文件中的相同",
     "the file itself, a lock file or the metadata of an installed package says so, and nothing else confirms it":
         "只有文件自身、锁文件或已安装包的元数据这样写，没有其他依据证实",
-    "nothing is left of it but a version number, in what it was merged or packed into": "在合并或打包它的文件中，能表明其身份的只有代码里残留的版本号",
+    "only version information in a file tells of it, and that file can be the library itself or what it was merged or packed into":
+        "依据只有某个文件中的版本信息，该文件可能就是这个库本身，也可能是合并或打包了它的文件",
     "exact": "与发布文件一致",
     "content": "包内各文件与发布文件一致",
     "declared": "仅凭声明",
-    "trace": "只凭代码中残留的版本号识别",
+    "trace": "只凭残留的版本号识别",
     "differs from the published artifact of its name and version: what was changed in it is not known": "与同名同版本的已发布构件不同，其中改动了什么不清楚",
     "gives itself coordinates that are not published: whether it is what it says was not confirmed": "自己写明的坐标没有发布过，是否如其所写没有得到证实",
     "was not compared with the published artifact": "没有与已发布的构件比对",
@@ -494,6 +509,10 @@ TEXTS: dict[str | tuple[str, str], Template] = {
     "{scripts} whose contents are not known: {names}": "内容不清楚的{scripts}：{names}",
     "what {n} packages of the requirements files bring in": "requirements 文件中的 {n} 个包所带入的包",
     "{packages} asked for and not found: {names}": "项目需要而没有找到的{packages}：{names}",
+    "{number} without a match by what the file says it is, which npm does not confirm, {different} different in all: {names}":
+        "{number} 个没有匹配的脚本，按文件自述的名称和版本列出，npm 未能证实，共 {different} 种：{names}",
+    "{number} the same as a file that a package has only among its examples, its tests or what it carries of others, from {different} versions of packages in "
+    "all: {names}": "{number} 个脚本与某个包中的文件相同，但该文件只见于包内的示例、测试或所带的他人代码，共涉及 {different} 个包版本：{names}",
     "{number} without a match by what the file says it is, which npm does not confirm: {names}":
         "{number} 个没有匹配的脚本，按文件自述的名称和版本列出，npm 未能证实：{names}",
     "{number} the same as a file that a package has only among its examples, its tests or what it carries of others: {names}":
@@ -513,6 +532,8 @@ TEXTS: dict[str | tuple[str, str], Template] = {
     # upgrades.py
     "{reason} {ids}": "{reason} {ids}",
     "{reason} (of {names})": "{reason}（{names}）",
+    "and {n} more for {component}, lower than these (lower_fixed_versions in binwitness.json)":
+        "{component} 另有 {n} 个比它们更低的版本（见 binwitness.json 中的 lower_fixed_versions）",
     "and {n} more, lower than these (lower_fixed_versions in binwitness.json)":
         "以及另外 {n} 个比它们更低的版本（见 binwitness.json 中的 lower_fixed_versions）",
     "remove-malicious": "移除恶意包",
@@ -530,7 +551,8 @@ TEXTS: dict[str | tuple[str, str], Template] = {
     "the best release on this line still falls inside some advisories, and no other line does better":
         "这条版本线上最好的版本仍在部分公告的影响范围内，其他版本线也不比它好",
     "no published version of this coordinate leaves out more advisories: replace or remove it": "这个坐标没有已发布的版本能再避开更多公告：请替换或移除",
-    "the version list or the advisories could not be read, so no version was checked": "版本列表或公告无法读取，因此没有核对任何版本",
+    "no upgrade could be verified, for the reason given: a version list or an advisory that could not be read, for one":
+        "没有能够核实的升级版本，原因见所列说明，例如版本列表或公告无法读取",
     "only a later 0.y line leaves out more advisories, and below 1.0 a new minor release may change the API; compatibility is not assessed":
         "只有更高的 0.y 版本线能避开更多公告，而在 1.0 以下，新的次版本可能改动接口；兼容性未评估",
     "not published": "没有发布过",
@@ -661,6 +683,12 @@ BY_CODE: dict[str, tuple[str, Template]] = {
     "not-as-pnpm-lists": ("lists packages in a way pnpm does not", "列出包的方式与 pnpm 不同"),
     # nvd.py
     "not-in-python": ("candidates are looked for in Java and npm packages, not in Python ones", "候选只针对 Java 和 npm 包查找，不针对 Python 包"),
+    "so-many-because": ("{n} because {why}", "{n} 对，{why}"),
+    "sibling-classes-not-in-jar": ("the jar lacks the classes concerned, or most of those of the module OSV names", "jar 中缺少相关的类，或 OSV 指明模块的大部分类"),
+    "sibling-not-read": ("the module OSV names could not be read", "OSV 指明的模块无法读取"),
+    "sibling-not-told": ("nothing tells whether the jar holds the code of the module OSV names", "无从判断 jar 中是否有 OSV 指明模块的代码"),
+    "sibling-on-another-module": ("the CVE is placed on another module of the project", "该 CVE 已确定在同一项目的另一个模块中"),
+    "sibling-module-undetermined": ("nothing tells which module of the project the CVE is in", "无从判断该 CVE 在项目的哪个模块中"),
     "siblings-left-out": (
         "candidates: {n} pairs for CVEs OSV attributes to another module of the project left out ({why})",
         "候选：OSV 归到同一项目另一个模块的 CVE 中，有 {n} 对 CVE 与组件没有列入（{why}）"),

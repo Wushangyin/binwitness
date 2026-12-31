@@ -145,10 +145,10 @@ Such pairs have `basis` `sibling`, the coordinates OSV attributes the CVE to (`a
 of them has a jar (`sibling`: `aggregate`, `umbrella` for one without a jar, `unknown`), `sibling_evidence`,
 and OSV's versions for that coordinate (`versions_from` `osv`).
 
-The pairs that a CPE leads to and that were not made are counted in the summary's `pairs_left_out` and in a
-warning:
+The pairs that a CPE leads to and that were not made are counted in the summary's `pairs_left_out`, by these names, and
+in a warning, in words:
 
-- `sibling_classes_not_in_jar`: the jar holds none of that module's code
+- `sibling_classes_not_in_jar`: the jar lacks the classes that the CVE or its fix is about, or most of that module's classes
 - `sibling_not_read`: its POM or listing could not be read; offline, the warning says how many an online scan
   can tell
 - `sibling_not_told`: nothing tells, as no POM is published or the component's own entries are unknown

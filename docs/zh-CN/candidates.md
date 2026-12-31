@@ -86,9 +86,9 @@ OSV 对组件自身的模块已有判断时以它为准：公告列的是该模�
 
 这类组件对的 `basis` 为 `sibling`，并写明 OSV 把该 CVE 归在哪些坐标下（`attributed_to`）、其中有没有带 jar 的（`sibling`：`aggregate`；没有 jar 的为 `umbrella`；不清楚的为 `unknown`）、依据什么（`sibling_evidence`），版本取 OSV 对那个坐标给出的（`versions_from` 为 `osv`）。
 
-CPE 能通到、但没有成对的，在摘要的 `pairs_left_out` 和一条警告里计数：
+CPE 能通到、但没有成对的，在摘要的 `pairs_left_out` 里按下列名称计数，警告里则用文字说明：
 
-- `sibling_classes_not_in_jar`：jar 里没有那个模块的代码
+- `sibling_classes_not_in_jar`：jar 里缺少该 CVE 或其修复涉及的类，或缺少那个模块的大部分类
 - `sibling_not_read`：读不到它的 POM 或目录；离线时警告写明联网扫描能判定其中多少对
 - `sibling_not_told`：无从判断，没有发布 POM，或组件自己的条目未知
 - `sibling_module_undetermined`：无从判断该 CVE 在项目的哪个模块

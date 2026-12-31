@@ -379,7 +379,7 @@ def test_what_is_in_a_published_artifact_changes_with_it_and_what_is_in_a_build_
     # Each of those inside a host says for itself why it goes to a later version than one that is named as fixed.
     later = [{"version": "1.1", "named_for": ["CVE-1"], "why": [{"code": "not-published"}]}]
     assert output.lower_of({"bundled": [{"component": purl("one"), "lower_fixed_versions": later}, {"component": purl("two", "2.0")}]}) == [
-        "org.example:one 1.0: 1.1: not published"]
+        "org.example:one 1.0 to 1.1: not published"]
     # In both, it takes both.
     in_build, host = steps_of(BUILD, OUTER)
     assert in_build["component"] == purl("one") and in_build["merged_into"][0]["in"] == [BUILD] and len(host["bundled"]) == 2

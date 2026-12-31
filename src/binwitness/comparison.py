@@ -23,7 +23,7 @@ from binwitness.output import _listing, _Sheet
 from binwitness.products import NAMED_BY_THE_USER
 from binwitness.pypi import requirement_name
 from binwitness.registries import OWN
-from binwitness.scan import dev_only, known_by_a_trace, scopes_of, trace_only
+from binwitness.scan import dev_only, known_by_a_trace, lookup_failed, scopes_of, trace_only
 from binwitness.uncovered import (INSTALLED_INTO, first_few, folder_in, folders_above, listed_for, lists_what_is_used,
                                   nearest_first, packed_places, project_folder, projects_and_packages, without_metadata)
 from binwitness.upgrades import only_in_hosts
@@ -84,6 +84,7 @@ VERSION_IN_NAME = re.compile(r"""
     | (?:^|[-_:]) g? (?=[a-f]*\d) [0-9a-f]{7,40} (?![0-9a-z])
     | \d{4}-\d\d-\d\d | \d{6,}
     | (?:\.(?:7z|bz2|ear|gz|jar|rar|tar|tgz|war|xz|zip|zst)){0,2} !$""", re.VERBOSE)
+SHA1 = re.compile(r"[0-9a-f]{40}")
 IMAGE = re.compile(r"(?:(?<=/)|^)<[^<>]*>$")
 COLUMNS = ["status", "reason", "id", "aliases", "severity", "package", "ecosystem", "old versions", "new versions",
            "known exploited (CISA KEV)", "malicious package", "only in development dependencies", "only in components known by a trace",
@@ -144,6 +145,36 @@ class _Scan:
             for ref in finding["affects"]:
                 if ref in named:
                     self.affected.setdefault((key, named[ref]), set()).add(versions[ref])
+
+    @cached_property
+    def not_looked_up(self) -> dict[str, int]:
+        """How many files could not be, by the ecosystem of what they may be."""
+        incomplete = (self.result.get("summary") or {}).get("incomplete") or {}
+        return {ecosystem: incomplete.get(field) or 0 for ecosystem, field in NOT_LOOKED_UP.items()}
+
+    @cached_property
+    def jars(self) -> list[dict]:
+        """The jars that were delivered: those with a name, those without, and one's own."""
+        return [file for (ecosystem, _), by_version in self.components.items() if ecosystem == "maven" for item in by_version.values()
+                for file in item.get("files") or []] + (self.result.get("unidentified") or []) + (self.result.get("first_party") or [])
+
+    @cached_property
+    def jars_at(self) -> dict[str, set[str]]:
+        """Place -> digests: an archive can have two files of one name."""
+        out = defaultdict(set)
+        for jar in self.jars:
+            for at in jar.get("locations") or () if jar.get("sha1") else ():
+                out[at].add(jar["sha1"])
+        return out
+
+    def held(self, item: dict) -> set[str]:
+        """The digests of the files that a Maven component is, or was merged into."""
+        own = _digests(item)
+        if merged := item.get("merged_copies"):
+            return own | {copy["jar"] for copy in merged if copy.get("jar")}
+        # Results of versions before 1.17.0 do not say which jar it was: any that was there.
+        files = {at for file in item.get("files") or [] for at in file.get("locations") or ()}
+        return own.union(*(self.jars_at.get(at, ()) for at in item["locations"] if at not in files))
 
     @cached_property
     def beside(self) -> dict[tuple[str, str], dict[str, set[str]]]:
@@ -554,6 +585,20 @@ class _Hidden:
         self.may_have_any = {ecosystem for ecosystem, unread in self.newly_unread.items() for at in unread
                              if ecosystem and at and (NOT_COVERED[ecosystem], _project(after.result, at)) not in says}
 
+    def may_be_in_what_was_not_looked_up(self, ecosystem: str) -> bool:
+        """Whether the new scan could not look up something in which a component that is gone may be. Of scripts a result has no digests."""
+        return bool(self.after.not_looked_up.get(ecosystem)) and (ecosystem != "maven" or self.jars_that_may_be_new)
+
+    @cached_property
+    def jars_that_may_be_new(self) -> bool:
+        """Whether one of the jars that were not looked up may be there for the first time. Only the same bytes tell that one is not:
+        another build under the same name can have anything in it."""
+        jars = [jar for jar in self.after.result.get("unidentified") or [] if lookup_failed(jar)]
+        known = {jar.get("sha1") for jar in self.before.jars}
+        # A result may have been cut to the number alone, or have something else where the digests were.
+        return len(jars) < self.after.not_looked_up["maven"] or not all(SHA1.fullmatch(str(digest)) for digest in known) or any(
+            jar.get("sha1") not in known for jar in jars)
+
     def read_again(self, location: str) -> bool:
         """Whether the new scan has something from the file: what it does not have from it is gone from it."""
         here = self.now_at.get(folder_in(self.before.result, location))
@@ -948,12 +993,15 @@ def _gone(package: tuple[str, str], versions: set[str], before: _Scan, after: _S
     # The file itself, or for a library inside another's jar the file that holds it.
     locations = {at for item in were for at in [*item["locations"], *(
         at for file in item.get("files") or [] for at in file["locations"])]}
-    if any(jar.get("sha1") in _digests(item) for item in were for jar in after.result.get("unidentified") or []) \
+    held_it = set().union(*map(before.held if ecosystem == "maven" else _digests, were))
+    if any(jar.get("sha1") in held_it for jar in after.result.get("unidentified") or []) \
             or there(_unidentified_jars({_stem(at) for at in locations})) \
             or ecosystem == "npm" and (there(_unidentified_scripts(name, locations, before, hidden))
                                        or any(map(hidden.is_there_without_its_manifest, copies - replaced))) \
             or _is_unidentified_now(package, versions, before, after, hidden):
         return "unconfirmed", "file-unidentified"
+    if any(jar.get("sha1") in held_it for jar in after.result.get("first_party") or []):
+        return "unconfirmed", "not-checked"
     lost = copies - replaced
     if any(item.get("confidence") == "trace" and hidden.holder_is_there(item, at) for item in were for at in item["locations"]
            if at in lost):
@@ -987,7 +1035,7 @@ def _gone(package: tuple[str, str], versions: set[str], before: _Scan, after: _S
         return "unconfirmed", "scanned-differently"
     incomplete = (after.result.get("summary") or {}).get("incomplete") or {}
     # Of a lock file, a part may have been read.
-    if not shown and (hidden.newly_unread[None] or incomplete.get(NOT_LOOKED_UP.get(ecosystem))) or (
+    if not shown and (hidden.newly_unread[None] or hidden.may_be_in_what_was_not_looked_up(ecosystem)) or (
             hidden.newly_unread[ecosystem] and replaced != copies) or (
             hidden.may_hold(package, versions) if delivered else NOT_COVERED.get(ecosystem) in hidden.lost) or any(
             # A file of requirements has some of what its project asks for, and that one is gone from it says no more.

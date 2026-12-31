@@ -33,7 +33,7 @@ ALL_VERSIONS = "all versions"
 LEFT_OUT = {"names_another_module": "the record names another module",
             "package_name_narrows": "the CNA's package name leaves the build out",
             "versions_not_told": "the CNA's record does not tell whether the version is affected",
-            "sibling_classes_not_in_jar": "the jar holds none of the code of the module OSV names",
+            "sibling_classes_not_in_jar": "the jar lacks the classes concerned, or most of those of the module OSV names",
             "sibling_not_read": "the module OSV names could not be read",
             "sibling_not_told": "nothing tells whether the jar holds the code of the module OSV names",
             "sibling_on_another_module": "the CVE is placed on another module of the project",
@@ -1791,6 +1791,10 @@ def _corroborated(candidate: dict, pair: dict, version: str, starts: list[str]) 
     return None
 
 
+def _left_out_as(reason: str) -> str:
+    return coded(reason.replace("_", "-"), LEFT_OUT[reason])
+
+
 def siblings_left_out(summary: dict, offline: bool) -> str | None:
     """The warning for the pairs a CVE OSV attributes to another module would make and were not made: whoever
     reads the candidates sees what was not given, and an offline scan what an online one would tell."""
@@ -1798,7 +1802,7 @@ def siblings_left_out(summary: dict, offline: bool) -> str | None:
     if not left:
         return None
     unread = left.get("sibling_not_read", 0)
-    values = {"n": sum(left.values()), "why": [f"{k} {n}" for k, n in left.items()]}
+    values = {"n": sum(left.values()), "why": beside(coded("so-many-because", "{n} because {why}", n=n, why=_left_out_as(k)) for k, n in left.items())}
     if unread and offline:
         return coded("siblings-left-out-offline", "candidates: {n} pairs for CVEs OSV attributes to another module of the project left out ({why}); an online scan "
                      "can tell {unread} of them", unread=unread, **values)

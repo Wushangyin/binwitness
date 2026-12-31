@@ -43,7 +43,7 @@ VERDICT_TEXT = {
                  "release of the old ones",
     "partial": "the best release on this line still falls inside some advisories, and no other line does better",
     "no-published-fix": "no published version of this coordinate leaves out more advisories: replace or remove it",
-    "unverified": "the version list or the advisories could not be read, so no version was checked",
+    "unverified": "no upgrade could be verified, for the reason given: a version list or an advisory that could not be read, for one",
 }
 CAVEATS = {
     "embedded-in-host": "bundled inside {hosts}: the change has to come from a release of the host, and the "
@@ -558,11 +558,18 @@ def lower_reason(why: dict, listed: Callable[[list[str]], str]) -> str:
     return said("{reason} (of {names})", reason=reason, names=listed(why["components"])) if why.get("components") else reason
 
 
-def lower_texts(found: Sequence[dict], listed: Callable[[list[str]], str]) -> list[str]:
-    """Those nearest to the target, which have the fewest findings; binwitness.json has the others."""
+def lower_texts(found: Sequence[dict], listed: Callable[[list[str]], str], of: str | None = None) -> list[str]:
+    """Those nearest to the target, which have the fewest findings; binwitness.json has the others. ``of``: the component, where a step has several."""
     more = len(found) - LOWER_SHOWN
-    return [said("{what}: {outcome}", what=one["version"], outcome=beside(lower_reason(why, listed) for why in one["why"])) for one in found[-LOWER_SHOWN:]] + (
-        [said("and {n} more, lower than these (lower_fixed_versions in binwitness.json)", n=more)] if more > 0 else [])
+    texts = []
+    for one in found[-LOWER_SHOWN:]:
+        why = beside(lower_reason(why, listed) for why in one["why"])
+        texts.append(said("{component} to {version}: {outcome}", component=of, version=one["version"], outcome=why) if of else
+                     said("{what}: {outcome}", what=one["version"], outcome=why))
+    if more > 0:
+        texts.append(said("and {n} more for {component}, lower than these (lower_fixed_versions in binwitness.json)", n=more, component=of) if of else
+                     said("and {n} more, lower than these (lower_fixed_versions in binwitness.json)", n=more))
+    return texts
 
 
 def _lower(code: str, **values) -> dict:

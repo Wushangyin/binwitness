@@ -179,8 +179,9 @@ Written only with `--fail-on` or `--fail-on-kev`: the exit status, and [what it 
 
 A scan does not write it: `binwitness report out` makes it from the `binwitness.json` in `out`, without asking any service, and
 `-o DIR` writes it elsewhere. It is one file with nothing outside it, in black and white, to be read in a browser, printed or
-handed on. The first lines have the numbers and the oldest and the newest date of the vulnerability data. The order after that is
-that of what a reader has to do:
+handed on. The first lines have the numbers and the dates of the vulnerability data, from that of the oldest source to that of the
+newest; for a service that is asked, the day of the oldest answer counts. The order after that is that of what a reader has
+to do:
 
 1. What is not known, [by what that means](#four-kinds-of-what-is-not-known): lookups that failed or were turned off, what
    became of the application itself (whether its own product was looked up, with `--product`), scripts that could not be looked
@@ -188,7 +189,7 @@ that of what a reader has to do:
 2. What to change: the steps of `upgrades.csv`, in its order, with what each clears, what remains and why, [why a lower version that
    an advisory names as fixed is not the target](upgrades.md#why-the-target-is-not-a-lower-version) (`Not lower`), and what else could be done. A step
    that only the target of another one calls for is indented below that one. Components for which
-   no version could be checked follow, and the risks that were accepted. A vulnerability that is in several components is
+   no upgrade could be verified follow, and the risks that were accepted. A vulnerability that is in several components is
    cleared in several steps, so the numbers of the steps can add up to more than there are.
 3. The vulnerabilities, each with the components it is in, where they are, how each is known, the version that has the fix and what
    the search for a path found. Records that may concern a component, and that nobody has confirmed, are in a table of their own:
