@@ -61,6 +61,42 @@ and names, besides the class the flaw is in, classes that older versions hold as
 OS packages, Go, .NET and native libraries are out of scope; use Trivy or Syft for an image's OS layer. Their
 dependency files are named in a warning. A JDK's or JRE's own jars are skipped.
 
+### File names in a zip that does not say their encoding
+
+A zip marks a file name as UTF-8, or has it in UTF-8 in an extra field beside, or says nothing of its encoding. What is packed on macOS often
+says nothing, and so does what is packed on Windows in the encoding of the machine. Such names are told from their bytes, for each zip as a whole:
+
+- what is UTF-8 is read as UTF-8, unless every letter in it takes two bytes, as in French or Russian, and all of it could be Chinese in GBK as well;
+- what can hardly be anything but simplified Chinese is read as GBK, with one warning for each such zip, as this is a conclusion;
+- everything else is shown in code page 437, as Python does, and looks garbled. That is so for other encodings (Korean, Japanese,
+  traditional Chinese, Western ones), and for Chinese where the names of a zip have a single character, or only such as
+  other languages have in the same bytes, or one that GB 2312 lacks.
+
+The extra field counts only where it has the same name as the zip itself, but for letters that the encoding of the machine lacks.
+
+The name of a file in a zip is no evidence of what the file is: a garbled one makes its locations hard to read. But `--exclude` and
+`--first-party-jar` go by the names, and have to match them as they are shown, and the jars of a Java runtime are told by the
+folder they are in. What kind of file one is can depend on its folder too: `表node_modules/a/package.json`, whose first letter was taken for
+the end of a folder's name, was an installed package and is a project's own file now. Names in tar, rar and 7z archives are not read in this way.
+
+Versions before 1.23.0 showed every name of which a zip says nothing in code page 437, and on Python before 3.12 also those with the extra
+field. A pattern for `--exclude` or `--first-party-jar` that was written for a garbled name has to be written with the right name now.
+A review that cites a file whose path was split at a backslash in a letter is reported as changed, and has to be looked at again.
+A class in a library is found by what the class says that it is called; where a code search tells the entry of one beside that, in a jar
+that does not say its encoding, the entry is still in code page 437.
+Where an application has two entries of one name that hold different classes, the code store can have one of them under the name of the other.
+
+Where only one of two results could read the names, `compare` still takes some for what they say, as versions before did, and can say `fixed` of a
+file that is there by its other name:
+
+- two folders in both, of which each has the name that the other one's is misread as (`á` and `ß`, or `目录` and a folder that somebody called `─┐┬╝`);
+- a single underscore within a word, which is one in most names (`my_app`), though it can be a mark for a letter;
+- a folder that one and the same scan has by two spellings, since the files in its zip were packed in several encodings;
+- what is left of a name behind the byte of a backslash, if what is before it is a whole name in UTF-8 or in Chinese by chance.
+
+The other way round, a name with two underscores or more on end (`__tests__`) counts as one with marks, so that a pattern of `--exclude` for a
+folder with a single letter for a name (`*/_/*`) can make `unconfirmed` of what was `fixed`.
+
 ### Identification needs a published artifact or a declaration
 
 A private build, a fork or a relocated copy of a library with no `pom.properties` stays unidentified, unless

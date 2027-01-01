@@ -13,7 +13,7 @@ import zlib
 
 import pytest
 
-from binwitness import archive, basis, codesearch, codestore, masking, mcp_server, pages, reviews
+from binwitness import archive, basis, codesearch, codestore, masking, mcp_server, pages, reviews, zip_names
 from binwitness.mcp_server import Config, Refused, Service
 from binwitness.net import Net
 from binwitness.output import write_all
@@ -21,6 +21,7 @@ from binwitness.reviews import ReviewError
 from binwitness.scan import Options, scan
 from helpers import ScriptedTransport, make_class, make_jar, make_zip, without_links
 from test_scripts import b64, hash_hit, versions
+from test_zip_names import packed as zip_of
 
 CVE, OF_JAVA = "CVE-2099-8001", "CVE-2099-8002"
 JQUERY, VULNLIB = "pkg:npm/jquery@3.4.1", "pkg:maven/org.vulnlib/vulnlib@1.0.0"
@@ -1297,6 +1298,20 @@ def test_where_not_all_that_is_missing_has_a_name_only_what_is_there_is_certain(
     monkeypatch.setattr(pages, "NAMES_LEFT_OUT", 0)
     [shown] = site.scan(beside={**after, "web/large.js": "x" * 5000}).shown()
     assert site.store().scripts_left_out[0]["name"] == "" and shown["evidence_now"] == state, shown
+
+
+@pytest.mark.parametrize("before, after, state", [
+    ({"项目/a.js": HAS}, {"项目/a.js": HAS}, basis.UNCHANGED), ({"项目/a.js": HAS}, {"项目/a.js": LACKS}, basis.CHANGED),
+    ({"项目-1.0/a.js": HAS}, {"项目-1.1/a.js": HAS}, basis.UNCHANGED), ({"js/项目.js": HAS}, {"js/项目.js": HAS}, basis.UNCHANGED),
+    ({"项目/a.js": HAS}, {"文档/a.js": HAS}, basis.CHANGED)])
+def test_a_quote_is_found_again_where_the_names_of_an_archive_are_read_right_now(site, monkeypatch, before, after, state):
+    with monkeypatch.context() as patched:
+        patched.setattr(zip_names, "encoding_of", lambda raws: None)        # as versions before 1.23.0 had them
+        site.scan(beside={"web/d.zip": zip_of(*((name.encode("gbk"), text) for name, text in before.items()))})
+    [at] = before
+    site.review([{**AT_HAND, "resource": f"shop/web/d.zip!/{at.encode('gbk').decode('cp437')}"}], "unsure", missing="other")
+    [shown] = site.scan(beside={"web/d.zip": zip_of(*((name.encode("gbk"), text) for name, text in after.items()))}).shown()
+    assert shown["evidence_now"] == state, shown
 
 
 OWN, OF_A_PACKAGE = {"at": "js/a.js", "public": False}, {"at": "web/node_modules/left/a.js", "public": True}

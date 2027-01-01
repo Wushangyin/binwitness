@@ -38,7 +38,8 @@ from urllib.parse import quote
 
 from binwitness import classfile, disassembly, masking, pages, places, reachability
 from binwitness.archive import (CODE_FOLDERS, CONFIG_FILES, CONFIG_FOLDERS, INSTALLED_PACKAGES, JAR_SUFFIXES, Walker, begins_as_script,
-                                 file_digests, holds_settings, open_zip, printable)
+                                 file_digests, holds_settings, names_read, open_zip, printable)
+from binwitness.jar import jar_facts
 
 # 1: what is merged into an application's own jar counted as public. 2: held no whole jars, no configuration files and no
 # account of what was left out. 3: no scripts and pages. 4: of a class that a unit has more than once only one copy, and the
@@ -77,7 +78,7 @@ ARCHIVE_SUFFIXES = (".jar", ".war", ".ear", ".zip", ".hpi", ".jpi", ".aar", ".na
 _INF_DIR = re.compile(r"(?:^|/)(WEB-INF|BOOT-INF)/")
 _CLASSES_DIR = re.compile(r"(?:^|/)(?:WEB-INF|BOOT-INF)/classes/")
 _MR_SERVICES = re.compile(r"^META-INF/versions/[0-9]+/(?=META-INF/services/)")
-_FOR_JAVA = re.compile(r"META-INF/versions/([0-9]+)/")
+_FOR_JAVA = re.compile(r"META-INF/versions/([0-9]{1,4300})/")        # Python makes no number of more digits
 _ONE_ARGUMENT = re.compile(r"\(\[*(?:[BCDFIJSZ]|L[^;]+;)\)V")
 _XML_ENCODING = re.compile(rb"""<\?xml[^>]{0,100}?\sencoding\s*=\s*["']([A-Za-z0-9._\-]{1,40})["']""")
 # As a page or a script says it at its beginning: a meta tag, the directives of JSP and FreeMarker, a declaration of XML.
@@ -737,7 +738,7 @@ def write_store(
         # (unit, class, where it is, sum, where its bytes are among ``other_bytes``, how many there are)
         other_copies: list[tuple[str, str, str, bytes, int, int]] = []
         done_jars: set[str] = set()
-        kept_whole: set[str] = set()
+        kept_whole: dict[str, reachability.Unit] = {}
         for_java: dict[str, list[int]] = {}
 
         def is_second(key: str, kind: str, uid: str, name: str, data: bytes) -> bool:
@@ -844,7 +845,8 @@ def write_store(
                             want_resources = sha1 in app_jar_units
                             if sha1 in whole_jars:
                                 done_jars.add(sha1)
-                                with open_zip(item.source) as archive:
+                                with open_zip(item.source, read_names=False) as archive:
+                                    placed = _as_zipfile_names_them(item.source, archive, unit_obj[sha1])
                                     unpacked = sum(info.file_size for info in archive.infolist())
                                     for_java[sha1] = sorted({int(version.group(1)) for name in archive.namelist()
                                                              if name.endswith(".class") and (version := _FOR_JAVA.match(name))})
@@ -860,7 +862,7 @@ def write_store(
                                         kept.write_bytes(item.source)
                                     else:
                                         shutil.copyfile(item.source, kept)
-                                    kept_whole.add(sha1)
+                                    kept_whole[sha1] = placed
                             done_jars.add(sha1)
                             if sha1 not in kept_whole:
                                 name_files_in(item.source, item.location, sha1)
@@ -1043,9 +1045,9 @@ def write_store(
             "classes": {k: written_classes[k] for k in sorted(written_classes)},
             "resources": {k: written_resources[k] for k in sorted(written_resources)},
             # The entry of a class in its jar, where that is not simply its name; and for which Javas the jar has others.
-            "jars": {uid: {name: path for name in sorted(unit_obj[uid].paths)
-                           if (path := main_path(unit_obj[uid], name)) != f"{name}.class" and not _FOR_JAVA.match(path)}
-                     for uid in sorted(kept_whole)},
+            "jars": {uid: {name: path for name in sorted(unit.paths)
+                           if (path := main_path(unit, name)) != f"{name}.class" and not _FOR_JAVA.match(path)}
+                     for uid, unit in sorted(kept_whole.items())},
             "for_java": {uid: for_java[uid] for uid in sorted(kept_whole) if for_java[uid]},
             "left_out": left_out,
             "chain_steps": [list(pair) for pair in sorted(chain_steps)],
@@ -1273,7 +1275,7 @@ class ClassReader:
     def archive(self, path: Path) -> zipfile.ZipFile:
         if path not in self._archives:
             try:
-                self._archives[path] = open_zip(path)
+                self._archives[path] = open_zip(path, read_names=False)
             except (zipfile.BadZipFile, OSError) as error:
                 raise StoreError(f"cannot read {path.name}: {error}") from error
         return self._archives[path]
@@ -1335,6 +1337,16 @@ class ClassReader:
             return classfile.outline(self.class_bytes(unit_id, internal_name))
         except classfile.Malformed as error:
             raise StoreError(f"malformed class file for {internal_name}: {error}") from error
+
+
+def _as_zipfile_names_them(source: bytes | Path, unread: zipfile.ZipFile, unit: reachability.Unit) -> reachability.Unit:
+    """The store tells where a class lies in a jar by the name that zipfile has for the entry, as it did before the names were read:
+    a class is known by what it says itself, not by its entry. Only the classes are placed, so that no other name matters."""
+    if not any(was != name and (was.lower().endswith(".class") or name.lower().endswith(".class")) for was, name in zip(unread.namelist(), names_read(unread)[0])):
+        return unit
+    unit = reachability.Unit(unit.label)
+    jar_facts("", source, ("", "", 0), unit, read_names=False)
+    return unit
 
 
 class CodeStore:
@@ -1556,7 +1568,7 @@ class CodeStore:
                 if "!" in unit_id:
                     continue
                 try:
-                    with open_zip(self.jar_path(unit_id)) as archive:
+                    with open_zip(self.jar_path(unit_id), read_names=False) as archive:
                         names = archive.namelist()
                 except (zipfile.BadZipFile, OSError) as error:
                     raise StoreError(f"cannot read the jar {unit_id} of the code store: {error}") from error

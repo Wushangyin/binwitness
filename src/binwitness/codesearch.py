@@ -16,7 +16,7 @@ from dataclasses import dataclass, field
 from typing import Any, NamedTuple
 
 from binwitness import classfile, codestore, disassembly, masking, pages
-from binwitness.archive import NOT_ARCHIVES, START_FILES, as_written
+from binwitness.archive import NOT_ARCHIVES, START_FILES, as_written, names_read
 from binwitness.context import digest
 
 # Raised when a query that was understood can get another answer: a stored review says by which it was made. One that was
@@ -873,7 +873,7 @@ class _Search:
         for unit in self.units or ():
             jar, _, version = unit.partition("!/")
             if unit in self.store.whole_jars and unit not in listed and (not version or jar not in self.units):
-                listed[unit] = [n for n in self.reader.archive(self.store.jar_path(unit)).namelist()
+                listed[unit] = [n for n in names_read(self.reader.archive(self.store.jar_path(unit)))[0]
                                 if n.startswith(version) and not n.endswith("/")]
         if self.units is None:
             if any(not meta.get("application") for meta in self.store.units.values()):
@@ -1386,7 +1386,7 @@ def files_meant(store: codestore.CodeStore, name: str) -> tuple[list[str], list[
     for unit in store.units_named(unit_name) if separator else ():
         if unit in store.whole_jars:
             with store.reader() as reader:
-                if path in reader.archive(store.jar_path(unit)).namelist():
+                if path in names_read(reader.archive(store.jar_path(unit)))[0]:
                     found[f"{store.unit_name(unit)}!/{path}"] = "of a library, only the classes can be read here"
     return sorted(kept), sorted(found.items())
 

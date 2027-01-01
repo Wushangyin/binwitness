@@ -141,7 +141,15 @@ version that is not affected, the finding is `unconfirmed` as long as one of the
 one: a jar or script of its name is there that could not be identified, a jar or script that had the package, in any
 version, no longer tells what it has, a requirement names it without a version, or the new scan left out or could not read
 files where the package was. A newer version beside a file that the new scan was
-told to `--exclude`, or could not read, does not make up for it either. This is told folder by folder: that another project
+told to `--exclude`, or could not read, does not make up for it either. An old result of a version before 1.23.0 can have
+[garbled names](limitations.md#file-names-in-a-zip-that-does-not-say-their-encoding): a file or folder is taken for the one that the new result
+has by its right name if it can be but that one, and `fixed` is said only where the names as they are say so too. Where it may be one of several,
+it cannot be told, and what was in it is `unconfirmed` (`file-unidentified`). So it is for a name that is not whole: it has marks in place of its
+letters (`__.js`, `??.js`), or the byte of a backslash in a letter (as 表 in Japanese encodings), which was taken for the end of a folder's name.
+Such a name is told from others only by what is before its first letter and behind its last, and by a length that is far from theirs. What a pattern
+of `--exclude` may have left out by another name that it can have had is `unconfirmed` as well (`scanned-differently`). The same goes for two results
+of which only one could read the names. Underscores in both are taken as they are, and
+[some other names](limitations.md#file-names-in-a-zip-that-does-not-say-their-encoding) as well. All this is told folder by folder: that another project
 states a version now, or no longer has such a jar, does not make up for it. What could not be read counts only against
 the packages that it can hold, so that a jar that was not looked up leaves no npm package open. Nor does a jar that
 could not be looked up count if the old delivery had it as well, the same byte for byte. Another build of it counts as a new

@@ -1359,7 +1359,7 @@ def test_a_single_word_of_a_public_record_is_masked_where_it_is_a_name_of_the_ap
 def test_the_facts_are_read_without_opening_a_jar_once_per_class(tmp_path, monkeypatch):
     service, scan_id = _application(tmp_path, {f"com/acme/many/C{n}.class": make_class(f"com/acme/many/C{n}") for n in range(40)})
     opened = []
-    monkeypatch.setattr(codestore, "open_zip", lambda path, real=codestore.open_zip: opened.append(path) or real(path))
+    monkeypatch.setattr(codestore, "open_zip", lambda path, *how, real=codestore.open_zip, **more: opened.append(path) or real(path, *how, **more))
     service.get_facts(scan_id)
     assert 0 < len(opened) < 10
 

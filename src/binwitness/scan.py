@@ -1258,7 +1258,10 @@ def _scan(inputs: list[Path], net: Net, options: Options, record: outgoing.Recor
         """Whether a package is the deliverer's own, and so none of the result."""
         return record.own.has(ecosystem, name) or (ecosystem, name) in kept_back.own and not is_checked_locally(ecosystem)
 
-    warnings = walker.warnings + damaged + python_warnings
+    warnings = walker.warnings + damaged + python_warnings + [coded("at", "{where}: {what}", where=location, what=coded(
+        "names-read-as-gbk", ("the zip does not say in which encoding {n} file name is: it was read as GBK, which Chinese Windows packs in",
+                              "the zip does not say in which encoding {n} file names are: they were read as GBK, which Chinese Windows packs in"), n=number))
+        for location, number in walker.read_as_gbk.items()]
     components = _Components()
     first_party, unidentified = [], []
 

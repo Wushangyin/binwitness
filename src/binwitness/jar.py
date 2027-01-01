@@ -94,12 +94,12 @@ def split_name(filename: str) -> tuple[str, str]:
 
 
 def jar_facts(filename: str, source: bytes | Path, digests: tuple[str, str, int] | None = None,
-              collect=None) -> JarFacts:
+              collect=None, read_names: bool = True) -> JarFacts:
     """``source``: the jar's bytes or its path; ``digests`` as :func:`file_digests` returns them, if known.
     ``collect``: given every entry it ``wants(name, size)``, read anyway to check it (see reachability.Unit)."""
     facts = JarFacts(filename, *(digests or file_digests(source)))
     try:
-        archive = open_zip(source)
+        archive = open_zip(source, read_names)
     except _ENTRY_ERRORS as error:
         facts.readable = False
         if collect is not None:

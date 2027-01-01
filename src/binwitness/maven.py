@@ -16,7 +16,7 @@ from collections import Counter
 from collections.abc import Iterable
 from contextlib import suppress
 
-from binwitness import outgoing, pom
+from binwitness import outgoing, pom, zip_names
 from binwitness.dependencies import every_name, stated
 from binwitness.jar import own_stem, split_name
 from binwitness.licenses import detect, pom_licenses
@@ -652,18 +652,19 @@ def _central_directory(net: Net, url: str, tail: bytes) -> dict[str, tuple[int, 
             directory = directory[offset:offset + size]
         if directory is None or len(directory) != size:
             return None
-    out, position = {}, 0
+    listed, values, position = [], [], 0
     for _ in range(count):
         if directory[position:position + 4] != b"PK\x01\x02" or len(directory) < position + 46:
             return None
         flags, crc, file_size, name_length, extra_length, comment_length = struct.unpack(
             "<8xH6xI4xIHHH12x", directory[position:position + 46])
-        raw = directory[position + 46:position + 46 + name_length]
-        name = raw.decode("utf-8" if flags & 0x800 else "cp437", "replace")
-        if not name.endswith("/"):
-            out[name] = (crc, file_size)
-        position += 46 + name_length + extra_length + comment_length
-    return out
+        extra_at = position + 46 + name_length
+        listed.append((directory[position + 46:extra_at], flags, directory[extra_at:extra_at + extra_length]))
+        values.append((crc, file_size))
+        position = extra_at + extra_length + comment_length
+    # As the names of a jar that is at hand are.
+    names = [name.replace("\\", "/") for name in zip_names.read(listed)[0]]
+    return {name: value for name, value in zip(names, values) if not name.endswith("/")}
 
 
 def registry_licenses(net: Net, coordinate: tuple[str, str, str]) -> list[str]:

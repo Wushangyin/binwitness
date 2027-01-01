@@ -19,10 +19,12 @@ from types import MappingProxyType
 from binwitness import __version__, coverage, maven_names, pypi, remedies, source_only, staticjs
 from binwitness.archive import LOCKFILES, NOT_ARCHIVES
 from binwitness.conditions import requirement
+from binwitness.left_out import may_leave_out
 from binwitness.output import _listing, _Sheet
 from binwitness.products import NAMED_BY_THE_USER
 from binwitness.pypi import requirement_name
 from binwitness.registries import OWN
+from binwitness.same_places import UNNAMED_SCRIPTS, VERSION_IN_NAME, same_folders_of, with_names_as_in
 from binwitness.scan import dev_only, known_by_a_trace, lookup_failed, scopes_of, trace_only
 from binwitness.uncovered import (INSTALLED_INTO, first_few, folder_in, folders_above, listed_for, lists_what_is_used,
                                   nearest_first, packed_places, project_folder, projects_and_packages, without_metadata)
@@ -72,21 +74,10 @@ NOT_LOOKED_UP = {"maven": "jars_not_looked_up", "npm": "scripts_not_looked_up"}
 # Anything can be in the rest: an archive, whatever its name, an installer, an image, a folder that could not be entered.
 SINGLE_FILES = NOT_ARCHIVES - {"sh", "bash", "exe"} | {"js", "in", "egg-info"}
 SINGLE_NAMES = {"metadata", "pkg-info", "pipfile", "node_modules", "site-packages", "dist-packages"}
-# The lists of a result that have the scripts of which no release was found.
-UNNAMED_SCRIPTS = ("unmatched_scripts", "bundled_scripts", "project_scripts", "unmatched_library_scripts")
 INSTALLED_PACKAGE = re.compile(r"(?:.*/)?node_modules(?:\.asar!)?/(?:@[^/]+/)?[^/]+")
 NOT_COVERED = {"pypi": "Python", "maven": "Java", "npm": "npm"}      # an ecosystem's name in a result's not_covered
 ACCEPTS = {"npm": npm_accepts, "Python": pypi_accepts}      # whether a range takes a version
-# What changes in the name of a folder or an archive from one delivery to the next: a version ("shop-1.0.zip!",
-# "1.0-rc1", "<me/shop:1.0>"), a date and a commit ("me-shop-1a2b3c4"). What follows is kept: "shop-1.0-api" is not
-# "shop-1.0-web".
-VERSION_IN_NAME = re.compile(r"""
-    (?:^|[-_.:]) v?\d+ (?:[-_.]? (?:alpha|beta|cr|dev|final|ga|m|post|pre|rc|release|snapshot|sp) \d*)* (?![0-9a-z])
-    | (?:^|[-_:]) g? (?=[a-f]*\d) [0-9a-f]{7,40} (?![0-9a-z])
-    | \d{4}-\d\d-\d\d | \d{6,}
-    | (?:\.(?:7z|bz2|ear|gz|jar|rar|tar|tgz|war|xz|zip|zst)){0,2} !$""", re.VERBOSE)
 SHA1 = re.compile(r"[0-9a-f]{40}")
-IMAGE = re.compile(r"(?:(?<=/)|^)<[^<>]*>$")
 COLUMNS = ["status", "reason", "id", "aliases", "severity", "package", "ecosystem", "old versions", "new versions",
            "known exploited (CISA KEV)", "malicious package", "only in development dependencies", "only in components known by a trace",
            "same vulnerability also in", "summary", "severity in the old scan", "accepted", "what to do"]
@@ -269,16 +260,16 @@ def compare_results(old: dict, new: dict) -> dict:
     for name, result in (("old", old), ("new", new)):
         if not result["options"].get("vulnerabilities", True):
             raise ValueError(f"the {name} scan did not look up vulnerabilities (--no-vulns)")
-    delivered: dict[str, set[str]] = defaultdict(set)
-    for result in (old, new):
-        for one in result.get("applications") or ():
-            delivered[one["name"]] |= {_whatever_version(result, at) for at in one["locations"]}
-    before, after = _Scan(old, delivered), _Scan(new, delivered)
+    as_they_are = new, old
+    new, old, unsure = with_names_as_in(new, old)
+    before, after = _both(old, new)
     same = _same_findings(old["vulnerabilities"], new["vulnerabilities"])
-    same_folders = _same_folders(new, old)
+    same_folders = same_folders_of(new, old)
     lost = _not_covered_only_in(new, old, same_folders)
     gained = _not_covered_only_in(old, new, {there: here for here, there in same_folders.items()})
-    hidden = _Hidden(before, after, lost, same_folders)
+    hidden = _Hidden(before, after, lost, same_folders, unsure)
+    # That a name is another one is a guess, and must not take away what the names tell as they are.
+    plain = _by_their_names(*as_they_are) if as_they_are != (new, old) else None
     findings, matched, fixed_in = [], set(), set()
     for (key, package), versions in before.affected.items():
         was = old["vulnerabilities"][key]
@@ -293,12 +284,17 @@ def compare_results(old: dict, new: dict) -> dict:
         if now:
             continue
         status, reason = _gone(package, versions, before, after, hidden)
+        there = after
+        if status == "fixed" and plain:
+            status, reason = _gone(package, versions, *plain)
+            if status != "fixed":
+                there = plain[1]
         if status == "fixed" and package[0] == "npm":
             fixed_in |= {_place(old, at)[0] for version in versions for at in before.components[package][version]["locations"]
                          if not at.lower().endswith(".js")}
         elsewhere = {ref for k in same[key] for ref in new["vulnerabilities"][k]["affects"]} - {
-            item["purl"] for item in after.components.get(package, {}).values()}
-        findings.append(_row(status, reason, was, before, package, versions, after.components.get(package, ()), elsewhere, was))
+            item["purl"] for item in there.components.get(package, {}).values()}
+        findings.append(_row(status, reason, was, before, package, versions, there.components.get(package, ()), elsewhere, was))
     for (key, package), versions in after.affected.items():
         if (key, package) not in matched:
             finding = new["vulnerabilities"][key]
@@ -321,6 +317,19 @@ def compare_results(old: dict, new: dict) -> dict:
             "candidates": _candidates(before, after),
             "notes": _notes(old, new, lost, gained, _missing_only_in(new, old, same_folders),
                             hidden.not_packed_again(fixed_in))}
+
+
+def _both(old: dict, new: dict) -> tuple[_Scan, _Scan]:
+    delivered: dict[str, set[str]] = defaultdict(set)
+    for result in (old, new):
+        for one in result.get("applications") or ():
+            delivered[one["name"]] |= {_whatever_version(result, at) for at in one["locations"]}
+    return _Scan(old, delivered), _Scan(new, delivered)
+
+
+def _by_their_names(new: dict, old: dict) -> tuple[_Scan, _Scan, _Hidden]:
+    (before, after), same_folders = _both(old, new), same_folders_of(new, old)
+    return before, after, _Hidden(before, after, _not_covered_only_in(new, old, same_folders), same_folders, set())
 
 
 def _products(old: dict, new: dict) -> list[dict]:
@@ -436,8 +445,8 @@ class _Hidden:
     """What the new scan does not show: the projects that only it did not cover, and what became of a copy that it does
     not list. A file or a package of one project says nothing of another's, so that all is told folder by folder."""
 
-    def __init__(self, before: _Scan, after: _Scan, lost: dict[str, list[str]], same_folders: dict[str, str]):
-        self.before, self.after, self.lost = before, after, lost
+    def __init__(self, before: _Scan, after: _Scan, lost: dict[str, list[str]], same_folders: dict[str, str], unsure: set[str]):
+        self.before, self.after, self.lost, self.unsure = before, after, lost, unsure
         self.was_at = same_folders
         self.now_at = {there: here for here, there in same_folders.items()}
         # The places where it lists anything of an ecosystem, and where each package.
@@ -625,8 +634,17 @@ class _Hidden:
         if len(inputs) == len(self.before.result["inputs"]) == 1:
             # A folder may have become an archive.
             places = {posixpath.join(inputs[0]["name"] + into, at, posixpath.basename(location)) for into in ("", "!") for at in (folder, now)}
-        return any(fnmatch(part, pattern) for place in places for up in folders_above(place) for part in (up, up.rstrip("!"))
-                   for pattern in self.told_to_pass_over)
+        if any(fnmatch(part, pattern) for place in places for up in folders_above(place) for part in (up, up.rstrip("!"))
+               for pattern in self.told_to_pass_over):
+            return True
+        # What a folder on the disk is called is known.
+        return ("!/" in location or len(inputs) == 1 and inputs[0].get("type") != "directory") and any(
+            may_leave_out(pattern, place) for place in places if "!/" in place for pattern in self.told_to_pass_over)
+
+    def may_have_another_name(self, location: str) -> bool:
+        """Whether the new scan has something that may be the file, or a folder that it is in, and is called otherwise only
+        because one of the two scans could not read the names."""
+        return bool(self.unsure) and any(up in self.unsure for up in folders_above(folder_in(self.before.result, f"{location}/")))
 
     def could_not_read(self, package: tuple[str, str], location: str) -> bool:
         """Whether the file that had the copy is there and was not read, or in part, or the lock file that is there now. A
@@ -1049,6 +1067,8 @@ def _gone(package: tuple[str, str], versions: set[str], before: _Scan, after: _S
             ecosystem == "pypi" and incomplete.get("requirements_not_looked_up") and any(
                 _is_list(at) or at in unseen and hidden.is_left_to_a_list(at) for at in lost)):
         return "unconfirmed", "files-not-looked-up"
+    if any(map(hidden.may_have_another_name, copies)):
+        return "unconfirmed", "file-unidentified"
     return "fixed", "version-changed" if delivered else "component-removed"
 
 
@@ -1133,76 +1153,12 @@ def _not_covered_only_in(one: dict, other: dict, same_folders: dict[str, str]) -
 def _source_only_in(one: dict, other: dict) -> list[str]:
     """What ``one`` says of source code in folders of which ``other`` does not say it."""
     out = []
-    same_folders = _same_folders(one, other, with_source=True) if source_only.of(one) and source_only.of(other) else {}
+    same_folders = same_folders_of(one, other, with_source=True) if source_only.of(one) and source_only.of(other) else {}
     for ecosystem, told in source_only.of(one).items():
         known = {folder_in(other, f"{folder}/") for folder in (source_only.of(other).get(ecosystem) or {"folders": ()})["folders"]}
         if folders := [folder for folder in told["folders"] if same_folders.get(folder_in(one, f"{folder}/")) not in known]:
             out.append(f"{source_only.what(ecosystem, {'folders': {folder: told['folders'][folder] for folder in folders}})} ({first_few(folders)})")
     return out
-
-
-def _same_folders(one: dict, other: dict, with_source: bool = False) -> dict[str, str]:
-    """The folders of ``one`` that ``other`` has as well, each with its path there. ``with_source``: those that have nothing but source
-    code as well, which no verdict goes by."""
-    here, there = _tree(one, with_source), _tree(other, with_source)
-    # An archive often has everything in one folder, which is no level of its own beside the same files unpacked.
-    tops = [("", ""), *((name, "") for name in here[""] if len(here[""]) == 1),
-            *(("", name) for name in there[""] if len(there[""]) == 1)]
-    return max((_matched(here, there, *top) for top in tops), key=len)
-
-
-def _tree(result: dict, with_source: bool = False) -> dict[str, set[str]]:
-    """The names in every folder that leads to something the scan found."""
-    tree: dict[str, set[str]] = defaultdict(set)
-    listed = [item["locations"] for item in (*result["components"], *(result.get("applications") or ()))]
-    listed += [found_at for kind in ("not_covered", "covered_from_elsewhere", "missing_dependencies", "not_covered_asks") for found_at in (result.get(kind) or {}).values()]
-    listed += [entry.get("locations") or () for kind in ("unidentified", "outside_registry", "version_from_elsewhere", "from_a_folder", "kept_back",
-                                                             "scripts_without_version")
-               for entry in result.get(kind) or []]
-    listed += [result.get(kind) or () for kind in (*UNNAMED_SCRIPTS, "not_read", "lockfiles_without_packages")]
-    listed.append([entry["file"] for entry in result.get("unpinned_requirements") or []])
-    if with_source:
-        listed += [[f"{folder}/" for folder in told["folders"]] for told in source_only.of(result).values()]
-    for folder in {folder_in(result, location) for locations in listed for location in locations}:
-        while folder:
-            folder, name = _split(folder)
-            if name in tree[folder]:
-                break
-            tree[folder].add(name)
-    return tree
-
-
-def _split(folder: str) -> tuple[str, str]:
-    """An image's name is one level, whatever is in it: "app.tar!/<registry.example/me/shop:1.0>"."""
-    at = IMAGE.search(folder)
-    return (folder[:at.start()].rstrip("/"), folder[at.start():]) if at else posixpath.split(folder)
-
-
-def _repository(name: str) -> str | None:
-    """What an image is of, wherever it comes from and however it is tagged; None for a folder."""
-    return re.sub(r"[:@][^/]*$", "", name[1:-1]).rpartition("/")[2].lower() if IMAGE.match(name) else None
-
-
-def _matched(here: dict[str, set[str]], there: dict[str, set[str]], top: str, their_top: str) -> dict[str, str]:
-    """From the top down, a folder is the one of the same name. Of those left, it is the one whose name differs in a
-    version, when there is one such on either side: which of two became which is not known. An image is the one of the same
-    repository, and the only one is the only one that there is now."""
-    matched, left = {}, [(top, their_top)]
-    while left:
-        mine, theirs = left.pop()
-        matched[mine] = theirs
-        pairs = [(name, name) for name in here[mine] & there[theirs]]
-        for known_by in (lambda name: VERSION_IN_NAME.sub("", name.lower()), _repository):
-            renamed: dict[str | None, tuple[list[str], list[str]]] = defaultdict(lambda: ([], []))
-            for side, names in enumerate((here[mine], there[theirs])):
-                for name in names - {pair[side] for pair in pairs}:
-                    renamed[known_by(name)][side].append(name)
-            pairs += [(a[0], b[0]) for key, (a, b) in renamed.items() if key is not None and len(a) == len(b) == 1]
-        images = [[name for name in names if IMAGE.match(name)] for names in (here[mine], there[theirs])]
-        if len(images[0]) == len(images[1]) == 1:
-            pairs = [pair for pair in pairs if not IMAGE.match(pair[0])] + [(images[0][0], images[1][0])]
-        left += [(posixpath.join(mine, a), posixpath.join(theirs, b)) for a, b in pairs]
-    return matched
 
 
 def _stem(location: str) -> str:

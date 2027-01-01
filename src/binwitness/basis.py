@@ -11,10 +11,10 @@ import json
 import re
 import time
 from collections import Counter
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Collection, Iterable, Iterator
 from typing import Any
 
-from . import codesearch, codestore, disassembly, evidence as checks, facts, masking, pages, upgrades, vulns
+from . import codesearch, codestore, disassembly, evidence as checks, facts, masking, pages, same_places, upgrades, vulns, zip_names
 from .context import Layout, digest
 from .localdb import LocalDb
 from .net import Net, NetError
@@ -653,6 +653,7 @@ class _Tree:
         self.seen, store = seen, seen.store
         self.named = {"": seen.result["inputs"][0]["name"]}     # a place -> how the scan names it
         self.alike: dict[tuple[str, str], list[str]] = {}       # (folder, a name without its versions) -> the names in it that are so
+        self.in_folder: dict[str, set[str]] = {}
         self.not_kept = {self._put(left["name"]) for left in store.scripts_left_out if left["name"]}
         self.files = {self._put(at) for at in store.scripts} | self.not_kept
         self.not_opened = {self._put(f"{left['name']}!") for left in store.scripts_left_out if left["why"] == pages.NOT_OPENED and left["name"]}
@@ -685,20 +686,33 @@ class _Tree:
         its name in another version, unless that was beside it before."""
         parts = list(_parts(was["at"]))
         ahead, told = [""], []
+        beside = set(was["others"])
         for number, (folder_then, name) in enumerate(parts, 1):
             there = self.files if was["file"] and number == len(parts) else self.named
             further = []
             for folder in ahead:
                 found = [same] if (same := _in(folder, name)) in there else [
                     place for other in self.alike.get((folder, _plain(name)), ()) if (place := _in(folder, other)) in there
-                    and digest(_in(folder_then, other))[:16] not in was["others"]]
+                    and digest(_in(folder_then, other))[:16] not in beside]
                 if not found:
-                    told.append(CannotTell(NOT_KEPT) if folder in self.not_opened else Differs(gone))
+                    found, may_be_there = self._read_otherwise(folder, name, there, lambda other: digest(_in(folder_then, other))[:16] in beside)
+                    if not found:
+                        told.append(CannotTell(NOT_KEPT) if folder in self.not_opened else CannotTell(WHICH_ONE) if may_be_there else Differs(gone))
                 further += found
             ahead = further
         if ahead != [was["at"]] and any(self._may_be_of(left, was) for left in self.seen.store.scripts_left_out):
             told.append(CannotTell(NOT_KEPT))
         return [*(CannotTell(NOT_KEPT) if place in self.not_kept else self.named[place] for place in ahead), *told]
+
+    def _read_otherwise(self, folder: str, name: str, there: Collection[str], was_beside_it: Callable[[str], bool]) -> tuple[list[str], bool]:
+        """Where it may be now, if only one of the two scans could read the names in an archive; and whether it may be there and
+        cannot be told."""
+        if not self.in_folder:
+            for (above, _), names in self.alike.items():
+                self.in_folder.setdefault(above, set()).update(names)
+        names = same_places.Names(other for other in self.in_folder.get(folder, ()) if (place := _in(folder, other)) in there and "!/" in self.named[place])
+        found = names.same(name) or {other for other in names.in_another_version(name) if not any(map(was_beside_it, zip_names.forms(other)))}
+        return [_in(folder, other) for other in sorted(found)], bool(names.marked(name))
 
     def _may_be_of(self, left: dict, was: dict) -> bool:
         """Whether it may be among those of which the store has only the number."""

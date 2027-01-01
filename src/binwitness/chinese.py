@@ -613,6 +613,9 @@ BY_CODE: dict[str, tuple[str, Template]] = {
     "too-large": ("larger than {n} bytes, skipped", "大于 {n} 字节，已跳过"),
     "likely-bomb": ("expands {times}:1 to {n} bytes, skipped as a likely decompression bomb", "按 {times}:1 展开到 {n} 字节，疑似解压炸弹，已跳过"),
     "at": ("{where}: {what}", "{where}：{what}"),
+    "names-read-as-gbk": (
+        "the zip does not say in which encoding {n} file names are: they were read as GBK, which Chinese Windows packs in",
+        "压缩包没有写明 {n} 个文件名的编码：按中文 Windows 打包时所用的 GBK 读取"),
     "directory-not-read": ("directory cannot be read ({why}), not scanned", "目录无法读取（原始诊断：{why}），没有扫描"),
     "links-to-nothing": ("{n} symbolic links lead to what it does not hold ({names})", "{n} 个符号链接指向其中没有的内容（{names}）"),
     "no-rar": ("neither a RAR archive nor a resource adapter (zip), skipped", "既不是 RAR 压缩包，也不是资源适配器（zip），已跳过"),

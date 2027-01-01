@@ -2,17 +2,19 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import os
 import zipfile
 
 import pytest
 
-from binwitness import cli, codestore, disassembly
+from binwitness import archive, classfile, cli, codesearch, codestore, disassembly
 from binwitness.localdb import LocalDb
 from binwitness.net import Net
 from binwitness.scan import Options, scan
 from helpers import ScriptedTransport, as_bnd_copies, make_class, make_jar, make_zip
+from test_zip_names import field, packed
 
 
 def _sample_war_and_net(tmp_path, packed=lambda data: data):
@@ -215,6 +217,130 @@ def test_the_code_of_a_jar_whose_extra_fields_do_not_parse_is_kept(tmp_path):
          code_dir=tmp_path / "out" / "code")
     store = codestore.CodeStore.open(tmp_path / "out")
     assert {"com/acme/web/EntryController", "org/vulnlib/Parser"} <= store.classes_by_name.keys()
+
+
+def _unread(opened):
+    """The names as zipfile has them, which every version before 1.23.0 took."""
+    opened.read_as_gbk = 0
+
+
+# (the name as it is stored, the one in UTF-8 in the field beside it, what the class says that it is)
+@pytest.mark.parametrize("entries", [
+    [("测试资料/类.class".encode("gbk"), None, "测试资料/类")],
+    [("测试资料/类.class".encode(), None, "测试资料/类")],
+    [("测试资料/类.class".encode("gbk"), "测试资料/类.class", "测试资料/类")],
+    [("表示.class".encode("cp932"), "表示.class", "表示"), ("ò/Äª.class".encode(), "ò/Äª.class", "ò/Äª")],
+    [("表示/類.class".encode("cp932"), "表示/類.class", "表示/類")],
+    [(b"B.class", "A.class", "A")],
+    [(b"B.class", "A.class", "A"), (b"A.class", "B.class", "B")],
+    [(b"B.class", "A.class", "A"), (b"A.class", "X.class", "C")],
+    [(b"B.class", "A.class", "A"), (b"B.class", None, "B")],
+    [(b"B.class", "A.class", "A"), (b"B.class", "C.class", "C"), (b"D.class", "B.class", "D")],
+    [(b"A_.class", None, "A_"), (b"A_.class", "A甲.class", "A甲"), ("A甲.class".encode(), "A甲.class", "A甲")],
+    [(b"T.CLASS", "X.class", "A"), (b"T.CLASS", "Y.class", "B")],
+    [(b"T.txt", "X.class", "A"), (b"T.txt", None, "B")],
+    [(b"META-INF/A.class", "A.class", "A")],
+    [(b"A.txt", "A.class", "A")],
+    [(b"META-INF/versions/9/A.class", "A.class", "A")],
+    [(b"A.class", "META-INF/versions/9/A.class", "A"), (b"old/Moved.class", None, "now/Moved")]])
+def test_the_classes_of_a_jar_are_found_as_they_were_before_the_names_were_read(tmp_path, monkeypatch, entries):
+    """A store of an earlier version is read as that version read it, and one that is written now is the same: what a class is
+    called is in the class, and by which name its entry is opened is no matter of whoever reads the result."""
+    def with_more(data):
+        with zipfile.ZipFile(io.BytesIO(data)) as jar:
+            held = [(info.filename.encode(), jar.read(info)) for info in jar.infolist()]
+        more = [] if any(name == b"WEB-INF/web.xml" for name, _ in held) else entries
+        return packed(*held, *((raw, make_class(own, declares=("noop",)), 0, field(called, raw) if called else b"") for raw, called, own in more))
+
+    def found(store):
+        out = {}
+        with codestore.ClassReader(store) as reader:
+            for name, entry in store.entries_in_jars()[lib_sha1].items():
+                try:
+                    out[name] = entry, reader.outline(lib_sha1, name).name
+                except codestore.StoreError as error:
+                    out[name] = entry, str(error)
+        return out, codesearch.held_names(store, "full"), {own: codesearch.copies(store, own, "full") for *_, own in entries}
+
+    war_path, net, lib_sha1 = _sample_war_and_net(tmp_path, with_more)
+    options = Options(scan_js=False, licenses=False, upgrades=False, keep_code=True)
+    with monkeypatch.context() as patched:
+        patched.setattr(archive, "_name_entries", _unread)
+        scan([war_path], net, options, log=lambda _: None, code_dir=tmp_path / "then" / "code")
+        as_it_was = found(codestore.CodeStore.open(tmp_path / "then"))
+    scan([war_path], net, options, log=lambda _: None, code_dir=tmp_path / "now" / "code")
+    assert found(codestore.CodeStore.open(tmp_path / "then")) == found(codestore.CodeStore.open(tmp_path / "now")) == as_it_was
+    then, now = (json.loads((tmp_path / when / "code/index.json").read_text("utf-8")) for when in ("then", "now"))
+    assert then["jars"] == now["jars"] and then["for_java"] == now["for_java"]
+
+
+@pytest.mark.parametrize("entries, called, has", [
+    ([("A", "A", "of_a"), ("A", "B", "twice"), ("B", "B", "of_b")], "B", "of_b"),
+    ([("D", "B\0", "odd"), ("D", "D", "of_d")], None, None)])
+def test_an_entry_twice_in_an_application_costs_no_class_that_has_one_of_its_own(tmp_path, entries, called, has):
+    """What the second of two entries with one name says it is must not take the place of the class that has its own entry, and a
+    name that no entry can have must not end the scan."""
+    war = packed(*((f"WEB-INF/classes/{at}.class".encode(), make_class("XYZ", declares=(method,)).replace(
+        classfile.text_constant("XYZ"), classfile.text_constant(own))) for at, own, method in entries))
+    (tmp_path / "app.war").write_bytes(war)
+    scan([tmp_path / "app.war"], Net(tmp_path / "cache", transport=ScriptedTransport({}), sleep=lambda _: None), Options(scan_js=False, licenses=False, upgrades=False, keep_code=True, vulnerabilities=False),
+         log=lambda _: None, code_dir=tmp_path / "out" / "code")
+    store = codestore.CodeStore.open(tmp_path / "out")
+    with codestore.ClassReader(store) as reader:
+        held = {entry["class"]: [method for method, *_ in reader.outline(entry["unit"], entry["class"]).methods] for entry in store.classes.values()}
+    assert has in held[called] if called else held
+
+
+def test_the_files_of_a_library_are_shown_by_their_right_names(tmp_path):
+    def with_more(data):
+        with zipfile.ZipFile(io.BytesIO(data)) as jar:
+            held = [(info.filename.encode(), jar.read(info)) for info in jar.infolist()]
+        return packed(*held, ("项目资料/说明.txt".encode("gbk"), b"x"))
+    war_path, net, lib_sha1 = _sample_war_and_net(tmp_path, with_more)
+    scan([war_path], net, Options(scan_js=False, licenses=False, upgrades=False, keep_code=True), log=lambda _: None, code_dir=tmp_path / "out" / "code")
+    store = codestore.CodeStore.open(tmp_path / "out")
+    assert "项目资料/说明.txt" in json.dumps(codesearch.search(store, "file", "说明", unit=lib_sha1), ensure_ascii=False, default=str)
+
+
+@pytest.mark.parametrize("version", ["0000000009", "1000000000"])
+def test_a_folder_for_a_java_of_ten_digits_is_one_as_before(tmp_path, version):
+    def with_more(data):
+        with zipfile.ZipFile(io.BytesIO(data)) as jar:
+            held = [(info.filename.encode(), jar.read(info)) for info in jar.infolist()]
+        return packed(*held, (f"META-INF/versions/{version}/A.class".encode(), make_class("A", declares=("of_version",))), (b"A.class", make_class("A", declares=("of_all",))))
+    war_path, net, lib_sha1 = _sample_war_and_net(tmp_path, with_more)
+    scan([war_path], net, Options(scan_js=False, licenses=False, upgrades=False, keep_code=True), log=lambda _: None, code_dir=tmp_path / "out" / "code")
+    store = codestore.CodeStore.open(tmp_path / "out")
+    assert int(version) in store.index["for_java"][lib_sha1]
+    with codestore.ClassReader(store) as reader:
+        assert "of_all" in [method for method, *_ in reader.outline(lib_sha1, "A").methods]
+
+
+@pytest.mark.parametrize("name", ["项目资料/说明.txt", "说明.class.txt", "说明.classpath"])
+def test_the_name_of_a_resource_costs_the_store_no_second_reading_of_the_classes(tmp_path, monkeypatch, name):
+    def with_more(data):
+        with zipfile.ZipFile(io.BytesIO(data)) as jar:
+            held = [(info.filename.encode(), jar.read(info)) for info in jar.infolist()]
+        return packed(*held, (name.encode(), b"x"))
+    war_path, net, lib_sha1 = _sample_war_and_net(tmp_path, with_more)
+    opened, read_anew = [], []
+    as_is, facts = codestore.open_zip, codestore.jar_facts
+    monkeypatch.setattr(codestore, "open_zip", lambda source, *more, **named: opened.append(codestore.file_digests(source)[0]) or as_is(source, *more, **named))
+    monkeypatch.setattr(codestore, "jar_facts", lambda *more, **named: read_anew.append(more) or facts(*more, **named))
+    scan([war_path], net, Options(scan_js=False, licenses=False, upgrades=False, keep_code=True), log=lambda _: None, code_dir=tmp_path / "out" / "code")
+    assert opened.count(lib_sha1) == 2 and not read_anew        # for what it holds, and for the classes that are targets
+
+
+def test_a_folder_for_a_java_of_more_digits_than_there_are_is_none(tmp_path):
+    def with_more(data):
+        with zipfile.ZipFile(io.BytesIO(data)) as jar:
+            held = [(info.filename.encode(), jar.read(info)) for info in jar.infolist()]
+        return packed(*held, (b"META-INF/versions/" + b"1" * 4301 + b"/A.class", make_class("A", declares=("noop",))))
+    war_path, net, lib_sha1 = _sample_war_and_net(tmp_path, with_more)
+    scan([war_path], net, Options(scan_js=False, licenses=False, upgrades=False, keep_code=True), log=lambda _: None, code_dir=tmp_path / "out" / "code")
+    store = codestore.CodeStore.open(tmp_path / "out")
+    with codestore.ClassReader(store) as reader:
+        assert reader.outline(lib_sha1, "A").name == "A"
 
 
 def test_store_open_refuses_missing_and_unknown_format(tmp_path):

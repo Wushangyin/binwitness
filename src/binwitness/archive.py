@@ -25,6 +25,7 @@ import struct
 import subprocess
 import tarfile
 import tempfile
+import warnings
 import zipfile
 import zlib
 from collections.abc import Callable, Collection, Iterable, Iterator, Sequence
@@ -33,7 +34,7 @@ from fnmatch import fnmatch
 from pathlib import Path
 from typing import BinaryIO
 
-from binwitness import classfile, pypi
+from binwitness import classfile, pypi, zip_names
 from binwitness.wording import coded, first_few
 
 # Zip-based packages that a library or plugin is published as (Jenkins plugins, Android and NiFi archives,
@@ -275,6 +276,8 @@ class Walker:
     # The images that were gone through, each by its location.
     read_images: list[str] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
+    # The zips that do not say in which encoding their names are, where that was concluded from the names: how many of them it was.
+    read_as_gbk: dict[str, int] = field(default_factory=dict)
     # Where something is that could not be opened or read whole: what it holds is not in the result.
     not_read: list[str] = field(default_factory=list)
     # Those of them that hold other files, and what may be among these: "archive", or "python-archive" with no Java code.
@@ -829,7 +832,7 @@ class Walker:
             if CODE_FOLDERS & set(parts[:-1]) and (lower.endswith(CODE_RESOURCES) or parts[-3:-1] == ["META-INF", "services"]):
                 return "resource" if extension in NOT_ARCHIVES else "sniff-resource"
         # Shared libraries (libc.so.6) and manual pages carry numbered extensions.
-        if extension in NOT_ARCHIVES or extension.isdigit():
+        if extension in NOT_ARCHIVES or extension.isascii() and extension.isdigit():
             return None
         # A JDK keeps zips of its own under other names (lib/ct.sym, the API signatures javac reads).
         if _is_java_runtime(inner_name) or inner_name.startswith(homes):
@@ -911,6 +914,8 @@ class Walker:
 
     def _zip(self, source: bytes | Path, location: str, depth: int, inside_jar: bool = False) -> Iterator[Item]:
         with open_zip(source) as archive:
+            if archive.read_as_gbk:
+                self.read_as_gbk[location] = archive.read_as_gbk
             infos = [(name, info) for name, info in listed_once(archive) if not name.endswith("/")]
             pages = {name for name, _ in infos if name.lower().endswith(PAGES)} if self.pages and inside_jar else set()
             # A jar's own lockfiles or package.json (webjars) describe the jar, which is identified itself. What npm
@@ -1273,8 +1278,8 @@ class _Mended(zipfile.ZipFile):
 
 
 def _mended(source: bytes | Path) -> zipfile.ZipFile | None:
-    """The archive without the extra fields of its entries that do not end where they say, None if it has none. bnd up to
-    version 4, which Maven's bundle plugin packed with, leaves such in the entries that it copies from other jars. zipfile
+    """The archive without the extra fields of its entries that do not end where they say, or that have a name which is none,
+    None if it has none such. bnd up to version 4, which Maven's bundle plugin packed with, leaves such in the entries that it copies from other jars. zipfile
     opens no archive that has one, while Java did until its updates of July 2023, and does when told to."""
     file = open(source, "rb") if isinstance(source, Path) else io.BytesIO(source)
     try:
@@ -1302,7 +1307,8 @@ def _directory_without_broken_fields(file: BinaryIO) -> tuple[int, bytes] | None
     directory, at, mended = bytearray(file.read(length)), 0, False
     while directory[at:at + 4] == b"PK\x01\x02" and at + 46 <= length:
         name, extra, comment = struct.unpack_from("<3H", directory, at + 28)
-        field = at + 46 + name
+        start_of_name = at + 46
+        field = start_of_name + name
         at = field + extra + comment
         if at > length:
             return None
@@ -1312,11 +1318,15 @@ def _directory_without_broken_fields(file: BinaryIO) -> tuple[int, bytes] | None
                 directory[field:field + extra] = bytes(extra)
                 mended = True
                 break
+            if (int.from_bytes(directory[field:field + 2], "little") == zip_names.FIELD
+                    and zip_names.field_is_broken(bytes(directory[start_of_name:start_of_name + name]), bytes(directory[field + 4:field + taken]))):
+                directory[field:field + 2] = b"\xff\xff"        # a number that nothing has: what follows it stays where it is
+                mended = True
             field, extra = field + taken, extra - taken
     return (start, bytes(directory)) if mended else None
 
 
-def open_zip(source: bytes | Path) -> zipfile.ZipFile:
+def open_zip(source: bytes | Path, read_names: bool = True) -> zipfile.ZipFile:
     """The directory of a zip is at its end, and zipfile takes the last one it finds for it: in an archive that is cut
     short this can be that of a jar stored in it, which would then be all there is."""
     try:
@@ -1327,10 +1337,41 @@ def open_zip(source: bytes | Path) -> zipfile.ZipFile:
     try:
         if _is_of_one_inside(archive):
             raise zipfile.BadZipFile("it is cut short: the directory it ends with is that of an archive inside it")
+        if read_names:
+            _name_entries(archive)
     except BaseException:
         archive.close()
         raise
     return archive
+
+
+def say_nothing_of_empty_fields():
+    """Python from 3.12 on warns of each empty field for a name in UTF-8, which says no more than none. That is no matter of
+    whoever scans the archive. Once for all: a filter for the time of one call is not safe with threads."""
+    warnings.filterwarnings("ignore", message="Empty unicode path extra field", category=UserWarning)
+
+
+say_nothing_of_empty_fields()
+
+
+def _name_entries(archive: zipfile.ZipFile) -> None:
+    """Gives the entries the names that :mod:`zip_names` reads, and the archive how many of them are a guess. What they are
+    opened by, ``orig_filename``, stays."""
+    names, archive.read_as_gbk = names_read(archive)
+    infos = archive.infolist()
+    for info, name in zip(infos, names):
+        info.filename = name
+    archive.NameToInfo = {info.filename: info for info in infos}
+
+
+def names_read(archive: zipfile.ZipFile) -> tuple[list[str], int]:
+    """The names of the entries as :mod:`zip_names` reads them, whatever they are called in ``archive``; and how many are a guess."""
+    infos = archive.infolist()
+    if all((info.orig_filename.isascii() or info.flag_bits & zip_names.MARKED_AS_UTF_8) and b"up" not in info.extra for info in infos):
+        return archive.namelist(), 0        # "up" is how the number of the field with a name in it begins
+    raws = [info.orig_filename.encode("utf-8" if info.flag_bits & zip_names.MARKED_AS_UTF_8 else "cp437") for info in infos]
+    names, guessed = zip_names.read([(raw, info.flag_bits, info.extra) for info, raw in zip(infos, raws)])
+    return names if os.sep == "/" else [name.replace(os.sep, "/") for name in names], guessed       # as zipfile has them
 
 
 _UNPAIRED = re.compile(r"[\ud800-\udfff]")
