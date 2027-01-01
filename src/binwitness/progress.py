@@ -9,6 +9,8 @@ import time
 from collections import deque
 from collections.abc import Callable
 
+from binwitness.wording import visible
+
 MB = 1 << 20
 REDRAW = 0.2            # seconds between two drawings; the clock and the speed move on also when nothing arrives
 SPEED_OVER = 5.0        # seconds the speed is taken over
@@ -151,6 +153,7 @@ class Bar(Lines):
         return work
 
     def _say(self, message: str):
+        message = visible(message)
         with self._screen:
             blank = " " * min(self._drawn, self._width())
             self._write(f"\r{blank}\r{message}\n" if blank else message + "\n")
@@ -279,7 +282,11 @@ def to(stream) -> Lines:
         terminal = False
     if terminal:
         return Bar(stream)
-    return Lines(lambda message: print(message, file=stream, flush=True))
+    return Lines(printed(stream))
+
+
+def printed(stream) -> Callable[[str], None]:
+    return lambda message: print(visible(message), file=stream, flush=True)
 
 
 def of(log: Callable[[str], None]) -> Lines:

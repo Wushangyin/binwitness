@@ -322,6 +322,9 @@ class IndexOnly:
     def data_as_of(self, name):
         return "2026-10-01T00:00:00Z"
 
+    def names_as_of(self):
+        return self.data_as_of("maven-hashes")
+
 
 def metadata(*versions):
     listed = "".join(f"<version>{v}</version>" for v in versions)
@@ -405,6 +408,9 @@ class Store:
 
     def data_as_of(self, name):
         return "2026-10-01T00:00:00Z"
+
+    def names_as_of(self):
+        return self.data_as_of("maven-hashes")
 
 
 def item(name, version, findings=(), **extra):
@@ -900,6 +906,9 @@ def test_a_malicious_flag_is_per_component_when_two_packages_share_a_cve_alias(t
 
         def data_as_of(self, name):
             return "2026-10-29"
+
+        def names_as_of(self):
+            return self.data_as_of("maven-hashes")
 
     def attached(good_records):
         bad = item("org.example:bad", "1.0", [])

@@ -19,7 +19,7 @@ binwitness db remove osv-npm
 | `osv-npm` | OSV advisories for npm packages, including malicious-package reports | 210 MB download, 250 MB on disk |
 | `osv-pypi` | OSV advisories for Python packages, including malicious-package reports | 40 MB download, 48 MB on disk |
 | `kev` | CISA Known Exploited Vulnerabilities catalog | 2 MB |
-| `maven-hashes` | SHA-1 of every jar on Maven Central ([Trivy java-db](https://github.com/aquasecurity/trivy-java-db), then the additions to Central's own index) | 1 GB download, 1.5 GB on disk; then 10-50 MB every week or two |
+| `maven-hashes` | SHA-1s of the jars on Maven Central ([Trivy java-db](https://github.com/aquasecurity/trivy-java-db), then the additions to Central's own index) | 1 GB download, 1.5 GB on disk; then 10-50 MB every week or two, and [for now](#maven-central-hash-index) the 1 GB again every month or so |
 | `nvd` | NVD CVE records that name an application (CPE), for [candidates](candidates.md) | 235 MB download, 225 MB on disk; then 15 MB a day |
 | `cvelist` | CVE records as their CNAs published them ([cvelistV5](https://github.com/CVEProject/cvelistV5)), for [candidates NVD has given no CPE yet](candidates.md#before-nvd-the-cnas-records); needs `osv-maven` | 650 MB download, 130 MB on disk; then about 5 MB a day |
 | `spring` | The Spring projects' security advisories ([spring.io](https://spring.io/security)), for the modules and versions each names, for [candidates](candidates.md) | 260 kB download, 140 kB on disk |
@@ -148,8 +148,24 @@ form. After that, each sync applies the additions that Maven Central publishes t
 two (10-50 MB each; Central lists several months of them), so the copy stays current without the 1 GB. The
 base itself is downloaded again every 180 days (`--hashes-every DAYS`), or with `--full`.
 
+Since November 2026 Central's additions name the new jars and leave out their SHA-1. From them a sync learns which
+names and versions are public, and not how to recognise the jars. Trivy's base has the SHA-1s of these jars, so
+while the additions lack them, a sync downloads the base again once the hashes end more than 30 days ago, unless you
+give `--hashes-every`. Additions that have SHA-1s again do not bring those that were left out; a new base does, and after
+that it is every 180 days again.
+
+Trivy's base leaves out most jars of tests, sources and javadoc (`-tests`, `-test-fixtures`, `-sources`, …), whenever
+they were published. It has one name for each SHA-1: a file that was published under several names, such as an empty
+placeholder jar, is reported under one of them.
+
+The date of the dataset, in `db status` and in a result, is the day up to which no other SHA-1s are missing. A jar that was
+published later and that a `local` scan cannot identify is counted in a warning with that day; `binwitness db sync
+maven-hashes --full` before the scan, or an online scan, can tell what it is. Versions before 1.22.1 gave the date of
+the last addition, whether or not it had SHA-1s. A copy that one of them synced is set right at the next sync, which
+downloads the base again if its hashes end more than 30 days ago.
+
 If Central restarts its index, or the copy is older than the additions it still lists, the sync stops and asks
-for `--full` instead of starting a 1 GB download on its own.
+for `--full` instead of starting a 1 GB download on its own before the base is due.
 
 Maven Central limits how much of its index one address may download. A sync therefore looks for new additions
 at most once a week, and saves its progress after each one it applies. If Central answers that the limit is

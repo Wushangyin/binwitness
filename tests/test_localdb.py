@@ -10,13 +10,14 @@ import tarfile
 import threading
 import time
 import urllib.parse
+import zipfile
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
 
-from binwitness import localdb, maven, report
+from binwitness import localdb, maven, maven_names, report
 from binwitness.cli import main
 from binwitness.localdb import Fetcher, LocalDb, SyncError, expand
 from binwitness.jar import own_stem
@@ -1153,16 +1154,269 @@ def test_a_new_base_is_kept_when_its_additions_fail(tmp_path):
     assert db.coordinates_for_sha1("3" * 40) == [("g", "rebuilt", "2")]
 
 
+def days_ago(days):
+    return datetime.now(timezone.utc).replace(microsecond=0) - timedelta(days=days)
+
+
+def named(group, artifact, version):
+    """As Central's index has had the jars since November 2026."""
+    return {name: value for name, value in published(group, artifact, version, "").items() if name != "1"}
+
+
+def synced(tmp_path, chunks, created=BASE, rows=(("g", "base", "1", "1" * 40),), **options):
+    db = LocalDb(tmp_path / "db")
+    transport = ScriptedTransport(ghcr_routes(java_db_layer(tmp_path, rows), created=created, chunks=chunks))
+    return db, db.sync(["maven-hashes"], fetcher=fetcher(transport), log=lambda m: None, **options)["maven-hashes"]
+
+
+def test_additions_without_sha1s_bring_names_and_leave_the_date_of_the_hashes(tmp_path):
+    chunks = {2: HeadOnly(index_chunk(BASE - timedelta(days=30))),
+              3: index_chunk(BASE + timedelta(days=1), published("g", "hashed", "1", "2" * 40)),
+              4: index_chunk(BASE + timedelta(days=8), named("g", "named", "1"), named("g", "named", "1"), named("g", "base", "2")),
+              # What came between is missing all the same.
+              5: index_chunk(BASE + timedelta(days=15), published("g", "later", "1", "3" * 40))}
+    db, outcome = synced(tmp_path, chunks)
+    assert outcome == ("downloaded 1 jar hashes; applied Central's additions #3-#5; SHA-1s are missing since #4: jars published "
+                       f"after {iso(BASE + timedelta(days=1))[:10]} are known by name, and not all by their hash")
+    assert db.data_as_of("maven-hashes") == iso(BASE + timedelta(days=1))
+    assert db.names_as_of() == iso(BASE + timedelta(days=15))
+    assert [db.coordinates_for_sha1(d * 40) for d in "23"] == [[("g", "hashed", "1")], [("g", "later", "1")]]
+    assert db.maven_groups("named") == ["g"] and db.maven_versions("g", "base") == ["1", "2"] and db.maven_released("g", "2")
+    entry = db.state["maven-hashes"]
+    assert (entry["recent_records"], entry["records"], entry["without_sha1"]) == (4, 3, 4)
+    assert maven_names.Public(db).as_of() == max(maven_names.listed().as_of["maven-hashes"][:10], db.names_as_of()[:10])
+
+
+def test_a_few_records_without_a_sha1_are_no_addition_without_them(tmp_path):
+    jars = [published("g", "a", str(n), f"{n:040x}") for n in range(1, 200)]
+    db, outcome = synced(tmp_path, {2: HeadOnly(index_chunk(BASE - timedelta(days=30))),
+                                    3: index_chunk(BASE + timedelta(days=2), *jars, named("g", "a", "odd"))})
+    assert outcome.endswith("applied Central's additions #3-#3") and db.data_as_of("maven-hashes") == iso(BASE + timedelta(days=2))
+
+
+def test_an_addition_from_before_the_base_says_nothing_of_what_the_base_has(tmp_path):
+    db, outcome = synced(tmp_path, {2: HeadOnly(index_chunk(BASE - timedelta(days=30))),
+                                    3: index_chunk(BASE - timedelta(days=2), named("g", "a", "1"))})
+    assert "SHA-1" not in outcome and db.data_as_of("maven-hashes") == db.names_as_of() == iso(BASE)
+
+
+def _later(tmp_path, chunks, created, **options):
+    """A sync eight days on, by when Trivy has built another base."""
+    db = LocalDb(tmp_path / "db")
+    checked_long_ago(db)
+    layer = java_db_layer(tmp_path, [("g", "rebuilt", "2", "4" * 40)])
+    routes = ghcr_routes(layer, created=created, chunks=chunks) if created else {**central_routes(chunks), "ghcr.io": never}
+    db = LocalDb(tmp_path / "db")
+    return db, db.sync(["maven-hashes"], fetcher=fetcher(ScriptedTransport(routes)), log=lambda m: None, **options)["maven-hashes"]
+
+
+@pytest.mark.parametrize("known_before", [True, False])
+def test_without_sha1s_in_the_additions_the_base_is_downloaded_again_after_a_month(tmp_path, known_before):
+    base = days_ago(38)
+    chunks = {2: HeadOnly(index_chunk(base - timedelta(days=30))), 3: index_chunk(base + timedelta(days=1), published("g", "a", "1", "2" * 40)),
+              4: index_chunk(base + timedelta(days=9), named("g", "named", "1"))}
+    synced(tmp_path, chunks if known_before else {n: chunks[n] for n in (2, 3)}, created=base)
+    newer = days_ago(1)
+    db, outcome = _later(tmp_path, {**chunks, 5: HeadOnly(index_chunk(days_ago(9)))} if known_before else chunks, newer)
+    assert outcome == "downloaded 1 jar hashes; no new additions on Central"
+    assert db.coordinates_for_sha1("4" * 40) == [("g", "rebuilt", "2")]
+    assert db.data_as_of("maven-hashes") == db.names_as_of() == iso(newer) and db.state["maven-hashes"]["without_sha1"] is None
+
+
+def test_what_a_new_base_will_have_is_not_downloaded_first(tmp_path):
+    """Central lets an address have only so much of its index."""
+    base = days_ago(60)
+    chunks = {2: HeadOnly(index_chunk(base - timedelta(days=30))), 3: index_chunk(base + timedelta(days=1), published("g", "a", "1", "2" * 40)),
+              4: index_chunk(base + timedelta(days=9), named("g", "named", "1")), 5: HeadOnly(index_chunk(days_ago(20), named("g", "named", "2"))),
+              6: HeadOnly(index_chunk(days_ago(10), named("g", "named", "3"))), 7: index_chunk(days_ago(1), named("g", "named", "4"))}
+    synced(tmp_path, {n: chunks[n] for n in (2, 3)}, created=base)
+    db, outcome = _later(tmp_path, chunks, days_ago(2))
+    assert outcome.startswith("downloaded 1 jar hashes; applied Central's additions #7-#7; SHA-1s are missing since #7")
+    assert db.maven_versions("g", "named") == ["4"] and db.state["maven-hashes"]["checked"]
+
+
+def test_the_additions_are_all_applied_when_there_is_no_newer_base(tmp_path):
+    base, rows = days_ago(60), [("g", "base", "1", "1" * 40)]
+    chunks = {2: HeadOnly(index_chunk(base - timedelta(days=30))), 3: index_chunk(base + timedelta(days=1), published("g", "a", "1", "2" * 40)),
+              4: index_chunk(base + timedelta(days=9), named("g", "named", "1")), 5: index_chunk(days_ago(10), named("g", "named", "2"))}
+    layer = java_db_layer(tmp_path, rows)
+    db = LocalDb(tmp_path / "db")
+    for known in ((2, 3), (2, 3, 4, 5)):
+        routes = ghcr_routes(layer, created=base, chunks={n: chunks[n] for n in known})
+        outcome = LocalDb(tmp_path / "db").sync(["maven-hashes"], fetcher=fetcher(ScriptedTransport(routes)), log=lambda m: None)["maven-hashes"]
+        checked_long_ago(db)
+    assert outcome.startswith("up to date; applied Central's additions #4-#4; applied Central's additions #5-#5; SHA-1s are missing since #4")
+    assert LocalDb(tmp_path / "db").maven_versions("g", "named") == ["1", "2"]
+
+
+def test_additions_cut_short_go_on_at_the_next_sync_when_there_is_no_newer_base(tmp_path):
+    base = days_ago(60)
+    chunks = {2: HeadOnly(index_chunk(base - timedelta(days=30))), 3: index_chunk(base + timedelta(days=1), published("g", "a", "1", "2" * 40)),
+              **{n: index_chunk(days_ago(50 - 5 * n), named("g", "named", str(n))) for n in (4, 5, 6)}}
+    routes = ghcr_routes(java_db_layer(tmp_path, [("g", "base", "1", "1" * 40)]), created=base)
+    for known, last in (((2, 3), None), ((2, 3, 4, 5, 6), Limited(chunks[6])), ((2, 3, 4, 5, 6), chunks[6])):
+        served = central_routes({n: chunks[n] for n in known} | ({6: last} if last else {}))
+        db = LocalDb(tmp_path / "db")
+        db.sync(["maven-hashes"], fetcher=fetcher(ScriptedTransport({**routes, **served})), log=lambda m: None)
+        if last is None:
+            checked_long_ago(db)
+    assert LocalDb(tmp_path / "db").maven_versions("g", "named") == ["4", "5", "6"]
+
+
+def test_additions_to_a_new_base_that_were_cut_short_go_on_at_the_next_sync(tmp_path):
+    """Central was looked at for the base before, a day ago: that says nothing of this one's."""
+    base = days_ago(30)
+    chunks = {2: HeadOnly(index_chunk(base - timedelta(days=30))), 3: index_chunk(base + timedelta(days=1), published("g", "a", "1", "2" * 40))}
+    synced(tmp_path, chunks, created=base)
+    newer = days_ago(20)
+    chunks |= {3: HeadOnly(chunks[3]), 4: index_chunk(newer + timedelta(days=1), published("g", "b", "1", "3" * 40)),
+               5: Limited(index_chunk(newer + timedelta(days=8), published("g", "c", "1", "4" * 40)))}
+    db, outcome = synced(tmp_path, chunks, created=newer, rows=[("g", "rebuilt", "2", "5" * 40)], full=True)
+    assert outcome.startswith("failed") and db.state["maven-hashes"]["chunk"] == 4
+    chunks[5] = index_chunk(newer + timedelta(days=8), published("g", "c", "1", "4" * 40))
+    db = LocalDb(tmp_path / "db")
+    outcome = db.sync(["maven-hashes"], fetcher=fetcher(ScriptedTransport({**central_routes(chunks), "ghcr.io": never})), log=lambda m: None)
+    assert outcome["maven-hashes"].endswith("applied Central's additions #5-#5") and db.coordinates_for_sha1("4" * 40) == [("g", "c", "1")]
+
+
+def test_lost_additions_that_cannot_be_had_again_are_not_taken_for_applied(tmp_path):
+    chunks = {2: HeadOnly(index_chunk(BASE - timedelta(days=30))), 3: index_chunk(BASE + timedelta(days=1), published("g", "a", "1", "2" * 40)),
+              4: index_chunk(BASE + timedelta(days=8), published("g", "b", "1", "3" * 40))}
+    synced(tmp_path, chunks)
+    (tmp_path / "db" / localdb.RECENT_FILE).unlink()
+    # Nothing was begun: that they are lost is said as before.
+    def told():
+        db = LocalDb(tmp_path / "db")
+        db.coordinates_for_sha1("1" * 40)
+        return db.stale()
+    before = told()
+    LocalDb(tmp_path / "db").sync(["maven-hashes"], fetcher=fetcher(ScriptedTransport({".index": (503, b""), "ghcr.io": never})), log=lambda m: None)
+    assert len(before) == 1 and told() == before
+    for third, outcome in ((Limited(chunks[3]), "failed"), (chunks[3], "base of")):
+        db = LocalDb(tmp_path / "db")
+        routes = {**central_routes({**chunks, 3: third}), "ghcr.io": never}
+        assert db.sync(["maven-hashes"], fetcher=fetcher(ScriptedTransport(routes)), log=lambda m: None)["maven-hashes"].startswith(outcome)
+        db = LocalDb(tmp_path / "db")
+        there = outcome != "failed"
+        assert db.data_as_of("maven-hashes") == db.names_as_of() == iso(BASE + timedelta(days=8 if there else 0))
+        assert db.coordinates_for_sha1("3" * 40) == ([("g", "b", "1")] if there else [])
+        assert next(s for s in db.status() if s["name"] == "maven-hashes")["records"] == (3 if there else 1)
+
+
+def test_no_hash_is_not_the_hash_of_those_that_have_none(tmp_path):
+    db, _ = synced(tmp_path, {2: HeadOnly(index_chunk(BASE - timedelta(days=30))), 3: index_chunk(BASE + timedelta(days=5), named("g", "named", "1"))})
+    assert db.maven_groups("named") == ["g"] and db.coordinates_for_sha1("") == []
+
+
+def test_the_base_is_kept_for_a_month_or_for_as_long_as_was_asked_for(tmp_path):
+    chunks = {2: HeadOnly(index_chunk(BASE - timedelta(days=30))), 3: index_chunk(BASE + timedelta(days=2), named("g", "named", "1"))}
+    synced(tmp_path, chunks)
+    _, outcome = _later(tmp_path, chunks, None)
+    assert outcome == (f"base of {iso(BASE)[:10]} kept (downloaded again from {iso(BASE + timedelta(days=30))[:10]} on, as Central's additions "
+                       f"have no SHA-1s); no new additions on Central; SHA-1s are missing since #3: jars published after {iso(BASE)[:10]} are known by name, and not all by their hash")
+    (tmp_path / "old").mkdir()
+    base = days_ago(90)
+    chunks = {2: HeadOnly(index_chunk(base - timedelta(days=30))), 3: index_chunk(base + timedelta(days=2), named("g", "named", "1"))}
+    synced(tmp_path / "old", chunks, created=base)
+    db, outcome = _later(tmp_path / "old", chunks, None, hashes_every=365)
+    assert outcome.startswith(f"base of {iso(base)[:10]} kept (downloaded again after 365 days); ") and db.data_as_of("maven-hashes") == iso(base)
+
+
+def test_the_days_asked_for_are_those_of_the_base_though_hashes_came_later(tmp_path):
+    base = days_ago(70)
+    chunks = {2: HeadOnly(index_chunk(base - timedelta(days=30))), 3: index_chunk(base + timedelta(days=40), published("g", "a", "1", "2" * 40)),
+              4: index_chunk(base + timedelta(days=47), named("g", "named", "1"))}
+    db, _ = synced(tmp_path, chunks, created=base)
+    assert localdb.renewal_of_hashes(db.state["maven-hashes"], None) == iso(base + timedelta(days=70))
+    db, outcome = _later(tmp_path, {**chunks, 5: HeadOnly(index_chunk(days_ago(9)))}, days_ago(1), hashes_every=60)
+    assert outcome.startswith("downloaded 1 jar hashes")
+    entry = {"base_as_of": iso(base), "data_as_of": iso(base + timedelta(days=170)), "without_sha1": 9}
+    assert localdb.renewal_of_hashes(entry, None) == iso(base + timedelta(days=180))
+
+
+def test_a_copy_not_synced_for_long_takes_the_additions_when_they_have_sha1s(tmp_path):
+    base = days_ago(90)
+    chunks = {2: HeadOnly(index_chunk(base - timedelta(days=30))), 3: index_chunk(base + timedelta(days=2), published("g", "a", "1", "2" * 40))}
+    synced(tmp_path, chunks, created=base)
+    last = days_ago(3)
+    db, outcome = _later(tmp_path, {**chunks, 4: index_chunk(last, published("g", "a", "2", "3" * 40))}, None)
+    assert outcome == f"base of {iso(base)[:10]} kept (downloaded again after 180 days); applied Central's additions #4-#4"
+    assert db.data_as_of("maven-hashes") == iso(last)
+
+
+def _as_before_1_22_1(tmp_path, base_as_of, data_as_of, **more):
+    """What an earlier version wrote of a copy: that it is as new as the last addition, whatever that had."""
+    state = json.loads((tmp_path / "db/state.json").read_text())
+    state["maven-hashes"] = {k: v for k, v in state["maven-hashes"].items() if k not in ("names_as_of", "without_sha1")} | {
+        "base_as_of": base_as_of, "data_as_of": data_as_of, **more}
+    (tmp_path / "db/state.json").write_text(json.dumps(state))
+    return LocalDb.open(tmp_path / "db")
+
+
+@pytest.mark.parametrize("base_as_of, told, true, chunk", [
+    ("2026-10-29T01:10:12Z", "2026-12-26T10:11:22Z", "2026-10-29T01:10:12Z", None),
+    ("2026-08-01T01:10:12Z", "2026-12-26T10:11:22Z", "2026-10-22T16:29:55Z", None),
+    # Nothing came after the last addition with SHA-1s, or after the base: what it says is so.
+    ("2026-08-01T01:10:12Z", "2026-09-10T10:11:22Z", "2026-09-10T10:11:22Z", 3),
+    ("2026-12-01T01:10:12Z", "2026-12-01T01:10:12Z", "2026-12-01T01:10:12Z", 3)])
+def test_a_copy_of_an_earlier_version_does_not_go_on_saying_that_it_has_the_hashes(tmp_path, base_as_of, told, true, chunk):
+    synced(tmp_path, {3: index_chunk(BASE - timedelta(days=30))})
+    db = _as_before_1_22_1(tmp_path, base_as_of, told)
+    assert db.data_as_of("maven-hashes") == true
+    db.coordinates_for_sha1("1" * 40)
+    assert db.provenance()["maven-hashes"]["data_as_of"] == true and db.stale() == []
+    row = next(s for s in db.status() if s["name"] == "maven-hashes")
+    assert (row["data_as_of"], row["chunk"]) == (true, chunk)
+    assert db.hashes_end() == (None if chunk else true[:10])
+
+
+def test_the_next_sync_sets_a_copy_of_an_earlier_version_right(tmp_path):
+    chunks = {2: HeadOnly(index_chunk(BASE - timedelta(days=30))), 3: index_chunk(BASE + timedelta(days=1), published("g", "a", "1", "2" * 40)),
+              4: index_chunk(BASE + timedelta(days=9), named("g", "named", "1"))}
+    synced(tmp_path, {n: chunks[n] for n in (2, 3)})
+    _as_before_1_22_1(tmp_path, iso(BASE), iso(BASE + timedelta(days=9)), chunk=4)
+    # Not asked for again: a base that is new enough, though Central was looked at today.
+    db = LocalDb(tmp_path / "db")
+    db.sync(["maven-hashes"], fetcher=fetcher(ScriptedTransport({**central_routes(chunks), "ghcr.io": never})), log=lambda m: None)
+    assert db.data_as_of("maven-hashes") == iso(BASE + timedelta(days=1)) and db.names_as_of() == iso(BASE + timedelta(days=9))
+    assert db.maven_groups("named") == ["g"] and db.coordinates_for_sha1("2" * 40) == [("g", "a", "1")]
+    assert db.state["maven-hashes"]["recent_records"] == 2
+
+
+def test_status_tells_up_to_when_there_are_hashes_and_when_the_base_is_replaced(tmp_path, capsys):
+    synced(tmp_path, {2: HeadOnly(index_chunk(BASE - timedelta(days=30))), 3: index_chunk(BASE + timedelta(days=5), named("g", "named", "1"))})
+    directory = str(tmp_path / "db")
+    assert main(["db", "status", "--db-dir", directory]) == 0
+    out = capsys.readouterr().out
+    assert f"data as of {iso(BASE)[:10]}" in out and f"replaced after {BASE + timedelta(days=30):%Y-%m-%d}" in out
+    assert f"SHA-1s are missing since #3: jars published after {iso(BASE)[:10]} are known by name, and not all by their hash" in out
+    assert main(["db", "status", "--db-dir", directory, "--hashes-every", "50"]) == 0
+    assert f"replaced after {BASE + timedelta(days=50):%Y-%m-%d}" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("without", [True, False])
+def test_an_offline_scan_says_from_when_on_the_index_has_no_hashes(tmp_path, without):
+    (tmp_path / "in").mkdir()
+    with zipfile.ZipFile(tmp_path / "in/some.jar", "w") as archive:
+        archive.writestr("com/acme/A.class", b"\xca\xfe\xba\xbe")
+    addition = named("g", "named", "1") if without else published("g", "named", "1", "5" * 40)
+    db, _ = synced(tmp_path, {2: HeadOnly(index_chunk(BASE - timedelta(days=30))), 3: index_chunk(BASE + timedelta(days=5), addition)})
+    result = scan([tmp_path / "in"], Net(cache_dir=tmp_path / "cache", offline=True), Options(), db=LocalDb.open(tmp_path / "db"), log=lambda m: None)
+    told = [w for w in result["warnings"] if "not identified offline" in w]
+    assert told == ([f"1 jar not identified offline: the local maven-hashes dataset does not have the SHA-1 of every jar published after {iso(BASE)[:10]}; an online "
+                     "scan, or `binwitness db sync maven-hashes --full` before this one, can tell whether it is one of those"] if without else [])
+
+
 def test_rate_limit_stops_at_once_and_keeps_what_was_applied(tmp_path):
     layer = java_db_layer(tmp_path, [("g", "base", "1", "1" * 40)])
     chunks = {2: HeadOnly(index_chunk(BASE - timedelta(days=30))),
               3: index_chunk(BASE + timedelta(days=1), published("g", "a", "1", "2" * 40)),
               4: Limited(index_chunk(BASE + timedelta(days=5)))}
     db = LocalDb(tmp_path / "db")
-    transport = ScriptedTransport(ghcr_routes(layer, chunks=chunks))
+    transport, refused = ScriptedTransport(ghcr_routes(layer, chunks=chunks)), Limited.refused
     outcome = db.sync(["maven-hashes"], fetcher=fetcher(transport), log=lambda m: None)["maven-hashes"]
     assert outcome.startswith("failed") and "try again in 24.0 hours" in outcome
-    assert Limited.refused == 1
+    assert Limited.refused == refused + 1
     assert db.state["maven-hashes"]["chunk"] == 3
     assert db.coordinates_for_sha1("2" * 40) == [("g", "a", "1")]
     chunks[4] = index_chunk(BASE + timedelta(days=8), published("g", "b", "1", "3" * 40))

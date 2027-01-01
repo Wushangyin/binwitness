@@ -19,7 +19,7 @@ from binwitness.plan import HOST, advice_text, crossing, crossing_text, families
 from binwitness.tree import brought_in
 from binwitness.versions import compare
 from binwitness.vulns import SEVERITIES
-from binwitness.wording import beside, said
+from binwitness.wording import beside, lines_shown, said
 
 _TECHNIQUE = {"exact": ("hash-comparison", 1.0), "content": ("hash-comparison", 0.9),
               "declared": ("manifest-analysis", 0.7), "trace": ("binary-analysis", 0.5)}
@@ -878,7 +878,7 @@ def render_summary(result: dict) -> str:
     if result["warnings"]:
         lines.append(f"warnings     {len(result['warnings'])} (see binwitness.json)")
     lines += _sent(s.get("requests"))
-    return "\n".join(lines)
+    return lines_shown(lines)
 
 
 def _scripts_not_asked(result: dict) -> str:

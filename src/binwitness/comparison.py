@@ -28,6 +28,7 @@ from binwitness.uncovered import (INSTALLED_INTO, first_few, folder_in, folders_
                                   nearest_first, packed_places, project_folder, projects_and_packages, without_metadata)
 from binwitness.upgrades import only_in_hosts
 from binwitness.versions import compare, identity, npm_accepts, pypi_accepts
+from binwitness.wording import lines_shown
 from binwitness.vulns import SEVERITIES, is_not_asked
 
 STATUSES = {
@@ -1439,4 +1440,4 @@ def render(compared: dict, written_to: Path | None = None) -> str:
                          "more of them does not say that less was covered")
     lines += [f"note         {note}" for note in compared["notes"]]
     lines.append("             counted per vulnerability and package")
-    return "\n".join(lines)
+    return lines_shown(lines)

@@ -49,6 +49,12 @@ def visible(text: str) -> str:
     return "".join(_by_number(c) if unicodedata.category(c) in ("Cc", "Cf", "Cs", "Zl", "Zp") else c for c in text)
 
 
+def lines_shown(lines: Iterable[str]) -> str:
+    """Lines for a terminal or a log. A name within one of them must not end it: what follows would be a line of its own, which a CI job
+    may take for a command."""
+    return "\n".join(map(visible, lines))
+
+
 def _has_shapes(letter: str, chosen_by: str) -> bool:
     """Whether what is not drawn is a part of how something is written: many Chinese letters and signs have more than one shape, those of an
     alphabet with capitals and the marks on them do not."""

@@ -941,7 +941,7 @@ def published_versions(net: Net, db, ecosystem: str, name: str, repositories: tu
     local = None
     if db is not None and db.has("maven-hashes"):
         local = Listing(_releases(db.maven_versions(group, artifact)),
-                        source={"source": "local Maven Central hash index", "as_of": db.data_as_of("maven-hashes")})
+                        source={"source": "local Maven Central hash index", "as_of": db.names_as_of()})
         if local.versions and all(is_published("maven", f, local.versions) for f in expected) \
                 and (suffice is None or suffice(local.versions)):
             return local

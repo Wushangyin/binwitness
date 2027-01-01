@@ -82,11 +82,20 @@ STALE_DAYS = 7
 # the additions to its own index every week or two as a chunk of 10-50 MB and lists several months of them;
 # those keep the copy current, and the base is downloaded again only this rarely.
 HASHES_REFRESH_DAYS = 180
+# Since November 2026 the additions name the jars and leave out their SHA-1. The base has it, so while they do, the base is
+# what keeps the hashes current.
+HASHES_REFRESH_DAYS_WITHOUT_SHA1 = 30
+# When the last addition that had them was cut. What versions before 1.22.1 wrote of a copy takes those after it for additions with SHA-1s.
+LAST_ADDITION_WITH_SHA1 = "2026-10-22T16:29:55Z"
 # Chunks are cut every week or two and the base daily: also apply the week before the base, so that nothing
 # published around the day it was built falls between the two.
 CHUNK_OVERLAP = 7 * 86400
 # Central limits index downloads per address and asks clients not to look more often than the index changes.
 CENTRAL_CHECK_DAYS = 7
+# A record here and there may lack its SHA-1 in an addition that has them.
+FEW_WITHOUT_SHA1 = 0.01
+# What the state says of the additions, for a copy that is taken as one they have not been applied to.
+_OF_ADDITIONS = ("chain", "chunk", "checked", "names_as_of", "without_sha1")
 CSV_CHUNK = 64 * 1024
 # NVD's modified feed holds the changes of the last eight days; a day is kept spare.
 NVD_MODIFIED_DAYS = 7
@@ -718,13 +727,25 @@ class LocalDb:
         """The state of a dataset, as far as its files are there: the hash index without the file of the additions, as
         in a copy made of the main file only, is one that they have not been applied to."""
         entry = self.state.get(name) or {}
-        if name != "maven-hashes" or not entry.get("recent_records") or self._recent():
+        if name != "maven-hashes" or not entry:
             return entry
-        return {**{k: v for k, v in entry.items() if k not in ("chain", "chunk", "checked")}, "recent_records": 0,
-                "data_as_of": entry.get("base_as_of"), "records": entry.get("base_records")}
+        if self._lost_additions():
+            return {**{k: v for k, v in entry.items() if k not in _OF_ADDITIONS}, "recent_records": 0,
+                    "data_as_of": entry.get("base_as_of"), "records": entry.get("base_records")}
+        if "names_as_of" not in entry and entry.get("chunk") is not None:
+            hashes_end = max(entry["base_as_of"], LAST_ADDITION_WITH_SHA1, key=_epoch)
+            if _epoch(entry["data_as_of"]) > _epoch(hashes_end):
+                return {**{k: v for k, v in entry.items() if k not in _OF_ADDITIONS}, "data_as_of": hashes_end, "without_sha1": entry["chunk"]}
+        return entry
+
+    def _lost_additions(self) -> bool:
+        return bool((self.state.get("maven-hashes") or {}).get("recent_records")) and self._recent() is None
 
     def coordinates_for_sha1(self, sha1: str) -> list[tuple[str, str, str]]:
         key = bytes.fromhex(sha1)
+        if not key:
+            # That is what the jars have whose hash Central left out.
+            return []
         rows = self._rows("maven-hashes", "SELECT a.group_id, a.artifact_id, i.version FROM indices i "
                           "JOIN artifacts a ON a.id = i.artifact_id WHERE i.sha1 = ?", (key,))
         if self._recent():
@@ -845,6 +866,16 @@ class LocalDb:
 
     def data_as_of(self, name: str) -> str | None:
         return self._held(name).get("data_as_of")
+
+    def names_as_of(self) -> str | None:
+        """Up to when the hash index has the names and versions of the jars, which can be later than it has their hashes."""
+        held = self._held("maven-hashes")
+        return held.get("names_as_of") or held.get("data_as_of")
+
+    def hashes_end(self) -> str | None:
+        """The day up to which the index has the hash of every published jar, when additions that came later have none."""
+        held = self._held("maven-hashes") if self.has("maven-hashes") else {}
+        return held["data_as_of"][:10] if held.get("without_sha1") is not None else None
 
     def kev(self) -> dict[str, str]:
         with self._lock:
@@ -1014,7 +1045,7 @@ class LocalDb:
     def stale(self, now: float | None = None) -> list[str]:
         now = time.time() if now is None else now
         old, said = {}, []
-        if "maven-hashes" in self.used and self._held("maven-hashes") != self.state["maven-hashes"]:
+        if "maven-hashes" in self.used and self._lost_additions():
             said.append(coded("recent-hashes-missing", "the local maven-hashes dataset lacks its file {file}: jars published after {date} are not in it; "
                               "run `binwitness db sync maven-hashes`", file=RECENT_FILE, date=(self.data_as_of("maven-hashes") or "?")[:10]))
         for name in sorted(self.used):
@@ -1048,7 +1079,7 @@ class LocalDb:
                          "records": entry.get("records"),
                          "bytes": sum(f.stat().st_size for f in self._files(name) if f.exists()) if entry else None,
                          "download": dataset.size,
-                         **({key: entry.get(key) for key in ("base_as_of", "chunk", "checked", "recent_records")}
+                         **({key: entry.get(key) for key in ("base_as_of", "chunk", "checked", "recent_records", "without_sha1")}
                             if name == "maven-hashes" else {}),
                          **({"without_cpe": entry.get("without_cpe"),
                              "layout_current": entry.get("layout") == nvd.LAYOUT} if name == "nvd" else {}),
@@ -1070,7 +1101,7 @@ class LocalDb:
                 self.state.pop(name, None)
             self._write_state()
 
-    def sync(self, names: list[str], *, full: bool = False, hashes_every: float = HASHES_REFRESH_DAYS,
+    def sync(self, names: list[str], *, full: bool = False, hashes_every: float | None = None,
              fetcher: Fetcher | None = None,
              log: Callable[[str], None] = print, workers: int = 8) -> dict[str, str]:
         """Install or update each dataset; name -> outcome. A dataset that fails keeps its previous copy."""
@@ -1908,22 +1939,38 @@ class LocalDb:
     # ---- Maven Central hash index ---------------------------------------------------------------------
 
     def _sync_maven_hashes(self, full, every_days, fetcher, log):
+        def due(entry):
+            return time.time() >= _epoch(renewal_of_hashes(entry, every_days))
+
         installed = self._held("maven-hashes") if self.has("maven-hashes") else {}
         base_as_of = installed.get("base_as_of") or installed.get("data_as_of")
-        if full or not base_as_of or time.time() - _epoch(base_as_of) >= every_days * 86400:
-            entry, outcome = self._hashes_base(full, fetcher, log)
-            if entry:
-                # Recorded before the additions are fetched: if those fail, the next sync must not take the old
-                # additions for this base's.
-                installed = self.state["maven-hashes"] = {**installed, **entry, "synced": _now()}
-                self._write_state()
+        renewed = full or not base_as_of or due(installed)
+        if renewed:
+            installed, outcome = self._renew_hashes_base(installed, full, fetcher, log)
         else:
-            outcome = f"base of {base_as_of[:10]} kept (downloaded again after {every_days:g} days)"
+            when = (f"from {renewal_of_hashes(installed, None)[:10]} on, as Central's additions have no SHA-1s"
+                    if every_days is None and installed.get("without_sha1") is not None else
+                    f"after {HASHES_REFRESH_DAYS if every_days is None else every_days:g} days")
+            outcome = f"base of {base_as_of[:10]} kept (downloaded again {when})"
         checked = installed.get("checked")
         if checked and installed.get("chunk") is not None and time.time() - _epoch(checked) < CENTRAL_CHECK_DAYS * 86400:
             return {}, f"{outcome}; Central's additions checked on {checked[:10]} (again after {CENTRAL_CHECK_DAYS} days)"
-        added, added_outcome = self._hashes_additions(installed, fetcher, log)
-        return added, f"{outcome}; {added_outcome}"
+        added, applied = self._hashes_additions(installed, fetcher, log, None if renewed else due)
+        if not renewed and due(added):
+            # That these additions have no SHA-1s is known only now.
+            base, outcome = self._renew_hashes_base({**installed, **added, "checked": None}, False, fetcher, log)
+            added, rest = self._hashes_additions(base, fetcher, log)
+            applied = f"{applied}; {rest}" if base.get("digest") == installed.get("digest") else rest
+        return added, f"{outcome}; {applied}" + (f"; {missing_sha1s(added)}" if added["without_sha1"] is not None else "")
+
+    def _renew_hashes_base(self, installed, full, fetcher, log):
+        entry, outcome = self._hashes_base(full, fetcher, log)
+        if entry:
+            # Recorded before the additions are fetched: if those fail, the next sync must not take the old
+            # additions for this base's.
+            installed = self.state["maven-hashes"] = {**installed, **entry, "synced": _now()}
+            self._write_state()
+        return installed, outcome
 
     def _hashes_base(self, full, fetcher, log):
         """Trivy's snapshot of the index."""
@@ -1979,11 +2026,13 @@ class LocalDb:
         (self.directory / RECENT_FILE).unlink(missing_ok=True)
         archive_path.unlink()
         return ({"digest": digest, "base_as_of": created, "base_records": count, "data_as_of": created,
-                 "records": count, "chain": None, "chunk": None, "recent_records": 0},
+                 "names_as_of": created, "records": count, "chain": None, "chunk": None, "checked": None, "recent_records": 0,
+                 "without_sha1": None},
                 f"downloaded {count} jar hashes")
 
-    def _hashes_additions(self, installed, fetcher, log):
-        """Maven Central's weekly additions published since the base, kept in a small side database."""
+    def _hashes_additions(self, installed, fetcher, log, enough=None):
+        """Maven Central's weekly additions published since the base, kept in a small side database. ``enough``: whether what an entry says
+        is reason not to go on, as a new base will have the rest: Central limits how much one address may download."""
         status, body = fetcher.read(INDEX_PROPERTIES)
         if status != 200:
             raise SyncError(f"{INDEX_PROPERTIES}: HTTP {status}")
@@ -2016,11 +2065,18 @@ class LocalDb:
                 if listed:
                     raise SyncError("the base is older than the weekly additions Maven Central still lists; "
                                     "run `binwitness db sync maven-hashes --full`")
+        as_of = installed.get("data_as_of") or base_as_of
         entry = {"base_as_of": base_as_of, "base_records": base_records, "chain": chain,
-                 "chunk": applied if applied is not None else last, "data_as_of": installed.get("data_as_of") or base_as_of,
-                 "records": base_records + (installed.get("recent_records") or 0),
-                 "recent_records": installed.get("recent_records") or 0}
+                 "chunk": applied if applied is not None else last, "data_as_of": as_of,
+                 "names_as_of": installed.get("names_as_of") or as_of,
+                 "records": installed.get("records") or base_records,
+                 "recent_records": installed.get("recent_records") or 0,
+                 "without_sha1": installed.get("without_sha1") if applied is not None else None}
         self.close()
+        if self._lost_additions():
+            # Recorded before there is a file for them again: if they cannot be had now, an empty one would pass for what was lost.
+            self.state["maven-hashes"] = installed
+            self._write_state()
         with closing(sqlite3.connect(self.directory / RECENT_FILE)) as connection:
             connection.executescript(
                 "CREATE TABLE IF NOT EXISTS hashes(sha1 BLOB, group_id TEXT, artifact_id TEXT, version TEXT, "
@@ -2043,14 +2099,21 @@ class LocalDb:
                     with connection:
                         connection.executemany("INSERT OR IGNORE INTO hashes VALUES (?, ?, ?, ?, ?)", rows)
                 chunk.unlink()
-                recent = connection.execute("SELECT count(*) FROM hashes").fetchone()[0]
-                entry.update(chunk=number, records=base_records + recent, recent_records=recent)
+                recent, hashed = connection.execute("SELECT count(*), count(nullif(sha1, x'')) FROM hashes").fetchone()
+                entry.update(chunk=number, records=base_records + hashed, recent_records=recent)
                 if _epoch(stamp) > _epoch(entry["data_as_of"]):
-                    entry["data_as_of"] = stamp
+                    without = sum(1 for sha1, *_ in rows if not sha1)
+                    if entry["without_sha1"] is None and without > len(rows) * FEW_WITHOUT_SHA1:
+                        entry["without_sha1"] = number
+                    if entry["without_sha1"] is None:
+                        entry["data_as_of"] = stamp
+                entry["names_as_of"] = max(entry["names_as_of"], stamp, key=_epoch)
                 # Recorded chunk by chunk: a sync stopped by the rate limit must not download these again.
                 self.state["maven-hashes"] = {**installed, **entry, "synced": _now()}
                 self._write_state()
-        outcome = (f"applied Central's additions #{pending[0]}-#{pending[-1]}" if pending
+                if enough and enough(entry):
+                    break
+        outcome = (f"applied Central's additions #{pending[0]}-#{entry['chunk']}" if pending
                    else "no new additions on Central")
         return {**entry, "checked": _now()}, outcome
 
@@ -2062,6 +2125,20 @@ def _epoch(stamp: str) -> float:
 
 def _iso(milliseconds: int) -> str:
     return datetime.fromtimestamp(milliseconds / 1000, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def renewal_of_hashes(entry: dict, asked_for: float | None) -> str:
+    """When the base of the hash index is downloaded again. ``asked_for``: the days the user gives it."""
+    at = _epoch(entry.get("base_as_of") or entry["data_as_of"]) + (HASHES_REFRESH_DAYS if asked_for is None else asked_for) * 86400
+    if asked_for is None and entry.get("without_sha1") is not None:
+        at = min(at, _epoch(entry["data_as_of"]) + HASHES_REFRESH_DAYS_WITHOUT_SHA1 * 86400)
+    return _iso(int(at * 1000))
+
+
+def missing_sha1s(entry: dict) -> str:
+    """Later additions can have them again, which does not bring those of the earlier ones."""
+    return (f"SHA-1s are missing since #{entry['without_sha1']}: jars published after {entry['data_as_of'][:10]} are known by name, "
+            "and not all by their hash")
 
 
 def _chunk_time(fetcher: Fetcher, number: int) -> float:
@@ -2100,7 +2177,8 @@ class _Reader:
 
 
 def _index_jars(path: Path) -> tuple[str, list[tuple]]:
-    """Cut time and (sha1, group, artifact, version, classifier) of the jars in a chunk of the Central index.
+    """Cut time and (sha1, group, artifact, version, classifier) of the jars in a chunk of the Central index, with an
+    empty SHA-1 where the record has none.
 
     The chunk is in the Maven Indexer format: a version byte and a timestamp, then records of named fields.
     ``u`` is ``group|artifact|version|classifier[|extension]`` (classifier ``NA`` for none, extension then
@@ -2125,17 +2203,14 @@ def _index_jars(path: Path) -> tuple[str, list[tuple]]:
 
 def _index_jar(fields: dict[bytes, bytes]) -> tuple | None:
     parts = fields.get(b"u", b"").decode("utf-8", "replace").split("|")
-    sha1 = fields.get(b"1", b"").decode("ascii", "replace")
-    if len(parts) < 4 or len(sha1) != 40:
+    if len(parts) < 4:
         return None
     extension = parts[4] if len(parts) > 4 else fields.get(b"i", b"").decode("utf-8", "replace").split("|")[-1]
     # Sources and javadoc are never deployed, and the base leaves them out too.
     if extension != "jar" or parts[3] in ("sources", "javadoc"):
         return None
-    try:
-        key = bytes.fromhex(sha1)
-    except ValueError:
-        return None
+    sha1 = fields.get(b"1", b"").decode("ascii", "replace")
+    key = bytes.fromhex(sha1) if re.fullmatch("[0-9a-fA-F]{40}", sha1) else b""
     return key, parts[0], parts[1], parts[2], "" if parts[3] == "NA" else parts[3]
 
 

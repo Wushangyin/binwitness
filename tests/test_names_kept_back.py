@@ -264,7 +264,7 @@ def test_which_groupids_are_public():
 @pytest.mark.judged()
 def test_the_day_of_what_is_public_is_that_of_the_newer_list():
     def as_of(day):
-        return maven_names.Public(SimpleNamespace(has=lambda name: name == "maven-hashes", data_as_of=lambda name: f"{day}T01:02:03Z")).as_of()
+        return maven_names.Public(SimpleNamespace(has=lambda name: name == "maven-hashes", names_as_of=lambda: f"{day}T01:02:03Z")).as_of()
     assert [as_of("2026-12-25"), as_of("2026-11-01"), maven_names.Public().as_of()] == ["2026-12-25", "2026-12-19", "2026-12-19"]
 
 

@@ -18,7 +18,7 @@ binwitness db remove osv-npm
 | `osv-npm` | npm 包的 OSV 漏洞公告，含恶意包报告 | 下载 210 MB，占用 250 MB |
 | `osv-pypi` | Python 包的 OSV 漏洞公告，含恶意包报告 | 下载 40 MB，占用 48 MB |
 | `kev` | CISA 已知被利用漏洞目录 | 2 MB |
-| `maven-hashes` | Maven Central 上每个 jar 的 SHA-1（以 [Trivy java-db](https://github.com/aquasecurity/trivy-java-db) 打底，再加上中央仓自身索引的新增部分） | 下载 1 GB，占用 1.5 GB；之后每一两周 10-50 MB |
+| `maven-hashes` | Maven Central 上 jar 的 SHA-1（以 [Trivy java-db](https://github.com/aquasecurity/trivy-java-db) 打底，再加上中央仓自身索引的新增部分） | 下载 1 GB，占用 1.5 GB；之后每一两周 10-50 MB，[目前](#maven-central-哈希索引)约每月还要重下一次 1 GB |
 | `nvd` | 指名了应用（CPE）的 NVD CVE 记录，用于[候选](candidates.md) | 下载 235 MB，占用 225 MB；之后每天 15 MB |
 | `cvelist` | CNA 发布的 CVE 记录原文（[cvelistV5](https://github.com/CVEProject/cvelistV5)），用于 [NVD 还没配 CPE 的候选](candidates.md#nvd-之前cna-的记录)；需先装 `osv-maven` | 下载 650 MB，占用 130 MB；之后每天约 5 MB |
 | `spring` | Spring 各项目的安全公告（[spring.io](https://spring.io/security)），取每条点名的模块和版本，用于[候选](candidates.md) | 下载 260 kB，占用 140 kB |
@@ -100,7 +100,13 @@ CVE 项目发布 cvelistV5 的方式是：每天午夜一份全部记录的快�
 
 哈希索引以 Trivy 的 java-db 打底，它每天整体重建为一个 1 GB 的文件，没有增量形式。此后每次同步只应用 Maven Central 每一两周在自己的索引中发布的新增部分（每份 10-50 MB，中央仓会保留几个月的），这样不必重下 1 GB 也能保持最新。底库本身每 180 天重新下载一次（`--hashes-every DAYS`），或在指定 `--full` 时重下。
 
-如果中央仓重置了索引，或者本地副本比中央仓仍保留的新增部分还旧，同步会停下来提示使用 `--full`，不会自行开始 1 GB 的下载。
+2026 年 11 月起，中央仓的新增部分只列出新 jar 的名称，不再带 SHA-1。同步能从中得知哪些名称和版本是公开的，但不能据此认出这些 jar。Trivy 的底库里有这些 jar 的 SHA-1，所以在新增部分缺 SHA-1 期间，本地哈希的截止日期超过 30 天时，同步会重新下载底库；指定了 `--hashes-every` 时以它为准。新增部分即使恢复带 SHA-1，也不会补上之前缺的；换过一次底库把缺口补齐后，才回到每 180 天一次。
+
+Trivy 的底库不收大部分测试、源码和 javadoc 的 jar（`-tests`、`-test-fixtures`、`-sources` 等），与发布时间无关。每个 SHA-1 在底库里只对应一个名称：同一个文件以多个名称发布过的（例如空的占位 jar），结果里只给出其中一个。
+
+`db status` 和扫描结果里这个数据集的日期，是除此之外的 SHA-1 齐全到哪一天。在这之后发布的 jar，`local` 扫描如果认不出，会计入一条写明该日期的警告；先运行 `binwitness db sync maven-hashes --full` 再扫描，或者联网扫描，就能知道它是什么。1.22.1 之前的版本写的是最后一份新增部分的日期，不管其中有没有 SHA-1。由那些版本同步过的副本，下次同步时会自动修正；如果哈希的截止日期已超过 30 天，那次同步会重新下载底库。
+
+如果中央仓重置了索引，或者本地副本比中央仓仍保留的新增部分还旧，同步会停下来提示使用 `--full`，不会在底库到期之前自行开始 1 GB 的下载。
 
 Maven Central 限制单个地址能下载的索引量。所以同步最多每周检查一次新增部分，每应用完一份就保存进度。如果中央仓回复已达上限（HTTP 429），同步立即停止并告诉你何时再试：提前重试只会延长封禁。
 

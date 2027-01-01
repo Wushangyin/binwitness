@@ -767,6 +767,10 @@ BY_CODE: dict[str, tuple[str, Template]] = {
         "the Maven Central hash index is not installed; `binwitness db sync maven-hashes` installs it, and an offline scan then identifies the published "
         "ones",
         "没有安装 Maven Central 哈希索引；运行 `binwitness db sync maven-hashes` 安装后，离线扫描即可识别其中已发布的文件"),
+    "hash-index-ends": (
+        "the local maven-hashes dataset does not have the SHA-1 of every jar published after {date}; an online scan, or `binwitness db sync "
+        "maven-hashes --full` before this one, can tell whether they are among those",
+        "本地数据集 maven-hashes 中 {date} 以后发布的 jar 的 SHA-1 不全；联网扫描，或先运行 `binwitness db sync maven-hashes --full` 再扫描，可以查明其中哪些是此后发布的"),
     "nothing-it-reads": (
         "no jar, npm or Python lockfile, installed npm or Python package or JavaScript file that binwitness reads",
         "没有 binwitness 能读取的 jar、npm 或 Python 锁文件、已安装的 npm 或 Python 包或 JavaScript 文件"),

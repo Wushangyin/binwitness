@@ -159,7 +159,7 @@ class Public:
 
     def as_of(self) -> str:
         """The day up to which every artifact that was published is known."""
-        installed = self._db.data_as_of("maven-hashes") if self._db is not None and self._db.has("maven-hashes") else None
+        installed = self._db.names_as_of() if self._db is not None and self._db.has("maven-hashes") else None
         return max(listed().as_of["maven-hashes"], installed or "")[:10]
 
 
@@ -170,4 +170,4 @@ def _names_of(db) -> set[str]:
 if __name__ == "__main__":
     from binwitness.localdb import LocalDb
     datasets = LocalDb()
-    Path(sys.argv[1]).write_bytes(packed(_names_of(datasets), {source: datasets.data_as_of(source) for source in SOURCES}))
+    Path(sys.argv[1]).write_bytes(packed(_names_of(datasets), {"maven-hashes": datasets.names_as_of(), "osv-maven": datasets.data_as_of("osv-maven")}))

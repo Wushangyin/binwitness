@@ -40,6 +40,10 @@ from binwitness.wording import add_codes, coded, first_few
 OFFLINE_UNKNOWN = coded("not-in-the-datasets", "not in the local datasets or the cache; an online scan can tell whether a registry has it")
 HASH_INDEX_MISSING = coded("hash-index-missing", "the Maven Central hash index is not installed; `binwitness db sync maven-hashes` installs it, "
                            "and an offline scan then identifies the published ones")
+HASH_INDEX_ENDS = ("the local maven-hashes dataset does not have the SHA-1 of every jar published after {date}; an online scan, or "
+                   "`binwitness db sync maven-hashes --full` before this one, can tell whether it is one of those",
+                   "the local maven-hashes dataset does not have the SHA-1 of every jar published after {date}; an online scan, or "
+                   "`binwitness db sync maven-hashes --full` before this one, can tell whether they are among those")
 
 # From a file's hash, from what is in it, from what a file says, and from a version number that a library left in what it was
 # merged into (see traces).
@@ -1022,7 +1026,7 @@ def scan(inputs: list[Path], net: Net, options: Options, log=None, db=None, cand
     ``code_dir``: when set with ``options.keep_code``, writes the code store atomically there after scanning.
     ``files_dir``: where the result will lie; what tells the scanned directories from others is written there, and
     what the scan asked of services."""
-    log = log or (lambda message: print(message, file=sys.stderr, flush=True))
+    log = log or progress.printed(sys.stderr)
     installed = db or candidates_db
     record = outgoing.Record(outgoing.Own(options.first_party_groups, options.first_party_npm, options.first_party_pypi),
                              options.maven_repos, maven_names.Public(LocalDb(installed.directory) if installed is not None else None))
@@ -2170,9 +2174,13 @@ def _scan(inputs: list[Path], net: Net, options: Options, record: outgoing.Recor
 
     lookup = options.lookup or ("online" if db is None else "local" if net.offline else "auto")
     unknown_offline = sum(1 for u in unidentified if u["reason"] == OFFLINE_UNKNOWN)
-    if unknown_offline and lookup != "online" and not (db and db.has("maven-hashes")):
-        warnings.append(coded("jars-not-identified-offline", ("{n} jar not identified offline: {why}", "{n} jars not identified offline: {why}"),
-                              n=unknown_offline, why=HASH_INDEX_MISSING))
+    if unknown_offline and lookup != "online":
+        ends = db.hashes_end() if db else None
+        why = HASH_INDEX_MISSING if not (db and db.has("maven-hashes")) else coded(
+            "hash-index-ends", HASH_INDEX_ENDS, n=unknown_offline, date=ends) if ends else None
+        if why:
+            warnings.append(coded("jars-not-identified-offline", ("{n} jar not identified offline: {why}", "{n} jars not identified offline: {why}"),
+                                  n=unknown_offline, why=why))
     of_scripts = {at for item in items if item["ecosystem"] == "npm" for at in item["locations"]}
     items.sort(key=lambda c: (c["ecosystem"], c["name"], c["version"]))
     for item in items:

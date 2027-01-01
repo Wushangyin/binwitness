@@ -50,6 +50,8 @@ licenses     permissive 34
 
 有内容没查、某个数因此可能偏小时，同一行会写明没查多少，例如 `vulns 72 distinct: critical 4, …; not checked for 53 of 535 components`。见[结果不完整时](#结果不完整时)。
 
+文件名或组件名里可能带有换行或控制字符。在终端和 CI 日志里，这类字符写成它的编号（如 `\u000a`），名称因此不会在那里多出自己的一行。JSON 和 CSV 文件里仍是原来的名称。
+
 ## 文件
 
 ### `binwitness.json`

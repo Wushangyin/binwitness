@@ -32,6 +32,7 @@ from . import basis, codesearch, codestore, evidence as checks, facts, masking, 
 from .nvd import flags_of
 from .output import _Sheet
 from .tree import brought_in
+from .wording import lines_shown
 
 REVIEWS_FORMAT = 2                  # 1, of binwitness 1.12.0 and before, has no "basis"
 WRITTEN = ("id", "time", "vuln_id", "component", "aspect", "verdict", "reason")  # in every review, as text
@@ -817,7 +818,7 @@ def render(result: dict[str, Any], stored: list[dict[str, Any]],
                      f"those that were scanned")
     lines.append("These are the judgements of whoever recorded them, not binwitness's: its findings, counts and "
                  "reachability stay as they are.")
-    return "\n".join(lines)
+    return lines_shown(lines)
 
 
 def _count(number: int, noun: str) -> str:

@@ -62,6 +62,10 @@ dataset, and without it the summary says they were not checked (see [NVD candida
 Where something was not looked up, a number that may be too small for it says so on its own line, with how much was not:
 `vulns 72 distinct: critical 4, …; not checked for 53 of 535 components`. See [incomplete results](#incomplete-results).
 
+A file or a component can have a name with a line break or a control character in it. On the terminal and in the log of a CI job
+such a character is written as its number (`\u000a`), so that a name cannot add a line of its own there. JSON and CSV files have
+the name as it is.
+
 ## Files
 
 ### `binwitness.json`

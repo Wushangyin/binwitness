@@ -6,22 +6,22 @@ import json
 import os
 import sys
 import threading
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from pathlib import Path
 
 from binwitness import (__version__, acceptances, basis, carried, codestore, comparison, evidence, gate, origins, products, progress,
                         reviews, uncovered)
 from binwitness.chinese import CHINESE
 from binwitness.crosscheck import CLASSES, crosscheck, load_other
-from binwitness.localdb import (DATASETS, GROUPS, HASHES_REFRESH_DAYS, STALE_DAYS, LocalDb, SyncError,
-                                default_db_dir, expand)
+from binwitness.localdb import (DATASETS, GROUPS, HASHES_REFRESH_DAYS, HASHES_REFRESH_DAYS_WITHOUT_SHA1, STALE_DAYS, LocalDb, SyncError,
+                                default_db_dir, expand, missing_sha1s, renewal_of_hashes)
 from binwitness.maven import CENTRAL
 from binwitness.net import Net, default_cache_dir
 from binwitness.output import render_summary, vulnerabilities_csv, write_all
 from binwitness.report import write as write_report
 from binwitness.scan import Options, scan
 from binwitness.vulns import SEVERITIES
-from binwitness.wording import ENGLISH
+from binwitness.wording import ENGLISH, visible
 
 DESCRIPTION = ("Evidence-backed software composition analysis for delivered binaries: jars, wars, container images "
                "and front-end builds.")
@@ -32,6 +32,12 @@ def _at_least_one(text: str) -> int:
     if number < 1:
         raise argparse.ArgumentTypeError("must be 1 or more")
     return number
+
+
+class _Parser(argparse.ArgumentParser):
+    def error(self, message):
+        """What is wrong is often about a file, which a delivery can have given any name."""
+        super().error(visible(message))
 
 
 def _network_arguments(parser: argparse.ArgumentParser):
@@ -89,16 +95,17 @@ def _minute(stamp: str | None) -> str:
     return stamp if stamp and len(stamp) == 10 else "?"
 
 
-def _hashes_detail(row: dict, hashes_every: float) -> str:
+def _hashes_detail(row: dict, hashes_every: float | None) -> str:
     """How the hash index is made up, so a user can tell what the next sync will download."""
     base = row.get("base_as_of") or row["data_as_of"]
-    renewal = datetime.fromisoformat(base[:19]).replace(tzinfo=timezone.utc) + timedelta(days=hashes_every)
     if row.get("chunk") is None:
         additions = "not applied yet; the next sync applies them"
     else:
         additions = (f"up to #{row['chunk']} ({row.get('recent_records') or 0:,} records), checked "
                      f"{(row.get('checked') or '?')[:10]}")
-    return f"base {base[:10]}, replaced after {renewal:%Y-%m-%d}; Maven Central additions {additions}"
+        if row.get("without_sha1") is not None:
+            additions += f"; {missing_sha1s(row)}"
+    return f"base {base[:10]}, replaced after {renewal_of_hashes(row, hashes_every)[:10]}; Maven Central additions {additions}"
 
 
 def _database(args) -> int:
@@ -197,7 +204,7 @@ def _wanted(parser: argparse.ArgumentParser, args) -> int:
     if not_public:
         # All of them: the ones to add by hand are among these.
         print(f"left out {len(not_public)} that the maven-hashes dataset does not list, so that no private one goes out; "
-              "add a line for one that you know to be public:", *not_public, sep="\n  ", file=sys.stderr)
+              "add a line for one that you know to be public:", *map(visible, not_public), sep="\n  ", file=sys.stderr)
     # Also when there is nothing to ask for: a list from before would still be taken for this one.
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(carried.written(artifacts, __version__), "utf-8")
@@ -227,7 +234,7 @@ def _fetch(parser: argparse.ArgumentParser, args) -> int:
         if asked[need]:
             print(f"{label}: {found[need]} of {asked[need]} found")
     if failed:
-        print(f"binwitness cache: {len(failed)} lookup{'' if len(failed) == 1 else 's'} failed ({failed[0]}); the same "
+        print(f"binwitness cache: {len(failed)} lookup{'' if len(failed) == 1 else 's'} failed ({visible(str(failed[0]))}); the same "
               "command again asks for what is missing", file=sys.stderr)
     print(f"take {args.out} to the machine without internet access, and scan there again with --offline --cache-dir "
           f"{args.out.name}" + (f" --maven-mirror {args.maven_mirror}" if args.maven_mirror else ""))
@@ -316,7 +323,7 @@ def _accepted(parser: argparse.ArgumentParser, args) -> list[acceptances.Accepta
     try:
         return acceptances.load(args.accepted) if args.accepted else []
     except acceptances.Invalid as error:
-        parser.exit(2, "".join(f"binwitness: --accepted: {problem}\n" for problem in error.problems))
+        parser.exit(2, "".join(f"binwitness: --accepted: {visible(problem)}\n" for problem in error.problems))
 
 
 def _gate(args, switches: gate.Switches | None, accepted, evaluate, directory: Path | None, tell_accepted) -> int:
@@ -326,7 +333,7 @@ def _gate(args, switches: gate.Switches | None, accepted, evaluate, directory: P
         outcome = evaluate(accepted=accepted, accepted_in=args.accepted.name if args.accepted else None)
     except acceptances.Invalid as error:
         for problem in error.problems:
-            print(f"binwitness: --accepted: {args.accepted}, {problem}", file=sys.stderr)
+            print(visible(f"binwitness: --accepted: {args.accepted}, {problem}"), file=sys.stderr)
         return 2
     if directory is not None:
         if any(entry["state"] == "holds" for entry in outcome["acceptances"]):
@@ -335,7 +342,7 @@ def _gate(args, switches: gate.Switches | None, accepted, evaluate, directory: P
     # In a log the two outputs are one, and what is written to a pipe waits: the summary would come after what failed the build.
     sys.stdout.flush()
     for line in gate.told(switches, outcome, directory):
-        print(f"binwitness: {line}", file=sys.stderr)
+        print(f"binwitness: {visible(line)}", file=sys.stderr)
     return outcome["exit_status"]
 
 
@@ -359,7 +366,7 @@ def _forget_the_last_gate(parser: argparse.ArgumentParser, directory: Path):
 
 
 def _main(argv: list[str] | None) -> int:
-    parser = argparse.ArgumentParser(prog="binwitness", description=DESCRIPTION)
+    parser = _Parser(prog="binwitness", description=DESCRIPTION)
     parser.add_argument("--version", action="version", version=f"binwitness {__version__}")
     commands = parser.add_subparsers(dest="command", required=True)
 
@@ -456,13 +463,13 @@ def _main(argv: list[str] | None) -> int:
                                            "publisher allows)")
     sync.add_argument("datasets", nargs="*", metavar="DATASET", help=f"{choices}; default: those installed")
     sync.add_argument("--full", action="store_true", help="download again in full instead of updating")
-    sync.add_argument("--hashes-every", type=float, default=HASHES_REFRESH_DAYS, metavar="DAYS",
+    sync.add_argument("--hashes-every", type=float, metavar="DAYS",
                       help=f"download the 1 GB base of the Maven Central hash index again when it is older than "
-                           f"this (default {HASHES_REFRESH_DAYS}); every sync in between applies Central's weekly "
-                           f"additions")
+                           f"this; every sync in between applies Central's weekly additions (default {HASHES_REFRESH_DAYS}, or sooner: once "
+                           f"the hashes end more than {HASHES_REFRESH_DAYS_WITHOUT_SHA1} days ago, because additions came without SHA-1s)")
     _db_dir_argument(sync)
     status = actions.add_parser("status", help="installed datasets, their age and size")
-    status.add_argument("--hashes-every", type=float, default=HASHES_REFRESH_DAYS, metavar="DAYS",
+    status.add_argument("--hashes-every", type=float, metavar="DAYS",
                         help="the value you give db sync, to show when the hash index base will be replaced")
     _db_dir_argument(status)
     remove = actions.add_parser("remove", help="delete installed datasets")
@@ -623,7 +630,7 @@ def _main(argv: list[str] | None) -> int:
         print(f"  {count:5d}  {name}: {CLASSES[name]}"
               + (f" ({among[name]} of them NVD candidates of this scan)" if among.get(name) else ""))
     if groups := report.get("groups_not_asked"):
-        print(f"  (not asked whether an advisory is about another module of the same project: {uncovered.first_few(groups)}; "
+        print(f"  (not asked whether an advisory is about another module of the same project: {visible(uncovered.first_few(groups))}; "
               f"{'it is' if len(groups) == 1 else 'they are'} on no public list, so {'it was' if len(groups) == 1 else 'they were'} not sent)")
     if s["only_theirs"] and not s["candidates_checked"]:
         print("  (NVD candidates were not looked for in this scan)")
