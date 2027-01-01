@@ -14,7 +14,7 @@ from collections.abc import Iterable, Iterator, Sequence
 from pathlib import Path
 from urllib.parse import quote, urlsplit
 
-from binwitness import __version__, cna, coverage, gate, nvd, outgoing, products, reachability, registries, uncovered, unplaced, upgrades, vulns
+from binwitness import __version__, cna, coverage, gate, nvd, outgoing, products, reachability, registries, source_only, uncovered, unplaced, upgrades, vulns
 from binwitness.origins import usual_methods
 from binwitness.output import brought_in_by, fixed_elsewhere, licenses_of, lower_of, named_as_fixed, step_notes, step_ways, what_of_it, why_no_license
 from binwitness.plan import HOST, NOT_A_REPLACEMENT, fixed_under, headline, name_of, only_if, other_ways, plan, subject
@@ -182,8 +182,8 @@ class _Report:
         self.components = {item["purl"]: item for item in result["components"]}
         self.found_at = {at for item in result["components"] for at in item["locations"]}
         self.looked_up = self.options.get("vulnerabilities", True)
-        # No lookup came to anything, so that no number of what was found says something.
-        self.nothing_known = bool(self.components) and not result["vulnerabilities"] and all(
+        # No lookup came to anything, or there was nothing to look up but source code, so that no number of what was found says something.
+        self.nothing_known = bool(self.components or source_only.of(result)) and not result["vulnerabilities"] and all(
             item.get("vulnerabilities_checked") is False for item in self.components.values())
         self.steps, self.without_advice = plan(result)
         scopes, by_a_trace = scopes_of(result), known_by_a_trace(result)
@@ -435,6 +435,13 @@ class _Report:
                 "{n:,} {ecosystem} package that a project asks for was not found in it: {follows}.",
                 "{n:,} {ecosystem} packages that a project asks for were not found in it: {follows}."), n=len(names), ecosystem=ecosystem,
                 follows=uncovered.not_in_it(len(names))), self._names(names, "missing_dependencies"))
+        for ecosystem, source in source_only.of(result).items():
+            yield (coverage.NOT_KNOWN, say((
+                "{what}: of {n:,} package that they import, it is not known which version is used, nor what vulnerabilities that has. Where it is imported first:",
+                "{what}: of {n:,} packages that they import, it is not known which versions are used, nor what vulnerabilities those have. Where each is "
+                "imported first:"),
+                what=say.sentence(source_only.what(ecosystem, source)).rstrip(".。"), n=len(source["imports"])),
+                self._places_in([f"{name}: {source['imports'][name]['first']}" for name in source_only.names(source)], "source_only"))
         at_hand: dict[str, list[str]] = defaultdict(list)
         for entry in result.get("scripts_without_version") or ():
             at_hand[entry["package"]] += entry["locations"]

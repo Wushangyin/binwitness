@@ -33,7 +33,7 @@ from fnmatch import fnmatch
 from pathlib import Path
 from typing import BinaryIO
 
-from binwitness import pypi
+from binwitness import classfile, pypi
 from binwitness.wording import coded, first_few
 
 # Zip-based packages that a library or plugin is published as (Jenkins plugins, Android and NiFi archives,
@@ -68,6 +68,8 @@ FOREIGN_SUFFIXES = {".csproj": ".NET", ".fsproj": ".NET", ".vbproj": ".NET", ".d
 # projects among a project's sources: test data, templates, the build's own code.
 BUILD_FILES = {"pom.xml", "build.gradle", "build.gradle.kts", "build.sbt", "ivy.xml"}
 GRADLE_PROPERTIES = "gradle.properties"
+# Of a Gradle build, what does not say what it asks for.
+NO_BUILD_SCRIPTS = {GRADLE_PROPERTIES, "settings.gradle", "settings.gradle.kts"}
 # One of any name can be what a module is built with, or applied by one that is.
 GRADLE_SCRIPTS = (".gradle", ".gradle.kts")
 # Where Maven writes the coordinates of what it packs, from the top of that.
@@ -103,6 +105,12 @@ CODE_RESOURCES = (".xml", ".properties", ".yml", ".yaml", ".factories", ".import
                   ".cfg", ".handlers", ".schemas", ".mf")
 CODE_FOLDERS = {"WEB-INF", "META-INF", "BOOT-INF", "classes"}
 CODE_MAX_SIZE = 1 << 20
+# Source code of Java, and of a front end that has to be built (Walker.takes_source). A script counts beside one of the latter only:
+# a page can load it as it is.
+TO_BE_BUILT = (".vue", ".ts", ".tsx", ".jsx")
+SOURCE_CODE = (".java", *TO_BE_BUILT, ".js", ".mjs")
+# What is read of a file of it, whose imports are at the beginning.
+SOURCE_HEAD = 64 << 10
 # What a browser gets, or what makes it on the server, for the code store (Walker.pages).
 PAGES = (".js", ".mjs", ".cjs", ".html", ".htm", ".xhtml", ".jsp", ".jspx", ".jspf", ".tag", ".tagx", ".ftl", ".ftlh", ".vm", ".vue")
 PAGE_MAX_SIZE = 8 << 20
@@ -253,6 +261,8 @@ class Walker:
     no_room: Callable[[str, int], str | None] | None = None
     # Is told of every file outside a jar by its location, and whether a Java runtime has it.
     told_of: Callable[[str, bool], None] | None = None
+    # Is given every file of source code outside a jar, by its location and with its beginning.
+    takes_source: Callable[[str, bytes], None] | None = None
     # Also yield the scripts and pages, those in jars too, of which this says by the location that they are wanted.
     pages: Callable[[str], bool] | None = None
     # Yield nothing but the files at these locations, each as a "python-list", and open only what holds one: requirements
@@ -287,6 +297,12 @@ class Walker:
     skipped_resources: list[tuple[str, str]] = field(default_factory=list)
     skipped_pages: list[tuple[str, str]] = field(default_factory=list)
     skipped_runtime_pages: int = 0
+    # The packages of the class files outside any jar, whether --no-reachability leaves these out or not, if ``takes_source`` is given.
+    class_packages: set[str] = field(default_factory=set)
+    # The folders of a class whose package is laid out as they are: the others in them are in the same.
+    _class_folders: set[str] = field(default_factory=set)
+    # How many jars what is read now is in.
+    _jars_around: int = 0
     _runtime_jars: set[str] = field(default_factory=set)
 
     def __post_init__(self):
@@ -548,6 +564,8 @@ class Walker:
         name = posixpath.basename(inner_name)
         if self.told_of and not only_page:
             self.told_of(location, _is_of_runtime(inner_name, homes))
+        if self.takes_source and not only_page:
+            self._source(location, inner_name, entry, homes)
         is_page = self._is_page(inner_name)
         kind = None if only_page else self._kind(inner_name, name.lower(), homes, told)
         may_hold = not only_page and self._may_hold_settings(location, inner_name, homes)
@@ -661,7 +679,11 @@ class Walker:
                     if kind == "runtime-jar":
                         self._runtime_jars.add(location)
                     yield Item(kind, location, source)
-                    yield from self._zip(source, location, depth + 1, inside_jar=True)
+                    self._jars_around += 1
+                    try:
+                        yield from self._zip(source, location, depth + 1, inside_jar=True)
+                    finally:
+                        self._jars_around -= 1
                 elif kind == "zip":
                     states_itself = False
                     for item in self._zip(source, location, depth + 1):
@@ -680,6 +702,22 @@ class Walker:
                 self.skipped_resources.append((location, f"cannot be read ({error.__class__.__name__}: {error})"))
                 return
             self._unread(location, coded("cannot-open", "cannot open ({why})", why=f"{error.__class__.__name__}: {error}"), "archive" if kind in _ARCHIVES else None)
+
+    def _source(self, location: str, inner_name: str, entry: _Entry, homes: tuple[str, ...]):
+        if not _is_source(inner_name, homes):
+            return
+        is_class, folder = inner_name.lower().endswith(".class"), posixpath.dirname(location)
+        # What is in a jar is the jar's, in an archive in it as well.
+        if (folder in self._class_folders if is_class else self._jars_around) or self._bomb(entry, location, warn=False):
+            return
+        # It is no component, whatever is in it, so one that cannot be read leaves nothing out of the result.
+        with contextlib.suppress(*UNREADABLE, classfile.Malformed):
+            if not is_class:
+                self.takes_source(location, entry.head(SOURCE_HEAD))
+            elif (package := classfile.outline(entry.head(CODE_MAX_SIZE)).name.rpartition("/")[0]):
+                self.class_packages.add(package.replace("/", "."))
+                if f"/{folder}".endswith(f"/{package}"):
+                    self._class_folders.add(folder)
 
     def _script_in_front(self, archive: bytes | Path, location: str) -> Iterator[Item]:
         """What an executable jar begins with starts it: Spring Boot's launcher may have the JAVA_OPTS written into it."""
@@ -1096,7 +1134,8 @@ class Walker:
             if kind in ("python-lock", "foreign:Python"):
                 self.images[(location, *layers)] = held
             if (path in named_by_links or self._is_page(path) or kind is not None
-                    or self._may_hold_settings(f"{location}/{path}", path, homes) or self.lists is not None):
+                    or self._may_hold_settings(f"{location}/{path}", path, homes) or self.lists is not None
+                    or self.takes_source and _is_source(path, homes)):
                 in_layers.setdefault(index, set()).add(path)
             elif self.told_of and not self._is_left_out(f"{location}/{path}", path):
                 self.told_of(f"{location}/{path}", _is_of_runtime(path, homes))
@@ -1335,6 +1374,12 @@ def begins_as_script(head: bytes) -> bool:
 def _held_by_name(link: str) -> str | None:
     """What a link that leads nowhere may stand for (see Walker.not_opened): an archive or a folder, unless it is named as a text."""
     return None if posixpath.splitext(link)[1][1:].lower() in NOT_ARCHIVES else "archive"
+
+
+def _is_source(inner_name: str, homes: tuple[str, ...]) -> bool:
+    """Source code, or a class that can be built from it, that is no part of an installed package or of a Java runtime."""
+    return (inner_name.lower().endswith((".class", *SOURCE_CODE)) and not INSTALLED_PACKAGES.intersection(inner_name.split("/")[:-1])
+            and not _is_of_runtime(inner_name, homes))
 
 
 def _is_of_runtime(path: str, homes: tuple[str, ...]) -> bool:

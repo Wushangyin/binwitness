@@ -16,7 +16,7 @@ from functools import cached_property
 from pathlib import Path
 from types import MappingProxyType
 
-from binwitness import __version__, coverage, maven_names, pypi, remedies, staticjs
+from binwitness import __version__, coverage, maven_names, pypi, remedies, source_only, staticjs
 from binwitness.archive import LOCKFILES, NOT_ARCHIVES
 from binwitness.conditions import requirement
 from binwitness.output import _listing, _Sheet
@@ -1129,16 +1129,28 @@ def _not_covered_only_in(one: dict, other: dict, same_folders: dict[str, str]) -
     return out
 
 
-def _same_folders(one: dict, other: dict) -> dict[str, str]:
-    """The folders of ``one`` that ``other`` has as well, each with its path there."""
-    here, there = _tree(one), _tree(other)
+def _source_only_in(one: dict, other: dict) -> list[str]:
+    """What ``one`` says of source code in folders of which ``other`` does not say it."""
+    out = []
+    same_folders = _same_folders(one, other, with_source=True) if source_only.of(one) and source_only.of(other) else {}
+    for ecosystem, told in source_only.of(one).items():
+        known = {folder_in(other, f"{folder}/") for folder in (source_only.of(other).get(ecosystem) or {"folders": ()})["folders"]}
+        if folders := [folder for folder in told["folders"] if same_folders.get(folder_in(one, f"{folder}/")) not in known]:
+            out.append(f"{source_only.what(ecosystem, {'folders': {folder: told['folders'][folder] for folder in folders}})} ({first_few(folders)})")
+    return out
+
+
+def _same_folders(one: dict, other: dict, with_source: bool = False) -> dict[str, str]:
+    """The folders of ``one`` that ``other`` has as well, each with its path there. ``with_source``: those that have nothing but source
+    code as well, which no verdict goes by."""
+    here, there = _tree(one, with_source), _tree(other, with_source)
     # An archive often has everything in one folder, which is no level of its own beside the same files unpacked.
     tops = [("", ""), *((name, "") for name in here[""] if len(here[""]) == 1),
             *(("", name) for name in there[""] if len(there[""]) == 1)]
     return max((_matched(here, there, *top) for top in tops), key=len)
 
 
-def _tree(result: dict) -> dict[str, set[str]]:
+def _tree(result: dict, with_source: bool = False) -> dict[str, set[str]]:
     """The names in every folder that leads to something the scan found."""
     tree: dict[str, set[str]] = defaultdict(set)
     listed = [item["locations"] for item in (*result["components"], *(result.get("applications") or ()))]
@@ -1148,6 +1160,8 @@ def _tree(result: dict) -> dict[str, set[str]]:
                for entry in result.get(kind) or []]
     listed += [result.get(kind) or () for kind in (*UNNAMED_SCRIPTS, "not_read", "lockfiles_without_packages")]
     listed.append([entry["file"] for entry in result.get("unpinned_requirements") or []])
+    if with_source:
+        listed += [[f"{folder}/" for folder in told["folders"]] for told in source_only.of(result).values()]
     for folder in {folder_in(result, location) for locations in listed for location in locations}:
         while folder:
             folder, name = _split(folder)
@@ -1300,6 +1314,9 @@ def _notes(old: dict, new: dict, lost: dict[str, list[str]], gained: dict[str, l
         if files:
             listed = "; ".join(f"{ecosystem}: {first_few(found_at)}" for ecosystem, found_at in files.items())
             notes.append(f"not covered by the {this} scan, and not named as such by the {that} one: {listed}; {means}")
+    for this, one, other, means in (("new", new, old, "a component that is gone may still be used there"),
+                                    ("old", old, new, "what the new scan finds may have been used there before")):
+        notes += [f"named by the {this} scan alone: {what}; {means}" for what in _source_only_in(one, other)]
     for ecosystem, files in missing.items():
         notes.append(f"{ecosystem} packages that projects of the new delivery ask for and that were not found in it, unlike in the old "
                      f"one: {first_few(sorted({name for asks in files.values() for name in asks}))} ({first_few(list(files))}); they may "

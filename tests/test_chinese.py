@@ -448,6 +448,7 @@ def without(result):
     """Without what is another each time, and the version."""
     for name in ("identity", "started", "finished", "tool"):
         del result[name]
+    assert not result.pop("source_only", None)      # since 1.22.0
     for asked in (result["data_sources"].get("online") or {}).values():
         asked.pop("oldest", None), asked.pop("newest", None)
     return without_what_python_says(result)

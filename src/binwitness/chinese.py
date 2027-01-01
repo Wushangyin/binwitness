@@ -38,6 +38,9 @@ TEXTS: dict[str | tuple[str, str], Template] = {
     "{ecosystem} project files found, whose components are not in this result: {names}": "发现 {ecosystem} 项目文件，其中的组件不在本结果内：{names}",
     "what {n} {ecosystem} project files ask for": "{n} 个 {ecosystem} 项目文件所要求的包",
     "{packages} without metadata": "没有元数据的{packages}",
+    "the libraries of {n} Java source files whose own classes were not found": "{n} 个 Java 源文件所用的库（扫描到的类中没有这些源文件自己的类）",
+    "the packages of {n} front-end source files without a package.json or a lock file": "{n} 个前端源文件所用的包（没有 package.json 和锁文件）",
+    "{what}, which import {names}": "{what}，这些文件导入了 {names}",
     "{text} ({follows})": "{text}（{follows}）",
     "{packages} asked for and not found": "项目需要而没有找到的{packages}",
     "{scripts} whose contents are not known": "内容不清楚的{scripts}",
@@ -375,6 +378,8 @@ TEXTS: dict[str | tuple[str, str], Template] = {
     "Left out at the user's wish (--exclude): {patterns}.": "按使用者的要求排除（--exclude）：{patterns}。",
     "What {n:,} {ecosystem} project files ask for is not in this result, so its vulnerabilities are not either.":
         "{n:,} 个 {ecosystem} 项目文件所要求的包不在本结果内，它们的漏洞也不在。",
+    "{what}: of {n:,} packages that they import, it is not known which versions are used, nor what vulnerabilities those have. Where each is imported first:":
+        "{what}：导入的包中有 {n:,} 个，用的是哪个版本、有哪些漏洞，无从得知。每个包首次导入的位置：",
     "{n:,} {ecosystem} packages that a project asks for were not found in it: {follows}.": "项目需要的 {n:,} 个 {ecosystem} 包没有在其中找到：{follows}。",
     "{n:,} jars were taken for the deliverer's own code, for which there are no public advisories.":
         "{n:,} 个 jar 视为交付方自己的代码，没有针对它们的公开公告。",
@@ -954,6 +959,18 @@ BY_CODE: dict[str, tuple[str, Template]] = {
         "发现 Java 项目（{listed}），但没有它们所需的库：binwitness 读取的是构建汇集的 jar，不读取 pom.xml 或 build.gradle 中要求的内容，"
         "因此这些依赖不在本结果内；请先构建项目（`mvn package`、`gradle build`），再扫描含有依赖库的 war 或 jar，或扫描依赖库复制到的文件夹（`mvn "
         "dependency:copy-dependencies`）"),
+    "java-source-only": (
+        "Java source code found ({listed}) without a build file, and none of its own classes among those scanned. It imports packages that are not "
+        "there either: {names}. The libraries that have these, their versions and their vulnerabilities are not in this result; scan the war or the jar "
+        "that is built from it, with its libraries in it. Where the build renames packages, the classes can be there under other names",
+        "发现 Java 源代码（{listed}），没有构建文件，它自己的类未在已扫描的类中匹配。它导入的以下包同样未在已扫描的类中匹配：{names}。"
+        "提供这些包的库及其版本和漏洞都不在本结果内；请扫描由它构建出来的、含有依赖库的 war 或 jar。如果构建时改过包名，这些类可能以别的名字存在"),
+    "npm-source-only": (
+        "front-end source code found ({listed}) without a package.json, a lock file or installed packages. It imports packages, and nothing beside it "
+        "states their versions: {names}. Which versions it is built with is not known, nor what vulnerabilities these have; scan the source with its "
+        "package.json and the lock file that it is built with",
+        "发现前端源代码（{listed}），没有 package.json、锁文件或已安装的包。它导入了以下包，旁边没有任何内容写明它们的版本：{names}。"
+        "构建时用的是哪个版本、有哪些漏洞，无从得知；请连同 package.json 和构建所用的锁文件一起扫描"),
     "npm-projects": (
         "package.json files found ({listed}) without a lock file or installed packages: binwitness reads the versions from package-lock.json, yarn.lock, "
         "pnpm-lock.yaml or node_modules, so these dependencies are not in this result; scan the project with the lock file it is built with (`npm install "

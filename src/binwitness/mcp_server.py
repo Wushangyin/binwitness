@@ -25,7 +25,7 @@ from urllib.parse import unquote
 from typing import Any
 
 from binwitness import (__version__, basis, codesearch, codestore, coverage, disassembly, evidence as checks, facts, licenses, masking, pages, products, reachability, registries,
-                        reviews, uncovered, upgrades, vulns)
+                        reviews, source_only, uncovered, upgrades, vulns)
 from binwitness.archive import PAGES
 from binwitness.crosscheck import CLASSES, crosscheck, load_other
 from binwitness.localdb import LocalDb
@@ -76,7 +76,8 @@ SCAN_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,80}$")
 STATEMENT = ("Findings are the advisories OSV attributes to the components that were identified, as of the dates "
              "in data_sources. A component without findings has no such advisory as of then, which is not evidence "
              "that it has no flaws. Jars and scripts counted under not_identified are not covered, nor are the "
-             "projects, and Python packages without metadata, counted under not_covered and the packages under missing_dependencies (named in "
+             "projects, and Python packages without metadata, counted under not_covered, the packages under missing_dependencies and what the "
+             "source files under source_only use (named in "
              "overview's warnings), and first-party "
              "jars are not looked up. A finding means that package and version match an advisory. Its reachability annotation says "
              "only whether the application's classes can call the classes the finding is about (see "
@@ -2434,6 +2435,8 @@ class Service:
             # Packages that a project asks for and that neither its lock file nor what is installed has.
             "missing_dependencies": {k: len({name for asks in files.values() for name in asks})
                                      for k, files in (result.get("missing_dependencies") or {}).items()},
+            # Files of source code that came without what is built from them or a list of their packages, by ecosystem.
+            **({"source_only": {k: source_only.files(source) for k, source in found.items()}} if (found := source_only.of(result)) else {}),
             "turned_off": self._turned_off(options),
             "candidates": self._candidate_brief(result),
             "reachability": self._reach_coverage(result, masker),

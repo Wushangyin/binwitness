@@ -574,9 +574,31 @@ documentation, what a Linux distribution installed, packages of a single file (`
 a folder of another name (`pip install --target lib`). Where metadata that does not say which folders are its own matches none of them by name
 (`beautifulsoup4` without a `RECORD`, whose folder is `bs4`), no folder of that `site-packages` is named, since each could be that package.
 
+#### Source code without what is built from it
+
+Deliveries come with a folder of source code and neither the build file nor what was built from it, and nothing in them is a project that could be
+named above. What such files import says that there are libraries, so a warning and the summary's `NOT KNOWN` line name them:
+
+- `.java` files with no build file (a `settings.gradle` alone is none) in the folder that their packages begin in or one above it, when none of
+  their own packages is among the classes that were scanned, and at least one package that they import is not there either. One that only the
+  runtime brings (`java.sql`) is not counted, and one of `javax` or `jakarta` is not enough by itself, since an application server has it. When a
+  single package of their own is there, they count as built.
+- `.vue`, `.jsx`, `.tsx` and `.ts` files, and the `.js` beside them, with no `package.json`, lock file or package in `node_modules` that
+  states its version in their folder or one above it, when they import a package by its name. `utils/request` is none where the source has a
+  folder of its own called `utils`.
+
+`source_only` in `binwitness.json` has both, under `Java` and `npm`: the `folders`, each with its number of files, and the `imports`, each with the
+number of files and the `first` of them as `path:line`. For Java these are packages (`com.alibaba.fastjson`), for npm names as in a
+`package.json`. An import does not tell the version, and for Java not even the library, so none is made a component, and no service is asked about them.
+
+It is read from the beginning of each file (64 KB), without compiling anything. Not told: code in folders of tests, examples, documentation, templates,
+generated code and `vendor`, source in a jar (`-sources.jar`), libraries that are called by their full name or by reflection, and what a script
+loads with `require` or `import()`. A build that renames packages (an obfuscator, a relocated shaded jar) leaves classes that do not match their source,
+so that source which was built can be named; the warning says so.
+
 #### Where they are named
 
-The summary names them on its `NOT COVERED` line, three of each ecosystem and how many more, those nearest the top
+The summary names projects and Python packages on its `NOT COVERED` line, three of each ecosystem and how many more, those nearest the top
 first; `not_covered` has them all. They do not change the exit status: a repository's samples would fail every
 build. Leave out with `--exclude` what is not to be scanned. `not_covered_asks` has what those of npm, Python and Java ask
 for: each package with its range (`null` where the file does not state one, and for Java, whose packages are named by their

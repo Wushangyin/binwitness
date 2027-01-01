@@ -21,10 +21,10 @@ from types import MappingProxyType
 from typing import NamedTuple
 
 from binwitness import (__version__, codestore, dependencies, maven, maven_names, npmtree, nvd, origins, outgoing, products, progress, pypi,
-                        pypitree, reachability, registries, scanned_files, staticjs, traces, uncovered, unplaced, upgrades, vulns)
-from binwitness.archive import APPLICATIONS_OWN, UNREADABLE, Walker, file_digests, printable
+                        pypitree, reachability, registries, scanned_files, source_only, staticjs, traces, uncovered, unplaced, upgrades, vulns)
+from binwitness.archive import APPLICATIONS_OWN, NO_BUILD_SCRIPTS, UNREADABLE, Walker, file_digests, printable
 from binwitness.dependencies import OWN_POM, Stated, containers, every_name, names as names_needed, stated as stated_in
-from binwitness.jar import (JarFacts, coordinates, entries, filename_match, jar_facts, name_hints,
+from binwitness.jar import (JarFacts, coordinates, entries, filename_match, jar_facts, name_hints, packages_in,
                            representative_class, split_name, version_hints)
 from binwitness.licenses import FAMILIES, UNKNOWN, expression_family, family
 from binwitness.localdb import CANDIDATE_DATASETS, DATASETS, OSV_DATASET, LocalDb
@@ -1065,7 +1065,8 @@ def _scan(inputs: list[Path], net: Net, options: Options, record: outgoing.Recor
     started = datetime.now(timezone.utc)
     reach = options.reachability and options.vulnerabilities
     read_code = reach or options.keep_code
-    walker = Walker(scan_js=options.scan_js, exclude=options.exclude, unpacker=options.unpacker, code=read_code)
+    sources = source_only.Sources()
+    walker = Walker(scan_js=options.scan_js, exclude=options.exclude, unpacker=options.unpacker, code=read_code, takes_source=sources.take)
     jars: dict[str, _Jar] = {}
     runtime: dict[str, _Jar] = {}       # the jars in a JDK or JRE that are not known to be its own
     # The class files outside any jar, and the files beside them that may name classes, by the application
@@ -1225,6 +1226,14 @@ def _scan(inputs: list[Path], net: Net, options: Options, record: outgoing.Recor
                    "Java": list(java_not_covered)}
     not_covered = {ecosystem: uncovered.nearest_first(found_at) for ecosystem, found_at in sorted(not_covered.items())
                    if found_at}
+    # A settings.gradle or a lerna.json by itself does not tell what is asked for.
+    found_in_source = sources.found(
+        {posixpath.dirname(at) for at in (*java_builds, *walker.not_covered.get("Bazel", ()), *walker.not_covered.get("Clojure", ()))
+         if posixpath.basename(at).lower() not in NO_BUILD_SCRIPTS},
+        {*npm_projects.manifests, *map(posixpath.dirname, (
+            *npm_projects.locks, *npm_projects.not_read, *lockfiles_without_packages, *walker.not_covered.get("Deno", ()))),
+         *(at.partition("/node_modules/")[0] for _, at in npm_sightings if "/node_modules/" in at)},
+        lambda: itertools.chain(packages_in(jar.facts for jar in (*jars.values(), *runtime.values())), walker.class_packages))
     log(f"walked {len(inputs)} input(s): {seen()}")
 
     kept_back = registries.KeptBack(
@@ -2148,7 +2157,7 @@ def _scan(inputs: list[Path], net: Net, options: Options, record: outgoing.Recor
     missing_dependencies = {ecosystem: {at: dict(sorted(files[at].items())) for at in uncovered.nearest_first(files)}
                             for ecosystem, files in (("Python", python.missing), ("npm", npm_missing)) if files}
     # First, for what is missing altogether says more of the result than what one file had wrong with it.
-    warnings[:0] = uncovered.warnings(not_covered) + [
+    warnings[:0] = uncovered.warnings(not_covered) + source_only.warnings(found_in_source) + [
         uncovered.missing_warning(ecosystem, files) for ecosystem, files in missing_dependencies.items()]
     if not (jars or npm_sightings or npm_left_out or scripts or python.read):
         warnings.append(coded("nothing-but-what-a-war-states", "nothing to identify but what a war, or one that was unpacked, states of itself: the inputs "
@@ -2216,6 +2225,7 @@ def _scan(inputs: list[Path], net: Net, options: Options, record: outgoing.Recor
         "lockfiles_without_packages": sorted(lockfiles_without_packages),
         "not_read": sorted({*unread, *npm_projects.not_read, *python.locks_not_read}),
         "not_covered": not_covered,
+        "source_only": found_in_source,
         "merged_in_two_versions": list(merged_twice.values()),
         "missing_dependencies": missing_dependencies,
         "not_covered_asks": {ecosystem: {at: dict(sorted(asks.items())) for at, asks in sorted(files.items())}

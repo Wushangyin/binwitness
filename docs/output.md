@@ -102,7 +102,8 @@ is not "not affected".
 
 What the scan did not check is a `binwitness:incomplete` property of `metadata`, one for each entry of the summary's
 `INCOMPLETE`, `NOT COVERED`, `MISSING` and `NO VERSION` lines, one for the jars that could not be identified, one for the
-[packed scripts](scanning.md#vendored-javascript-files) whose contents are not known and one for `--no-vulns`. A complete scan has none.
+[packed scripts](scanning.md#vendored-javascript-files) whose contents are not known, one for the
+[source code that came without what is built from it](scanning.md#source-code-without-what-is-built-from-it) in each language and one for `--no-vulns`. A complete scan has none.
 
 ### `sbom.spdx.json`
 
@@ -235,7 +236,7 @@ does not tell by what follows from it, in the same words:
 |---|---|---|
 | `INCOMPLETE, and a gate exits with 4 instead of 0` | a lookup of a component's name or of its vulnerabilities was due and came to nothing, a file could not be read, or a name was not sent: there may be vulnerabilities that the result does not have | status 4 if nothing counts |
 | `INCOMPLETE, with no effect on a gate` | the same of something else: licenses, upgrade targets, dependencies, the comparison with the published artifact | no effect; for the KEV catalog, status 4 with `--fail-on-kev` |
-| `NOT KNOWN` | it was looked at and could not be told: jars that no source identifies, scripts that no published package has, packed scripts, Python packages without metadata, names without a version, what a jar depends on | no effect |
+| `NOT KNOWN` | it was looked at and could not be told: jars that no source identifies, scripts that no published package has, packed scripts, Python packages without metadata, the libraries of source code that came without its build, names without a version, what a jar depends on | no effect |
 | `OUT OF SCOPE` | binwitness does not look at it, or was told not to: projects that were not built or are of an ecosystem it does not read, packages that a project asks for and the delivery does not have or that come from outside the registry, what was taken for your own, [Maven names that are on no public list](network.md#maven-names-that-are-not-known-to-be-public), and what `--no-vulns` or `--no-upgrades` turned off, and the packages of the operating system in a container image | no effect |
 
 A line names one or a few of each and the field of `binwitness.json` that lists them. The number of one kind cannot be added to that of
@@ -291,7 +292,8 @@ could not be told; packages that come from a repository or an archive instead of
 exit status, nor do `NOT COVERED` and `MISSING`.
 
 A `NOT KNOWN` line counts the [packed scripts](scanning.md#vendored-javascript-files) whose contents nothing in the
-delivery tells. It does not change the exit status either. Jars that could not be identified are on the summary's `jars` line, and the
+delivery tells. Another names what [source code without a build file or what is built from
+it](scanning.md#source-code-without-what-is-built-from-it) imports, which `source_only` lists. Neither changes the exit status. Jars that could not be identified are on the summary's `jars` line, and the
 other outputs name them where they say what was not checked.
 
 The same goes for a record of the local OSV copy that is not read as affecting the version in use but lists

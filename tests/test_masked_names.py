@@ -239,8 +239,15 @@ def tar_with_links(files: dict[str, bytes]) -> bytes:
     return buffer.getvalue()
 
 
-def written(shape: str, place):
-    files = delivery()
+# Source code without what is built from it.
+SOURCE = {
+    "zqxsource/src/com/zqxgroup/zqxsourced/ZqxPay.java": b"package com.zqxgroup.zqxsourced;\nimport com.zqxvendored.zqxpay.ZqxClient;\n"
+                                                         b"import org.vulnlib.other.Name;\nclass ZqxPay { }\n",
+    "zqxfront/src/zqxpages/ZqxPage.vue": b"<script>\nimport z from '@zqxscope/zqxwidgets'\nimport Vue from 'vue'\n</script>\n"}
+
+
+def written(shape: str, place, **more: bytes):
+    files = delivery() | more
     if shape == "folder":
         folder = place / "zqxdelivery"
         for name, data in files.items():
@@ -428,7 +435,7 @@ def test_no_name_of_the_application_is_in_any_answer(shape, online, with_store, 
     monkeypatch.setenv("GITHUB_TOKEN", "test-token")
     place = tmp_path / "zqxclient"
     place.mkdir()
-    source = written(shape, place)
+    source = written(shape, place, **SOURCE)
     empty = place / "zqxempty"
     empty.mkdir()
     (empty / "zqxnote.txt").write_text("nothing to identify", "utf-8")
@@ -436,7 +443,7 @@ def test_no_name_of_the_application_is_in_any_answer(shape, online, with_store, 
     is_judged = request.node.get_closest_marker("judged") is not None
     out, result = scanned(place, [source, empty], online, **({"db": advisories_here(tmp_path)} if is_judged else {}))
     assert len(result["warnings"]) >= 25
-    for key in ("first_party", "unidentified", "components", "not_covered", "not_read", "missing_dependencies", "outside_registry",
+    for key in ("first_party", "unidentified", "components", "not_covered", "not_read", "missing_dependencies", "source_only", "outside_registry",
                 "packed_scripts", "unpinned_requirements", "from_a_folder", "inputs", "kept_back"):
         assert MARK in json.dumps(result[key], ensure_ascii=False).lower(), key
     assert [one["name"] for one in result["applications"]] == (

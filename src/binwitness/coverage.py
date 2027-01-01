@@ -5,10 +5,11 @@ does not look at, or was told not to, is OUT OF SCOPE. The tables, the gate, the
 A number of one kind is never added to one of another: the same file can be in both."""
 from __future__ import annotations
 
+from collections import Counter
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 
-from binwitness import maven_names, registries, uncovered, vulns
+from binwitness import maven_names, registries, source_only, uncovered, vulns
 from binwitness.localdb import OSV_DATASET
 from binwitness.scan import lookup_failed
 from binwitness.uncovered import counted, packages_of, shortened
@@ -169,6 +170,10 @@ def gaps(result: dict) -> list[Gap]:
         follows = uncovered.not_in_it(len(names))
         out.append(Gap(OUT_OF_SCOPE, "missing_dependencies", said("{text} ({follows})", text=text, follows=follows), len(names),
                        said("{packages} asked for and not found", packages=packages_of(ecosystem, len(names))), names[0], "missing_dependencies", follows))
+    for ecosystem, source in source_only.of(result).items():
+        out.append(Gap(NOT_KNOWN, "source_only", said("{what}, which import {names}", what=(what := source_only.what(ecosystem, source)),
+                                                      names=uncovered.first_few(source_only.names(source))),
+                       source_only.files(source), what, next(iter(source["folders"])), "source_only"))
     told = uncovered.without_version_by_field(result)
     for field, (number, what, names) in uncovered.nameless(result).items():
         out.append(Gap(OUT_OF_SCOPE if field == "outside_registry" else NOT_KNOWN, field, told[field], number, what, names[0], field))
@@ -276,13 +281,17 @@ _COUNTED = {
     "scripts_without_version": "scripts of packages whose version could not be told",
     "unpinned_requirements": "requirements without an exact version",
     "packages_without_metadata": "Python packages without metadata",
+    "source_only": "source files without what is built from them or a list of their packages",
 }
 
 
 def not_recognised(old: dict, new: dict) -> list[dict]:
     """How many of each kind neither registry nor file gives a name or contents to, before and now. None: that result is of a version
     that did not list them."""
-    before, now = ({gap.name: gap.count for gap in [*gaps(result), *others(result)]} for result in (old, new))
+    before, now = Counter(), Counter()
+    for counted_in, result in ((before, old), (now, new)):
+        for gap in [*gaps(result), *others(result)]:
+            counted_in[gap.name] += gap.count
     return [{"kind": name, "what": what, "old": before.get(name, 0) if _lists(old, name) else None, "new": now.get(name, 0) if _lists(new, name) else None}
             for name, what in _COUNTED.items() if name in before or name in now]
 

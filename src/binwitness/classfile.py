@@ -237,12 +237,14 @@ def _malformed():
 
 class _Constants:
     """Where the constants of a class file are; none is read before it is asked for."""
-    __slots__ = ("data", "starts", "texts", "methods", "end")
+    __slots__ = ("data", "starts", "texts", "methods", "end", "_read")
 
     def __init__(self, data: bytes):
         if data[:4] != MAGIC or len(data) < 10:
             raise Malformed("not a class file")
         self.data = data
+        # As many as like can name the same text: to hold it for each would take the square of the size.
+        self._read: dict[int, str] = {}
         count, position, index = _SHORT(data, 8)[0], 10, 1
         self.starts = starts = [0] * count
         self.texts, self.methods = texts, methods = [], []
@@ -270,8 +272,10 @@ class _Constants:
         return start + 1
 
     def text(self, at: int) -> str:
-        start = self._start(at, _UTF8)
-        return decoded(self.data[start + 2:start + 2 + _SHORT(self.data, start)[0]])
+        if (text := self._read.get(at)) is None:
+            start = self._start(at, _UTF8)
+            text = self._read[at] = decoded(self.data[start + 2:start + 2 + _SHORT(self.data, start)[0]])
+        return text
 
     def class_name(self, at: int) -> str:
         return self.text(_SHORT(self.data, self._start(at, _CLASS))[0])

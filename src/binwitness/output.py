@@ -11,7 +11,7 @@ from collections.abc import Callable, Sequence
 from datetime import datetime, timezone
 from pathlib import Path
 
-from binwitness import __version__, coverage, dependencies, outgoing, products, reachability, registries, uncovered, upgrades, vulns
+from binwitness import __version__, coverage, dependencies, outgoing, products, reachability, registries, source_only, uncovered, upgrades, vulns
 from binwitness.licenses import is_spdx_expression, spdx_id
 from binwitness.nvd import LEFT_OUT, NOT_TOLD
 from binwitness.scan import CONFIDENCE, HASH_INDEX_MISSING, OFFLINE_UNKNOWN, dev_only, known_by_a_trace, scopes_of, trace_only
@@ -849,6 +849,9 @@ def render_summary(result: dict) -> str:
     if missing := uncovered.missing_dependencies(result, uncovered.one_of):
         number = sum(len({name for asked in asks.values() for name in asked}) for asks in result["missing_dependencies"].values())
         lines.append(f"MISSING      {'; '.join(missing)} ({uncovered.not_in_it(number)}; see warnings, and missing_dependencies in binwitness.json)")
+    for ecosystem, source in source_only.of(result).items():
+        lines.append(f"NOT KNOWN    {source_only.what(ecosystem, source)}: they import {uncovered.one_of(source_only.names(source))} "
+                     "(see warnings, and source_only in binwitness.json)")
     if nameless := uncovered.nameless(result):
         lines.append("NO VERSION   " + "; ".join(f"{what}, not looked up: {uncovered.one_of(names)}" for _, what, names in nameless.values())
                      + f" (see {', '.join(nameless)} in binwitness.json)")

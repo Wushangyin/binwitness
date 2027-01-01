@@ -192,6 +192,8 @@ def test_the_worklist_says_what_the_scan_covered(tmp_path, result_dir):
     result["not_covered"] = {"npm": ["app/package.json"]}
     result["missing_dependencies"] = {"npm": {"web/package.json": {"axios": "1", "x": "1"}, "api/package.json": {"axios": "2"}}}
     result["packed_scripts"] = {"web/dist/main.js": "aa", "web/dist/chunk.js": "bb"}
+    assert "source_only" not in served.open_result(str(result_dir))["coverage"]
+    result["source_only"] = {"Java": {"folders": {"app/src": 2, "app/jobs": 1}, "imports": {"org.quartz": {"files": 1, "first": "app/src/A.java:3"}}}}
     for component in result["components"]:
         component["vulnerabilities"], component["vulnerabilities_checked"] = [], False
     at.write_text(json.dumps(result))
@@ -199,7 +201,7 @@ def test_the_worklist_says_what_the_scan_covered(tmp_path, result_dir):
     queue = served.review_queue(whole["scan_id"])
     assert (next(iter(queue)), queue["total"]) == ("coverage", 0) and queue["coverage"] == whole["coverage"]
     assert "vulnerability lookup" in queue["coverage"]["turned_off"] and queue["coverage"]["not_covered"] == {"npm": 1}
-    assert queue["coverage"]["missing_dependencies"] == {"npm": 2}
+    assert queue["coverage"]["missing_dependencies"] == {"npm": 2} and queue["coverage"]["source_only"] == {"Java": 3}
     assert queue["coverage"]["not_identified"]["packed_scripts_of_unknown_contents"] == 2
     # An answer about one item names what was turned off as well.
     assert served.get_component(whole["scan_id"], "org.example:lib")["coverage"]["turned_off"] == whole["coverage"]["turned_off"]

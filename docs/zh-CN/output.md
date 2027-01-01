@@ -70,7 +70,7 @@ CycloneDX 1.5 SBOM，含漏洞、识别证据、出现位置和[依赖关系图]
 
 漏洞的可达性写成 `binwitness:reachability` 属性，而不是 VEX 的 `analysis`：「未发现路径」不等于「不受影响」。
 
-扫描没查到的内容写成 `metadata` 的 `binwitness:incomplete` 属性：摘要中 `INCOMPLETE`、`NOT COVERED`、`MISSING` 和 `NO VERSION` 的每一项各一条，未识别的 jar 一条，内容不清楚的[打包脚本](scanning.md#随项目拷入的-javascript-文件)一条，使用 `--no-vulns` 时另有一条。全部查完的扫描没有这个属性。
+扫描没查到的内容写成 `metadata` 的 `binwitness:incomplete` 属性：摘要中 `INCOMPLETE`、`NOT COVERED`、`MISSING` 和 `NO VERSION` 的每一项各一条，未识别的 jar 一条，内容不清楚的[打包脚本](scanning.md#随项目拷入的-javascript-文件)一条，[只交了源码、没有构建结果的](scanning.md#只交了源码没有构建结果)每种语言一条，使用 `--no-vulns` 时另有一条。全部查完的扫描没有这个属性。
 
 ### `sbom.spdx.json`
 
@@ -149,7 +149,7 @@ SPDX 2.3 SBOM，包与 CycloneDX 相同：每个输入、每个文件各一个�
 |---|---|---|
 | `INCOMPLETE, and a gate exits with 4 instead of 0` | 该查组件名称或漏洞而没查成，有文件读不出来，或有名称没有发送：可能有漏洞不在结果里 | 没有要计入的时，状态码是 4 |
 | `INCOMPLETE, with no effect on a gate` | 没查成的是别的：许可证、升级目标、依赖关系、与发布件的比对 | 不影响；KEV 目录取不到、又用了 `--fail-on-kev` 时是 4 |
-| `NOT KNOWN` | 查过，但判断不出来：没有任何来源认识的 jar、哪个已发布的包里都没有的脚本、打包脚本、没有元数据的 Python 包、只有名称没有版本的包、某个 jar 依赖什么 | 不影响 |
+| `NOT KNOWN` | 查过，但判断不出来：没有任何来源认识的 jar、哪个已发布的包里都没有的脚本、打包脚本、没有元数据的 Python 包、没有随构建结果交付的源码所用的库、只有名称没有版本的包、某个 jar 依赖什么 | 不影响 |
 | `OUT OF SCOPE` | binwitness 不查，或被要求不查：没有构建的项目和不读取的生态，项目要用而交付物里没有的包，不是来自注册表的包，当成自有的包，[公开名单里没有的 Maven 名称](network.md#不确定是否公开的-maven-名称)，用 `--no-vulns`、`--no-upgrades` 关掉的查询，以及容器镜像里操作系统的软件包 | 不影响 |
 
 每一项给出一个或几个例子，并写明完整清单在 `binwitness.json` 的哪个字段。不同类的数目不能相加，同一个文件可能两类都算。
@@ -176,7 +176,7 @@ SPDX 2.3 SBOM，包与 CycloneDX 相同：每个输入、每个文件各一个�
 
 `NO VERSION` 一行统计只知道名字、因此没有查询的内容：没写死版本的依赖（同一项目或其上级目录已有该包的组件时不算）、无法确定版本的包的脚本、来自代码仓库或归档而不是注册表的包。和 `NOT COVERED`、`MISSING` 一样，它不影响退出状态码。
 
-`NOT KNOWN` 一行统计交付物里没有任何东西能说明内容的[打包脚本](scanning.md#随项目拷入的-javascript-文件)，同样不影响退出状态码。未识别的 jar 在摘要的 `jars` 一行里，其他输出在说明哪些没查时也会列出。
+`NOT KNOWN` 一行统计交付物里没有任何东西能说明内容的[打包脚本](scanning.md#随项目拷入的-javascript-文件)；另有一行点名[没有构建文件、也没有构建结果的源码](scanning.md#只交了源码没有构建结果)导入了什么，完整的在 `source_only` 里。两者同样不影响退出状态码。未识别的 jar 在摘要的 `jars` 一行里，其他输出在说明哪些没查时也会列出。
 
 本地 OSV 副本里有记录没读出影响在用的版本、却把受影响版本写成读不了的形式（版本不是文本、范围缺少事件或缺少 `introduced` 事件、该包的条目既没列版本也没给版本范围）时也一样：读不出它不影响这个版本，该包算作没查。条目写的是提交的不算，osv.dev 按版本查询同样查不到它；同一漏洞的另一条记录（互为别名）写明了版本的也不算。
 

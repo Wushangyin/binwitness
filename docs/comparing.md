@@ -31,7 +31,7 @@ in the new delivery stand behind it, as in `3.3.1 (delivered now: 3.6.0)`, which
 
 A `not known` line has what neither a registry nor a file gives a name or contents to, by kind and with the number in the old scan
 and in the new one: jars that could not be identified, packed scripts whose contents are not known, scripts that no published package
-was found to have, scripts and requirements without a version, Python packages without metadata. `not_recognised` in `comparison.json` has the same. More
+was found to have, scripts and requirements without a version, Python packages without metadata, source files that came without what is built from them. `not_recognised` in `comparison.json` has the same. More
 of it than before is a reason to look: what was a component there may be one of these now.
 
 Options of the two scans that decide what is found (`--exclude`, first-party prefixes, `--class-search` and so

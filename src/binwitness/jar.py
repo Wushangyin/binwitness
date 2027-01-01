@@ -7,6 +7,7 @@ import re
 import zipfile
 import zlib
 from collections import Counter
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -73,6 +74,17 @@ def entries(facts: JarFacts) -> dict[str, tuple[int, int]] | None:
         crc, size, name = line.split(" ", 2)
         out[name] = (int(crc, 16), int(size))
     return out
+
+
+def packages_in(jars: Iterable[JarFacts]) -> Iterator[str]:
+    """The packages that the class files of ``jars`` are in."""
+    for facts in jars:
+        folders = {name.rpartition("/")[0] for name in entries(facts) or () if name.endswith(".class")}
+        yield from {_WHERE_PACKAGES_BEGIN.sub("", folder).replace("/", ".") for folder in folders}
+
+
+# For a later Java, or in what an application server or Spring Boot starts.
+_WHERE_PACKAGES_BEGIN = re.compile(r"^(?:META-INF/versions/\d+|WEB-INF/classes|BOOT-INF/classes)(?:/|$)")
 
 
 def split_name(filename: str) -> tuple[str, str]:

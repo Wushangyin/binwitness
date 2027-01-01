@@ -338,9 +338,20 @@ Go、Composer、Bundler 或 Cargo 装进 `vendor` 文件夹的东西略过不读
 
 以下不点名：pip 等包自己内部带的包（`pip/_vendor`）、以 `_` 开头的、放测试、示例和文档的文件夹、Linux 发行版装的、只有一个文件的包（`six.py`）、没有 `__init__.py` 的文件夹，以及放在其他名字的文件夹里的包（`pip install --target lib`）。如果某份元数据没有写明哪些文件夹是自己的，名字又和哪个文件夹都对不上（没有 `RECORD` 的 `beautifulsoup4`，文件夹是 `bs4`），那么这个 `site-packages` 里一个也不点名，因为每个都可能就是那个包。
 
+#### 只交了源码，没有构建结果
+
+有的交付物里有一个源码文件夹，却既没有构建文件，也没有构建出来的东西，上文那些项目文件一个也找不到。这些文件导入了什么，说明它用到了库，因此警告和摘要的 `NOT KNOWN` 一行会点名：
+
+- `.java` 文件：包的起始文件夹及其上层都没有构建文件（单独一个 `settings.gradle` 不算），扫描到的类里没有这些文件自己的任何一个包，而且它们导入的包至少有一个也不在其中。Java 运行时自带的（`java.sql`）不算；只缺 `javax`、`jakarta` 的不点名，因为应用服务器会提供。只要有一个自己的包在场，就当作已经构建。
+- `.vue`、`.jsx`、`.tsx`、`.ts` 文件和与它们放在一起的 `.js`：所在文件夹及其上层都没有 `package.json`、锁文件，`node_modules` 里也没有写明版本的包，而且按名称导入了包。源码自己有 `utils` 文件夹时，`utils/request` 不算包。
+
+`binwitness.json` 的 `source_only` 里两种都有，分别在 `Java` 和 `npm` 下：`folders` 是各个文件夹和其中的文件数，`imports` 是导入的内容、各有多少个文件导入，以及第一处的位置（`first`，写作 `路径:行号`）。Java 记的是包（`com.alibaba.fastjson`），npm 记的是 `package.json` 里那样的名称。导入语句不写版本，Java 的连是哪个库都不写，所以不会当成组件，也不会拿去查询任何服务。
+
+只读每个文件的开头（64 KB），不编译。以下不点名：放测试、示例、文档、模板、生成代码的文件夹和 `vendor` 里的代码，jar 里的源码（`-sources.jar`），用全名或反射调用的库，脚本用 `require` 或 `import()` 加载的包。构建时改过包名的（混淆、重定位的合并 jar），类与源码对不上，已经构建过的源码也可能被点名；警告里写明了这一点。
+
 #### 在哪里点名
 
-摘要的 `NOT COVERED` 一行点名这些项目，每个生态列三个并注明还有几个，离顶层最近的排在前面；`not_covered` 里是全部。它们不影响退出状态码，否则仓库里的示例会让每次构建都失败。不需要扫描的，用 `--exclude` 排除。`not_covered_asks` 记录其中 npm、Python 和 Java 项目各自要用的包和版本范围；文件没写范围的是 `null`，来自某个地址的 npm 包也是；Java 一律是 `null`，包名用 artifactId。文件没有写全要用什么、或读不出来的，另有一项 `*`。`taken_for_covered` 里的 Java 项目如果有个别库不在 jar 之中，也记在这里；npm 和 Python 项目的锁文件读不出来时，它要用、别处又没有的包同样记在这里。
+摘要的 `NOT COVERED` 一行点名这些项目和 Python 包，每个生态列三个并注明还有几个，离顶层最近的排在前面；`not_covered` 里是全部。它们不影响退出状态码，否则仓库里的示例会让每次构建都失败。不需要扫描的，用 `--exclude` 排除。`not_covered_asks` 记录其中 npm、Python 和 Java 项目各自要用的包和版本范围；文件没写范围的是 `null`，来自某个地址的 npm 包也是；Java 一律是 `null`，包名用 artifactId。文件没有写全要用什么、或读不出来的，另有一项 `*`。`taken_for_covered` 里的 Java 项目如果有个别库不在 jar 之中，也记在这里；npm 和 Python 项目的锁文件读不出来时，它要用、别处又没有的包同样记在这里。
 
 Java 项目与 jar 按 artifactId 对应，先看构建产物所在的文件夹和文件名；两者都看不出来时，项目所要的库要几乎全部在场才算，而且版本要与构建文件（或输入中的父 POM）写明的一致。版本可以写成数字或区间，也可以写在属性、Gradle 脚本自己或上层脚本的变量、`gradle.properties` 或 `constraints` 里；来自别处的版本[无从得知](limitations.md#构建文件只读不运行)，这时任何版本都算符合。jar 的坐标写明是另一个项目的，或者有坐标、名字相同而离它更近的项目时，不算这个项目的。`test` 和 `provided` 范围的依赖、可选依赖、输入中的其他模块，以及 `spring-boot-starter-*`（空壳 jar，Spring Boot 的打包插件会丢掉它们），不要求出现在 jar 之中。只有前三类依赖的模块不点名，测试数据（`src/test`、`fixtures`、`testdata`）里的也不点名。starter 带来的库，以及用版本目录里的别名引用的库（`libs.commons.text`），文件里没有写出名字：除去其他依赖用到的，剩下的 jar 够数才算有。
 
